@@ -8,6 +8,7 @@ import {
 import type {
     AgentProject,
     AgentState,
+    AgentTask,
     ChatMessage,
     ChatSession,
     CompactionBlock,
@@ -17,6 +18,7 @@ import type {
     SteerMessage,
     TokenUsage,
     ToolCall,
+    UsageDimensionEntry,
 } from "@skynet/agent-client/types";
 import {
     parseApplyPatch,
@@ -780,6 +782,11 @@ export type AssistantPart =
           tools: ToolCall[];
           compressed?: boolean;
       }
+    | {
+          kind: "tasks";
+          position: number;
+          tasks: AgentTask[];
+      }
     | { kind: "reply"; position: number; text: string }
     | { kind: "compaction"; position: number; block: CompactionBlock }
     | { kind: "steer"; position: number; steer: SteerMessage };
@@ -868,6 +875,19 @@ export function compressAssistantParts(
 ): AssistantPart[] {
     const result: AssistantPart[] = [];
     for (const part of parts) {
+        if (part.kind === "tasks") {
+            const previous = result.at(-1);
+            if (previous?.kind === "tasks") {
+                previous.tasks.push(...part.tasks);
+            } else {
+                result.push({
+                    kind: "tasks",
+                    position: part.position,
+                    tasks: [...part.tasks],
+                });
+            }
+            continue;
+        }
         if (part.kind !== "tools") {
             result.push(part);
             continue;
@@ -934,6 +954,88 @@ export function formatTokenUsageDetail(usage: TokenUsage): string {
             ? `（缓存命中 ${formatCompactTokens(usage.cached_tokens)} · ${formatCacheHitRate(usage)}）`
             : "";
     return `输入 ${formatCompactTokens(usage.input_tokens)}${cachePart} · 输出 ${formatCompactTokens(usage.output_tokens)} · 请求 ${usage.requests.toLocaleString("zh-CN")} 次`;
+}
+
+export const USAGE_PURPOSE_LABELS: Record<string, string> = {
+    main: "主对话",
+    permission: "权限判断",
+    compaction: "上下文压缩",
+    title: "自动标题",
+    ai_review: "发布审查",
+    subagent: "子智能体",
+};
+
+export function formatUsagePurposeLabel(
+    entry: Pick<UsageDimensionEntry, "key" | "label">,
+): string {
+    const trimmed = entry.label?.trim();
+    if (trimmed && trimmed !== entry.key) return trimmed;
+    return USAGE_PURPOSE_LABELS[entry.key] ?? trimmed ?? entry.key;
+}
+
+export function formatTaskKind(kind: AgentTask["kind"]): string {
+    if (kind === "subagent") return "子智能体";
+    if (kind === "command") return "后台命令";
+    return "协作任务";
+}
+
+export function formatTaskStatus(status: AgentTask["status"]): string {
+    switch (status) {
+        case "running":
+            return "运行中";
+        case "completed":
+            return "已完成";
+        case "failed":
+            return "失败";
+        case "cancelled":
+            return "已取消";
+        case "interrupted":
+            return "已中断";
+        default:
+            return status || "未知";
+    }
+}
+
+export function formatTaskDuration(
+    createdAt?: number,
+    finishedAt?: number,
+): string {
+    if (
+        typeof createdAt !== "number" ||
+        typeof finishedAt !== "number" ||
+        !Number.isFinite(createdAt) ||
+        !Number.isFinite(finishedAt) ||
+        createdAt <= 0 ||
+        finishedAt <= 0 ||
+        finishedAt < createdAt
+    ) {
+        return "";
+    }
+    const elapsedMs = finishedAt - createdAt;
+    if (elapsedMs < 1000) return `${elapsedMs}ms`;
+    const seconds = elapsedMs / 1000;
+    if (seconds < 60) {
+        return seconds < 10
+            ? `${seconds.toFixed(1)}s`
+            : `${Math.round(seconds)}s`;
+    }
+    const totalSeconds = Math.round(seconds);
+    const mins = Math.floor(totalSeconds / 60);
+    const rem = totalSeconds % 60;
+    return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+}
+
+export function taskOutputFileEntry(task: AgentTask): ProjectFileEntry | null {
+    const path = task.output_path?.trim();
+    if (!path) return null;
+    const name = directoryBasename(path);
+    return {
+        name: name || path,
+        path,
+        kind: "file",
+        size_bytes: 0,
+        mtime: 0,
+    };
 }
 
 export const REASONING_EFFORT_LABELS: Record<ReasoningEffort, string> = {
@@ -1047,6 +1149,15 @@ export function assistantParts(message: ChatMessage): AssistantPart[] {
     for (const [position, tools] of toolGroups) {
         parts.push({ kind: "tools", position, tools });
     }
+    for (const task of message.tasks ?? []) {
+        if (task?.id) {
+            parts.push({
+                kind: "tasks",
+                position: task.position || 0,
+                tasks: [task],
+            });
+        }
+    }
     for (const reply of message.replies ?? []) {
         if (reply.text) parts.push({ kind: "reply", ...reply });
     }
@@ -1083,6 +1194,7 @@ const STEP_PART_ORDER: Record<
     reasoning: 0,
     reply: 1,
     tools: 2,
+    tasks: 3,
 };
 
 // 模型每一步按「思考 → 说明 → 调用工具」推进；某部分不晚于上一部分时，说明已开始下一步。
@@ -1231,6 +1343,80 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
                       reason: (tool.permission_reason ?? "").trim(),
                   },
     };
+
+    if (tool.name === "spawn_subagent" && parsed) {
+        const title =
+            typeof parsed.title === "string" && parsed.title.trim()
+                ? truncateLine(parsed.title.trim(), 64)
+                : "只读调研任务";
+        return {
+            ...presentation,
+            node: "子智能体",
+            target: title,
+            detailCode: {
+                title: "派发子智能体参数",
+                language: "json",
+                code: JSON.stringify(parsed, null, 2),
+            },
+        };
+    }
+
+    if (tool.name === "message_subagent" && parsed) {
+        const target =
+            (typeof parsed.title === "string" &&
+                parsed.title.trim() &&
+                truncateLine(parsed.title.trim(), 64)) ||
+            (typeof parsed.task_id === "string" && parsed.task_id) ||
+            "追问子智能体";
+        return {
+            ...presentation,
+            node: "追问子智能体",
+            target,
+            detailCode: {
+                title: "追问子智能体参数",
+                language: "json",
+                code: JSON.stringify(parsed, null, 2),
+            },
+        };
+    }
+
+    if (tool.name === "wait_tasks" && parsed) {
+        const ids = Array.isArray(parsed.task_ids) ? parsed.task_ids : [];
+        const mode = parsed.mode === "any" ? "任一完成" : "全部完成";
+        const delay =
+            typeof parsed.delay_seconds === "number"
+                ? `${parsed.delay_seconds}s`
+                : "";
+        const target =
+            ids.length > 0
+                ? `等待 ${ids.length} 个任务（${mode}${delay ? ` · 最长 ${delay}` : ""}）`
+                : delay
+                  ? `等待任务或定时 ${delay}`
+                  : `等待运行中任务（${mode}）`;
+        return {
+            ...presentation,
+            node: "等待任务",
+            target,
+            detailCode: {
+                title: "等待任务参数",
+                language: "json",
+                code: JSON.stringify(parsed, null, 2),
+            },
+        };
+    }
+
+    if (tool.name === "cancel_task" && typeof parsed?.task_id === "string") {
+        return {
+            ...presentation,
+            node: "停止任务",
+            target: parsed.task_id,
+            detailCode: {
+                title: "停止任务参数",
+                language: "json",
+                code: JSON.stringify(parsed, null, 2),
+            },
+        };
+    }
 
     if (tool.name === "exec_command" && typeof parsed?.cmd === "string") {
         return {

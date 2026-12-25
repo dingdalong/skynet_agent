@@ -20,6 +20,9 @@ import {
     TrashIcon,
 } from "@heroicons/react/24/outline";
 import {
+    DEFAULT_MAX_CONCURRENT_REQUESTS,
+    MAX_CONCURRENT_REQUESTS,
+    MIN_CONCURRENT_REQUESTS,
     REASONING_EFFORTS,
     normalizeReasoningEfforts,
 } from "@skynet/agent-client/selectors";
@@ -74,6 +77,20 @@ export interface ProviderDraft {
     models: ProviderModelRow[];
     remoteOpen: boolean;
     remoteQuery: string;
+}
+
+export function parseMaxConcurrentRequests(value: string): number | null {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    if (
+        !Number.isSafeInteger(parsed) ||
+        parsed < MIN_CONCURRENT_REQUESTS ||
+        parsed > MAX_CONCURRENT_REQUESTS
+    ) {
+        return null;
+    }
+    return parsed;
 }
 
 export function parseContextWindow(value: string): number | null {
@@ -241,6 +258,19 @@ export function ModelProviderSettings({
     const [permission, setPermission] = useState(
         settings.permission_model_id ?? "",
     );
+    const [subagentModel, setSubagentModel] = useState(
+        settings.subagent_model_id ?? "",
+    );
+    const [maxConcurrentText, setMaxConcurrentText] = useState(() => {
+        const saved = settings.max_concurrent_requests;
+        return typeof saved === "number" &&
+            Number.isInteger(saved) &&
+            saved >= MIN_CONCURRENT_REQUESTS &&
+            saved <= MAX_CONCURRENT_REQUESTS
+            ? String(saved)
+            : String(DEFAULT_MAX_CONCURRENT_REQUESTS);
+    });
+    const [concurrencyError, setConcurrencyError] = useState("");
     const [error, setError] = useState("");
     const [localFetchErrors, setLocalFetchErrors] = useState<
         Record<string, string>
@@ -289,6 +319,9 @@ export function ModelProviderSettings({
         }
         if (permission && !validIds.has(permission)) {
             setPermission("");
+        }
+        if (subagentModel && !validIds.has(subagentModel)) {
+            setSubagentModel("");
         }
     }
 
@@ -416,6 +449,8 @@ export function ModelProviderSettings({
             }
             if (permission && permission === oldComposite)
                 setPermission(newComposite);
+            if (subagentModel && subagentModel === oldComposite)
+                setSubagentModel(newComposite);
         }
     }
 
@@ -553,6 +588,16 @@ export function ModelProviderSettings({
         });
     }
 
+    function validateConcurrencyOnBlur() {
+        if (parseMaxConcurrentRequests(maxConcurrentText) === null) {
+            setConcurrencyError(
+                `请输入 ${MIN_CONCURRENT_REQUESTS}–${MAX_CONCURRENT_REQUESTS} 的整数`,
+            );
+        } else if (concurrencyError) {
+            setConcurrencyError("");
+        }
+    }
+
     function submit(event: SubmitEvent<HTMLFormElement>) {
         event.preventDefault();
         if (busy) return;
@@ -653,17 +698,31 @@ export function ModelProviderSettings({
 
         if (
             !compositeIds.has(defaultId) ||
-            (permission && !compositeIds.has(permission))
+            (permission && !compositeIds.has(permission)) ||
+            (subagentModel && !compositeIds.has(subagentModel))
         ) {
-            return setError("请从已启用的模型清单中选择默认模型和权限判断模型");
+            return setError(
+                "请从已启用的模型清单中选择默认模型、权限判断模型与子智能体模型",
+            );
         }
 
+        const parsedMaxConcurrent =
+            parseMaxConcurrentRequests(maxConcurrentText);
+        if (parsedMaxConcurrent === null) {
+            const msg = `请输入 ${MIN_CONCURRENT_REQUESTS}–${MAX_CONCURRENT_REQUESTS} 的整数`;
+            setConcurrencyError(msg);
+            return setError(`全局最大并发请求数无效：${msg}`);
+        }
+
+        setConcurrencyError("");
         setError("");
         void send("model_provider.set", {
             revision: settings.revision,
             providers: serializeProviderInputs(providers),
             default_model_id: defaultId,
             permission_model_id: permission,
+            subagent_model_id: subagentModel,
+            max_concurrent_requests: parsedMaxConcurrent,
         });
     }
 
@@ -1335,7 +1394,15 @@ export function ModelProviderSettings({
                 )}
             </AgentSectionGroup>
 
-            <AgentSectionGroup title="默认策略">
+            <AgentSectionGroup
+                title="默认策略"
+                info={
+                    <InfoPopover label="默认策略说明">
+                        权限判断模型与子智能体模型留空时均跟随当前会话模型；全局最大并发请求数限制全站模型并发（1–100，默认
+                        10），超限时自动排队不拒绝，主对话优先于子智能体。
+                    </InfoPopover>
+                }
+            >
                 <Selector
                     label="默认模型"
                     options={modelOptions}
@@ -1351,6 +1418,39 @@ export function ModelProviderSettings({
                     value={permission}
                     onChange={(v) => setPermission(v ?? "")}
                 />
+                <Selector
+                    label="子智能体模型"
+                    options={[
+                        { value: "", label: "跟随会话模型" },
+                        ...modelOptions,
+                    ]}
+                    value={subagentModel}
+                    onChange={(v) => setSubagentModel(v ?? "")}
+                />
+                <VStack
+                    gap={0}
+                    width="100%"
+                    onBlurCapture={validateConcurrencyOnBlur}
+                >
+                    <TextInput
+                        label="全局最大并发请求数"
+                        placeholder={`1–100（默认 ${DEFAULT_MAX_CONCURRENT_REQUESTS}）`}
+                        inputMode="numeric"
+                        autoCapitalize="none"
+                        hasAutoCorrect={false}
+                        hasSpellCheck={false}
+                        value={maxConcurrentText}
+                        onChange={(value) => {
+                            setMaxConcurrentText(value);
+                            if (concurrencyError) setConcurrencyError("");
+                        }}
+                        status={
+                            concurrencyError
+                                ? { type: "error", message: concurrencyError }
+                                : undefined
+                        }
+                    />
+                </VStack>
                 {error && (
                     <Banner
                         status="error"

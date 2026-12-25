@@ -25,7 +25,11 @@ import type {
 import { InfoPopover } from "@skynet/ui";
 import { AgentSectionGroup } from "./AgentSurface";
 import type { Send } from "./Composer";
-import { formatCacheHitRate, formatCompactTokens } from "./format";
+import {
+    formatCacheHitRate,
+    formatCompactTokens,
+    formatUsagePurposeLabel,
+} from "./format";
 
 function formatMetric(value: number): string {
     return value >= 10000
@@ -323,7 +327,9 @@ export function UsageStatsSettings({
                                                     key={item.key}
                                                     label={
                                                         <Text maxLines={1}>
-                                                            {item.label}
+                                                            {formatUsagePurposeLabel(
+                                                                item,
+                                                            )}
                                                         </Text>
                                                     }
                                                     endContent={

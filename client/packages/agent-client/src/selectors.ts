@@ -1,5 +1,6 @@
 import type {
     AgentState,
+    AgentTask,
     ChatMessage,
     ChatSession,
     ModelOption,
@@ -11,6 +12,9 @@ import type {
 export const DEFAULT_MAX_MESSAGE_BYTES = 20_000;
 export const DEFAULT_CONTEXT_WINDOW = 128_000;
 export const CONTEXT_WARNING_RATIO = 0.8;
+export const DEFAULT_MAX_CONCURRENT_REQUESTS = 10;
+export const MIN_CONCURRENT_REQUESTS = 1;
+export const MAX_CONCURRENT_REQUESTS = 100;
 export const REASONING_EFFORTS: readonly ReasoningEffort[] = [
     "low",
     "medium",
@@ -241,6 +245,64 @@ export function isMutatingSteer(state: AgentState, target: string): boolean {
             (request.name === "AgentSteerCancelReq" ||
                 request.name === "AgentSteerEditReq") &&
             request.target === target,
+    );
+}
+
+export function activeTasks(session?: ChatSession): AgentTask[] {
+    if (!session?.session.run_id) return [];
+    const direct = session.session.active_tasks;
+    if (Array.isArray(direct) && direct.length > 0) {
+        return direct.filter((task) => task.status === "running");
+    }
+    const last = latestAssistant(session);
+    if (!last || !Array.isArray(last.tasks)) return [];
+    return last.tasks.filter((task) => task.status === "running");
+}
+
+export function waitingSummary(session?: ChatSession): string {
+    if (!session?.session.run_id) return "";
+    return (session.session.waiting_summary ?? "").trim();
+}
+
+export function isCancellingTask(
+    state: AgentState,
+    sessionId: string,
+    taskId: string,
+): boolean {
+    return Object.values(state.connection.pending).some(
+        (request) =>
+            request.name === "AgentTaskCancelReq" &&
+            request.target === sessionId &&
+            request.text === taskId,
+    );
+}
+
+export function cancellingTaskIds(
+    state: AgentState,
+    sessionId: string,
+): Set<string> {
+    const ids = new Set<string>();
+    for (const request of Object.values(state.connection.pending)) {
+        if (
+            request.name === "AgentTaskCancelReq" &&
+            request.target === sessionId &&
+            request.text
+        ) {
+            ids.add(request.text);
+        }
+    }
+    return ids;
+}
+
+export function effectiveSubagentModelId(
+    session?: Pick<ChatSession, "model_id" | "subagent_model_id">,
+    fallbackSubagentModelId?: string,
+): string {
+    return (
+        session?.subagent_model_id ||
+        fallbackSubagentModelId ||
+        session?.model_id ||
+        ""
     );
 }
 

@@ -51,6 +51,7 @@ import { app } from "@skynet/app-sdk";
 import {
     activeProjectId,
     canRetryUserMessage,
+    cancellingTaskIds,
     creatingProject,
     isAnsweringQuestion,
     isCancellingRun,
@@ -61,12 +62,18 @@ import {
     latestAssistant,
     pendingQuestion,
     resolveMaxMessageBytes,
+    waitingSummary,
 } from "@skynet/agent-client/selectors";
-import type { AgentState, ChatMessage } from "@skynet/agent-client/types";
+import type {
+    AgentState,
+    AgentTask,
+    ChatMessage,
+} from "@skynet/agent-client/types";
 import { Composer, type ComposerHandle, type Send } from "./Composer";
 import { AgentSettings } from "./AgentSettings";
 import { focusAfterModalClose } from "./AgentSurface";
 import { Connection } from "./Connection";
+import { FilePreviewDialog } from "./FilePreviewDialog";
 import { MessageRow } from "./Messages";
 import { PlanBar } from "./PlanBar";
 import { ProjectFiles } from "./ProjectFiles";
@@ -79,6 +86,8 @@ import {
     isPresetStarterDraft,
     messageDateLabel,
     shouldShowDateDivider,
+    taskOutputFileEntry,
+    type ProjectFileEntry,
     type StarterPrompt,
 } from "./format";
 import "./styles.css";
@@ -130,6 +139,8 @@ function Agent() {
     const [drawerOpen, setDrawerOpen] = useState(false);
     const [filesDrawerOpen, setFilesDrawerOpen] = useState(false);
     const [filesProjectId, setFilesProjectId] = useState<string | null>(null);
+    const [previewTaskFile, setPreviewTaskFile] =
+        useState<ProjectFileEntry | null>(null);
     const [bridgeError, setBridgeError] = useState("");
     const [pendingPrompt, setPendingPrompt] = useState<{
         item: StarterPrompt;
@@ -373,6 +384,29 @@ function Agent() {
         },
         [selectedIdForRetry, send],
     );
+    const previewTaskOutput = useCallback((task: AgentTask) => {
+        const entry = taskOutputFileEntry(task);
+        if (entry) setPreviewTaskFile(entry);
+    }, []);
+    const activeRunIdForCancel = session?.session.run_id ?? "";
+    const cancelTask = useCallback(
+        (task: AgentTask) => {
+            if (!selectedIdForRetry || !activeRunIdForCancel) return;
+            void send("task.cancel", {
+                session_id: selectedIdForRetry,
+                run_id: activeRunIdForCancel,
+                task_id: task.id,
+            });
+        },
+        [activeRunIdForCancel, selectedIdForRetry, send],
+    );
+    const activeCancellingTasks = useMemo(
+        () =>
+            state?.version === 1 && selectedIdForRetry
+                ? cancellingTaskIds(state, selectedIdForRetry)
+                : new Set<string>(),
+        [selectedIdForRetry, state],
+    );
     const lastRollback = state?.lastRollback;
     useEffect(() => {
         if (!lastRollback || lastRollback.seq <= lastRollbackSeqRef.current)
@@ -593,6 +627,7 @@ function Agent() {
     const online = state.connection.status === "online";
     const restoringProject = creatingProject(state);
     const currentQuestion = pendingQuestion(session);
+    const activeWaitingSummary = waitingSummary(session);
     const answeringQuestion = isAnsweringQuestion(state, state.selectedId);
     const cancellingRun = isCancellingRun(state, state.selectedId);
     const currentProjectId = activeProjectId(state, session);
@@ -792,7 +827,9 @@ function Agent() {
                                                                     label={
                                                                         currentQuestion
                                                                             ? "等待确认"
-                                                                            : "执行中"
+                                                                            : activeWaitingSummary
+                                                                              ? "等待任务"
+                                                                              : "执行中"
                                                                     }
                                                                 />
                                                                 <Text
@@ -805,7 +842,9 @@ function Agent() {
                                                                 >
                                                                     {currentQuestion
                                                                         ? "等待确认"
-                                                                        : "执行中"}
+                                                                        : activeWaitingSummary
+                                                                          ? "等待任务"
+                                                                          : "执行中"}
                                                                 </Text>
                                                             </HStack>
                                                         )}
@@ -1107,6 +1146,7 @@ function Agent() {
                                     }
                                     composer={
                                         currentQuestion ||
+                                        Boolean(activeWaitingSummary) ||
                                         (session?.session.plan?.length ?? 0) >
                                             0 ? (
                                             <VStack
@@ -1151,6 +1191,36 @@ function Agent() {
                                                             )
                                                         }
                                                     />
+                                                )}
+                                                {activeWaitingSummary && (
+                                                    <HStack
+                                                        data-agent-waiting-bar="true"
+                                                        gap={1.5}
+                                                        vAlign="center"
+                                                        width="100%"
+                                                        paddingInline={3}
+                                                        paddingBlock={1.5}
+                                                        role="status"
+                                                        aria-live="polite"
+                                                    >
+                                                        <StatusDot
+                                                            variant="accent"
+                                                            isPulsing
+                                                            label="等待任务"
+                                                        />
+                                                        <Text
+                                                            type="supporting"
+                                                            color="secondary"
+                                                            maxLines={1}
+                                                            style={{
+                                                                minWidth: 0,
+                                                            }}
+                                                        >
+                                                            {
+                                                                activeWaitingSummary
+                                                            }
+                                                        </Text>
+                                                    </HStack>
                                                 )}
                                                 <PlanBar
                                                     steps={
@@ -1321,6 +1391,25 @@ function Agent() {
                                                             statusNotice={
                                                                 activeStatusNotice
                                                             }
+                                                            canCancelTasks={Boolean(
+                                                                message.id ===
+                                                                    last?.id &&
+                                                                session?.session
+                                                                    .run_id &&
+                                                                !cancellingRun,
+                                                            )}
+                                                            cancellingTaskIds={
+                                                                message.id ===
+                                                                last?.id
+                                                                    ? activeCancellingTasks
+                                                                    : undefined
+                                                            }
+                                                            onPreviewTaskOutput={
+                                                                previewTaskOutput
+                                                            }
+                                                            onCancelTask={
+                                                                cancelTask
+                                                            }
                                                         />
                                                     </Fragment>
                                                 );
@@ -1406,6 +1495,12 @@ function Agent() {
                     close={() => setConnectionOpen(false)}
                 />
             )}
+            <FilePreviewDialog
+                projectId={currentProjectId || null}
+                file={previewTaskFile}
+                online={online}
+                onClose={() => setPreviewTaskFile(null)}
+            />
             {pendingPrompt && (
                 <Dialog
                     isOpen

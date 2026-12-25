@@ -10,6 +10,7 @@ import type {
     AgentProject,
     AgentSnapshot,
     AgentState,
+    AgentTask,
     BuiltinSkillSummary,
     ChatAttachment,
     ChatSession,
@@ -618,6 +619,34 @@ class Turn {
                 } else blocks.push(block);
                 break;
             }
+            case "AgentTaskUpdatedNtf": {
+                const task = body.task as AgentTask | undefined;
+                if (!task || !task.id) {
+                    this.resync(packet);
+                    return;
+                }
+                const tasks = (message.tasks ??= []);
+                const existingIndex = tasks.findIndex(
+                    (existing) => existing.id === task.id,
+                );
+                if (existingIndex < 0) tasks.push(task);
+                else tasks[existingIndex] = task;
+
+                const currentActive = (session.session.active_tasks ??= []);
+                const activeIndex = currentActive.findIndex(
+                    (existing) => existing.id === task.id,
+                );
+                if (task.status === "running") {
+                    if (activeIndex < 0) currentActive.push(task);
+                    else currentActive[activeIndex] = task;
+                } else if (activeIndex >= 0) {
+                    currentActive.splice(activeIndex, 1);
+                }
+                if (typeof body.waiting_summary === "string") {
+                    session.session.waiting_summary = body.waiting_summary;
+                }
+                break;
+            }
             default:
                 throw Error("不支持的服务端通知");
         }
@@ -842,6 +871,7 @@ class Turn {
                           models: page.models ?? [],
                           default_model_id: page.default_model_id ?? "",
                           permission_model_id: page.permission_model_id ?? "",
+                          subagent_model_id: page.subagent_model_id ?? "",
                           max_message_length: page.max_message_length,
                           default_reasoning_effort:
                               page.default_reasoning_effort ?? "",
@@ -878,6 +908,7 @@ class Turn {
                         models: buffer.models,
                         default_model_id: buffer.default_model_id,
                         permission_model_id: buffer.permission_model_id,
+                        subagent_model_id: buffer.subagent_model_id,
                         max_message_length: buffer.max_message_length,
                         default_reasoning_effort:
                             buffer.default_reasoning_effort,
@@ -1120,8 +1151,9 @@ class Turn {
                     this.rememberProject(name);
                 break;
             }
-            // Cancellation is acknowledged here, but the run stays active until its terminal snapshot.
+            // Cancellation is acknowledged here, but the run/task stays active until its terminal update.
             case "AgentMessageCancelReq":
+            case "AgentTaskCancelReq":
                 break;
         }
     }
@@ -2416,6 +2448,44 @@ export function reduceAgent(
                         run_id: body.runId,
                     },
                     target,
+                );
+                break;
+            }
+            case "task.cancel": {
+                if (state.connection.status !== "online")
+                    throw Error("请先连接服务器");
+                const sessionId = String(
+                    body.session_id ?? body.target ?? "",
+                ).trim();
+                const taskId = String(body.task_id ?? body.taskId ?? "").trim();
+                if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(taskId))
+                    throw Error("无效的任务标识");
+                const session = state.sessions[sessionId];
+                const activeRunId = session?.session.run_id ?? "";
+                const runId = String(
+                    body.run_id ?? body.runId ?? activeRunId,
+                ).trim();
+                if (!activeRunId || (runId && activeRunId !== runId)) break;
+                if (
+                    session?.session.cancelling ||
+                    Object.values(state.connection.pending).some(
+                        (request) =>
+                            request.name === "AgentTaskCancelReq" &&
+                            request.target === sessionId &&
+                            request.text === taskId,
+                    )
+                )
+                    break;
+                state.error = "";
+                turn.request(
+                    "AgentTaskCancelReq",
+                    {
+                        session_id: sessionId,
+                        run_id: activeRunId,
+                        task_id: taskId,
+                    },
+                    sessionId,
+                    taskId,
                 );
                 break;
             }

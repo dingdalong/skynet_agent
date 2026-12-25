@@ -2,6 +2,9 @@ import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MessageRow, PatchFileDiff } from "../builtins/agent/src/Messages";
+import { FilePreviewDialog } from "../builtins/agent/src/FilePreviewDialog";
+import { TaskPanel } from "../builtins/agent/src/TaskPanel";
+import { UsageStatsSettings } from "../builtins/agent/src/UsageStatsSettings";
 import {
     ContextUsageRing,
     ModelControl,
@@ -15,6 +18,7 @@ import {
     initialProviderDrafts,
     ModelProviderSettings,
     parseContextWindow,
+    parseMaxConcurrentRequests,
     serializeProviderInputs,
 } from "../builtins/agent/src/ModelProviderSettings";
 import { isChatVideoCandidate } from "../builtins/agent/src/image-compress";
@@ -46,7 +50,11 @@ import {
     formatModelCapabilities,
     formatReasoningEffort,
     formatStorageBytes,
+    formatTaskDuration,
+    formatTaskKind,
+    formatTaskStatus,
     formatToolImageName,
+    formatUsagePurposeLabel,
     groupSessionsByProject,
     inferCodeLanguage,
     isCompressibleSuccessTool,
@@ -3007,5 +3015,257 @@ describe("agent UI presentation helpers", () => {
         expect(userVideoHtml).toContain('data-message-attachment-kind="video"');
         expect(userVideoHtml).toContain("ui-flow.mp4");
         expect(userVideoHtml).toContain("视频 · 1 MiB");
+    });
+
+    it("validates global max_concurrent_requests, renders subagent settings/usage/TaskPanel/FilePreviewDialog fallback, and preserves layout stability hooks", () => {
+        expect(parseMaxConcurrentRequests("1")).toBe(1);
+        expect(parseMaxConcurrentRequests("10")).toBe(10);
+        expect(parseMaxConcurrentRequests("100")).toBe(100);
+        expect(parseMaxConcurrentRequests("0")).toBeNull();
+        expect(parseMaxConcurrentRequests("101")).toBeNull();
+        expect(parseMaxConcurrentRequests("-5")).toBeNull();
+        expect(parseMaxConcurrentRequests("1.5")).toBeNull();
+        expect(parseMaxConcurrentRequests("")).toBeNull();
+
+        expect(formatUsagePurposeLabel({ key: "subagent", label: "" })).toBe(
+            "子智能体",
+        );
+        expect(formatTaskKind("subagent")).toBe("子智能体");
+        expect(formatTaskKind("command")).toBe("后台命令");
+        expect(formatTaskStatus("interrupted")).toBe("已中断");
+        expect(formatTaskDuration(1000, 4200)).toBe("3.2s");
+        expect(formatTaskDuration(1000, 73000)).toBe("1m 12s");
+
+        const settingsHtml = renderToStaticMarkup(
+            createElement(ModelProviderSettings, {
+                settings: {
+                    revision: "r1",
+                    providers: [
+                        {
+                            id: "p1",
+                            name: "默认",
+                            api_mode: "openai_responses",
+                            base_url: "https://api.example.com/v1",
+                            api_key_configured: true,
+                            models: [{ id: "m1", name: "主模型" }],
+                        },
+                    ],
+                    default_model_id: "p1/m1",
+                    permission_model_id: "",
+                    subagent_model_id: "p1/m1",
+                    max_concurrent_requests: 12,
+                },
+                busy: false,
+                send: async () => {},
+            }),
+        );
+        expect(settingsHtml).toContain("子智能体模型");
+        expect(settingsHtml).toContain("全局最大并发请求数");
+        expect(settingsHtml).toContain("默认策略说明");
+        expect(settingsHtml).toContain('value="12"');
+
+        const usageHtml = renderToStaticMarkup(
+            createElement(UsageStatsSettings, {
+                state: {
+                    version: 1,
+                    sequence: 0,
+                    configuration: {
+                        url: "",
+                        username: "alice",
+                        userId: "u1",
+                        enabled: true,
+                    },
+                    connection: {
+                        status: "online",
+                        epoch: 1,
+                        gatewayOnline: true,
+                        pending: {},
+                    },
+                    sessions: {},
+                    models: [],
+                    defaultModelId: "",
+                    defaultReasoningEffort: "",
+                    defaultContextWindow: 128000,
+                    maxMessageLength: 20000,
+                    selectedId: "",
+                    drafts: {},
+                    draftVersion: 0,
+                    buffered: [],
+                    syncing: false,
+                    error: "",
+                    notice: "",
+                    projects: [],
+                    projectPreferences: {},
+                    cloudStorage: {
+                        usage: null,
+                        policy: null,
+                        usageError: "",
+                        adminError: "",
+                        notice: "",
+                    },
+                    modelProvider: {
+                        settings: null,
+                        error: "",
+                        notice: "",
+                    },
+                    usageStats: {
+                        scope: "me",
+                        range: "7d",
+                        status: "ready",
+                        total: {
+                            input_tokens: 1000,
+                            cached_tokens: 200,
+                            output_tokens: 300,
+                            requests: 3,
+                        },
+                        by_model: [],
+                        by_purpose: [
+                            {
+                                key: "subagent",
+                                label: "子智能体",
+                                usage: {
+                                    input_tokens: 600,
+                                    cached_tokens: 100,
+                                    output_tokens: 200,
+                                    requests: 2,
+                                },
+                            },
+                        ],
+                        by_user: [],
+                        error: "",
+                    },
+                },
+                send: async () => {},
+                isAdmin: false,
+            }),
+        );
+        expect(usageHtml).toContain("子智能体");
+
+        // TaskPanel + MessageRow 协作任务卡片渲染、合并与防抖动锚定校验
+        const taskMsg = makeMessage({
+            status: 1,
+            tasks: [
+                {
+                    id: "sub-1-aaaa",
+                    kind: "subagent",
+                    title: "调研并发限流",
+                    status: "running",
+                    turn_count: 2,
+                    output_path: ".skynet-tasks/s1/sub-1-aaaa-t2.md",
+                    summary: "",
+                    resumable: false,
+                    created_at: 1700000000000,
+                    finished_at: 0,
+                    position: 2,
+                    run_id: "run-1",
+                },
+                {
+                    id: "cmd-2-bbbb",
+                    kind: "command",
+                    title: "运行全量构建",
+                    status: "completed",
+                    turn_count: 1,
+                    output_path: ".skynet-tasks/s1/cmd-2-bbbb.log",
+                    summary: "构建成功，共耗时 8 秒",
+                    exit_code: 0,
+                    resumable: false,
+                    created_at: 1700000000000,
+                    finished_at: 1700000008000,
+                    position: 3,
+                    run_id: "run-1",
+                },
+            ],
+        });
+        const mergedParts = compressAssistantParts(
+            assistantParts(taskMsg),
+            true,
+        );
+        const taskPart = mergedParts.find((part) => part.kind === "tasks");
+        expect(taskPart?.kind === "tasks" ? taskPart.tasks.length : 0).toBe(2);
+
+        const taskHtml = renderToStaticMarkup(
+            createElement(TaskPanel, {
+                tasks: taskMsg.tasks!,
+                projectId: "proj-1",
+                online: true,
+                canCancel: true,
+                onPreviewOutput: () => {},
+                onCancelTask: () => {},
+            }),
+        );
+        expect(taskHtml).toContain('data-agent-task-panel="true"');
+        expect(taskHtml).toContain('data-agent-task-status-slot="true"');
+        expect(taskHtml).toContain("调研并发限流");
+        expect(taskHtml).toContain("第 2 轮");
+        expect(taskHtml).toContain("查看报告");
+        expect(taskHtml).toContain("查看日志");
+        expect(taskHtml).toContain('data-agent-task-cancel="sub-1-aaaa"');
+        expect(taskHtml).not.toContain('data-agent-task-cancel="cmd-2-bbbb"');
+
+        // 工具调用文案覆盖新增 4 个协作工具
+        expect(
+            presentToolCall(
+                makeToolCall({
+                    name: "spawn_subagent",
+                    arguments: JSON.stringify({
+                        title: "模块梳理",
+                        prompt: "分析入口",
+                    }),
+                }),
+            ),
+        ).toMatchObject({ node: "子智能体", target: "模块梳理" });
+        expect(
+            presentToolCall(
+                makeToolCall({
+                    name: "wait_tasks",
+                    arguments: JSON.stringify({
+                        task_ids: ["sub-1", "sub-2"],
+                        mode: "all",
+                    }),
+                }),
+            ),
+        ).toMatchObject({
+            node: "等待任务",
+            target: "等待 2 个任务（全部完成）",
+        });
+
+        // 超 256 KiB 日志预览降级引导一键下载
+        const bigLogHtml = renderToStaticMarkup(
+            createElement(FilePreviewDialog, {
+                projectId: "proj-1",
+                online: true,
+                file: {
+                    name: "cmd-2-bbbb.log",
+                    path: ".skynet-tasks/s1/cmd-2-bbbb.log",
+                    kind: "file",
+                    size_bytes: 512 * 1024,
+                    mtime: 1700000000,
+                },
+                onClose: () => {},
+            }),
+        );
+        expect(bigLogHtml).toContain("文件超过在线预览上限");
+        expect(bigLogHtml).toContain("下载完整文件");
+
+        // 校验布局稳定性约束：TaskPanel 使用 vAlign="start"，ModelProviderSettings 走 onBlurCapture，view.tsx 集成等待条与预览弹窗
+        const taskPanelSource = readFileSync(
+            new URL("../builtins/agent/src/TaskPanel.tsx", import.meta.url),
+            "utf8",
+        );
+        expect(taskPanelSource).toContain('vAlign="start"');
+        const providerSource = readFileSync(
+            new URL(
+                "../builtins/agent/src/ModelProviderSettings.tsx",
+                import.meta.url,
+            ),
+            "utf8",
+        );
+        expect(providerSource).toContain("onBlurCapture");
+        const viewSource = readFileSync(
+            new URL("../builtins/agent/src/view.tsx", import.meta.url),
+            "utf8",
+        );
+        expect(viewSource).toContain('data-agent-waiting-bar="true"');
+        expect(viewSource).toContain("FilePreviewDialog");
     });
 });

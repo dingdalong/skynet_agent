@@ -34,6 +34,7 @@ import {
 } from "./format";
 
 const MAX_PREVIEW_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_PREVIEW_TEXT_BYTES = 256 * 1024;
 
 export interface FilePreviewDialogProps {
     projectId: string | null;
@@ -261,6 +262,9 @@ export function FilePreviewDialog({
     const [downloading, setDownloading] = useState(false);
 
     const isImage = Boolean(file && isPreviewableImageName(file.name));
+    const isOversizedText = Boolean(
+        file && !isImage && file.size_bytes > MAX_PREVIEW_TEXT_BYTES,
+    );
 
     useEffect(() => {
         if (!projectId || !file || isImage) {
@@ -268,6 +272,13 @@ export function FilePreviewDialog({
             setTextContent(null);
             setUnsupportedMessage(null);
             setErrorMessage(null);
+            return;
+        }
+        if (isOversizedText) {
+            setLoading(false);
+            setTextContent(null);
+            setErrorMessage(null);
+            setUnsupportedMessage(null);
             return;
         }
         let cancelled = false;
@@ -293,9 +304,17 @@ export function FilePreviewDialog({
             })
             .catch((err: unknown) => {
                 if (cancelled) return;
-                if (err instanceof AppHttpError && err.status === 415) {
+                if (
+                    err instanceof AppHttpError &&
+                    (err.status === 415 || err.status === 413)
+                ) {
+                    const isLikelyTextLog = /\.(?:log|md|txt|json)$/i.test(
+                        file.name,
+                    );
                     setUnsupportedMessage(
-                        err.message || "该文件不支持在线预览，请下载查看",
+                        isLikelyTextLog
+                            ? "文件超过 256 KiB 在线预览上限，请下载完整文件查看。"
+                            : err.message || "该文件不支持在线预览，请下载查看",
                     );
                 } else {
                     setErrorMessage(
@@ -309,7 +328,7 @@ export function FilePreviewDialog({
         return () => {
             cancelled = true;
         };
-    }, [file, isImage, projectId]);
+    }, [file, isImage, isOversizedText, projectId]);
 
     if (!projectId || !file) return null;
 
@@ -339,6 +358,10 @@ export function FilePreviewDialog({
             .finally(() => setDownloading(false));
     };
 
+    const effectiveUnsupported = isOversizedText
+        ? "文件超过 256 KiB 在线预览上限，请点击下方按钮下载完整文件查看。"
+        : unsupportedMessage;
+
     return (
         <Dialog
             isOpen
@@ -352,7 +375,11 @@ export function FilePreviewDialog({
                 header={
                     <DialogHeader
                         title={file.name}
-                        subtitle={`${file.path} · ${formatStorageBytes(file.size_bytes)}`}
+                        subtitle={
+                            file.size_bytes > 0
+                                ? `${file.path} · ${formatStorageBytes(file.size_bytes)}`
+                                : file.path
+                        }
                         onOpenChange={(open) => {
                             if (!open) onClose();
                         }}
@@ -365,7 +392,7 @@ export function FilePreviewDialog({
                                 <Center axis="both" padding={6}>
                                     <Spinner label="正在加载文件内容…" />
                                 </Center>
-                            ) : unsupportedMessage ? (
+                            ) : effectiveUnsupported ? (
                                 <Center axis="both" padding={4}>
                                     <EmptyState
                                         isCompact
@@ -375,11 +402,18 @@ export function FilePreviewDialog({
                                                 size="lg"
                                             />
                                         }
-                                        title="不支持在线预览"
-                                        description={unsupportedMessage}
+                                        title={
+                                            isOversizedText ||
+                                            effectiveUnsupported.includes(
+                                                "256 KiB",
+                                            )
+                                                ? "文件超过在线预览上限"
+                                                : "不支持在线预览"
+                                        }
+                                        description={effectiveUnsupported}
                                         actions={
                                             <Button
-                                                label="下载文件"
+                                                label="下载完整文件"
                                                 variant="primary"
                                                 isLoading={downloading}
                                                 icon={

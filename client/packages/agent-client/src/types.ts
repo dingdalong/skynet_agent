@@ -135,6 +135,28 @@ export interface WebCitation {
     url: string;
     title: string;
 }
+export interface AgentTask {
+    id: string;
+    kind: "subagent" | "command" | string;
+    title: string;
+    status:
+        | "running"
+        | "completed"
+        | "failed"
+        | "cancelled"
+        | "interrupted"
+        | string;
+    turn_count: number;
+    output_path: string;
+    summary: string;
+    exit_code?: number;
+    error?: string;
+    resumable: boolean;
+    created_at: number;
+    finished_at?: number;
+    position: number;
+    run_id: string;
+}
 export interface ChatMessage {
     id: string;
     role: number;
@@ -153,6 +175,7 @@ export interface ChatMessage {
     usage?: TokenUsage | null;
     citations?: WebCitation[];
     checkpoint_id?: string;
+    tasks?: AgentTask[];
 }
 export interface ForkSource {
     session_id: string;
@@ -180,9 +203,12 @@ export interface ChatSession {
         pinned?: boolean;
         title_locked?: boolean;
         forked_from?: ForkSource | null;
+        active_tasks?: AgentTask[];
+        waiting_summary?: string;
     };
     model_id: string;
     permission_model_id: string;
+    subagent_model_id?: string;
     reasoning_effort?: string;
     context_tokens?: number;
     context_compaction_tokens?: number;
@@ -238,6 +264,8 @@ export interface AgentModelProvider {
     providers: ModelProviderEntry[];
     default_model_id: string;
     permission_model_id: string;
+    subagent_model_id?: string;
+    max_concurrent_requests?: number;
     supported_api_modes?: ApiModeOption[];
 }
 export interface AgentProject {
@@ -255,6 +283,7 @@ export interface AgentSnapshot {
     models: ModelOption[];
     default_model_id: string;
     permission_model_id: string;
+    subagent_model_id?: string;
     next_cursor?: string;
     max_message_length?: number;
     default_reasoning_effort?: string;
@@ -269,6 +298,7 @@ export interface SnapshotBuffer {
     models: ModelOption[];
     default_model_id: string;
     permission_model_id: string;
+    subagent_model_id?: string;
     max_message_length?: number;
     default_reasoning_effort?: string;
     default_context_window?: number;

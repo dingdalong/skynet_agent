@@ -58,6 +58,7 @@ import {
 } from "@skynet/agent-client/selectors";
 import { useOnlineImageAsset } from "./useOnlineImageAsset";
 import type {
+    AgentTask,
     ChatAttachment,
     ChatMessage as Message,
     CompactionBlock,
@@ -86,6 +87,7 @@ import {
 } from "./format";
 import type { PatchFile } from "./patch";
 import { AppliedPatchDiff, PatchFileHeader } from "./PatchDiff";
+import { TaskPanel } from "./TaskPanel";
 
 function MessageCitations({ citations }: { citations: WebCitation[] }) {
     const valid = citations.filter((item) => parseSafeHttpUrl(item.url));
@@ -799,6 +801,9 @@ function partKey(part: AssistantPart): string {
     if (part.kind === "tools") {
         return `tools-${part.position}-${part.tools[0]?.id ?? "empty"}`;
     }
+    if (part.kind === "tasks") {
+        return `tasks-${part.position}-${part.tasks[0]?.id ?? "empty"}`;
+    }
     return `${part.kind}-${part.position}`;
 }
 
@@ -1115,6 +1120,10 @@ export const MessageRow = memo(function MessageRow({
     onRollbackCheckpoint,
     maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES,
     statusNotice,
+    canCancelTasks = false,
+    cancellingTaskIds,
+    onPreviewTaskOutput,
+    onCancelTask,
 }: {
     message: Message;
     projectId?: string;
@@ -1133,6 +1142,10 @@ export const MessageRow = memo(function MessageRow({
     onRollbackCheckpoint?: (message: Message) => void;
     maxMessageBytes?: number;
     statusNotice?: string;
+    canCancelTasks?: boolean;
+    cancellingTaskIds?: ReadonlySet<string>;
+    onPreviewTaskOutput?: (task: AgentTask) => void;
+    onCancelTask?: (task: AgentTask) => void;
 }) {
     const showToast = useToast();
     const { copy, isCopied } = useClipboard({ announce: "已复制到剪贴板" });
@@ -1446,6 +1459,23 @@ export const MessageRow = memo(function MessageRow({
                                                     tools={part.tools}
                                                     projectId={projectId}
                                                     online={online}
+                                                />
+                                            );
+                                        case "tasks":
+                                            return (
+                                                <TaskPanel
+                                                    key={partKey(part)}
+                                                    tasks={part.tasks}
+                                                    projectId={projectId}
+                                                    online={online}
+                                                    canCancel={canCancelTasks}
+                                                    cancellingTaskIds={
+                                                        cancellingTaskIds
+                                                    }
+                                                    onPreviewOutput={
+                                                        onPreviewTaskOutput
+                                                    }
+                                                    onCancelTask={onCancelTask}
                                                 />
                                             );
                                         case "compaction":

@@ -21,11 +21,15 @@ import type {
 import {
     DEFAULT_MAX_MESSAGE_BYTES,
     activeCloudProjects,
+    activeTasks,
     clampUtf8Bytes,
     draftProject,
+    effectiveSubagentModelId,
+    isCancellingTask,
     messageBytesWarningThreshold,
     resolveMaxMessageBytes,
     utf8ByteLength,
+    waitingSummary,
 } from "../packages/agent-client/src/selectors";
 import type { Json, Transition } from "@skynet/contracts";
 
@@ -2826,5 +2830,142 @@ describe("Agent actor", () => {
             restoredCount: 2,
             deletedCount: 1,
         });
+    });
+
+    it("reduces AgentTaskUpdatedNtf, tracks active_tasks & waiting_summary, dispatches AgentTaskCancelReq, and round-trips subagent_model_id / max_concurrent_requests", () => {
+        const s1 = session(1, 1);
+        const client = new Client();
+        client.login([s1]);
+        client.open(s1);
+
+        // 1. 增量推送运行中任务 + waiting_summary
+        client.resource("AgentTaskUpdatedNtf", {
+            session_id: "s1",
+            message_id: "m1",
+            revision: 2,
+            waiting_summary: "等待 1 个任务 · 可随时插话",
+            task: {
+                id: "sub-1-aaaa1111",
+                kind: "subagent",
+                title: "分析调度器",
+                status: "running",
+                turn_count: 1,
+                output_path: ".skynet-tasks/s1/sub-1-aaaa1111-t1.md",
+                summary: "",
+                resumable: false,
+                created_at: 1700000001000,
+                finished_at: 0,
+                position: 2,
+                run_id: "r1",
+            },
+        });
+        expect(client.state.sessions.s1.session.revision).toBe(2);
+        expect(client.state.sessions.s1.session.messages[0].tasks).toHaveLength(
+            1,
+        );
+        expect(activeTasks(client.state.sessions.s1)).toHaveLength(1);
+        expect(waitingSummary(client.state.sessions.s1)).toBe(
+            "等待 1 个任务 · 可随时插话",
+        );
+
+        // 2. 非法 task_id 被拒绝，合法单任务取消发 AgentTaskCancelReq 且防重复
+        client.command("task.cancel", {
+            session_id: "s1",
+            run_id: "r1",
+            task_id: "../bad",
+        });
+        expect(client.state.error).toContain("无效的任务标识");
+        expect(client.pending("AgentTaskCancelReq")).toBeUndefined();
+
+        client.command("task.cancel", {
+            session_id: "s1",
+            run_id: "r1",
+            task_id: "sub-1-aaaa1111",
+        });
+        const cancelReq = client.pending("AgentTaskCancelReq");
+        expect(cancelReq).toBeTruthy();
+        expect(isCancellingTask(client.state, "s1", "sub-1-aaaa1111")).toBe(
+            true,
+        );
+        client.resource("AgentTaskCancelRes", { ret: 1 }, cancelReq);
+        expect(isCancellingTask(client.state, "s1", "sub-1-aaaa1111")).toBe(
+            false,
+        );
+
+        // 3. 任务终态推送：卡片更新且移出 active_tasks，清空 waiting_summary
+        client.resource("AgentTaskUpdatedNtf", {
+            session_id: "s1",
+            message_id: "m1",
+            revision: 3,
+            waiting_summary: "",
+            task: {
+                id: "sub-1-aaaa1111",
+                kind: "subagent",
+                title: "分析调度器",
+                status: "completed",
+                turn_count: 1,
+                output_path: ".skynet-tasks/s1/sub-1-aaaa1111-t1.md",
+                summary: "分析完成",
+                resumable: true,
+                created_at: 1700000001000,
+                finished_at: 1700000004500,
+                position: 2,
+                run_id: "r1",
+            },
+        });
+        expect(
+            client.state.sessions.s1.session.messages[0].tasks?.[0].status,
+        ).toBe("completed");
+        expect(activeTasks(client.state.sessions.s1)).toHaveLength(0);
+        expect(waitingSummary(client.state.sessions.s1)).toBe("");
+
+        // 4. 管理员模型配置透传 subagent_model_id 与 max_concurrent_requests
+        client.command("model_provider.load");
+        const getReq = client.pending("AgentModelProviderGetReq")!;
+        client.resource(
+            "AgentModelProviderGetRes",
+            {
+                ret: 1,
+                model_provider: {
+                    revision: "rev-sub",
+                    providers: [
+                        {
+                            id: "p1",
+                            name: "P1",
+                            api_mode: "openai_responses",
+                            base_url: "https://api.example.com/v1",
+                            api_key_configured: true,
+                            models: [
+                                { id: "m1", name: "主模型" },
+                                { id: "m2", name: "小模型" },
+                            ],
+                        },
+                    ],
+                    default_model_id: "p1/m1",
+                    permission_model_id: "",
+                    subagent_model_id: "p1/m2",
+                    max_concurrent_requests: 6,
+                },
+            },
+            getReq,
+        );
+        expect(client.state.modelProvider.settings?.subagent_model_id).toBe(
+            "p1/m2",
+        );
+        expect(
+            client.state.modelProvider.settings?.max_concurrent_requests,
+        ).toBe(6);
+        expect(
+            effectiveSubagentModelId(
+                { model_id: "p1/m1", subagent_model_id: "" },
+                "p1/m2",
+            ),
+        ).toBe("p1/m2");
+        expect(
+            effectiveSubagentModelId({
+                model_id: "p1/m1",
+                subagent_model_id: "",
+            }),
+        ).toBe("p1/m1");
     });
 });
