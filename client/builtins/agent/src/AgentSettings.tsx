@@ -172,11 +172,16 @@ export function AgentSettings({
                                                 .revision
                                         }
                                         settings={state.modelProvider.settings}
+                                        remoteModelsState={
+                                            state.modelProvider.remoteModels
+                                        }
                                         send={send}
-                                        busy={pending.some((r) =>
-                                            r.name.startsWith(
-                                                "AgentModelProvider",
-                                            ),
+                                        busy={pending.some(
+                                            (r) =>
+                                                r.name ===
+                                                    "AgentModelProviderGetReq" ||
+                                                r.name ===
+                                                    "AgentModelProviderSetReq",
                                         )}
                                     />
                                     {state.modelProvider.error && (

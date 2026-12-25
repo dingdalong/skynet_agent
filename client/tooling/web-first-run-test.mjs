@@ -26,7 +26,12 @@ try {
 } catch {
     throw Error("未从标准输入收到有效的模型服务配置");
 }
-assert(provider.api_key && provider.models.length);
+assert(
+    Array.isArray(provider.providers) &&
+        provider.providers.length > 0 &&
+        provider.providers[0].api_key &&
+        provider.providers[0].models.length,
+);
 
 await browserTest(async ({ url, artifacts, browser, page }) => {
     await page.goto(url);
@@ -115,9 +120,18 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
         .first()
         .click();
     const form = agent.getByRole("form", { name: "模型服务" });
-    await form.getByLabel("服务地址", { exact: false }).fill(provider.base_url);
-    for (const [i, model] of provider.models.entries()) {
-        if (i) await form.getByRole("button", { name: "添加模型" }).click();
+    const firstProvider = provider.providers[0];
+    await form.getByRole("button", { name: "添加供应商", exact: true }).click();
+    await form
+        .getByLabel("供应商名称", { exact: false })
+        .fill(firstProvider.name || "默认供应商");
+    await form
+        .getByLabel("服务地址", { exact: false })
+        .fill(firstProvider.base_url);
+    for (const [i, model] of firstProvider.models.entries()) {
+        await form
+            .getByRole("button", { name: "手动添加模型", exact: true })
+            .click();
         await form
             .getByLabel(new RegExp("^模型 ID " + (i + 1) + "(?:\\s|$)"))
             .fill(model.id);
@@ -125,8 +139,20 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
             .getByLabel(new RegExp("^显示名称 " + (i + 1) + "(?:\\s|$)"))
             .fill(model.name);
     }
-    async function choose(label, id) {
-        const index = provider.models.findIndex((model) => model.id === id);
+    const defaultRemoteId = provider.default_model_id.includes("/")
+        ? provider.default_model_id.slice(
+              provider.default_model_id.indexOf("/") + 1,
+          )
+        : provider.default_model_id;
+    const permissionRemoteId = provider.permission_model_id?.includes("/")
+        ? provider.permission_model_id.slice(
+              provider.permission_model_id.indexOf("/") + 1,
+          )
+        : provider.permission_model_id;
+    async function choose(label, remoteId) {
+        const index = firstProvider.models.findIndex(
+            (model) => model.id === remoteId,
+        );
         assert(index >= 0);
         await form.getByRole("combobox", { name: label, exact: true }).click();
         await agent
@@ -134,13 +160,12 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
             .nth(label === "权限判断模型" ? index + 1 : index)
             .click();
     }
-    await choose("默认模型", provider.default_model_id);
-    if (provider.permission_model_id)
-        await choose("权限判断模型", provider.permission_model_id);
+    await choose("默认模型", defaultRemoteId);
+    if (permissionRemoteId) await choose("权限判断模型", permissionRemoteId);
     const secret = form.locator('input[type="password"]');
     // Playwright 的失败调用记录可能包含 fill 的参数。
     try {
-        await secret.fill(provider.api_key);
+        await secret.fill(firstProvider.api_key);
     } catch {
         throw Error("模型密钥输入失败");
     }
@@ -149,11 +174,11 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
     await form.getByText("留空保持不变", { exact: true }).waitFor();
     assert((await secret.inputValue()) === "", "模型密钥输入框未清空");
     await refresh.click();
-    const chosen = provider.models.find(
-        (model) => model.id === provider.default_model_id,
+    const chosen = firstProvider.models.find(
+        (model) => model.id === defaultRemoteId,
     );
     await userAgent
-        .locator(`[data-agent-model-option="${chosen.id}"]`)
+        .locator(`[data-agent-model-option$="/${chosen.id}"]`)
         .first()
         .waitFor();
     await userPage.screenshot({ path: artifacts + "/first-run-refresh.png" });

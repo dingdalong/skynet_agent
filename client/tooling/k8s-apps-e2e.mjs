@@ -704,15 +704,26 @@ skynet.start(function()
             local AiReview = require("agent.ai_review")
             local Prompts = require("agent.prompts")
             local fake_provider = {
-                base_url = "https://fake.invalid/v1",
-                api_key = "sk-fake",
-                default_model_id = "fake-review-model",
-                models = {
+                revision = "rev-fake-review",
+                schema_version = 2,
+                default_model_id = "fake-provider/fake-review-model",
+                permission_model_id = "",
+                providers = {
                     {
-                        id = "fake-review-model",
-                        name = "Fake Review",
-                        image_input = false,
-                        context_window = 128000,
+                        id = "fake-provider",
+                        name = "Fake Provider",
+                        api_mode = "openai_responses",
+                        base_url = "https://fake.invalid/v1",
+                        api_key = "sk-fake",
+                        reasoning_efforts = {},
+                        models = {
+                            {
+                                id = "fake-review-model",
+                                name = "Fake Review",
+                                image_input = false,
+                                context_window = 128000,
+                            },
+                        },
                     },
                 },
             }

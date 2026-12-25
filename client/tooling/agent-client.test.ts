@@ -169,58 +169,166 @@ describe("Agent client lifecycle and projects", () => {
         get();
         expect(client.state.modelProvider.settings).toBeNull();
         client.resource("UserManagementChangedNtf", {});
-        get({});
-        expect(client.state.modelProvider.settings?.api_key_configured).toBe(
-            false,
-        );
-        const request = {
-            revision: "one",
-            base_url: "https://example.org",
-            api_key: "test-only-key",
-            models: [
+        get({
+            revision: "",
+            providers: [],
+            default_model_id: "",
+            permission_model_id: "",
+            supported_api_modes: [
                 {
-                    id: "fast",
-                    name: "快速",
-                    image_input: false,
-                    context_window: 0,
-                },
-                {
-                    id: "vision",
-                    name: "视觉",
-                    image_input: true,
-                    context_window: 200000,
+                    id: "openai_responses",
+                    label: "OpenAI Responses",
+                    default_reasoning_efforts: [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                    ],
+                    url_hint:
+                        "支持 Responses API 的基础地址，请求时追加 /responses 与 /models。",
                 },
             ],
-            default_model_id: "fast",
+        });
+        expect(client.state.modelProvider.settings?.providers).toEqual([]);
+        expect(
+            client.state.modelProvider.settings?.supported_api_modes?.[0]?.id,
+        ).toBe("openai_responses");
+        const request = {
+            revision: "one",
+            providers: [
+                {
+                    id: "deepseek",
+                    name: "DeepSeek",
+                    api_mode: "openai_responses",
+                    base_url: "https://example.org",
+                    api_key: "test-only-key",
+                    reasoning_efforts: ["low", "medium", "high"],
+                    models: [
+                        {
+                            id: "fast",
+                            name: "快速",
+                            image_input: false,
+                            context_window: 0,
+                        },
+                        {
+                            id: "vision",
+                            name: "视觉",
+                            image_input: true,
+                            context_window: 200000,
+                        },
+                    ],
+                },
+            ],
+            default_model_id: "deepseek/fast",
             permission_model_id: "",
         };
+        const adminView = {
+            revision: "one",
+            providers: [
+                {
+                    id: "deepseek",
+                    name: "DeepSeek",
+                    api_mode: "openai_responses",
+                    base_url: "https://example.org",
+                    api_key_configured: true,
+                    reasoning_efforts: ["low", "medium", "high"],
+                    models: request.providers[0].models,
+                },
+            ],
+            default_model_id: "deepseek/fast",
+            permission_model_id: "",
+            supported_api_modes: [
+                {
+                    id: "openai_responses",
+                    label: "OpenAI Responses",
+                    default_reasoning_efforts: [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                    ],
+                    url_hint: "",
+                },
+            ],
+        };
         load();
-        get({ ...request, api_key: undefined });
-        expect(client.state.modelProvider.settings?.models).toEqual([
+        get(adminView);
+        expect(
+            client.state.modelProvider.settings?.providers[0]?.models,
+        ).toEqual([
             {
                 id: "fast",
                 name: "快速",
                 image_input: false,
                 context_window: 0,
-                reasoning_efforts: [],
             },
             {
                 id: "vision",
                 name: "视觉",
                 image_input: true,
                 context_window: 200000,
-                reasoning_efforts: [],
             },
         ]);
+
+        // 一键拉取远端模型列表：密钥绝不落入 AgentState，且正常/错误态按 rowKey 独立更新。
+        const fetchResult = client.command("model_provider.fetchModels", {
+            rowKey: "deepseek",
+            provider_id: "deepseek",
+            api_mode: "openai_responses",
+            base_url: "https://example.org",
+            api_key: "ephemeral-fetch-secret",
+        });
+        expect(
+            fetchResult.effects?.find(
+                (effect) => effect.kind === "gateway.request",
+            ),
+        ).toBeTruthy();
+        expect(JSON.stringify(client.state)).not.toContain(
+            "ephemeral-fetch-secret",
+        );
+        expect(client.state.modelProvider.remoteModels?.deepseek?.status).toBe(
+            "loading",
+        );
+        client.resource(
+            "AgentModelProviderFetchModelsRes",
+            {
+                ret: 1,
+                models: [
+                    {
+                        id: "fast",
+                        name: "快速",
+                        context_window: 128000,
+                        image_input: false,
+                    },
+                    {
+                        id: "vision",
+                        name: "视觉",
+                        context_window: 200000,
+                        image_input: true,
+                    },
+                ],
+            },
+            client.pending("AgentModelProviderFetchModelsReq")!,
+        );
+        expect(client.state.modelProvider.remoteModels?.deepseek?.status).toBe(
+            "ready",
+        );
+        expect(
+            client.state.modelProvider.remoteModels?.deepseek?.models,
+        ).toHaveLength(2);
+
         load();
         expect(client.state.modelProvider.settings).toBeNull();
-        get({ ...request, api_key: undefined });
+        expect(client.state.modelProvider.remoteModels).toEqual({});
+        get(adminView);
         const result = client.command("model_provider.set", request);
         const wire = result.effects?.find(
             (effect) => effect.kind === "gateway.request",
         );
         expect(wire).toBeTruthy();
-        expect(JSON.stringify(client.state)).not.toContain(request.api_key);
+        expect(JSON.stringify(client.state)).not.toContain("test-only-key");
         client.resource(
             "AgentModelProviderSetRes",
             { ret: 2, error: { message: "模型服务配置已被修改，请重新加载" } },
@@ -1101,6 +1209,9 @@ describe("Agent actor", () => {
                 image_input: false,
                 context_window: 0,
                 reasoning_efforts: [],
+                provider_id: "",
+                provider_name: "",
+                model_id: "",
             },
         ]);
     });
@@ -1223,6 +1334,9 @@ describe("Agent actor", () => {
                 image_input: false,
                 context_window: 0,
                 reasoning_efforts: [],
+                provider_id: "",
+                provider_name: "",
+                model_id: "",
             },
         ]);
         expect(client.state.selectedId).toBe("s1");

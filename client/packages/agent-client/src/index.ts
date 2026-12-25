@@ -18,6 +18,7 @@ import type {
     PendingRequest,
     QuestionAnswer,
     ReasoningBlock,
+    RemoteModelInfo,
     ToolCall,
 } from "./types";
 export type * from "./types";
@@ -44,7 +45,7 @@ import {
 } from "./selectors";
 
 function emptyModelProvider(): AgentState["modelProvider"] {
-    return { settings: null, error: "", notice: "" };
+    return { settings: null, error: "", notice: "", remoteModels: {} };
 }
 
 function emptyStorage(): CloudStorage {
@@ -610,6 +611,17 @@ class Turn {
         if (packet.body.ret !== 1) {
             const error = packet.body.error as { message?: string } | null;
             const message = error?.message || "服务器拒绝了请求";
+            if (pending.name === "AgentModelProviderFetchModelsReq") {
+                const remoteMap = (this.state.modelProvider.remoteModels ??=
+                    {});
+                const prev = remoteMap[pending.target];
+                remoteMap[pending.target] = {
+                    status: "error",
+                    models: prev?.models ?? [],
+                    error: message,
+                };
+                return;
+            }
             if (
                 pending.name === "AgentModelProviderGetReq" ||
                 pending.name === "AgentModelProviderSetReq"
@@ -666,9 +678,22 @@ class Turn {
             case "AgentModelProviderSetReq":
                 this.state.modelProvider.notice = "模型服务已更新";
                 this.state.modelProvider.error = "";
+                this.state.modelProvider.remoteModels = {};
                 this.onlineRequest("AgentModelProviderGetReq");
                 this.onlineRequest("AgentSnapshotReq");
                 break;
+            case "AgentModelProviderFetchModelsReq": {
+                const remoteMap = (this.state.modelProvider.remoteModels ??=
+                    {});
+                remoteMap[pending.target] = {
+                    status: "ready",
+                    models:
+                        (packet.body.models as RemoteModelInfo[] | undefined) ??
+                        [],
+                    error: "",
+                };
+                break;
+            }
             case "AgentStoragePolicyGetReq":
                 this.state.cloudStorage.policy =
                     (packet.body.storage_limit as CloudStorageLimit | null) ??
@@ -864,6 +889,17 @@ class Turn {
                 this.state.notice =
                     "发送结果尚未确认。重连后请先查看会话；为避免重复执行，客户端不会自动重发。";
             }
+            if (pending.name === "AgentModelProviderFetchModelsReq") {
+                const remoteMap = (this.state.modelProvider.remoteModels ??=
+                    {});
+                const prev = remoteMap[pending.target];
+                remoteMap[pending.target] = {
+                    status: "error",
+                    models: prev?.models ?? [],
+                    error: message,
+                };
+                return;
+            }
             if (
                 pending.name === "AgentModelProviderGetReq" ||
                 pending.name === "AgentModelProviderSetReq"
@@ -1052,6 +1088,40 @@ export function reduceAgent(
                 state.modelProvider.notice = "";
                 turn.onlineRequest("AgentModelProviderSetReq", body);
                 break;
+            case "model_provider.fetchModels": {
+                if (!state.modelProvider.settings)
+                    throw Error("需要 Agent 管理员权限");
+                if (state.connection.status !== "online")
+                    throw Error("请先连接 Agent 服务");
+                const targetKey = String(
+                    body.rowKey ?? body.provider_id ?? "",
+                ).trim();
+                if (!targetKey) throw Error("缺少供应商标识");
+                const inFlight = Object.values(state.connection.pending).some(
+                    (request) =>
+                        request.name === "AgentModelProviderFetchModelsReq" &&
+                        request.target === targetKey,
+                );
+                if (inFlight) break;
+                const remoteMap = (state.modelProvider.remoteModels ??= {});
+                const prev = remoteMap[targetKey];
+                remoteMap[targetKey] = {
+                    status: "loading",
+                    models: prev?.models ?? [],
+                    error: "",
+                };
+                turn.request(
+                    "AgentModelProviderFetchModelsReq",
+                    {
+                        provider_id: String(body.provider_id ?? ""),
+                        api_mode: String(body.api_mode ?? ""),
+                        base_url: String(body.base_url ?? ""),
+                        api_key: String(body.api_key ?? ""),
+                    },
+                    targetKey,
+                );
+                break;
+            }
             case "storage.load":
                 state.cloudStorage.usageError = "";
                 state.cloudStorage.adminError = "";

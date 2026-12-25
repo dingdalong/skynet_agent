@@ -1,7 +1,9 @@
 import {
+    Fragment,
     useCallback,
     useEffect,
     useLayoutEffect,
+    useMemo,
     useRef,
     useState,
     type CSSProperties,
@@ -230,6 +232,30 @@ export function ModelControl({ state, session, send }: ModelControlProps) {
 
     const showEffortView = view === "effort" && supportedEfforts.length > 0;
     const showContextRing = Boolean(currentModel || session);
+    const modelGroups = useMemo(() => {
+        const order: { key: string; name: string; models: ModelOption[] }[] =
+            [];
+        const byKey = new Map<
+            string,
+            { key: string; name: string; models: ModelOption[] }
+        >();
+        for (const model of state.models) {
+            const key = model.provider_id || "";
+            let group = byKey.get(key);
+            if (!group) {
+                group = {
+                    key,
+                    name: model.provider_name || "",
+                    models: [],
+                };
+                byKey.set(key, group);
+                order.push(group);
+            }
+            group.models.push(model);
+        }
+        return order;
+    }, [state.models]);
+    const showProviderGroups = modelGroups.some((group) => group.name);
 
     return (
         <HStack
@@ -401,51 +427,146 @@ export function ModelControl({ state, session, send }: ModelControlProps) {
                                 overscroll="contain"
                                 label="可用模型列表"
                                 width="100%"
-                                style={{ maxHeight: 240 }}
+                                style={{ maxHeight: 260 }}
                             >
-                                <List
-                                    density="compact"
-                                    edge="flush"
-                                    data-agent-model-list="true"
-                                >
-                                    {state.models.length ? (
-                                        state.models.map((model) => (
-                                            <ListItem
-                                                key={model.id}
-                                                data-agent-model-option={
-                                                    model.id
-                                                }
-                                                label={model.name}
-                                                description={formatModelCapabilities(
-                                                    model,
-                                                )}
-                                                isSelected={
-                                                    model.id === currentModelId
-                                                }
-                                                isDisabled={busy}
-                                                endContent={
-                                                    model.id ===
-                                                    currentModelId ? (
-                                                        <Icon
-                                                            icon="check"
-                                                            size="sm"
-                                                            color="accent"
-                                                            label="当前模型"
-                                                        />
-                                                    ) : undefined
-                                                }
-                                                onClick={() =>
-                                                    handlePickModel(model)
-                                                }
-                                            />
-                                        ))
+                                {state.models.length ? (
+                                    showProviderGroups ? (
+                                        <VStack
+                                            gap={2}
+                                            width="100%"
+                                            data-agent-model-list="true"
+                                        >
+                                            {modelGroups.map(
+                                                (group, groupIndex) => (
+                                                    <Fragment
+                                                        key={
+                                                            group.key ||
+                                                            `group-${groupIndex}`
+                                                        }
+                                                    >
+                                                        {groupIndex > 0 && (
+                                                            <Divider variant="subtle" />
+                                                        )}
+                                                        <VStack
+                                                            gap={1}
+                                                            width="100%"
+                                                            data-agent-model-group={
+                                                                group.key ||
+                                                                "default"
+                                                            }
+                                                        >
+                                                            <Text
+                                                                type="supporting"
+                                                                weight="semibold"
+                                                                color="secondary"
+                                                                maxLines={1}
+                                                                data-agent-model-group-label="true"
+                                                            >
+                                                                {group.name ||
+                                                                    "其他模型"}
+                                                            </Text>
+                                                            <List
+                                                                density="compact"
+                                                                edge="flush"
+                                                            >
+                                                                {group.models.map(
+                                                                    (model) => (
+                                                                        <ListItem
+                                                                            key={
+                                                                                model.id
+                                                                            }
+                                                                            data-agent-model-option={
+                                                                                model.id
+                                                                            }
+                                                                            label={
+                                                                                model.name
+                                                                            }
+                                                                            description={formatModelCapabilities(
+                                                                                model,
+                                                                            )}
+                                                                            isSelected={
+                                                                                model.id ===
+                                                                                currentModelId
+                                                                            }
+                                                                            isDisabled={
+                                                                                busy
+                                                                            }
+                                                                            endContent={
+                                                                                model.id ===
+                                                                                currentModelId ? (
+                                                                                    <Icon
+                                                                                        icon="check"
+                                                                                        size="sm"
+                                                                                        color="accent"
+                                                                                        label="当前模型"
+                                                                                    />
+                                                                                ) : undefined
+                                                                            }
+                                                                            onClick={() =>
+                                                                                handlePickModel(
+                                                                                    model,
+                                                                                )
+                                                                            }
+                                                                        />
+                                                                    ),
+                                                                )}
+                                                            </List>
+                                                        </VStack>
+                                                    </Fragment>
+                                                ),
+                                            )}
+                                        </VStack>
                                     ) : (
+                                        <List
+                                            density="compact"
+                                            edge="flush"
+                                            data-agent-model-list="true"
+                                        >
+                                            {state.models.map((model) => (
+                                                <ListItem
+                                                    key={model.id}
+                                                    data-agent-model-option={
+                                                        model.id
+                                                    }
+                                                    label={model.name}
+                                                    description={formatModelCapabilities(
+                                                        model,
+                                                    )}
+                                                    isSelected={
+                                                        model.id ===
+                                                        currentModelId
+                                                    }
+                                                    isDisabled={busy}
+                                                    endContent={
+                                                        model.id ===
+                                                        currentModelId ? (
+                                                            <Icon
+                                                                icon="check"
+                                                                size="sm"
+                                                                color="accent"
+                                                                label="当前模型"
+                                                            />
+                                                        ) : undefined
+                                                    }
+                                                    onClick={() =>
+                                                        handlePickModel(model)
+                                                    }
+                                                />
+                                            ))}
+                                        </List>
+                                    )
+                                ) : (
+                                    <List
+                                        density="compact"
+                                        edge="flush"
+                                        data-agent-model-list="true"
+                                    >
                                         <ListItem
                                             label="暂无可用模型"
                                             isDisabled
                                         />
-                                    )}
-                                </List>
+                                    </List>
+                                )}
                             </ScrollableArea>
                         </VStack>
                     )

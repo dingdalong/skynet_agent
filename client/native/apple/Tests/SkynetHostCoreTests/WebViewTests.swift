@@ -1571,10 +1571,10 @@ final class WebViewTests: XCTestCase {
             "document.querySelector('[data-agent-model-switch=\"true\"]')?.click()"
         )
         try await harness.until(
-            "document.querySelector('[data-agent-model-option=\"fixture2\"]') !== null"
+            "document.querySelector('[data-agent-model-group=\"fixture-provider\"] [data-agent-model-option=\"fixture-provider/fixture2\"]') !== null"
         )
         _ = try await harness.web.evaluateJavaScript(
-            "document.querySelector('[data-agent-model-option=\"fixture2\"]')?.click()"
+            "document.querySelector('[data-agent-model-option=\"fixture-provider/fixture2\"]')?.click()"
         )
         try await harness.until(
             "document.querySelector('button[aria-label=\"选择模型\"]')?.textContent.includes('Fixture 2') === true"
@@ -4015,13 +4015,35 @@ final class WebViewTests: XCTestCase {
                         "modelProvider": [
                             "settings": [
                                 "revision": "rev-1",
-                                "base_url": "https://api.internal.skynet.dev/v1",
-                                "api_key_configured": true,
-                                "models": [
-                                    ["id": "gemini-3-pro", "name": "Gemini 3 Pro", "image_input": true]
+                                "providers": [
+                                    [
+                                        "id": "primary",
+                                        "name": "主力供应商",
+                                        "api_mode": "openai_responses",
+                                        "base_url": "https://api.internal.skynet.dev/v1",
+                                        "api_key_configured": true,
+                                        "reasoning_efforts": ["low", "medium", "high"],
+                                        "models": [
+                                            [
+                                                "id": "gemini-3-pro",
+                                                "name": "Gemini 3 Pro",
+                                                "image_input": true,
+                                            ]
+                                        ],
+                                    ]
                                 ],
-                                "default_model_id": "gemini-3-pro",
+                                "default_model_id": "primary/gemini-3-pro",
                                 "permission_model_id": "",
+                                "supported_api_modes": [
+                                    [
+                                        "id": "openai_responses",
+                                        "label": "OpenAI Responses",
+                                        "default_reasoning_efforts": [
+                                            "low", "medium", "high", "xhigh", "max",
+                                        ],
+                                        "url_hint": "支持 Responses API 的基础地址，请求时追加 /responses 与 /models。",
+                                    ]
+                                ],
                             ],
                             "error": "",
                             "notice": "",
@@ -4742,11 +4764,15 @@ final class WebViewTests: XCTestCase {
                                 "id": "gemini-3-pro", "name": "Gemini 3 Pro", "image_input": true,
                                 "context_window": 1_000_000,
                                 "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+                                "provider_id": "primary", "provider_name": "主力供应商",
+                                "model_id": "gemini-3-pro",
                             ],
                             [
                                 "id": "gemini-3-flash", "name": "Gemini 3 Flash", "image_input": true,
                                 "context_window": 1_000_000,
                                 "reasoning_efforts": ["low", "medium", "high"],
+                                "provider_id": "primary", "provider_name": "主力供应商",
+                                "model_id": "gemini-3-flash",
                             ],
                         ],
                         "defaultModelId": selectedModel,

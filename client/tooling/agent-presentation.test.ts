@@ -9,10 +9,12 @@ import {
 import { QuestionCard } from "../builtins/agent/src/QuestionCard";
 import { WelcomeView } from "../builtins/agent/src/WelcomeView";
 import {
+    composeModelId,
     initialModelRows,
+    initialProviderDrafts,
     ModelProviderSettings,
     parseContextWindow,
-    serializeModelOptions,
+    serializeProviderInputs,
 } from "../builtins/agent/src/ModelProviderSettings";
 import { describe, expect, it } from "vitest";
 import type {
@@ -1195,74 +1197,79 @@ describe("agent UI presentation helpers", () => {
         expect(grep.detailCode?.title).toBe("搜索代码");
     });
 
-    it("renders and serializes model image_input switches and context_window values", () => {
-        const rows = initialModelRows([
-            { id: "text-only", name: "纯文本" },
+    it("renders provider-grouped model settings, provider-level reasoning efforts, remote model fetch list, and composite IDs", () => {
+        const supportedModes = [
             {
-                id: "vision",
-                name: "视觉模型",
-                image_input: true,
-                context_window: 200000,
-                reasoning_efforts: ["low", "high"],
+                id: "openai_responses",
+                label: "OpenAI Responses",
+                default_reasoning_efforts: [...REASONING_EFFORTS],
+                url_hint:
+                    "支持 Responses API 的基础地址，请求时追加 /responses 与 /models。",
             },
-        ]);
-        expect(rows).toEqual([
-            {
-                id: "text-only",
-                name: "纯文本",
-                image_input: false,
-                context_window: "",
-                reasoning_efforts: [],
-                row: 0,
-            },
-            {
-                id: "vision",
-                name: "视觉模型",
-                image_input: true,
-                context_window: "200000",
-                reasoning_efforts: ["low", "high"],
-                row: 1,
-            },
-        ]);
-        expect(initialModelRows([])).toEqual([
-            {
-                id: "",
-                name: "",
-                image_input: false,
-                context_window: "",
-                reasoning_efforts: [...REASONING_EFFORTS],
-                row: 0,
-            },
-        ]);
-
-        const toggled = rows.map((row) =>
-            row.row === 0
-                ? {
-                      ...row,
-                      image_input: true,
-                      context_window: "400000",
-                      reasoning_efforts: [
-                          "max" as const,
-                          "low" as const,
-                          "high" as const,
-                      ],
-                  }
-                : row,
+        ];
+        const drafts = initialProviderDrafts(
+            [
+                {
+                    id: "deepseek",
+                    name: "DeepSeek",
+                    api_mode: "openai_responses",
+                    base_url: "https://example.org/v1",
+                    api_key_configured: true,
+                    reasoning_efforts: ["low", "high"],
+                    models: [
+                        {
+                            id: "text-only",
+                            name: "纯文本",
+                            image_input: false,
+                            context_window: 0,
+                        },
+                        {
+                            id: "vision",
+                            name: "视觉模型",
+                            image_input: true,
+                            context_window: 200000,
+                        },
+                    ],
+                },
+            ],
+            supportedModes,
         );
-        expect(serializeModelOptions(toggled)).toEqual([
+        expect(drafts).toHaveLength(1);
+        expect(drafts[0].reasoning_efforts).toEqual(["low", "high"]);
+        expect(
+            initialModelRows([
+                { id: "text-only", name: "纯文本" },
+                {
+                    id: "vision",
+                    name: "视觉模型",
+                    image_input: true,
+                    context_window: 200000,
+                },
+            ])[1].context_window,
+        ).toBe("200000");
+        expect(composeModelId("deepseek", "vision")).toBe("deepseek/vision");
+        expect(serializeProviderInputs(drafts)).toEqual([
             {
-                id: "text-only",
-                name: "纯文本",
-                image_input: true,
-                context_window: 400000,
-                reasoning_efforts: ["low", "high", "max"],
-            },
-            {
-                id: "vision",
-                name: "视觉模型",
-                image_input: true,
-                context_window: 200000,
+                id: "deepseek",
+                name: "DeepSeek",
+                api_mode: "openai_responses",
+                base_url: "https://example.org/v1",
+                api_key: "",
                 reasoning_efforts: ["low", "high"],
+                models: [
+                    {
+                        id: "text-only",
+                        name: "纯文本",
+                        image_input: false,
+                        context_window: 0,
+                    },
+                    {
+                        id: "vision",
+                        name: "视觉模型",
+                        image_input: true,
+                        context_window: 200000,
+                    },
+                ],
             },
         ]);
 
@@ -1280,37 +1287,91 @@ describe("agent UI presentation helpers", () => {
             createElement(ModelProviderSettings, {
                 settings: {
                     revision: "rev-1",
-                    base_url: "https://example.org/v1",
-                    api_key_configured: true,
-                    models: [
+                    providers: [
                         {
-                            id: "text-only",
-                            name: "纯文本",
-                            image_input: false,
-                            context_window: 0,
-                            reasoning_efforts: [],
-                        },
-                        {
-                            id: "vision",
-                            name: "视觉模型",
-                            image_input: true,
-                            context_window: 200000,
+                            id: "deepseek",
+                            name: "DeepSeek",
+                            api_mode: "openai_responses",
+                            base_url: "https://example.org/v1",
+                            api_key_configured: true,
                             reasoning_efforts: ["low", "high"],
+                            models: [
+                                {
+                                    id: "text-only",
+                                    name: "纯文本",
+                                    image_input: false,
+                                    context_window: 0,
+                                },
+                                {
+                                    id: "vision",
+                                    name: "视觉模型",
+                                    image_input: true,
+                                    context_window: 200000,
+                                },
+                            ],
                         },
                     ],
-                    default_model_id: "text-only",
+                    default_model_id: "deepseek/text-only",
                     permission_model_id: "",
+                    supported_api_modes: supportedModes,
+                },
+                remoteModelsState: {
+                    deepseek: {
+                        status: "ready",
+                        error: "",
+                        models: [
+                            {
+                                id: "text-only",
+                                name: "纯文本",
+                                context_window: 128000,
+                                image_input: false,
+                            },
+                            {
+                                id: "deepseek-reasoner",
+                                name: "DeepSeek Reasoner",
+                                context_window: 128000,
+                                image_input: false,
+                            },
+                        ],
+                    },
                 },
                 busy: false,
                 send: () => Promise.resolve(),
             }),
         );
+        expect(html).toContain("供应商清单");
+        expect(html).toContain("添加供应商");
+        expect(html).toContain("API 模式");
+        expect(html).toContain("OpenAI Responses");
+        expect(html).toContain("获取模型列表");
+        expect(html).toContain("手动添加模型");
         expect(html).toContain("支持图片输入");
-        expect(html).toContain("思考深度档位（全不选表示不支持思考）");
+        expect(html).toContain(
+            "思考深度档位（该供应商下所有启用模型共用，全不选表示不支持思考）",
+        );
+        expect(html).toContain("已获取 2 个远端模型，勾选即启用");
+        expect(html).toContain("deepseek-reasoner");
         expect(html).toContain("上下文窗口（tokens）");
         expect(html).toContain('value="200000"');
+        // 供应商级 2 个勾选档位 (low/high) + 1 个支持图片输入 + 远端列表 1 个已启用勾选 (text-only) = 4
         const checkedMatches = html.match(/type="checkbox"[^>]*checked/g) ?? [];
-        expect(checkedMatches).toHaveLength(3);
+        expect(checkedMatches).toHaveLength(4);
+
+        const emptyHtml = renderToStaticMarkup(
+            createElement(ModelProviderSettings, {
+                settings: {
+                    revision: "",
+                    providers: [],
+                    default_model_id: "",
+                    permission_model_id: "",
+                    supported_api_modes: supportedModes,
+                },
+                busy: false,
+                send: () => Promise.resolve(),
+            }),
+        );
+        expect(emptyHtml).toContain('data-agent-empty-providers="true"');
+        expect(emptyHtml).toContain("尚未配置模型供应商");
     });
 
     it("resolves reasoning efforts and computes context usage ratio with 80% warning boundary", () => {
@@ -1348,7 +1409,8 @@ describe("agent UI presentation helpers", () => {
         expect(formatReasoningEffort("invalid")).toBe("");
         expect(
             formatModelCapabilities({
-                id: "gpt-6.3",
+                id: "deepseek/gpt-6.3",
+                model_id: "gpt-6.3",
                 name: "GPT-6.3 Astra",
                 image_input: true,
                 reasoning_efforts: ["low", "medium", "high", "xhigh", "max"],
@@ -2357,10 +2419,24 @@ describe("agent UI presentation helpers", () => {
             createElement(ModelProviderSettings, {
                 settings: {
                     revision: "r1",
-                    base_url: "https://api.example.test/v1",
-                    api_key_configured: true,
-                    models: [{ id: "m1", name: "Model 1", image_input: true }],
-                    default_model_id: "m1",
+                    providers: [
+                        {
+                            id: "p1",
+                            name: "主供应商",
+                            api_mode: "openai_responses",
+                            base_url: "https://api.example.test/v1",
+                            api_key_configured: true,
+                            reasoning_efforts: ["low", "medium", "high"],
+                            models: [
+                                {
+                                    id: "m1",
+                                    name: "Model 1",
+                                    image_input: true,
+                                },
+                            ],
+                        },
+                    ],
+                    default_model_id: "p1/m1",
                     permission_model_id: "",
                 },
                 busy: false,
@@ -2369,7 +2445,8 @@ describe("agent UI presentation helpers", () => {
         );
         expect(modelHtml).toContain('data-macos-section-label="true"');
         expect(modelHtml).toContain('data-macos-group="true"');
-        expect(modelHtml).toContain("连接与密钥");
+        expect(modelHtml).toContain("供应商清单");
+        expect(modelHtml).toContain("主供应商");
         expect(modelHtml).toContain("模型清单");
         expect(modelHtml).toContain("默认策略");
 

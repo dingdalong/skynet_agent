@@ -26,6 +26,7 @@ const names = [
     "AgentSnapshotReq",
     "AgentModelProviderGetReq",
     "AgentModelProviderSetReq",
+    "AgentModelProviderFetchModelsReq",
     "AgentStorageUsageReq",
     "AgentStoragePolicyGetReq",
     "AgentStoragePolicySetReq",
@@ -174,8 +175,23 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
         const reserve = Math.min(24000, Math.floor(safe * 0.3));
         return Math.max(1, Math.min(Math.floor(safe * 0.85), safe - reserve));
     };
+    const publicFixtureModels = () =>
+        (provider.providers ?? []).flatMap((entry) =>
+            (entry.models ?? []).map((model) => ({
+                id: `${entry.id}/${model.id}`,
+                name: model.name,
+                image_input: Boolean(model.image_input),
+                context_window: model.context_window ?? 0,
+                reasoning_efforts: [...(entry.reasoning_efforts ?? [])],
+                provider_id: entry.id,
+                provider_name: entry.name,
+                model_id: model.id,
+            })),
+        );
     const resolveFixtureEffort = (modelId, preferred) => {
-        const target = provider.models.find((item) => item.id === modelId);
+        const target = publicFixtureModels().find(
+            (item) => item.id === modelId || item.model_id === modelId,
+        );
         const supported = target?.reasoning_efforts ?? [];
         if (!supported.length) return "";
         if (preferred && supported.includes(preferred)) return preferred;
@@ -190,28 +206,44 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
         );
     };
     let defaultReasoningEffort = "medium";
+    const supportedApiModes = [
+        {
+            id: "openai_responses",
+            label: "OpenAI Responses",
+            default_reasoning_efforts: [...FIXTURE_EFFORTS],
+            url_hint:
+                "支持 Responses API 的基础地址，请求时追加 /responses 与 /models。",
+        },
+    ];
     let provider = {
         revision: "fixture",
-        base_url: "http://localhost",
-        api_key_configured: true,
-        models: [
+        providers: [
             {
-                id: "fixture",
-                name: "Fixture",
-                image_input: true,
-                context_window: 128000,
+                id: "fixture-provider",
+                name: "Fixture 供应商",
+                api_mode: "openai_responses",
+                base_url: "http://localhost",
+                api_key_configured: true,
                 reasoning_efforts: [...FIXTURE_EFFORTS],
-            },
-            {
-                id: "fixture2",
-                name: "Fixture 2",
-                image_input: false,
-                context_window: 128000,
-                reasoning_efforts: [...FIXTURE_EFFORTS],
+                models: [
+                    {
+                        id: "fixture",
+                        name: "Fixture",
+                        image_input: true,
+                        context_window: 128000,
+                    },
+                    {
+                        id: "fixture2",
+                        name: "Fixture 2",
+                        image_input: false,
+                        context_window: 128000,
+                    },
+                ],
             },
         ],
-        default_model_id: "fixture",
+        default_model_id: "fixture-provider/fixture",
         permission_model_id: "",
+        supported_api_modes: supportedApiModes,
     };
     const activeSockets = new Map();
     const closeTokenSockets = (tokenValue) => {
@@ -981,7 +1013,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                     savedChats.get(auth.session.username) ?? [];
             if (auth.session.username === "fragment-history") {
                 snapshot.chat_sessions.push({
-                    model_id: "fixture",
+                    model_id: "fixture-provider/fixture",
                     cloud_project: "原生验收项目",
                     session: {
                         id: "wire-history-fixture",
@@ -1501,14 +1533,53 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 if (allowed)
                     provider = {
                         revision: randomUUID(),
-                        base_url: request.base_url,
-                        models: request.models,
-                        api_key_configured: true,
+                        providers: (request.providers ?? []).map((entry) => ({
+                            id: entry.id,
+                            name: entry.name,
+                            api_mode: entry.api_mode,
+                            base_url: entry.base_url,
+                            api_key_configured: true,
+                            reasoning_efforts: entry.reasoning_efforts ?? [],
+                            models: entry.models ?? [],
+                        })),
                         default_model_id: request.default_model_id,
                         permission_model_id: request.permission_model_id,
+                        supported_api_modes: supportedApiModes,
                     };
                 send(socket, "AgentModelProviderSetRes", requestId, {
                     ret: allowed ? 1 : 2,
+                });
+                return;
+            }
+            if (name === "AgentModelProviderFetchModelsReq") {
+                if (!administrator) {
+                    send(
+                        socket,
+                        "AgentModelProviderFetchModelsRes",
+                        requestId,
+                        {
+                            ret: 2,
+                            error: { message: "需要 Agent 管理员权限" },
+                        },
+                    );
+                    return;
+                }
+                send(socket, "AgentModelProviderFetchModelsRes", requestId, {
+                    ret: 1,
+                    models: [
+                        {
+                            id: "fixture",
+                            name: "Fixture",
+                            context_window: 128000,
+                            image_input: true,
+                        },
+                        {
+                            id: "fixture2",
+                            name: "Fixture 2",
+                            context_window: 128000,
+                            image_input: false,
+                        },
+                    ],
                 });
                 return;
             }
@@ -1572,8 +1643,9 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 return;
             }
             if (name === "AgentSnapshotReq") {
+                const publicModels = publicFixtureModels();
                 const summaries = snapshot.chat_sessions.map((chat) => {
-                    const model = provider.models.find(
+                    const model = publicModels.find(
                         (item) => item.id === chat.model_id,
                     );
                     const win = model?.context_window || 128000;
@@ -1594,7 +1666,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                     ret: 1,
                     snapshot: {
                         ...snapshot,
-                        models: provider.models,
+                        models: publicModels,
                         default_model_id: provider.default_model_id,
                         default_reasoning_effort: resolveFixtureEffort(
                             provider.default_model_id,
@@ -1680,7 +1752,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                     targetModel,
                     request.reasoning_effort || session.reasoning_effort,
                 );
-                const model = provider.models.find(
+                const model = publicFixtureModels().find(
                     (item) => item.id === targetModel,
                 );
                 const win = model?.context_window || 128000;
@@ -1894,7 +1966,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                               ]
                             : [message],
                 },
-                model_id: "fixture",
+                model_id: "fixture-provider/fixture",
             };
             session.cloud_project = request.cloud_project;
             snapshot.chat_sessions = [session];

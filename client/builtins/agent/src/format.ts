@@ -784,11 +784,12 @@ export function formatReasoningEffort(effort?: string): string {
 export function formatModelCapabilities(
     model: Pick<
         ModelOption,
-        "id" | "name" | "image_input" | "reasoning_efforts"
+        "id" | "name" | "image_input" | "reasoning_efforts" | "model_id"
     >,
 ): string {
     const parts: string[] = [];
-    if (model.id && model.id !== model.name) parts.push(model.id);
+    const displayId = model.model_id || model.id;
+    if (displayId && displayId !== model.name) parts.push(displayId);
     const efforts = modelReasoningEfforts(model);
     parts.push(
         efforts.length > 0 ? `支持思考（${efforts.length} 档）` : "不支持思考",

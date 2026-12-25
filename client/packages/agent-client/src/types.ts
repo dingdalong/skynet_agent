@@ -126,14 +126,48 @@ export interface ModelOption {
     image_input?: boolean;
     context_window?: number;
     reasoning_efforts?: ReasoningEffort[];
+    provider_id?: string;
+    provider_name?: string;
+    model_id?: string;
+}
+export interface ApiModeOption {
+    id: string;
+    label: string;
+    default_reasoning_efforts?: ReasoningEffort[];
+    url_hint?: string;
+}
+export interface ProviderModel {
+    id: string;
+    name: string;
+    image_input?: boolean;
+    context_window?: number;
+}
+export interface ModelProviderEntry {
+    id: string;
+    name: string;
+    api_mode: string;
+    base_url: string;
+    api_key_configured: boolean;
+    reasoning_efforts?: ReasoningEffort[];
+    models: ProviderModel[];
+}
+export interface RemoteModelInfo {
+    id: string;
+    name: string;
+    context_window?: number;
+    image_input?: boolean;
+}
+export interface RemoteModelsState {
+    status: "idle" | "loading" | "ready" | "error";
+    models: RemoteModelInfo[];
+    error: string;
 }
 export interface AgentModelProvider {
     revision: string;
-    base_url: string;
-    api_key_configured: boolean;
-    models: ModelOption[];
+    providers: ModelProviderEntry[];
     default_model_id: string;
     permission_model_id: string;
+    supported_api_modes?: ApiModeOption[];
 }
 export interface AgentProject {
     id: string;
@@ -241,5 +275,6 @@ export interface AgentState {
         settings: AgentModelProvider | null;
         error: string;
         notice: string;
+        remoteModels?: Record<string, RemoteModelsState>;
     };
 }

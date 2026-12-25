@@ -8,34 +8,73 @@ import {
     HStack,
     Icon,
     IconButton,
+    ScrollableArea,
     Selector,
     Text,
     TextInput,
     VStack,
 } from "@astryxdesign/core";
-import { TrashIcon } from "@heroicons/react/24/outline";
+import {
+    ArrowPathIcon,
+    ChevronDownIcon,
+    ChevronUpIcon,
+    PlusIcon,
+    TrashIcon,
+} from "@heroicons/react/24/outline";
 import {
     REASONING_EFFORTS,
     normalizeReasoningEfforts,
 } from "@skynet/agent-client/selectors";
 import type {
     AgentModelProvider,
-    ModelOption,
+    ApiModeOption,
+    ModelProviderEntry,
+    ProviderModel,
     ReasoningEffort,
+    RemoteModelInfo,
+    RemoteModelsState,
 } from "@skynet/agent-client/types";
 import { AgentSectionGroup } from "./AgentSurface";
 import type { Send } from "./Composer";
 import { REASONING_EFFORT_LABELS } from "./format";
 
 const MAX_CONTEXT_WINDOW = 4000000;
+const MAX_PROVIDERS = 16;
+const MAX_MODELS_PER_PROVIDER = 64;
+const MAX_TOTAL_MODELS = 128;
 
-export interface ModelRow {
+const FALLBACK_API_MODES: ApiModeOption[] = [
+    {
+        id: "openai_responses",
+        label: "OpenAI Responses",
+        default_reasoning_efforts: [...REASONING_EFFORTS],
+        url_hint:
+            "支持 Responses API 的基础地址，请求时追加 /responses 与 /models。",
+    },
+];
+
+export interface ProviderModelRow {
     id: string;
     name: string;
     image_input: boolean;
     context_window: string;
-    reasoning_efforts: ReasoningEffort[];
     row: number;
+}
+
+export interface ProviderDraft {
+    row: number;
+    id: string;
+    name: string;
+    api_mode: string;
+    base_url: string;
+    saved_base_url: string;
+    api_key: string;
+    api_key_configured: boolean;
+    reasoning_efforts: ReasoningEffort[];
+    models: ProviderModelRow[];
+    expanded: boolean;
+    remoteOpen: boolean;
+    remoteQuery: string;
 }
 
 export function parseContextWindow(value: string): number | null {
@@ -53,19 +92,21 @@ export function parseContextWindow(value: string): number | null {
     return parsed;
 }
 
-export function initialModelRows(models: ModelOption[]): ModelRow[] {
-    if (!models.length) {
-        return [
-            {
-                id: "",
-                name: "",
-                image_input: false,
-                context_window: "",
-                reasoning_efforts: [...REASONING_EFFORTS],
-                row: 0,
-            },
-        ];
-    }
+export function composeModelId(providerId: string, modelId: string): string {
+    return `${providerId}/${modelId}`;
+}
+
+export function supportedApiModesOf(
+    settings: Pick<AgentModelProvider, "supported_api_modes">,
+): ApiModeOption[] {
+    const list = settings.supported_api_modes ?? [];
+    return list.length > 0 ? list : FALLBACK_API_MODES;
+}
+
+export function initialModelRows(
+    models: ProviderModel[],
+    startRow = 0,
+): ProviderModelRow[] {
     return models.map((item, index) => ({
         id: item.id,
         name: item.name,
@@ -76,21 +117,61 @@ export function initialModelRows(models: ModelOption[]): ModelRow[] {
             item.context_window > 0
                 ? String(item.context_window)
                 : "",
-        reasoning_efforts: normalizeReasoningEfforts(item.reasoning_efforts),
-        row: index,
+        row: startRow + index,
     }));
 }
 
-export function serializeModelOptions(rows: ModelRow[]) {
-    return rows.map(
-        ({ id, name, image_input, context_window, reasoning_efforts }) => ({
-            id,
-            name,
-            image_input: Boolean(image_input),
-            context_window: parseContextWindow(context_window) ?? 0,
-            reasoning_efforts: normalizeReasoningEfforts(reasoning_efforts),
-        }),
-    );
+export function initialProviderDrafts(
+    providers: ModelProviderEntry[],
+    supportedModes: ApiModeOption[],
+): ProviderDraft[] {
+    const defaultMode = supportedModes[0]?.id ?? "openai_responses";
+    return providers.map((entry, index) => ({
+        row: index,
+        id: entry.id,
+        name: entry.name,
+        api_mode: entry.api_mode || defaultMode,
+        base_url: entry.base_url,
+        saved_base_url: entry.base_url,
+        api_key: "",
+        api_key_configured: Boolean(entry.api_key_configured),
+        reasoning_efforts: normalizeReasoningEfforts(entry.reasoning_efforts),
+        models: initialModelRows(entry.models ?? [], index * 1000),
+        expanded: providers.length <= 1 || index === 0,
+        remoteOpen: true,
+        remoteQuery: "",
+    }));
+}
+
+export function serializeProviderInputs(drafts: ProviderDraft[]) {
+    return drafts.map((provider) => ({
+        id: provider.id,
+        name: provider.name,
+        api_mode: provider.api_mode,
+        base_url: normalizedAddress(provider.base_url),
+        api_key: provider.api_key,
+        reasoning_efforts: normalizeReasoningEfforts(
+            provider.reasoning_efforts,
+        ),
+        models: provider.models.map(
+            ({ id, name, image_input, context_window }) => ({
+                id,
+                name,
+                image_input: Boolean(image_input),
+                context_window: parseContextWindow(context_window) ?? 0,
+            }),
+        ),
+    }));
+}
+
+function createProviderId(existing: ProviderDraft[], seq: number): string {
+    const used = new Set(existing.map((item) => item.id));
+    let suffix = seq;
+    while (true) {
+        const candidate = `provider-${suffix}`;
+        if (!used.has(candidate)) return candidate;
+        suffix += 1;
+    }
 }
 
 function normalizedAddress(value: string) {
@@ -130,129 +211,407 @@ function validText(value: string, limit: number) {
     );
 }
 
+function validProviderId(value: string) {
+    return /^[a-zA-Z0-9_-]{1,64}$/.test(value);
+}
+
 export function ModelProviderSettings({
     settings,
+    remoteModelsState = {},
     busy,
     send,
 }: {
     settings: AgentModelProvider;
+    remoteModelsState?: Record<string, RemoteModelsState>;
     busy: boolean;
     send: Send;
 }) {
-    const [address, setAddress] = useState(settings.base_url);
-    const [key, setKey] = useState("");
-    const sequence = useRef(settings.models.length || 1);
-    const [models, setModels] = useState<ModelRow[]>(() =>
-        initialModelRows(settings.models),
+    const supportedModes = supportedApiModesOf(settings);
+    const modeById = new Map(supportedModes.map((mode) => [mode.id, mode]));
+    const providerSeq = useRef((settings.providers?.length ?? 0) + 1);
+    const modelSeq = useRef(((settings.providers?.length ?? 0) + 1) * 1000);
+
+    const [providers, setProviders] = useState<ProviderDraft[]>(() =>
+        initialProviderDrafts(settings.providers ?? [], supportedModes),
     );
-    const [defaultId, setDefault] = useState(settings.default_model_id);
-    const [permission, setPermission] = useState(settings.permission_model_id);
+    const [defaultId, setDefault] = useState(settings.default_model_id ?? "");
+    const [permission, setPermission] = useState(
+        settings.permission_model_id ?? "",
+    );
     const [error, setError] = useState("");
-    const normalized = normalizedAddress(address);
-    const needsKey =
-        !settings.api_key_configured || normalized !== settings.base_url;
-    const options = (() => {
+    const [localFetchErrors, setLocalFetchErrors] = useState<
+        Record<string, string>
+    >({});
+
+    const modelOptions = (() => {
         const seen = new Set<string>();
         const list: { value: string; label: string }[] = [];
-        for (const item of models) {
-            if (!item.id || seen.has(item.id)) continue;
-            seen.add(item.id);
-            list.push({ value: item.id, label: item.name || item.id });
+        for (const provider of providers) {
+            const providerLabel = provider.name.trim() || "未命名供应商";
+            for (const item of provider.models) {
+                if (!item.id) continue;
+                const composite = composeModelId(provider.id, item.id);
+                if (seen.has(composite)) continue;
+                seen.add(composite);
+                const modelLabel = item.name.trim() || item.id;
+                list.push({
+                    value: composite,
+                    label: `${providerLabel} · ${modelLabel}`,
+                });
+            }
         }
         return list;
     })();
 
-    function edit(
-        row: number,
-        field: "id" | "name" | "context_window",
-        value: string,
-    ) {
-        const old = models.find((item) => item.row === row)!;
-        setModels(
-            models.map((item) =>
-                item.row === row ? { ...item, [field]: value } : item,
-            ),
-        );
-        if (field === "id") {
-            if (defaultId === old.id) setDefault(value);
-            if (permission && permission === old.id) setPermission(value);
+    const apiModeOptions = supportedModes.map((mode) => ({
+        value: mode.id,
+        label: mode.label,
+    }));
+
+    function syncFallbackPolicies(nextProviders: ProviderDraft[]) {
+        const validIds = new Set<string>();
+        let firstId = "";
+        for (const provider of nextProviders) {
+            for (const item of provider.models) {
+                if (!item.id) continue;
+                const composite = composeModelId(provider.id, item.id);
+                validIds.add(composite);
+                if (!firstId) firstId = composite;
+            }
+        }
+        if (defaultId && !validIds.has(defaultId)) {
+            setDefault(firstId);
+        } else if (!defaultId && firstId) {
+            setDefault(firstId);
+        }
+        if (permission && !validIds.has(permission)) {
+            setPermission("");
         }
     }
 
-    function toggleImageInput(row: number, checked: boolean) {
-        setModels(
-            models.map((item) =>
-                item.row === row ? { ...item, image_input: checked } : item,
+    function updateProvider(
+        providerRow: number,
+        updater: (provider: ProviderDraft) => ProviderDraft,
+    ) {
+        setProviders((prev) =>
+            prev.map((item) =>
+                item.row === providerRow ? updater(item) : item,
             ),
         );
     }
 
-    function toggleReasoningEffort(
-        row: number,
+    function addProvider() {
+        const defaultMode = supportedModes[0];
+        const nextRow = providerSeq.current++;
+        const id = createProviderId(providers, nextRow);
+        const defaultEfforts = normalizeReasoningEfforts(
+            defaultMode?.default_reasoning_efforts ?? REASONING_EFFORTS,
+        );
+        setProviders((prev) => [
+            ...prev,
+            {
+                row: nextRow,
+                id,
+                name: "",
+                api_mode: defaultMode?.id ?? "openai_responses",
+                base_url: "",
+                saved_base_url: "",
+                api_key: "",
+                api_key_configured: false,
+                reasoning_efforts: defaultEfforts,
+                models: [],
+                expanded: true,
+                remoteOpen: true,
+                remoteQuery: "",
+            },
+        ]);
+        setError("");
+    }
+
+    function removeProvider(providerRow: number) {
+        const next = providers.filter((item) => item.row !== providerRow);
+        setProviders(next);
+        syncFallbackPolicies(next);
+    }
+
+    function toggleProviderEffort(
+        providerRow: number,
         effort: ReasoningEffort,
         checked: boolean,
     ) {
-        setModels(
-            models.map((item) => {
-                if (item.row !== row) return item;
-                const next = checked
-                    ? normalizeReasoningEfforts([
-                          ...item.reasoning_efforts,
-                          effort,
-                      ])
-                    : item.reasoning_efforts.filter((val) => val !== effort);
-                return { ...item, reasoning_efforts: next };
-            }),
-        );
+        updateProvider(providerRow, (provider) => ({
+            ...provider,
+            reasoning_efforts: checked
+                ? normalizeReasoningEfforts([
+                      ...provider.reasoning_efforts,
+                      effort,
+                  ])
+                : provider.reasoning_efforts.filter((val) => val !== effort),
+        }));
     }
 
-    function remove(row: number) {
-        const next = models.filter((item) => item.row !== row);
-        setModels(next);
-        if (!next.some((item) => item.id === defaultId))
-            setDefault(next[0]?.id ?? "");
-        if (!next.some((item) => item.id === permission)) setPermission("");
+    function addManualModel(providerRow: number) {
+        updateProvider(providerRow, (provider) => {
+            if (provider.models.length >= MAX_MODELS_PER_PROVIDER)
+                return provider;
+            return {
+                ...provider,
+                models: [
+                    ...provider.models,
+                    {
+                        id: "",
+                        name: "",
+                        image_input: false,
+                        context_window: "",
+                        row: modelSeq.current++,
+                    },
+                ],
+            };
+        });
+    }
+
+    function editModel(
+        providerRow: number,
+        modelRow: number,
+        field: "id" | "name" | "context_window",
+        value: string,
+    ) {
+        const targetProvider = providers.find(
+            (item) => item.row === providerRow,
+        );
+        const oldModel = targetProvider?.models.find(
+            (item) => item.row === modelRow,
+        );
+        const next = providers.map((provider) =>
+            provider.row === providerRow
+                ? {
+                      ...provider,
+                      models: provider.models.map((item) =>
+                          item.row === modelRow
+                              ? { ...item, [field]: value }
+                              : item,
+                      ),
+                  }
+                : provider,
+        );
+        setProviders(next);
+        if (field === "id" && targetProvider && oldModel) {
+            const oldComposite = composeModelId(targetProvider.id, oldModel.id);
+            const newComposite = value
+                ? composeModelId(targetProvider.id, value)
+                : "";
+            if (defaultId === oldComposite) setDefault(newComposite);
+            if (permission && permission === oldComposite)
+                setPermission(newComposite);
+        }
+    }
+
+    function toggleModelImageInput(
+        providerRow: number,
+        modelRow: number,
+        checked: boolean,
+    ) {
+        updateProvider(providerRow, (provider) => ({
+            ...provider,
+            models: provider.models.map((item) =>
+                item.row === modelRow
+                    ? { ...item, image_input: checked }
+                    : item,
+            ),
+        }));
+    }
+
+    function removeModel(providerRow: number, modelRow: number) {
+        const next = providers.map((provider) =>
+            provider.row === providerRow
+                ? {
+                      ...provider,
+                      models: provider.models.filter(
+                          (item) => item.row !== modelRow,
+                      ),
+                  }
+                : provider,
+        );
+        setProviders(next);
+        syncFallbackPolicies(next);
+    }
+
+    function toggleRemoteModel(
+        providerRow: number,
+        remote: RemoteModelInfo,
+        checked: boolean,
+    ) {
+        const next = providers.map((provider) => {
+            if (provider.row !== providerRow) return provider;
+            const exists = provider.models.some(
+                (item) => item.id === remote.id,
+            );
+            if (checked) {
+                if (
+                    exists ||
+                    provider.models.length >= MAX_MODELS_PER_PROVIDER
+                ) {
+                    return provider;
+                }
+                return {
+                    ...provider,
+                    models: [
+                        ...provider.models,
+                        {
+                            id: remote.id,
+                            name: remote.name || remote.id,
+                            image_input: Boolean(remote.image_input),
+                            context_window:
+                                typeof remote.context_window === "number" &&
+                                remote.context_window > 0
+                                    ? String(remote.context_window)
+                                    : "",
+                            row: modelSeq.current++,
+                        },
+                    ],
+                };
+            }
+            return {
+                ...provider,
+                models: provider.models.filter((item) => item.id !== remote.id),
+            };
+        });
+        setProviders(next);
+        syncFallbackPolicies(next);
+    }
+
+    function handleFetchModels(provider: ProviderDraft) {
+        const normalized = normalizedAddress(provider.base_url);
+        const needsKey =
+            !provider.api_key_configured ||
+            normalized !== provider.saved_base_url;
+        if (!normalized) {
+            setLocalFetchErrors((prev) => ({
+                ...prev,
+                [provider.id]:
+                    "请输入有效的 HTTP 或 HTTPS 基础地址，不含用户信息、查询或片段",
+            }));
+            return;
+        }
+        if (
+            (needsKey && !provider.api_key) ||
+            (provider.api_key &&
+                (!validText(provider.api_key, 4096) ||
+                    /\s/.test(provider.api_key)))
+        ) {
+            setLocalFetchErrors((prev) => ({
+                ...prev,
+                [provider.id]: needsKey
+                    ? "请先输入有效的 API Key 再获取模型列表"
+                    : "请输入有效的 API Key",
+            }));
+            return;
+        }
+        setLocalFetchErrors((prev) => {
+            if (!prev[provider.id]) return prev;
+            const copy = { ...prev };
+            delete copy[provider.id];
+            return copy;
+        });
+        updateProvider(provider.row, (item) => ({
+            ...item,
+            remoteOpen: true,
+        }));
+        void send("model_provider.fetchModels", {
+            rowKey: provider.id,
+            provider_id: provider.api_key_configured ? provider.id : "",
+            api_mode: provider.api_mode,
+            base_url: normalized,
+            api_key: provider.api_key,
+        });
     }
 
     function submit(event: SubmitEvent<HTMLFormElement>) {
         event.preventDefault();
         if (busy) return;
-        const ids = new Set(models.map((item) => item.id));
-        if (!normalized)
-            return setError(
-                "请输入有效的 HTTP 或 HTTPS 基础地址，不含用户信息、查询或片段",
-            );
+        if (providers.length < 1 || providers.length > MAX_PROVIDERS) {
+            return setError(`请先添加 1–${MAX_PROVIDERS} 个模型供应商`);
+        }
+        const providerIds = new Set<string>();
+        const compositeIds = new Set<string>();
+        let totalModels = 0;
+
+        for (const [index, provider] of providers.entries()) {
+            const label = provider.name.trim() || `供应商 ${index + 1}`;
+            if (!validProviderId(provider.id) || providerIds.has(provider.id)) {
+                return setError("供应商标识无效或重复，请重新添加供应商");
+            }
+            providerIds.add(provider.id);
+            if (!validText(provider.name, 64)) {
+                return setError(
+                    `请为第 ${index + 1} 个供应商填写有效名称（最多 64 字节，首尾不能有空格）`,
+                );
+            }
+            if (!modeById.has(provider.api_mode)) {
+                return setError(`请为「${label}」选择有效的 API 模式`);
+            }
+            const normalized = normalizedAddress(provider.base_url);
+            if (!normalized) {
+                return setError(
+                    `「${label}」的服务地址无效，请输入 HTTP 或 HTTPS 基础地址`,
+                );
+            }
+            const needsKey =
+                !provider.api_key_configured ||
+                normalized !== provider.saved_base_url;
+            if (
+                (needsKey && !provider.api_key) ||
+                (provider.api_key &&
+                    (!validText(provider.api_key, 4096) ||
+                        /\s/.test(provider.api_key)))
+            ) {
+                return setError(`请为「${label}」输入有效的 API Key`);
+            }
+            if (
+                provider.models.length < 1 ||
+                provider.models.length > MAX_MODELS_PER_PROVIDER
+            ) {
+                return setError(
+                    `请为「${label}」启用 1–${MAX_MODELS_PER_PROVIDER} 个模型`,
+                );
+            }
+            const localIds = new Set<string>();
+            for (const model of provider.models) {
+                if (!validText(model.id, 256) || !validText(model.name, 128)) {
+                    return setError(
+                        `「${label}」的模型 ID 和显示名称最多为 256 和 128 字节，首尾不能有空格`,
+                    );
+                }
+                if (parseContextWindow(model.context_window) === null) {
+                    return setError(
+                        `「${label}」的上下文窗口请留空（使用默认值）或输入 1–4000000 的整数`,
+                    );
+                }
+                if (localIds.has(model.id)) {
+                    return setError(`「${label}」下存在重复的模型 ID`);
+                }
+                localIds.add(model.id);
+                totalModels += 1;
+                if (totalModels > MAX_TOTAL_MODELS) {
+                    return setError(
+                        `所有供应商启用的模型总数不能超过 ${MAX_TOTAL_MODELS} 个`,
+                    );
+                }
+                compositeIds.add(composeModelId(provider.id, model.id));
+            }
+        }
+
         if (
-            (needsKey && !key) ||
-            (key && (!validText(key, 4096) || /\s/.test(key)))
-        )
-            return setError("请输入有效的 API Key");
-        if (
-            models.some(
-                (item) =>
-                    !validText(item.id, 256) || !validText(item.name, 128),
-            )
-        )
-            return setError(
-                "模型 ID 和显示名称最多为 256 和 128 字节，首尾不能有空格",
-            );
-        if (
-            models.some(
-                (item) => parseContextWindow(item.context_window) === null,
-            )
-        )
-            return setError(
-                "上下文窗口请留空（使用默认值）或输入 1–4000000 的整数",
-            );
-        if (ids.size !== models.length) return setError("模型 ID 不能重复");
-        if (!ids.has(defaultId) || (permission && !ids.has(permission)))
-            return setError("请从模型清单中选择默认模型和权限判断模型");
+            !compositeIds.has(defaultId) ||
+            (permission && !compositeIds.has(permission))
+        ) {
+            return setError("请从已启用的模型清单中选择默认模型和权限判断模型");
+        }
+
         setError("");
         void send("model_provider.set", {
             revision: settings.revision,
-            base_url: normalized,
-            api_key: key,
-            models: serializeModelOptions(models),
+            providers: serializeProviderInputs(providers),
             default_model_id: defaultId,
             permission_model_id: permission,
         });
@@ -268,189 +627,641 @@ export function ModelProviderSettings({
             onChange={() => setError("")}
         >
             <AgentSectionGroup
-                title="连接与密钥"
-                badge={<Badge variant="info" label="管理员配置" />}
-            >
-                <Text type="supporting" color="secondary">
-                    仅修改模型与密钥配置，不影响当前运行中的任务与工具权限。
-                </Text>
-                <TextInput
-                    label="服务地址"
-                    value={address}
-                    onChange={setAddress}
-                    type="url"
-                    isRequired
-                    autoCapitalize="none"
-                    hasAutoCorrect={false}
-                    hasSpellCheck={false}
-                    description="支持 Responses API 的基础地址，请求时追加 /responses。"
-                />
-                <Divider variant="subtle" />
-                <VStack gap={1.5} width="100%">
-                    <HStack gap={1.5} vAlign="center" wrap="wrap">
-                        <Badge variant="neutral" label="机密字段" />
-                        <Text type="supporting" color="secondary">
-                            {settings.api_key_configured
-                                ? "已保存密钥，保存后不会回显明文"
-                                : "仅写入服务端，保存后不会回显明文"}
-                        </Text>
-                    </HStack>
-                    <TextInput
-                        label="API Key"
-                        type="password"
-                        autoComplete="new-password"
-                        autoCapitalize="none"
-                        hasAutoCorrect={false}
-                        hasSpellCheck={false}
-                        value={key}
-                        onChange={setKey}
-                        isRequired={needsKey}
-                        description={
-                            needsKey
-                                ? settings.api_key_configured
-                                    ? "服务地址已变更，请重新输入 API Key"
-                                    : "首次配置需要 API Key"
-                                : "留空保持不变"
-                        }
-                    />
-                </VStack>
-            </AgentSectionGroup>
-
-            <AgentSectionGroup
-                title="模型清单"
+                title="供应商清单"
                 badge={
-                    <Badge
-                        variant="neutral"
-                        label={models.length.toLocaleString("zh-CN")}
-                        style={{ fontVariantNumeric: "tabular-nums" }}
-                    />
+                    <HStack gap={1.5} vAlign="center">
+                        <Badge variant="info" label="管理员配置" />
+                        <Badge
+                            variant="neutral"
+                            label={providers.length.toLocaleString("zh-CN")}
+                            style={{ fontVariantNumeric: "tabular-nums" }}
+                        />
+                    </HStack>
                 }
                 endContent={
                     <Button
                         type="button"
-                        label="添加模型"
+                        label="添加供应商"
                         size="sm"
-                        isDisabled={models.length >= 32}
+                        icon={<Icon icon={PlusIcon} size="sm" />}
+                        isDisabled={providers.length >= MAX_PROVIDERS}
                         variant="secondary"
-                        onClick={() =>
-                            setModels([
-                                ...models,
-                                {
-                                    id: "",
-                                    name: "",
-                                    image_input: false,
-                                    context_window: "",
-                                    reasoning_efforts: [...REASONING_EFFORTS],
-                                    row: sequence.current++,
-                                },
-                            ])
-                        }
+                        onClick={addProvider}
                     />
                 }
             >
-                {models.map((item, i) => (
-                    <Fragment key={item.row}>
-                        {i > 0 && <Divider variant="subtle" />}
-                        <VStack gap={2} width="100%">
-                            <HStack gap={2} vAlign="end" wrap="wrap">
-                                <TextInput
-                                    label={`模型 ID ${i + 1}`}
-                                    isRequired
-                                    value={item.id}
-                                    onChange={(v) => edit(item.row, "id", v)}
-                                    autoCapitalize="none"
-                                    hasAutoCorrect={false}
-                                    hasSpellCheck={false}
+                <Text type="supporting" color="secondary">
+                    按供应商管理连接地址、密钥、思考深度与已启用模型；修改配置不影响当前运行中的任务与工具权限。
+                </Text>
+                {providers.length === 0 && (
+                    <VStack
+                        gap={2}
+                        width="100%"
+                        data-agent-empty-providers="true"
+                    >
+                        <Divider variant="subtle" />
+                        <Text color="secondary">
+                            尚未配置模型供应商，点击「添加供应商」开始配置。
+                        </Text>
+                    </VStack>
+                )}
+            </AgentSectionGroup>
+
+            {providers.map((provider, providerIndex) => {
+                const mode =
+                    modeById.get(provider.api_mode) ?? supportedModes[0];
+                const normalized = normalizedAddress(provider.base_url);
+                const needsKey =
+                    !provider.api_key_configured ||
+                    normalized !== provider.saved_base_url;
+                const remoteState = remoteModelsState[provider.id];
+                const isFetching = remoteState?.status === "loading";
+                const remoteModels = remoteState?.models ?? [];
+                const fetchError =
+                    localFetchErrors[provider.id] ||
+                    (remoteState?.status === "error" ? remoteState.error : "");
+                const enabledModelIds = new Set(
+                    provider.models.map((item) => item.id),
+                );
+                const needle = provider.remoteQuery.trim().toLowerCase();
+                const visibleRemote = needle
+                    ? remoteModels.filter(
+                          (item) =>
+                              item.id.toLowerCase().includes(needle) ||
+                              item.name.toLowerCase().includes(needle),
+                      )
+                    : remoteModels;
+                const providerTitle =
+                    provider.name.trim() || `供应商 ${providerIndex + 1}`;
+
+                return (
+                    <AgentSectionGroup
+                        key={provider.row}
+                        title={providerTitle}
+                        badge={
+                            <HStack gap={1.5} vAlign="center" wrap="wrap">
+                                <Badge
+                                    variant="neutral"
+                                    label={mode?.label ?? provider.api_mode}
                                 />
-                                <TextInput
-                                    label={`显示名称 ${i + 1}`}
-                                    isRequired
-                                    value={item.name}
-                                    onChange={(v) => edit(item.row, "name", v)}
-                                />
-                                <TextInput
-                                    label={`上下文窗口（tokens） ${i + 1}`}
-                                    isOptional
-                                    placeholder="留空使用默认值"
-                                    inputMode="numeric"
-                                    autoCapitalize="none"
-                                    hasAutoCorrect={false}
-                                    hasSpellCheck={false}
-                                    value={item.context_window}
-                                    onChange={(v) =>
-                                        edit(item.row, "context_window", v)
-                                    }
+                                <Badge
+                                    variant="neutral"
+                                    label={`已启用 ${provider.models.length} 个模型`}
+                                    style={{
+                                        fontVariantNumeric: "tabular-nums",
+                                    }}
                                 />
                             </HStack>
-                            <HStack
-                                gap={2}
-                                hAlign="between"
-                                vAlign="center"
-                                wrap="wrap"
-                                width="100%"
-                            >
-                                <CheckboxInput
-                                    label="支持图片输入"
-                                    value={item.image_input}
-                                    onChange={(checked) =>
-                                        toggleImageInput(item.row, checked)
+                        }
+                        endContent={
+                            <HStack gap={1} vAlign="center">
+                                <IconButton
+                                    label={
+                                        provider.expanded
+                                            ? `收起 ${providerTitle}`
+                                            : `展开 ${providerTitle}`
+                                    }
+                                    tooltip={
+                                        provider.expanded ? "收起" : "展开"
+                                    }
+                                    icon={
+                                        <Icon
+                                            icon={
+                                                provider.expanded
+                                                    ? ChevronUpIcon
+                                                    : ChevronDownIcon
+                                            }
+                                            size="sm"
+                                        />
+                                    }
+                                    size="sm"
+                                    variant="ghost"
+                                    onClick={() =>
+                                        updateProvider(
+                                            provider.row,
+                                            (item) => ({
+                                                ...item,
+                                                expanded: !item.expanded,
+                                            }),
+                                        )
                                     }
                                 />
                                 <IconButton
-                                    label={`移除模型 ${i + 1}`}
+                                    label={`移除供应商 ${providerTitle}`}
+                                    tooltip="移除供应商"
                                     icon={<Icon icon={TrashIcon} size="sm" />}
-                                    tooltip="移除模型"
-                                    isDisabled={models.length <= 1}
-                                    onClick={() => remove(item.row)}
-                                    variant="ghost"
                                     size="sm"
+                                    variant="ghost"
+                                    onClick={() => removeProvider(provider.row)}
                                 />
                             </HStack>
-                            <VStack gap={1.5} width="100%">
-                                <Text type="supporting" color="secondary">
-                                    思考深度档位（全不选表示不支持思考）
-                                </Text>
+                        }
+                    >
+                        {!provider.expanded ? (
+                            <Text
+                                type="supporting"
+                                color="secondary"
+                                maxLines={1}
+                            >
+                                {provider.base_url || "尚未填写服务地址"}
+                            </Text>
+                        ) : (
+                            <VStack
+                                gap={3}
+                                width="100%"
+                                data-agent-provider-card={provider.id}
+                            >
                                 <HStack
-                                    gap={3}
-                                    vAlign="center"
+                                    gap={2}
+                                    vAlign="end"
                                     wrap="wrap"
                                     width="100%"
                                 >
-                                    {REASONING_EFFORTS.map((effort) => (
-                                        <CheckboxInput
-                                            key={effort}
-                                            label={
-                                                REASONING_EFFORT_LABELS[effort]
-                                            }
-                                            value={item.reasoning_efforts.includes(
-                                                effort,
-                                            )}
-                                            onChange={(checked) =>
-                                                toggleReasoningEffort(
-                                                    item.row,
+                                    <TextInput
+                                        label="供应商名称"
+                                        placeholder="例如：DeepSeek / OpenAI"
+                                        isRequired
+                                        value={provider.name}
+                                        onChange={(value) =>
+                                            updateProvider(
+                                                provider.row,
+                                                (item) => ({
+                                                    ...item,
+                                                    name: value,
+                                                }),
+                                            )
+                                        }
+                                    />
+                                    <Selector
+                                        label="API 模式"
+                                        options={apiModeOptions}
+                                        value={provider.api_mode}
+                                        onChange={(value) => {
+                                            if (!value) return;
+                                            updateProvider(
+                                                provider.row,
+                                                (item) => ({
+                                                    ...item,
+                                                    api_mode: value,
+                                                }),
+                                            );
+                                        }}
+                                    />
+                                </HStack>
+
+                                <TextInput
+                                    label="服务地址"
+                                    value={provider.base_url}
+                                    onChange={(value) =>
+                                        updateProvider(
+                                            provider.row,
+                                            (item) => ({
+                                                ...item,
+                                                base_url: value,
+                                            }),
+                                        )
+                                    }
+                                    type="url"
+                                    isRequired
+                                    autoCapitalize="none"
+                                    hasAutoCorrect={false}
+                                    hasSpellCheck={false}
+                                    description={
+                                        mode?.url_hint ??
+                                        "支持 Responses API 的基础地址，请求时追加 /responses 与 /models。"
+                                    }
+                                />
+
+                                <VStack gap={1.5} width="100%">
+                                    <HStack
+                                        gap={1.5}
+                                        vAlign="center"
+                                        wrap="wrap"
+                                    >
+                                        <Badge
+                                            variant="neutral"
+                                            label="机密字段"
+                                        />
+                                        <Text
+                                            type="supporting"
+                                            color="secondary"
+                                        >
+                                            {provider.api_key_configured
+                                                ? "已保存密钥，保存后不会回显明文"
+                                                : "仅写入服务端，保存后不会回显明文"}
+                                        </Text>
+                                    </HStack>
+                                    <TextInput
+                                        label="API Key"
+                                        type="password"
+                                        autoComplete="new-password"
+                                        autoCapitalize="none"
+                                        hasAutoCorrect={false}
+                                        hasSpellCheck={false}
+                                        value={provider.api_key}
+                                        onChange={(value) =>
+                                            updateProvider(
+                                                provider.row,
+                                                (item) => ({
+                                                    ...item,
+                                                    api_key: value,
+                                                }),
+                                            )
+                                        }
+                                        isRequired={needsKey}
+                                        description={
+                                            needsKey
+                                                ? provider.api_key_configured
+                                                    ? "服务地址已变更，请重新输入 API Key"
+                                                    : "新增供应商需要 API Key"
+                                                : "留空保持不变"
+                                        }
+                                    />
+                                </VStack>
+
+                                <VStack gap={1.5} width="100%">
+                                    <Text type="supporting" color="secondary">
+                                        思考深度档位（该供应商下所有启用模型共用，全不选表示不支持思考）
+                                    </Text>
+                                    <HStack
+                                        gap={3}
+                                        vAlign="center"
+                                        wrap="wrap"
+                                        width="100%"
+                                    >
+                                        {REASONING_EFFORTS.map((effort) => (
+                                            <CheckboxInput
+                                                key={effort}
+                                                label={
+                                                    REASONING_EFFORT_LABELS[
+                                                        effort
+                                                    ]
+                                                }
+                                                value={provider.reasoning_efforts.includes(
                                                     effort,
-                                                    checked,
-                                                )
+                                                )}
+                                                onChange={(checked) =>
+                                                    toggleProviderEffort(
+                                                        provider.row,
+                                                        effort,
+                                                        checked,
+                                                    )
+                                                }
+                                            />
+                                        ))}
+                                    </HStack>
+                                </VStack>
+
+                                <Divider variant="subtle" />
+
+                                <HStack
+                                    hAlign="between"
+                                    vAlign="center"
+                                    gap={2}
+                                    wrap="wrap"
+                                    width="100%"
+                                >
+                                    <HStack gap={1.5} vAlign="center">
+                                        <Text
+                                            as="h3"
+                                            type="supporting"
+                                            weight="semibold"
+                                            color="secondary"
+                                        >
+                                            模型清单
+                                        </Text>
+                                        <Badge
+                                            variant="neutral"
+                                            label={provider.models.length.toLocaleString(
+                                                "zh-CN",
+                                            )}
+                                            style={{
+                                                fontVariantNumeric:
+                                                    "tabular-nums",
+                                            }}
+                                        />
+                                    </HStack>
+                                    <HStack
+                                        gap={1.5}
+                                        vAlign="center"
+                                        wrap="wrap"
+                                    >
+                                        <Button
+                                            type="button"
+                                            label="获取模型列表"
+                                            size="sm"
+                                            variant="secondary"
+                                            isLoading={isFetching}
+                                            isDisabled={busy || isFetching}
+                                            icon={
+                                                <Icon
+                                                    icon={ArrowPathIcon}
+                                                    size="sm"
+                                                />
+                                            }
+                                            onClick={() =>
+                                                handleFetchModels(provider)
                                             }
                                         />
-                                    ))}
+                                        <Button
+                                            type="button"
+                                            label="手动添加模型"
+                                            size="sm"
+                                            variant="ghost"
+                                            isDisabled={
+                                                provider.models.length >=
+                                                MAX_MODELS_PER_PROVIDER
+                                            }
+                                            onClick={() =>
+                                                addManualModel(provider.row)
+                                            }
+                                        />
+                                    </HStack>
                                 </HStack>
+
+                                {fetchError && (
+                                    <Banner
+                                        status="error"
+                                        title="获取模型列表失败"
+                                        description={fetchError}
+                                        data-selectable="true"
+                                    />
+                                )}
+
+                                {remoteState?.status === "ready" && (
+                                    <VStack
+                                        gap={2}
+                                        width="100%"
+                                        padding={3}
+                                        data-agent-remote-models={provider.id}
+                                    >
+                                        <HStack
+                                            hAlign="between"
+                                            vAlign="center"
+                                            gap={2}
+                                            wrap="wrap"
+                                            width="100%"
+                                        >
+                                            <Text
+                                                type="supporting"
+                                                color="secondary"
+                                            >
+                                                已获取{" "}
+                                                {remoteModels.length.toLocaleString(
+                                                    "zh-CN",
+                                                )}{" "}
+                                                个远端模型，勾选即启用
+                                            </Text>
+                                            <HStack gap={1.5} vAlign="center">
+                                                {remoteModels.length > 6 && (
+                                                    <TextInput
+                                                        type="search"
+                                                        label="搜索远端模型"
+                                                        isLabelHidden
+                                                        size="sm"
+                                                        placeholder="搜索远端模型…"
+                                                        startIcon="search"
+                                                        hasClear
+                                                        width="min(180px, 100%)"
+                                                        value={
+                                                            provider.remoteQuery
+                                                        }
+                                                        onChange={(value) =>
+                                                            updateProvider(
+                                                                provider.row,
+                                                                (item) => ({
+                                                                    ...item,
+                                                                    remoteQuery:
+                                                                        value,
+                                                                }),
+                                                            )
+                                                        }
+                                                    />
+                                                )}
+                                                <Button
+                                                    type="button"
+                                                    size="sm"
+                                                    variant="ghost"
+                                                    label={
+                                                        provider.remoteOpen
+                                                            ? "收起列表"
+                                                            : "展开列表"
+                                                    }
+                                                    onClick={() =>
+                                                        updateProvider(
+                                                            provider.row,
+                                                            (item) => ({
+                                                                ...item,
+                                                                remoteOpen:
+                                                                    !item.remoteOpen,
+                                                            }),
+                                                        )
+                                                    }
+                                                />
+                                            </HStack>
+                                        </HStack>
+                                        {provider.remoteOpen &&
+                                            (visibleRemote.length > 0 ? (
+                                                <ScrollableArea
+                                                    axis="block"
+                                                    overscroll="contain"
+                                                    label={`${providerTitle} 远端模型列表`}
+                                                    width="100%"
+                                                    style={{ maxHeight: 220 }}
+                                                >
+                                                    <VStack
+                                                        gap={1.5}
+                                                        width="100%"
+                                                    >
+                                                        {visibleRemote.map(
+                                                            (remote) => {
+                                                                const label =
+                                                                    remote.name &&
+                                                                    remote.name !==
+                                                                        remote.id
+                                                                        ? `${remote.name} (${remote.id})`
+                                                                        : remote.id;
+                                                                return (
+                                                                    <CheckboxInput
+                                                                        key={
+                                                                            remote.id
+                                                                        }
+                                                                        label={
+                                                                            label
+                                                                        }
+                                                                        value={enabledModelIds.has(
+                                                                            remote.id,
+                                                                        )}
+                                                                        onChange={(
+                                                                            checked,
+                                                                        ) =>
+                                                                            toggleRemoteModel(
+                                                                                provider.row,
+                                                                                remote,
+                                                                                checked,
+                                                                            )
+                                                                        }
+                                                                    />
+                                                                );
+                                                            },
+                                                        )}
+                                                    </VStack>
+                                                </ScrollableArea>
+                                            ) : (
+                                                <Text
+                                                    type="supporting"
+                                                    color="secondary"
+                                                >
+                                                    {remoteModels.length > 0
+                                                        ? "没有匹配的远端模型。"
+                                                        : "远端未返回可用模型，可点击「手动添加模型」补充。"}
+                                                </Text>
+                                            ))}
+                                    </VStack>
+                                )}
+
+                                {provider.models.length === 0 ? (
+                                    <Text type="supporting" color="secondary">
+                                        尚未启用模型，请点击「获取模型列表」勾选启用，或「手动添加模型」。
+                                    </Text>
+                                ) : (
+                                    <VStack gap={3} width="100%">
+                                        {provider.models.map((item, i) => (
+                                            <Fragment key={item.row}>
+                                                {i > 0 && (
+                                                    <Divider variant="subtle" />
+                                                )}
+                                                <VStack gap={2} width="100%">
+                                                    <HStack
+                                                        gap={2}
+                                                        vAlign="end"
+                                                        wrap="wrap"
+                                                    >
+                                                        <TextInput
+                                                            label={`模型 ID ${i + 1}`}
+                                                            isRequired
+                                                            value={item.id}
+                                                            onChange={(v) =>
+                                                                editModel(
+                                                                    provider.row,
+                                                                    item.row,
+                                                                    "id",
+                                                                    v,
+                                                                )
+                                                            }
+                                                            autoCapitalize="none"
+                                                            hasAutoCorrect={
+                                                                false
+                                                            }
+                                                            hasSpellCheck={
+                                                                false
+                                                            }
+                                                        />
+                                                        <TextInput
+                                                            label={`显示名称 ${i + 1}`}
+                                                            isRequired
+                                                            value={item.name}
+                                                            onChange={(v) =>
+                                                                editModel(
+                                                                    provider.row,
+                                                                    item.row,
+                                                                    "name",
+                                                                    v,
+                                                                )
+                                                            }
+                                                        />
+                                                        <TextInput
+                                                            label={`上下文窗口（tokens） ${i + 1}`}
+                                                            isOptional
+                                                            placeholder="留空使用默认值"
+                                                            inputMode="numeric"
+                                                            autoCapitalize="none"
+                                                            hasAutoCorrect={
+                                                                false
+                                                            }
+                                                            hasSpellCheck={
+                                                                false
+                                                            }
+                                                            value={
+                                                                item.context_window
+                                                            }
+                                                            onChange={(v) =>
+                                                                editModel(
+                                                                    provider.row,
+                                                                    item.row,
+                                                                    "context_window",
+                                                                    v,
+                                                                )
+                                                            }
+                                                        />
+                                                    </HStack>
+                                                    <HStack
+                                                        gap={2}
+                                                        hAlign="between"
+                                                        vAlign="center"
+                                                        wrap="wrap"
+                                                        width="100%"
+                                                    >
+                                                        <CheckboxInput
+                                                            label="支持图片输入"
+                                                            value={
+                                                                item.image_input
+                                                            }
+                                                            onChange={(
+                                                                checked,
+                                                            ) =>
+                                                                toggleModelImageInput(
+                                                                    provider.row,
+                                                                    item.row,
+                                                                    checked,
+                                                                )
+                                                            }
+                                                        />
+                                                        <IconButton
+                                                            label={`移除模型 ${i + 1}`}
+                                                            icon={
+                                                                <Icon
+                                                                    icon={
+                                                                        TrashIcon
+                                                                    }
+                                                                    size="sm"
+                                                                />
+                                                            }
+                                                            tooltip="移除模型"
+                                                            onClick={() =>
+                                                                removeModel(
+                                                                    provider.row,
+                                                                    item.row,
+                                                                )
+                                                            }
+                                                            variant="ghost"
+                                                            size="sm"
+                                                        />
+                                                    </HStack>
+                                                </VStack>
+                                            </Fragment>
+                                        ))}
+                                    </VStack>
+                                )}
                             </VStack>
-                        </VStack>
-                    </Fragment>
-                ))}
-            </AgentSectionGroup>
+                        )}
+                    </AgentSectionGroup>
+                );
+            })}
 
             <AgentSectionGroup title="默认策略">
                 <Selector
                     label="默认模型"
-                    options={options}
+                    options={modelOptions}
                     value={defaultId || undefined}
                     onChange={(v) => setDefault(v ?? "")}
                 />
                 <Selector
                     label="权限判断模型"
-                    options={[{ value: "", label: "跟随会话模型" }, ...options]}
+                    options={[
+                        { value: "", label: "跟随会话模型" },
+                        ...modelOptions,
+                    ]}
                     value={permission}
                     onChange={(v) => setPermission(v ?? "")}
                 />
