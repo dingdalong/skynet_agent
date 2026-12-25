@@ -147,17 +147,17 @@ if [ -n "$permission_line" ]; then
     ' "$evidence/llm.log" || { echo '同一轮对话的独立权限模型用量或免检调用次数校验失败' >&2; exit 1; }
 fi
 
-# DNS 失败验收：将模型地址设为无效域名（带临时 API Key），确认快速失败且日志为 llm_http_request_failed 而非 llm_timeout，再恢复配置。
+# DNS 失败验收：将模型地址设为无效域名（带临时 API Key），确认快速识别为 llm_dns_error 进入第 3 类退避并支持立即取消（不落成 llm_timeout），再恢复配置。
 if ! probe agent_gateway_probe dns_failure >"$evidence/dns_failure.log" 2>&1; then cat "$evidence/dns_failure.log"; exit 1; fi
 cat "$evidence/dns_failure.log"
 dns_run=$(sed -n 's/.*DNS 失败验证通过 run=\(run-[a-zA-Z0-9-]*\).*/\1/p' "$evidence/dns_failure.log" | tail -n 1)
 test -n "$dns_run" || { echo 'DNS 失败验证未返回 run_id' >&2; exit 1; }
 kctl -n "$APPS_NAMESPACE" logs --tail=-1 -l skynet.io/role=app,skynet.io/app=agent >"$evidence/dns_agent.log" 2>&1
-grep -F "run=${dns_run} stage=request_model reason=llm_http_request_failed" "$evidence/dns_agent.log" >/dev/null || {
-    echo "DNS 失败日志缺少预期 stage=request_model reason=llm_http_request_failed (run=${dns_run})" >&2
+if ! grep -F "run=${dns_run}" "$evidence/dns_agent.log" | grep -F "tier=free" | grep -F "reason=llm_dns_error" >/dev/null; then
+    echo "DNS 失败日志缺少预期 [agent.llm] retry tier=free reason=llm_dns_error (run=${dns_run})" >&2
     grep -F "run=${dns_run}" "$evidence/dns_agent.log" >&2 || true
     exit 1
-}
+fi
 if grep -F "run=${dns_run}" "$evidence/dns_agent.log" | grep -F "reason=llm_timeout" >/dev/null; then
     echo "DNS 失败不应记录为 llm_timeout (run=${dns_run})" >&2
     exit 1

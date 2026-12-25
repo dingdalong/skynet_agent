@@ -156,6 +156,7 @@ describe("任务 1.3 Token 用量统计（单次无重发写入、5 类用途、
     it("非管理员请求 scope=all 被严格拒绝，且 AgentUsageSummaryReq 在用户串行锁外执行不阻塞停止任务", function()
         local storage_key = string.rep("d", 32)
         local tasks, next_id, random_id = {}, 0, 0
+        local last_query_opts = nil
         local provider = {
             revision = "rev-u",
             schema_version = 2,
@@ -278,7 +279,10 @@ describe("任务 1.3 Token 用量统计（单次无重发写入、5 类用途、
                     end
                     if cmd == "find" then return error_code.succ, {} end
                     if cmd == "query_usage" then
-                        coroutine.yield("db_slow_usage")
+                        last_query_opts = a1
+                        if a1.user_id ~= nil then
+                            coroutine.yield("db_slow_usage")
+                        end
                         return error_code.succ, {
                             total = { input_tokens = 300, cached_tokens = 100, output_tokens = 50, requests = 2 },
                             by_model = {
@@ -295,7 +299,13 @@ describe("任务 1.3 Token 用量统计（单次无重发写入、5 类用途、
                                     usage = { input_tokens = 300, cached_tokens = 100, output_tokens = 50, requests = 2 },
                                 },
                             },
-                            by_user = {},
+                            by_user = a1.include_users and {
+                                {
+                                    user_id = "u-alice",
+                                    username = "alice",
+                                    usage = { input_tokens = 300, cached_tokens = 100, output_tokens = 50, requests = 2 },
+                                },
+                            } or {},
                         }
                     end
                     return error_code.succ, 1
@@ -346,8 +356,23 @@ describe("任务 1.3 Token 用量统计（单次无重发写入、5 类用途、
 
         luassert.is_true(coroutine.resume(usage_co))
         luassert.are.equal(error_code.succ, usage_res.ret)
+        luassert.are.equal("u-alice", last_query_opts.user_id)
+        luassert.is_false(last_query_opts.include_users)
         luassert.are.equal("AI 审查", usage_res.by_purpose[1].label)
         assert(protobuf.encode("skynet.agent.v1.AgentUsageSummaryRes", usage_res))
+
+        -- 3. 管理员查询 scope="all" 时不得传入 user_id 过滤，且返回全站用户排行
+        local admin = { username = "root", user_id = "u-root", administrator = true }
+        local all_res = svc:handle_request({ source = 10 }, admin, "AgentUsageSummaryReq", {
+            scope = "all",
+            range = "7d",
+        })
+        luassert.are.equal(error_code.succ, all_res.ret)
+        luassert.is_nil(last_query_opts.user_id)
+        luassert.is_true(last_query_opts.include_users)
+        luassert.are.equal(1, #all_res.by_user)
+        luassert.are.equal("alice", all_res.by_user[1].username)
+        assert(protobuf.encode("skynet.agent.v1.AgentUsageSummaryRes", all_res))
     end)
 
     it("Base:stream 对 5 类用途均上报 usage_daily 并向主任务 run.usage 累加（title 不计入 run.usage）", function()

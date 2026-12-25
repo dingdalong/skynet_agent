@@ -156,11 +156,14 @@ function Usage.query(identity, args, now_sec)
         return { ret = error_code.invalid_param, error = { message = range_err } }
     end
 
-    local ok, code, result = pcall(rpc.call_timeout, QUERY_TIMEOUT_TICKS, ".database", "query_usage", {
-        user_id = scope == "all" and nil or identity.user_id,
+    local query_opts = {
         since_date = since_date,
         include_users = scope == "all",
-    })
+    }
+    if scope ~= "all" then
+        query_opts.user_id = identity.user_id
+    end
+    local ok, code, result = pcall(rpc.call_timeout, QUERY_TIMEOUT_TICKS, ".database", "query_usage", query_opts)
     if not ok or code ~= error_code.succ or type(result) ~= "table" then
         return {
             ret = error_code.call_fail,

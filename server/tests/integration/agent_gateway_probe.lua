@@ -42,7 +42,7 @@ local function chat_flow(login, app_log)
     local failed = restored:send_message(session_id, "[e2e:error]")
     support.equal(last(failed).status, enum.message_status.failed)
     support.equal(last(failed).ret, 17)
-    check_failure_log(app_log, failed, "request_model", "llm_response_failed server_error")
+    check_failure_log(app_log, failed, "request_model", "llm_response_failed invalid_request_error")
     local failed_total = (failed.message_start or 0) + #failed.messages
     local retry = restored:request("AgentChatReq", { session_id = session_id, text = "[e2e:error]" })
     support.equal(retry.chat_session.session.message_start, failed_total)
@@ -50,10 +50,116 @@ local function chat_flow(login, app_log)
     local retried = restored:wait_run(retry.chat_session.session.run_id)
     support.equal(last(retried).status, enum.message_status.failed)
     support.equal(#restored:history(session_id).messages, failed_total + 2)
-    check_failure_log(app_log, retried, "request_model", "llm_response_failed server_error")
-    support.equal(last(restored:send_message(session_id, "[e2e:stall]", 1000)).status, enum.message_status.failed)
+    check_failure_log(app_log, retried, "request_model", "llm_response_failed invalid_request_error")
+    support.equal(last(restored:send_message(session_id, "[e2e:stall]", 1500)).status, enum.message_status.failed)
     support.equal(last(restored:send_message(session_id, "[e2e:success]")).content, "E2E 成功")
     restored:close()
+end
+
+local function phase1_flow(login, fixture_admin)
+    local user, _, username = login()
+    local admin = fixture_admin()
+
+    -- 1.1 第 3 类瞬态失败自动退避重试 + 状态提示下发与恢复清空
+    local ack = user:request("AgentChatReq", {
+        cloud_project = user:cloud_project(),
+        text = "[e2e:retry-recover]",
+    })
+    support.equal(ack.ret, 1)
+    local session_id = ack.chat_session.session.id
+    local run_id = ack.chat_session.session.run_id
+    local notice_ev = user:wait_for(function(event)
+        if event.name ~= "AgentSessionUpdatedNtf" then return false end
+        local s = event.payload and event.payload.chat_session and event.payload.chat_session.session
+        return s and s.id == session_id and type(s.status_notice) == "string" and s.status_notice ~= ""
+    end, 1000)
+    assert(notice_ev.payload.chat_session.session.status_notice:find("重试", 1, true), "退避期间应下发重试状态提示")
+    local recovered = user:wait_run(run_id, 1500)
+    support.equal(last(recovered).status, enum.message_status.completed)
+    support.equal(last(recovered).content, "E2E 退避恢复成功")
+    support.equal(recovered.status_notice or "", "", "恢复完成后应清空状态提示")
+    local msg_usage = last(recovered).usage
+    assert(msg_usage and msg_usage.input_tokens == 2048 and msg_usage.cached_tokens == 1024
+        and msg_usage.output_tokens == 20 and msg_usage.requests == 1, "助手消息应携带单轮用量")
+
+    -- 1.2 首轮异步自动标题总结 -> 手动重命名并置顶 -> 重连保留且新轮不覆盖 -> 正文搜索命中
+    local function find_session_meta(client)
+        for _, item in ipairs(client:request("AgentSnapshotReq").snapshot.chat_sessions or {}) do
+            if item.session.id == session_id then return item.session end
+        end
+    end
+    support.until_true(function()
+        local meta = find_session_meta(user)
+        return meta and meta.title == "自动总结测试标题"
+    end, "首轮完成后应异步更新 LLM 总结标题", 500)
+
+    local renamed = user:request("AgentSessionUpdateReq", {
+        session_id = session_id,
+        title = "手动锁定标题",
+    })
+    support.equal(renamed.ret, 1)
+    support.equal(renamed.chat_session.session.title, "手动锁定标题")
+    support.equal(renamed.chat_session.session.title_locked, true)
+
+    local pinned = user:request("AgentSessionUpdateReq", {
+        session_id = session_id,
+        pinned = true,
+    })
+    support.equal(pinned.ret, 1)
+    support.equal(pinned.chat_session.session.pinned, true)
+    support.equal(pinned.chat_session.session.title, "手动锁定标题")
+
+    local second = user:send_message(session_id, "[e2e:success]")
+    support.equal(second.title, "手动锁定标题")
+    user:close()
+
+    local restored, snapshot = login(username)
+    local restored_meta
+    for _, item in ipairs(snapshot.chat_sessions or {}) do
+        if item.session.id == session_id then restored_meta = item.session end
+    end
+    assert(restored_meta, "重连后会话缺失")
+    support.equal(restored_meta.title, "手动锁定标题")
+    support.equal(restored_meta.pinned, true)
+    support.equal(restored_meta.title_locked, true)
+
+    local searched = restored:request("AgentSessionSearchReq", { query = "退避恢复" })
+    support.equal(searched.ret, 1)
+    local matched = false
+    for _, hit in ipairs(searched.hits or {}) do
+        if hit.session_id == session_id and (hit.snippet or ""):find("退避恢复", 1, true) then
+            matched = true
+        end
+    end
+    assert(matched, "正文搜索应命中退避恢复内容")
+
+    -- 1.3 用量统计：普通用户可查本人、禁止查全站（fail-closed）；管理员可查全站与用户排行
+    local me_usage
+    support.until_true(function()
+        me_usage = restored:request("AgentUsageSummaryReq", { scope = "me", range = "7d" })
+        return me_usage.ret == 1 and me_usage.total and (me_usage.total.input_tokens or 0) >= 2048
+    end, "个人用量汇总未在预期时间内落库", 500)
+    local has_main = false
+    for _, item in ipairs(me_usage.by_purpose or {}) do
+        if item.key == "main" and item.usage and (item.usage.input_tokens or 0) >= 2048 then
+            has_main = true
+        end
+    end
+    assert(has_main, "按用途汇总缺少 main 统计")
+    assert(restored:request("AgentUsageSummaryReq", { scope = "all", range = "7d" }).ret ~= 1, "普通用户不得查询全站用量")
+
+    local all_usage = admin:request("AgentUsageSummaryReq", { scope = "all", range = "7d" })
+    support.equal(all_usage.ret, 1)
+    assert(all_usage.total and (all_usage.total.input_tokens or 0) >= 2048, "全站用量汇总缺少 token 计数")
+    local saw_user = false
+    for _, item in ipairs(all_usage.by_user or {}) do
+        if item.username == username and item.usage and (item.usage.input_tokens or 0) >= 2048 then
+            saw_user = true
+        end
+    end
+    assert(saw_user, "全站按用户排行应包含真实用户名与用量")
+    restored:close()
+    admin:close()
 end
 
 local function multi_user_flow(login)
@@ -773,12 +879,31 @@ function M.run(config)
             }).ret, 1)
             local client = login()
             local started = skynet.now()
-            local session = client:send_message(nil, "DNS 失败快速返回探针", 2000)
+            local ack = client:request("AgentChatReq", {
+                cloud_project = client:cloud_project(),
+                text = "DNS 失败退避重试与取消探针",
+            })
+            support.equal(ack.ret, 1)
+            local session_id = ack.chat_session.session.id
+            local run_id = ack.chat_session.session.run_id
+            local notice_ev = client:wait_for(function(event)
+                if event.name ~= "AgentSessionUpdatedNtf" then return false end
+                local s = event.payload and event.payload.chat_session and event.payload.chat_session.session
+                return s and s.id == session_id and type(s.status_notice) == "string" and s.status_notice ~= ""
+            end, 1000)
             local elapsed = skynet.now() - started
-            local result = last(session)
-            support.equal(result.status, enum.message_status.failed, "无效域名请求应失败")
-            assert(elapsed < 1000, "无效域名失败耗时超过 10 秒，实际 ticks=" .. tostring(elapsed))
-            print(string.format("DNS 失败验证通过 run=%s elapsed_ticks=%d", tostring(result.run_id), elapsed))
+            local notice = notice_ev.payload.chat_session.session.status_notice
+            assert(notice:find("域名解析失败", 1, true), "DNS 失败状态提示缺少原因: " .. tostring(notice))
+            assert(notice:find("重试", 1, true), "DNS 失败状态提示缺少重试说明: " .. tostring(notice))
+            assert(elapsed < 1000, "无效域名未在 10 秒内识别并进入退避重试，实际 ticks=" .. tostring(elapsed))
+            support.equal(client:request("AgentMessageCancelReq", {
+                session_id = session_id,
+                run_id = run_id,
+            }).ret, 1)
+            local cancelled = client:wait_run(run_id, 500)
+            support.equal(last(cancelled).status, enum.message_status.cancelled, "DNS 退避重试应支持立即取消")
+            support.equal(cancelled.status_notice or "", "", "取消后应清空状态提示")
+            print(string.format("DNS 失败验证通过 run=%s elapsed_ticks=%d", tostring(run_id), elapsed))
             return
         end
         if config.mode == "live" then
@@ -813,6 +938,7 @@ function M.run(config)
         protocol_flow(connect, config.gateway_url, config.user_password)
         persistent_auth_flow(connect, config.gateway_url, config.user_password)
         chat_flow(login, config.app_log)
+        phase1_flow(login, fixture_admin)
         multi_user_flow(login)
         project_flow(login)
         storage_flow(login, fixture_admin)

@@ -21,6 +21,7 @@ function FakeModel:ctor(port)
     self.request_count = 0
     self.active_requests = 0
     self.cancelled_requests = 0
+    self.retry_recover_attempts = 0
 end
 
 local function json_response(id, status, value)
@@ -102,12 +103,28 @@ function FakeModel:_stream(request, payload)
         event(request, {
             type = "response.failed",
             response = {
-                status = "failed", error = { code = "server_error", message = "E2E 假模型失败 Bearer private-fixture-token" },
+                status = "failed",
+                error = { code = "invalid_request_error", message = "E2E 假模型失败 Bearer private-fixture-token" },
             }
         })
         assert(socket.write(request.id, "0\r\n\r\n"))
         request.completed = true
         return true
+    end
+    if prompt == "[e2e:retry-recover]" then
+        self.retry_recover_attempts = self.retry_recover_attempts + 1
+        if self.retry_recover_attempts % 2 == 1 then
+            event(request, {
+                type = "response.failed",
+                response = {
+                    status = "failed",
+                    error = { code = "server_error", message = "E2E 瞬态错误，触发退避重试" },
+                }
+            })
+            assert(socket.write(request.id, "0\r\n\r\n"))
+            request.completed = true
+            return true
+        end
     end
     if prompt == "[e2e:stall]" then
         delta(request, "E2E 等待")
@@ -124,6 +141,10 @@ function FakeModel:_stream(request, payload)
             answer = "E2E 历史已保存"
         elseif prompt == "[e2e:history-check]" then
             answer = has_history(payload.input) and "E2E 历史通过" or "E2E 历史缺失"
+        elseif prompt == "[e2e:retry-recover]" then
+            answer = "E2E 退避恢复成功"
+        elseif prompt:find("<conversation_excerpt>", 1, true) then
+            answer = "自动总结测试标题"
         end
         delta(request, answer:sub(1, 4))
         skynet.sleep(2)
