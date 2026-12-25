@@ -229,6 +229,7 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
         write_text(proj .. "/.env", "SECRET=1\n")
         write_text(proj .. "/node_modules/pkg/index.js", "module.exports = 1;\n")
         write_text(proj .. "/.skynet-attachments/img-1.png", "pngbytes")
+        write_text(proj .. "/.skynet-tasks/sess-1/sub-1-t1.md", "subagent report")
         write_text(proj .. "/big.bin", string.rep("X", 2048))
         Workspace.mkdir(proj .. "/nested/.git")
         write_text(proj .. "/nested/inside.lua", "nested-change\n")
@@ -242,10 +243,11 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
         luassert.is_nil(seen[".env"])
         luassert.is_nil(seen["node_modules/pkg/index.js"])
         luassert.is_nil(seen[".skynet-attachments/img-1.png"])
+        luassert.is_nil(seen[".skynet-tasks/sess-1/sub-1-t1.md"])
         luassert.is_nil(seen["big.bin"])
         luassert.is_nil(seen["nested/inside.lua"])
 
-        -- 回滚后受控文件恢复/移除，但五类排除内容完好保留
+        -- 回滚后受控文件恢复/移除，但排除内容（含 .skynet-tasks/）完好保留
         local rb = GitCheckpoint.rollback(proj, repo, cp1.checkpoint_id, small_limit_opts)
         luassert.is_true(rb.ok)
         luassert.are.equal("return 1\n", read_text(proj .. "/src.lua"))
@@ -253,6 +255,7 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
         luassert.are.equal("SECRET=1\n", read_text(proj .. "/.env"))
         luassert.are.equal("module.exports = 1;\n", read_text(proj .. "/node_modules/pkg/index.js"))
         luassert.are.equal("pngbytes", read_text(proj .. "/.skynet-attachments/img-1.png"))
+        luassert.are.equal("subagent report", read_text(proj .. "/.skynet-tasks/sess-1/sub-1-t1.md"))
         luassert.are.equal(2048, #read_text(proj .. "/big.bin"))
         luassert.are.equal("nested-change\n", read_text(proj .. "/nested/inside.lua"))
     end)

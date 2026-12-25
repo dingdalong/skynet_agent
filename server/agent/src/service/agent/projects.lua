@@ -153,9 +153,34 @@ end
 
 function Projects.finish(app)
     local pending = app.project_catalog.pending
+    local TaskFiles = require("agent.task_files")
+    local log = require("log")
     for _, id in ipairs(pending.sessions) do
         local session = app.sessions[id]
-        if session then session:close() end
+        local project_root
+        if session then
+            if session.cloud_project then
+                local ok_root, resolved = pcall(Projects.cloud, app, session.cloud_project, session.project_id)
+                if ok_root and type(resolved) == "string" then
+                    project_root = resolved
+                end
+            end
+            session:close()
+        elseif pending.project and pending.project.storage_key then
+            local ok_root, resolved = pcall(workspace.existing,
+                config.tools.workspace_root, app.identity.user_id, pending.project.storage_key)
+            if ok_root and type(resolved) == "string" then
+                project_root = resolved
+            end
+        end
+        -- 必须在删库前清理任务目录，且失败仅记日志跳过，绝不阻断删会话导致账号被 503 锁死。
+        local ok_call, ok_clean, clean_err = pcall(TaskFiles.cleanup_session,
+            project_root, config.tools.workspace_root, app.identity.user_id, id)
+        if not ok_call then
+            log.failure("agent.projects", "cleanup_task_files session=" .. tostring(id), ok_clean)
+        elseif ok_clean == false then
+            log.failure("agent.projects", "cleanup_task_files session=" .. tostring(id), tostring(clean_err))
+        end
         store.delete_session(app, id)
         app.sessions[id] = nil
     end

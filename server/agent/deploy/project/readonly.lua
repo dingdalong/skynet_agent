@@ -138,6 +138,25 @@ local function is_same_or_under(path, base)
     return path == base or path:sub(1, #base + 1) == base .. "/"
 end
 
+---@param display_rel string
+---@param dir_name string
+---@return boolean
+local function is_rel_under_dir(display_rel, dir_name)
+    return display_rel == dir_name or display_rel:sub(1, #dir_name + 1) == dir_name .. "/"
+end
+
+---@param rg_args string[]
+---@param display_rel string
+local function append_internal_dir_args(rg_args, display_rel)
+    if is_rel_under_dir(display_rel, ".skynet-tasks") then
+        -- 显式搜索任务目录时放开 .skynet-tasks/.gitignore（*），仍保持 --glob=!.git。
+        rg_args[#rg_args + 1] = "--no-ignore"
+    end
+    if not is_rel_under_dir(display_rel, ".skynet-attachments") then
+        rg_args[#rg_args + 1] = "--glob=!.skynet-attachments"
+    end
+end
+
 ---在项目根目录或附加只读参考目录内解析目标路径：
 ---工作区路径维持词法归一化并逐级拒绝符号链接；
 ---不可写只读附加根先经 fs.realpath 归一化再校验结果仍位于该只读根内，并返回规范绝对路径。
@@ -657,6 +676,7 @@ function Readonly.find_files(root, task, ctx)
         "--hidden",
         "--glob=!.git",
     }
+    append_internal_dir_args(rg_args, display_rel)
     local glob_ok, glob_err = append_glob_args(rg_args, task.glob)
     if not glob_ok then
         return { ok = false, error = glob_err }
@@ -741,6 +761,7 @@ function Readonly.grep_search(root, task, ctx)
         "--hidden",
         "--glob=!.git",
     }
+    append_internal_dir_args(rg_args, display_rel)
     if task.fixed_strings == true then
         rg_args[#rg_args + 1] = "-F"
     end

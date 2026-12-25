@@ -130,7 +130,11 @@ function Arguments.prepare(tool, args, root, config)
         action.max_tokens = number(args, "max_output_tokens", 4000, 1, 16384)
     end
     if spec.parameters.properties.timeout_ms then
-        action.timeout = number(args, "timeout_ms", config.timeout_ms, 1, config.timeout_ms)
+        local max_timeout = config.timeout_ms
+        if type(tool.max_timeout_ms) == "function" then
+            max_timeout = tool.max_timeout_ms(args, config) or max_timeout
+        end
+        action.timeout = number(args, "timeout_ms", config.timeout_ms, 1, max_timeout)
     end
     return action
 end

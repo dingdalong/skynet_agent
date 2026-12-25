@@ -17,12 +17,14 @@ local BASE_EXCLUDES = {
     ".git",
     ".git/",
     ".skynet-attachments/",
+    ".skynet-tasks/",
     "node_modules/",
 }
 
 local SKIP_SCAN_DIRS = {
     [".git"] = true,
     [".skynet-attachments"] = true,
+    [".skynet-tasks"] = true,
     ["node_modules"] = true,
 }
 

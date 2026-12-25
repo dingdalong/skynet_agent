@@ -88,6 +88,18 @@ end
 
 write_text(target_dir .. "/server/VERSION", "0.1.0\n")
 
+local gitignore_path = target_dir .. "/.gitignore"
+if not lfs.attributes(gitignore_path) then
+    write_text(gitignore_path, ".skynet-tasks/\n.skynet-attachments/\n")
+else
+    local existing_file <close> = io.open(gitignore_path, "rb")
+    local existing = existing_file and existing_file:read("a") or ""
+    if not existing:find("%.skynet%-tasks/?") then
+        local sep = (existing ~= "" and existing:sub(-1) ~= "\n") and "\n" or ""
+        write_text(gitignore_path, existing .. sep .. ".skynet-tasks/\n")
+    end
+end
+
 local deploy_content = string.format([[{
   "schemaVersion": 1,
   "main": {

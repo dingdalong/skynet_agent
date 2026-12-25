@@ -17,6 +17,14 @@ local KIND_EXIT = 3
 local KIND_STDIN = 4
 local KIND_ERROR = 6
 
+---@class agent.tools.RuntimeWaiter
+---@field id string
+---@field priority "high"|"normal"
+---@field co thread
+---@field granted boolean
+---@field cancelled boolean
+---@field closed boolean
+
 ---@class agent.tools.Runtime
 ---@field root string
 ---@field config agent.ToolConfig
@@ -27,6 +35,10 @@ local KIND_ERROR = 6
 ---@field owner agent.session.AgentSession?
 ---@field session_id string
 ---@field processes table<string, table>
+---@field active_slots integer
+---@field high_waiters agent.tools.RuntimeWaiter[]
+---@field normal_waiters agent.tools.RuntimeWaiter[]
+---@field waiters_by_id table<string, agent.tools.RuntimeWaiter>
 ---@field sequence integer
 ---@field closed boolean
 ---@field browser_used boolean
@@ -166,12 +178,83 @@ function Runtime:ctor(options)
     self.owner = options.owner
     self.session_id = options.session_id
     self.processes = {}
+    self.active_slots = 0
+    self.high_waiters = {}
+    self.normal_waiters = {}
+    self.waiters_by_id = {}
     self.sequence = 0
     self.closed = false
     self.browser_used = false
     self.browser_url = nil
     log.info("agent.tools.runtime", "init", "session=%s max_processes=%d timeout_ms=%d",
         tostring(self.session_id), self.config.max_processes or 0, self.config.timeout_ms or 0)
+end
+
+---@param queue agent.tools.RuntimeWaiter[]
+---@return agent.tools.RuntimeWaiter?
+local function pop_live_waiter(queue)
+    while #queue > 0 do
+        local entry = table.remove(queue, 1)
+        if not entry.cancelled and not entry.closed then
+            return entry
+        end
+    end
+    return nil
+end
+
+---@param queue agent.tools.RuntimeWaiter[]
+---@param target agent.tools.RuntimeWaiter
+local function remove_waiter(queue, target)
+    for index = 1, #queue do
+        if queue[index] == target then
+            table.remove(queue, index)
+            return
+        end
+    end
+end
+
+---在放行时立即原子占住槽位再唤醒等待协程，避免多个协程并发建连突破 max_processes。
+function Runtime:_dispatch_waiters()
+    local cap = self.config.max_processes or 8
+    while not self.closed and self.active_slots < cap do
+        local entry = pop_live_waiter(self.high_waiters) or pop_live_waiter(self.normal_waiters)
+        if not entry then return end
+        self.waiters_by_id[entry.id] = nil
+        self.active_slots = self.active_slots + 1
+        entry.granted = true
+        skynet.wakeup(entry.co)
+    end
+end
+
+function Runtime:_release_slot()
+    if self.active_slots > 0 then
+        self.active_slots = self.active_slots - 1
+    end
+    self:_dispatch_waiters()
+end
+
+---将运行中的进程从原 Run / 展示记录平滑移交给后台子 Run 与独立记录（供超时转后台复用）。
+---@param process table
+---@param new_run agent.Run
+---@param new_record table
+function Runtime:transfer_process(process, new_run, new_record)
+    if not process then return end
+    local old_run = process.run
+    if old_run and old_run.executions and old_run.executions[process.id] == self then
+        old_run.executions[process.id] = nil
+    end
+    process.run = new_run
+    process.record = new_record
+    process.message_id = new_run and new_run.message_id or nil
+    if new_run and new_run.executions and not process.done then
+        new_run.executions[process.id] = self
+    end
+    if new_record then
+        new_record.process_id = process.id
+        if not process.done then
+            new_record.status = "running"
+        end
+    end
 end
 
 function Runtime:publish(process)
@@ -275,6 +358,9 @@ function Runtime:_read(process)
     pcall(socket.close, sid)
     if process.exit_code == nil then process.exit_code = 125 end
     process.done = true
+    if process.run and process.run.executions and process.run.executions[process.id] == self then
+        process.run.executions[process.id] = nil
+    end
     process.record.exit_code = process.exit_code
     process.record.status = process.timed_out and "failed"
         or process.stopping and "cancelled"
@@ -287,21 +373,78 @@ function Runtime:_read(process)
         log.info("agent.tools.runtime", "exit", "process=%s code=%d status=%s",
             process.id, process.exit_code, process.record.status)
     end
+    if not process.slot_released then
+        process.slot_released = true
+        self:_release_slot()
+    end
     self:publish(process)
 end
 
-function Runtime:start(task, timeout, run, record)
+local SLOT_GUARD_MT = {
+    __close = function(guard)
+        if not guard.handed_off then
+            guard.runtime:_release_slot()
+        end
+    end,
+}
+
+function Runtime:start(task, timeout, run, record, opts)
     if self.closed then error(Run.error("runtime_closed", "工具执行器已经关闭"), 0) end
     if run and run.cancelled then error(Run.error("llm_cancelled", "任务已取消"), 0) end
     assert(self.binding, "云端执行缺少项目绑定")
-    local active, count = 0, 0
+    local count = 0
     for id, process in pairs(self.processes) do
         count = count + 1
-        if not process.done then active = active + 1 elseif count > 64 then self.processes[id] = nil end
+        if process.done and count > 64 then self.processes[id] = nil end
     end
-    if active >= (self.config.max_processes or 8) then
+
+    local cap = self.config.max_processes or 8
+    local no_queue = (type(opts) == "table" and opts.no_queue == true) or task.background == true
+    local priority = ((type(opts) == "table" and opts.priority == "normal")
+        or (type(run) == "table" and run.is_subagent == true)) and "normal" or "high"
+    local has_ahead = #self.high_waiters > 0 or (priority == "normal" and #self.normal_waiters > 0)
+
+    if self.active_slots < cap and not has_ahead then
+        self.active_slots = self.active_slots + 1
+    elseif no_queue then
         error(Run.error("process_limit_reached", "会话运行进程数量已达上限"), 0)
+    else
+        self.sequence = self.sequence + 1
+        local wait_id = "wait:" .. tostring(self.session_id) .. ":" .. self.sequence
+        local entry = {
+            id = wait_id,
+            priority = priority,
+            co = coroutine.running(),
+            granted = false,
+            cancelled = false,
+            closed = false,
+        }
+        local target_queue = priority == "normal" and self.normal_waiters or self.high_waiters
+        target_queue[#target_queue + 1] = entry
+        self.waiters_by_id[wait_id] = entry
+        if run and run.executions then run.executions[wait_id] = self end
+        while not entry.granted and not entry.cancelled and not entry.closed do
+            skynet.wait(entry.co)
+        end
+        if run and run.executions and run.executions[wait_id] == self then
+            run.executions[wait_id] = nil
+        end
+        self.waiters_by_id[wait_id] = nil
+        if entry.granted then
+            if self.closed or (run and run.cancelled) then
+                self:_release_slot()
+                if self.closed then error(Run.error("runtime_closed", "工具执行器已经关闭"), 0) end
+                error(Run.error("llm_cancelled", "任务已取消"), 0)
+            end
+        elseif entry.closed then
+            error(Run.error("runtime_closed", "工具执行器已经关闭"), 0)
+        else
+            error(Run.error("llm_cancelled", "任务已取消"), 0)
+        end
     end
+
+    local slot_guard <close> = setmetatable({ runtime = self, handed_off = false }, SLOT_GUARD_MT)
+
     local request_task = table.copy(task)
     request_task.timeout = timeout
     local is_browser = task.kind == "browser"
@@ -334,7 +477,8 @@ function Runtime:start(task, timeout, run, record)
         sid = sid,
         pending = "",
         record = record,
-        message_id = run.message_id,
+        run = run,
+        message_id = run and run.message_id or nil,
         published_at = skynet.now(),
         dirty = false,
         done = false,
@@ -342,11 +486,13 @@ function Runtime:start(task, timeout, run, record)
         stopping = false,
         timed_out = false,
         truncated = false,
+        slot_released = false,
         exit_code = nil,
         sandbox_error = nil,
     }
     self.processes[id] = process
-    if run.executions then run.executions[id] = self end
+    slot_guard.handed_off = true
+    if run and run.executions then run.executions[id] = self end
     record.process_id, record.status = id, "running"
     skynet.timeout(math.max(1, math.ceil(timeout / 10)), function()
         if not process.done and not process.closing and not process.stopping then
@@ -611,6 +757,17 @@ function Runtime:execute(tool, action, run, record)
 end
 
 function Runtime:terminate(id)
+    local waiter = self.waiters_by_id[id]
+    if waiter then
+        self.waiters_by_id[id] = nil
+        if not waiter.granted and not waiter.cancelled and not waiter.closed then
+            waiter.cancelled = true
+            local target_queue = waiter.priority == "normal" and self.normal_waiters or self.high_waiters
+            remove_waiter(target_queue, waiter)
+            skynet.wakeup(waiter.co)
+        end
+        return
+    end
     local process = self.processes[id]
     if process and not process.done and not process.closing and not process.stopping then
         process.stopping = true
@@ -620,6 +777,21 @@ end
 
 function Runtime:close()
     self.closed = true
+    local to_wake = {}
+    for _, queue in ipairs({ self.high_waiters, self.normal_waiters }) do
+        for index = 1, #queue do
+            local entry = queue[index]
+            entry.closed = true
+            self.waiters_by_id[entry.id] = nil
+            to_wake[#to_wake + 1] = entry.co
+        end
+        for index = #queue, 1, -1 do
+            queue[index] = nil
+        end
+    end
+    for _, co in ipairs(to_wake) do
+        skynet.wakeup(co)
+    end
     for id in pairs(self.processes) do self:terminate(id) end
     for _, process in pairs(self.processes) do
         while not process.done do skynet.sleep(1) end

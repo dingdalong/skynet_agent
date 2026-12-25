@@ -15,6 +15,7 @@ defaults.agent = {
         app_builder_addr = nil,
         workspace_root = "/work",
         timeout_ms = 300000,
+        background_timeout_ms = 1800000,
         max_processes = 8,
         max_output_bytes = 1048576,
     },

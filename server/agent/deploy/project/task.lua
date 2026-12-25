@@ -170,6 +170,71 @@ local function run_tool(task)
     return json.decode(patch(task.patch, root))
 end
 
+local errno = require("posix.errno")
+local fcntl = require("posix.fcntl")
+local unistd = require("posix.unistd")
+
+local FOREGROUND_MAX_TIMEOUT_MS = 300000
+local BACKGROUND_MAX_TIMEOUT_MS = 1800000
+local MAX_TASK_LOG_BYTES = 2 * 1024 * 1024
+local LOG_TRUNCATION_NOTICE = "\n[日志已达 2 MiB 上限，后续输出已截断]\n"
+
+---@param fd integer
+---@param data string
+---@return boolean
+local function write_all_fd(fd, data)
+    local offset = 0
+    while offset < #data do
+        local n, _, code = unistd.write(fd, data, #data - offset, offset)
+        if not n then
+            if code ~= errno.EINTR then
+                return false
+            end
+        elseif n <= 0 then
+            return false
+        else
+            offset = offset + n
+        end
+    end
+    return true
+end
+
+---在容器内为后台命令安全打开日志文件（逐级 O_NOFOLLOW 建目录 + O_CREAT|O_EXCL|O_CLOEXEC 拒跟随符号链接）。
+---@param rel_path string
+---@return integer? fd
+local function open_task_log(rel_path)
+    if type(rel_path) ~= "string" or rel_path == "" then
+        return nil
+    end
+    local sid, filename = rel_path:match("^%.skynet%-tasks/([a-zA-Z0-9][a-zA-Z0-9_%-]*)/([a-z0-9][a-z0-9_%-]*%.log)$")
+    assert(sid and filename and #sid <= 128 and #filename <= 68, "后台日志路径无效")
+
+    local ok_root, root_err, root_code = fs.mkdir_in_root(root, "", ".skynet-tasks", { exist_ok = true })
+    assert(ok_root, "创建任务目录失败: " .. tostring(root_err or root_code))
+
+    -- 确保 .skynet-tasks/.gitignore（*）存在，且绝不跟随符号链接。
+    local gitignore_path = root .. "/.skynet-tasks/.gitignore"
+    if not lfs.symlinkattributes(gitignore_path) then
+        local gfd = fcntl.open(gitignore_path,
+            fcntl.O_WRONLY | fcntl.O_CREAT | fcntl.O_EXCL | fcntl.O_CLOEXEC,
+            tonumber("644", 8))
+        if gfd then
+            write_all_fd(gfd, "*\n")
+            unistd.close(gfd)
+        end
+    end
+
+    local ok_sid, sid_err, sid_code = fs.mkdir_in_root(root, ".skynet-tasks", sid, { exist_ok = true })
+    assert(ok_sid, "创建会话任务目录失败: " .. tostring(sid_err or sid_code))
+
+    local abs_log = root .. "/" .. rel_path
+    local fd, err = fcntl.open(abs_log,
+        fcntl.O_WRONLY | fcntl.O_CREAT | fcntl.O_EXCL | fcntl.O_CLOEXEC,
+        tonumber("644", 8))
+    assert(fd, "创建后台日志文件失败: " .. tostring(err))
+    return fd
+end
+
 local function run_shell(task)
     local cwd = task.cwd or "."
     local dir = assert(fs.realpath(cwd:sub(1, 1) == "/" and cwd or root .. "/" .. cwd))
@@ -178,6 +243,37 @@ local function run_shell(task)
     if ports == nil then
         ports = "53,80,443"
     end
+    local log_fd = task.log_path and open_task_log(task.log_path) or nil
+    local log_limit = math.min(math.max(1024, tonumber(task.max_log_bytes) or MAX_TASK_LOG_BYTES), MAX_TASK_LOG_BYTES)
+    local log_written = 0
+    local log_truncated = false
+    local function close_log()
+        if log_fd then
+            pcall(unistd.close, log_fd)
+            log_fd = nil
+        end
+    end
+    local function append_log(chunk)
+        if not log_fd or log_truncated or #chunk == 0 then return end
+        local budget = math.max(0, log_limit - #LOG_TRUNCATION_NOTICE)
+        if log_written + #chunk <= budget then
+            if write_all_fd(log_fd, chunk) then
+                log_written = log_written + #chunk
+            else
+                close_log()
+            end
+            return
+        end
+        local remaining = budget - log_written
+        if remaining > 0 then
+            write_all_fd(log_fd, chunk:sub(1, remaining))
+            log_written = budget
+        end
+        write_all_fd(log_fd, LOG_TRUNCATION_NOTICE)
+        log_truncated = true
+        close_log()
+    end
+
     local argv = {
         sandbox,
         "--tcp=" .. ports,
@@ -193,16 +289,22 @@ local function run_shell(task)
         "TERM=xterm-256color",
         "LANG=C.UTF-8",
     }
-    local child = process.spawn(launcher, dir, argv, env)
+    local ok_spawn, child = pcall(process.spawn, launcher, dir, argv, env)
+    if not ok_spawn then
+        close_log()
+        error(child, 0)
+    end
     local out, err = child:fds()
     local fds = { 0, out, err }
-    local deadline = stream.now() + math.min(task.timeout or 300000, 300000) / 1000
+    local max_timeout = task.background == true and BACKGROUND_MAX_TIMEOUT_MS or FOREGROUND_MAX_TIMEOUT_MS
+    local deadline = stream.now() + math.min(task.timeout or FOREGROUND_MAX_TIMEOUT_MS, max_timeout) / 1000
     local exited_code, drain_deadline
     while stream.now() < deadline do
         for _, fd in ipairs(stream.poll(fds, 50)) do
             local data = stream.read(fd)
             if data == "" then
                 if fd == 0 then
+                    close_log()
                     child:close()
                     return 125
                 end
@@ -216,6 +318,7 @@ local function run_shell(task)
             elseif data then
                 if fd ~= 0 then
                     stream.write(fd == out and 1 or 2, data)
+                    append_log(data)
                 end
             end
         end
@@ -229,6 +332,7 @@ local function run_shell(task)
             for i = #fds, 2, -1 do
                 stream.close(fds[i])
             end
+            close_log()
             child:close()
             return exited_code
         end
@@ -236,6 +340,7 @@ local function run_shell(task)
     for i = #fds, 2, -1 do
         stream.close(fds[i])
     end
+    close_log()
     child:close()
     return 125
 end

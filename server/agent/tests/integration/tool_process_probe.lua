@@ -248,7 +248,7 @@ skynet.start(function()
             local timed_res, timed_record = run_cmd("sleep 10", 150)
             assert(timed_res.exit_code ~= 0 and timed_record.error == "命令执行超时", "执行超时未终止进程")
 
-            -- 6. max_processes 数量上限与取消终止
+            -- 6. max_processes 数量上限（后台即时拒收、短操作排队）与取消终止
             config.max_processes = 1
             local cancel_run = Run:new()
             cancel_run.message_id = "cancel-message"
@@ -265,15 +265,33 @@ skynet.start(function()
                 cancel_done = true
             end)
             skynet.sleep(10)
+            -- 后台任务满槽直接报 process_limit_reached
             assert(not pcall(runtime.start, runtime, {
                 kind = "shell",
+                background = true,
                 argv = { "/bin/bash", "-c", "printf never" },
                 cwd = project_dir,
-            }, 5000, cancel_run, { output = "" }), "运行进程数量限制失效")
+            }, 5000, cancel_run, { output = "" }), "后台运行进程数量限制失效")
+            -- 短操作满槽自动排队，待前序任务被取消释放槽位后立即继续执行
+            local queued_run = Run:new()
+            queued_run.message_id = "queued-message"
+            local queued_done, queued_res = false, nil
+            skynet.fork(function()
+                queued_res = runtime:run_shell({
+                    args = { cmd = "printf queued_ok" },
+                    cwd = project_dir,
+                    timeout = 5000,
+                    max_tokens = 4000,
+                }, queued_run, { output = "" })
+                queued_done = true
+            end)
+            skynet.sleep(5)
+            assert(not queued_done, "满槽短操作应挂起排队而非并发突破上限")
             cancel_run:cancel()
             local cancel_deadline = skynet.now() + 200
-            while not cancel_done and skynet.now() < cancel_deadline do skynet.sleep(1) end
+            while (not cancel_done or not queued_done) and skynet.now() < cancel_deadline do skynet.sleep(1) end
             assert(cancel_done and cancel_res.exit_code ~= 0 and cancel_record.status == "cancelled", "取消未终止进程")
+            assert(queued_done and queued_res.exit_code == 0 and queued_res.output == "queued_ok", "排队短操作未在释放后放行")
             config.max_processes = 8
 
             -- 7. 输出截断

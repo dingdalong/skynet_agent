@@ -1533,3 +1533,384 @@ describe("Agent 沙盒连接 DNS 解析", function()
         assert.are.equal(0, open_calls)
     end)
 end)
+
+describe("阶段 2：任务目录检索（--no-ignore）、后台超时与 2 MiB 日志、原子占槽排队", function()
+    local root, scope
+
+    before_each(function()
+        root = os.tmpname()
+        os.remove(root)
+        workspace.mkdir(root)
+        root = assert(filesystem.realpath(root))
+    end)
+
+    after_each(function()
+        if scope then
+            scope:restore()
+            scope = nil
+        end
+        local function remove(path)
+            local mode = lfs.symlinkattributes(path, "mode")
+            if not mode then return end
+            if mode == "directory" then
+                for name in lfs.dir(path) do if name ~= "." and name ~= ".." then remove(path .. "/" .. name) end end
+                lfs.rmdir(path)
+            else
+                os.remove(path)
+            end
+        end
+        remove(root)
+    end)
+
+    it("真实 rg 默认跳过 .skynet-tasks 与 .skynet-attachments，显式指定 .skynet-tasks 时加 --no-ignore 正常命中", function()
+        local readonly = require("deploy.project.readonly")
+        local TaskFiles = require("agent.task_files")
+        local launcher = assert(filesystem.realpath("../platform_sdk/bin/process_launcher"))
+        local ctx = { launcher = launcher, watch_stdin = false }
+
+        workspace.mkdir(root .. "/src")
+        workspace.mkdir(root .. "/.skynet-attachments")
+        filesystem.atomic_write(root .. "/src/main.lua", "local token = 'needle_main'\n", false)
+        filesystem.atomic_write(root .. "/.skynet-attachments/note.txt", "needle_attachment\n", false)
+        TaskFiles.write_report(root, "sess-rg", "sub-1", 1, "needle_subagent_report\n", root)
+
+        -- 1. 默认项目根搜索排除 .skynet-tasks/（靠 .gitignore *）与 .skynet-attachments/（靠 --glob）
+        local root_files = readonly.find_files(root, {}, ctx)
+        assert.is_true(root_files.ok)
+        assert.are.same({ "src/main.lua" }, root_files.files)
+
+        local root_grep = readonly.grep_search(root, { pattern = "needle_" }, ctx)
+        assert.is_true(root_grep.ok)
+        assert.are.same({ "src/main.lua:1:local token = 'needle_main'" }, root_grep.matches)
+
+        -- 2. 显式指入 .skynet-tasks/<sid> 时自动加 --no-ignore，正常列出并搜到报告正文
+        local task_files = readonly.find_files(root, { path = ".skynet-tasks/sess-rg" }, ctx)
+        assert.is_true(task_files.ok)
+        assert.are.same({ ".skynet-tasks/sess-rg/sub-1-t1.md" }, task_files.files)
+
+        local task_grep = readonly.grep_search(root, { path = ".skynet-tasks/sess-rg", pattern = "needle_subagent" }, ctx)
+        assert.is_true(task_grep.ok)
+        assert.are.same({ ".skynet-tasks/sess-rg/sub-1-t1.md:1:needle_subagent_report" }, task_grep.matches)
+    end)
+
+    it("Arguments.prepare 默认 5 分钟、前台封顶 5 分钟，后台钩子允许显式设至 30 分钟", function()
+        local Arguments = require("agent.tools.arguments")
+        local cfg = { timeout_ms = 300000, background_timeout_ms = 1800000 }
+        local tool = {
+            spec = {
+                type = "function",
+                name = "exec_command",
+                description = "test",
+                parameters = {
+                    type = "object",
+                    properties = {
+                        cmd = { type = "string" },
+                        wait_ms = { type = "integer" },
+                        timeout_ms = { type = "integer" },
+                    },
+                    required = { "cmd" },
+                },
+            },
+            max_timeout_ms = function(args, c)
+                if args.wait_ms ~= nil then return c.background_timeout_ms or 1800000 end
+                return c.timeout_ms
+            end,
+        }
+        assert.are.equal(300000, Arguments.prepare(tool, { cmd = "echo hi" }, root, cfg).timeout)
+        assert.are.equal(300000, Arguments.prepare(tool, { cmd = "echo hi", wait_ms = 0 }, root, cfg).timeout)
+        assert.are.equal(1800000,
+            Arguments.prepare(tool, { cmd = "echo hi", wait_ms = 0, timeout_ms = 1800000 }, root, cfg).timeout)
+        assert.has_error(function()
+            Arguments.prepare(tool, { cmd = "echo hi", timeout_ms = 600000 }, root, cfg)
+        end)
+        assert.has_error(function()
+            Arguments.prepare(tool, { cmd = "echo hi", wait_ms = 0, timeout_ms = 1800001 }, root, cfg)
+        end)
+    end)
+
+    it("task.lua 后台命令边跑边写 2 MiB 日志封顶并自动建 .gitignore，且拒绝预设符号链接", function()
+        local cjson = require("cjson")
+        local process_runner = require("helper.process_runner")
+        local lua_bin = assert(filesystem.realpath("../skynet_base/bin/lua"))
+        local task_script = assert(filesystem.realpath("deploy/project/task.lua"))
+        local launcher = assert(filesystem.realpath("../platform_sdk/bin/process_launcher"))
+        local sandbox_bin = "/usr/local/libexec/workspace-sandbox"
+
+        local function run_task_payload(payload)
+            local body = cjson.encode(payload)
+            local framed = string.pack(">I4", #body) .. body
+            local in_file = root .. "/stdin.bin"
+            filesystem.atomic_write(in_file, framed, false)
+            local cmd = string.format(
+                "(cat '%s'; sleep 2) | "
+                .. "LUA_PATH='src/lualib/?.lua;src/service/?.lua;src/service/?/init.lua;./?.lua;../skynet_base/src/lualib/?.lua' "
+                .. "LUA_CPATH='luaclib/?.so;../platform_sdk/luaclib/?.so;../skynet_base/luaclib/?.so' "
+                .. "'%s' '%s' '%s' '%s' '%s' >/dev/null",
+                in_file, lua_bin, task_script, root, launcher, sandbox_bin
+            )
+            return process_runner.exec_binary("/bin/sh", { "-c", cmd }, { cwd = assert(filesystem.realpath(".")) })
+        end
+
+        -- 1. 输出 ~3 MiB 日志应边跑边写并封顶 <= 2 MiB
+        local ok_big = run_task_payload({
+            kind = "shell",
+            background = true,
+            timeout = 60000,
+            cwd = root,
+            log_path = ".skynet-tasks/sess-log/cmd-big.log",
+            argv = { "/bin/sh", "-c", "dd if=/dev/zero bs=65536 count=48 2>/dev/null | tr '\\0' 'A'" },
+        })
+        assert.is_true(ok_big)
+        assert.are.equal("*\n", filesystem.read_file(root .. "/.skynet-tasks/.gitignore", 64))
+        local log_attr = assert(lfs.symlinkattributes(root .. "/.skynet-tasks/sess-log/cmd-big.log"))
+        assert.are.equal("file", log_attr.mode)
+        assert.is_true(log_attr.size <= 2 * 1024 * 1024)
+        assert.is_true(log_attr.size >= 2 * 1024 * 1024 - 128)
+        local tail = filesystem.read_file(root .. "/.skynet-tasks/sess-log/cmd-big.log", 2 * 1024 * 1024)
+        assert.is_truthy(tail:find("2 MiB 上限", 1, true))
+
+        -- 2. 预设符号链接必须被 O_CREAT|O_EXCL 拒绝，绝不覆盖链接目标
+        local target_file = root .. "/target.txt"
+        filesystem.atomic_write(target_file, "untouched", false)
+        assert(lfs.link(target_file, root .. "/.skynet-tasks/sess-log/cmd-link.log", true))
+        local ok_link = run_task_payload({
+            kind = "shell",
+            background = true,
+            timeout = 10000,
+            cwd = root,
+            log_path = ".skynet-tasks/sess-log/cmd-link.log",
+            argv = { "/bin/sh", "-c", "printf PWNED" },
+        })
+        assert.is_false(ok_link)
+        assert.are.equal("untouched", filesystem.read_file(target_file, 64))
+    end)
+
+    it("Runtime:start 放行即原子占槽（12 并发含建连让出严格 <= 8）、主优先排队、取消与 close 立即唤醒", function()
+        local waiting = {}
+        local wakeup_queue = {}
+        local connect_waiters = {}
+        local read_waiters = {}
+        local in_flight = 0
+        local peak_in_flight = 0
+        local open_seq = 0
+        local fail_next_connect = false
+
+        local function pump()
+            while #wakeup_queue > 0 do
+                local co = table.remove(wakeup_queue, 1)
+                if waiting[co] then
+                    waiting[co] = nil
+                    local ok, err = coroutine.resume(co)
+                    assert(ok, tostring(err))
+                end
+            end
+        end
+
+        local now_ticks = 100
+        scope = Scope.new({
+            ["agent.tools.runtime"] = false,
+            skynet = {
+                now = function() return now_ticks end,
+                sleep = function(ticks) now_ticks = now_ticks + (ticks or 1) end,
+                timeout = function() end,
+                fork = function(fn)
+                    local co = coroutine.create(fn)
+                    local ok, err = coroutine.resume(co)
+                    assert(ok, tostring(err))
+                end,
+                wait = function(co)
+                    co = co or coroutine.running()
+                    waiting[co] = true
+                    coroutine.yield("wait")
+                end,
+                wakeup = function(co)
+                    if waiting[co] then
+                        wakeup_queue[#wakeup_queue + 1] = co
+                    end
+                end,
+            },
+            ["helper.dns"] = {
+                resolve = function() return "127.0.0.1", nil end,
+            },
+            ["skynet.socket"] = {
+                open = function()
+                    if fail_next_connect then
+                        return nil, "refused"
+                    end
+                    in_flight = in_flight + 1
+                    if in_flight > peak_in_flight then peak_in_flight = in_flight end
+                    local co = coroutine.running()
+                    connect_waiters[#connect_waiters + 1] = co
+                    coroutine.yield("connecting")
+                    open_seq = open_seq + 1
+                    return open_seq, nil
+                end,
+                write = function() return true end,
+                read = function(sid, len)
+                    if len == 5 then
+                        local co = coroutine.running()
+                        read_waiters[sid] = co
+                        coroutine.yield("reading")
+                        return string.pack(">BI4", 3, 1)
+                    end
+                    return "\0"
+                end,
+                shutdown = function(sid)
+                    local co = read_waiters[sid]
+                    if co then
+                        read_waiters[sid] = nil
+                        coroutine.resume(co)
+                    end
+                end,
+                close = function()
+                    in_flight = math.max(0, in_flight - 1)
+                end,
+            },
+            log = { info = function() end, failure = function() end },
+        })
+
+        local Runtime = require("agent.tools.runtime")
+        local Run = require("agent.run")
+        local runtime = Runtime:new({
+            workspace = "/workspace",
+            session_id = "sess-slot",
+            project = { directory = "u/p", project_id = "p1", project_name = "demo" },
+            tools = { sandbox_addr = "127.0.0.1:18091", max_processes = 8, timeout_ms = 5000 },
+        })
+
+        -- 1. 同时发起 12 个短操作且建连期间让出：放行即原子占槽，峰值严格 <= 8
+        local started = {}
+        for i = 1, 12 do
+            local co = coroutine.create(function()
+                local p = runtime:start({ kind = "read_file", path = "a" }, 5000, Run:new(),
+                    { output = "", internal = true })
+                started[#started + 1] = { idx = i, proc = p }
+            end)
+            local ok, err = coroutine.resume(co)
+            assert(ok, tostring(err))
+        end
+        assert.are.equal(8, peak_in_flight)
+        assert.are.equal(8, runtime.active_slots)
+        assert.are.equal(8, #connect_waiters)
+        assert.are.equal(4, #runtime.high_waiters)
+
+        -- 放行前 8 个建连并结束它们，后 4 个自动补位完成
+        while #connect_waiters > 0 do
+            local co = table.remove(connect_waiters, 1)
+            local ok, err = coroutine.resume(co)
+            assert(ok, tostring(err))
+        end
+        assert.are.equal(8, #started)
+        for sid, rco in pairs(read_waiters) do
+            read_waiters[sid] = nil
+            local ok, err = coroutine.resume(rco)
+            assert(ok, tostring(err))
+            pump()
+        end
+        assert.are.equal(8, peak_in_flight)
+        while #connect_waiters > 0 do
+            local co = table.remove(connect_waiters, 1)
+            local ok, err = coroutine.resume(co)
+            assert(ok, tostring(err))
+        end
+        for sid, rco in pairs(read_waiters) do
+            read_waiters[sid] = nil
+            local ok, err = coroutine.resume(rco)
+            assert(ok, tostring(err))
+            pump()
+        end
+        assert.are.equal(12, #started)
+        assert.are.equal(0, runtime.active_slots)
+        assert.are.equal(8, peak_in_flight)
+
+        -- 2. 主 Agent 高优插队优先于子智能体，且排队中被取消立即返回 llm_cancelled
+        runtime.config.max_processes = 1
+        local order = {}
+        local holder_co = coroutine.create(function()
+            runtime:start({ kind = "read_file", path = "hold" }, 5000, Run:new(), { output = "", internal = true })
+        end)
+        assert(coroutine.resume(holder_co))
+        assert(coroutine.resume(table.remove(connect_waiters, 1)))
+
+        -- 后台命令满槽直接拒收 process_limit_reached
+        local bg_ok, bg_err = pcall(runtime.start, runtime,
+            { kind = "shell", background = true, argv = { "/bin/sh", "-c", "true" } },
+            5000, Run:new(), { output = "" })
+        assert.is_false(bg_ok)
+        assert.are.equal("process_limit_reached", bg_err.code)
+
+        local sub1_run = Run:new()
+        sub1_run.is_subagent = true
+        local sub1_err
+        local sub2_run = Run:new()
+        sub2_run.is_subagent = true
+        local sub2_err
+        local main_run = Run:new()
+
+        assert(coroutine.resume(coroutine.create(function()
+            local ok_s1, err_s1 = pcall(runtime.start, runtime,
+                { kind = "read_file", path = "sub1" }, 5000, sub1_run, { output = "", internal = true })
+            if ok_s1 then
+                order[#order + 1] = "sub1"
+            else
+                sub1_err = err_s1
+            end
+        end)))
+        assert(coroutine.resume(coroutine.create(function()
+            local ok_s2, err_s2 = pcall(runtime.start, runtime,
+                { kind = "read_file", path = "sub2" }, 5000, sub2_run, { output = "", internal = true })
+            if not ok_s2 then sub2_err = err_s2 end
+        end)))
+        assert(coroutine.resume(coroutine.create(function()
+            runtime:start({ kind = "read_file", path = "main" }, 5000, main_run, { output = "", internal = true })
+            order[#order + 1] = "main"
+        end)))
+
+        -- 取消 sub2 立即退出
+        sub2_run:cancel()
+        pump()
+        assert.are.equal("llm_cancelled", sub2_err.code)
+
+        -- 结束 holder -> main 必须早于 sub1 出队
+        local hold_sid, hold_rco = next(read_waiters)
+        read_waiters[hold_sid] = nil
+        assert(coroutine.resume(hold_rco))
+        pump()
+        assert(coroutine.resume(table.remove(connect_waiters, 1)))
+        assert.are.same({ "main" }, order)
+
+        -- 3. 建连失败经 <close> 守卫归还槽位，不泄漏
+        fail_next_connect = true
+        local main_sid, main_rco = next(read_waiters)
+        read_waiters[main_sid] = nil
+        assert(coroutine.resume(main_rco))
+        pump()
+        assert.is_not_nil(sub1_err)
+        assert.are.equal("runtime_unavailable", sub1_err.code)
+        assert.are.equal(0, runtime.active_slots)
+
+        -- 4. Runtime:close() 立即唤醒所有排队协程返回 runtime_closed
+        fail_next_connect = false
+        local close_waiter_err
+        local sub_close_run = Run:new()
+        sub_close_run.is_subagent = true
+        local hold2_co = coroutine.create(function()
+            runtime:start({ kind = "read_file", path = "hold2" }, 5000, Run:new(), { output = "", internal = true })
+        end)
+        assert(coroutine.resume(hold2_co))
+        assert(coroutine.resume(table.remove(connect_waiters, 1)))
+        assert.are.equal(1, runtime.active_slots)
+        assert(coroutine.resume(coroutine.create(function()
+            local ok_c, err_c = pcall(runtime.start, runtime,
+                { kind = "read_file", path = "wait_close" }, 5000, sub_close_run, { output = "", internal = true })
+            if not ok_c then close_waiter_err = err_c end
+        end)))
+        assert.are.equal(1, #runtime.normal_waiters)
+        runtime:close()
+        pump()
+        assert.are.equal("runtime_closed", close_waiter_err.code)
+        assert.are.equal(0, #runtime.high_waiters)
+        assert.are.equal(0, #runtime.normal_waiters)
+        assert.are.equal(0, runtime.active_slots)
+    end)
+end)
