@@ -574,7 +574,10 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
                         result = self.tools:execute(call, context, run, record)
                     end
                     commit_tool_result(call, record, result, run, messages)
-                    if not run.cancelled and not batch.parallel and exclusive_tool_failed(record, result) then
+                    local aborts_batch = type(self.tools.aborts_batch_on_error) ~= "function"
+                        or self.tools:aborts_batch_on_error(call.name)
+                    if not run.cancelled and not batch.parallel and aborts_batch
+                        and exclusive_tool_failed(record, result) then
                         failed_call_name = call.name
                     end
                 end

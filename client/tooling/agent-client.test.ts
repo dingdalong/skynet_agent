@@ -2320,4 +2320,29 @@ describe("Agent actor", () => {
         expect(client.state.sessionSearch?.status).toBe("idle");
         expect(client.state.sessionSearch?.hits).toEqual([]);
     });
+
+    it("syncs SessionState.plan updates and clears finished plan on next turn", () => {
+        const client = new Client();
+        const chat = session(1, 1);
+        client.login([chat]);
+        client.open(chat);
+
+        const withPlan = session(2, 1);
+        withPlan.session.plan = [
+            { title: "阅读源码", status: "done" },
+            { title: "实现功能", status: "in_progress" },
+            { title: "补充测试", status: "pending" },
+        ];
+        client.resource("AgentSessionUpdatedNtf", { chat_session: withPlan });
+        expect(client.state.sessions.s1.session.plan).toHaveLength(3);
+        expect(client.state.sessions.s1.session.plan?.[1]).toEqual({
+            title: "实现功能",
+            status: "in_progress",
+        });
+
+        const cleared = session(3, 1);
+        cleared.session.plan = [];
+        client.resource("AgentSessionUpdatedNtf", { chat_session: cleared });
+        expect(client.state.sessions.s1.session.plan ?? []).toEqual([]);
+    });
 });

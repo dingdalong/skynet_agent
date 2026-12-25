@@ -12,6 +12,7 @@ import type {
     ChatSession,
     CompactionBlock,
     ModelOption,
+    PlanStep,
     ReasoningEffort,
     SteerMessage,
     ToolCall,
@@ -837,6 +838,48 @@ export function formatCompactionLabel(block: CompactionBlock): string {
     return "已压缩上下文";
 }
 
+export interface PlanSummary {
+    total: number;
+    done: number;
+    skipped: number;
+    inProgress: number;
+    finished: number;
+    allFinished: boolean;
+    activeStep: PlanStep | null;
+}
+
+export function summarizePlanSteps(
+    steps: ReadonlyArray<PlanStep> | undefined,
+): PlanSummary {
+    const list = steps ?? [];
+    let done = 0;
+    let skipped = 0;
+    let inProgress = 0;
+    let activeStep: PlanStep | null = null;
+    for (const step of list) {
+        if (step.status === "done") done += 1;
+        else if (step.status === "skipped") skipped += 1;
+        else if (step.status === "in_progress") {
+            inProgress += 1;
+            if (!activeStep) activeStep = step;
+        }
+    }
+    if (!activeStep) {
+        activeStep = list.find((step) => step.status === "pending") ?? null;
+    }
+    const total = list.length;
+    const finished = done + skipped;
+    return {
+        total,
+        done,
+        skipped,
+        inProgress,
+        finished,
+        allFinished: total > 0 && finished === total,
+        activeStep,
+    };
+}
+
 export function assistantParts(message: ChatMessage): AssistantPart[] {
     const parts: AssistantPart[] = message.reasoning
         .filter((block) => block.text)
@@ -1192,6 +1235,31 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
             node: frame ? `浏览器 · ${frame}` : "浏览器",
             target: browserLabels[action] ?? `浏览器 · ${action}`,
             detailCode,
+        };
+    }
+
+    if (tool.name === "update_plan") {
+        const rawSteps = Array.isArray(parsed?.steps)
+            ? (parsed.steps as PlanStep[])
+            : [];
+        const summary = summarizePlanSteps(rawSteps);
+        const target =
+            summary.total > 0
+                ? summary.activeStep
+                    ? `${truncateLine(summary.activeStep.title, 44)}（${summary.finished}/${summary.total}）`
+                    : `已完成 ${summary.finished}/${summary.total} 步`
+                : "更新任务计划";
+        return {
+            ...presentation,
+            node: "计划",
+            target,
+            detailCode: parsed
+                ? {
+                      title: "任务计划清单",
+                      language: "json",
+                      code: JSON.stringify(parsed, null, 2),
+                  }
+                : undefined,
         };
     }
 

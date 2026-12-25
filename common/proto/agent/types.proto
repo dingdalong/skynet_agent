@@ -82,6 +82,12 @@ message ReplyBlock {
   string text = 2;
 }
 
+message PlanStep {
+  string title = 1;
+  // "pending" | "in_progress" | "done" | "skipped"
+  string status = 2;
+}
+
 message ReasoningBlock {
   string id = 1;
   string run_id = 2;
@@ -145,6 +151,7 @@ message SessionState {
   uint32 message_start = 8;
   PendingQuestion pending_question = 9;
   repeated SteerMessage pending_steers = 10;
+  repeated PlanStep plan = 11;
   string status_notice = 12;
   bool pinned = 13;
   bool title_locked = 14;

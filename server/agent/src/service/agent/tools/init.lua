@@ -22,6 +22,7 @@ local builtin_modules = {
     "agent.tools.buildin.read_file",
     "agent.tools.buildin.read_skill",
     "agent.tools.buildin.submit_release",
+    "agent.tools.buildin.update_plan",
 }
 
 ---@class agent.ToolConfig
@@ -244,6 +245,8 @@ function Tools.discover(modules)
             "工具缺少 prepare 或 execute 方法: " .. module)
         assert(tool.supports_parallel == nil or type(tool.supports_parallel) == "boolean",
             "工具 supports_parallel 声明无效: " .. module)
+        assert(tool.abort_batch_on_error == nil or type(tool.abort_batch_on_error) == "boolean",
+            "工具 abort_batch_on_error 声明无效: " .. module)
         Arguments.check_spec(tool.spec, module)
         local name = tool.spec.name
         assert(not registry.by_name[name], "工具名重复: " .. name .. " (" .. module .. ")")
@@ -260,6 +263,14 @@ end
 function Tools:supports_parallel(name)
     local tool = self.registry and self.registry.by_name and self.registry.by_name[name]
     return type(tool) == "table" and tool.supports_parallel == true
+end
+
+---查询独占工具失败时是否应阻断同轮后续其他工具执行（默认阻断，纯展示类工具可显式声明 false 豁免）。
+---@param name string?
+---@return boolean
+function Tools:aborts_batch_on_error(name)
+    local tool = self.registry and self.registry.by_name and self.registry.by_name[name]
+    return not (type(tool) == "table" and tool.abort_batch_on_error == false)
 end
 
 function Tools:publish(run, record)

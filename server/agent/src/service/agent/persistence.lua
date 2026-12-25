@@ -323,6 +323,16 @@ local function apply(s, state, kind, d)
                 or require("agent.files_http").summarize_attachments_text(d.text, attachments)
             state.fallback_title = (type(raw_title) == "string" and raw_title ~= "") and raw_title or "会话"
         end
+        if type(s.plan) == "table" and #s.plan > 0 then
+            local all_finished = true
+            for _, step in ipairs(s.plan) do
+                if step.status ~= "done" and step.status ~= "skipped" then
+                    all_finished = false
+                    break
+                end
+            end
+            if all_finished then s.plan = {} end
+        end
         table.insert(s.messages, {
             id = d.user_message,
             role = 1,
@@ -479,6 +489,17 @@ local function apply(s, state, kind, d)
                 source = "user",
             })
             s.updated_at = math.tointeger(d.time) or s.updated_at
+        elseif kind == "plan" then
+            assert(type(d.steps) == "table" and #d.steps <= 12, "无效的任务计划")
+            local valid_status = { pending = true, in_progress = true, done = true, skipped = true }
+            local steps = {}
+            for index = 1, #d.steps do
+                local step = d.steps[index]
+                assert(type(step) == "table" and type(step.title) == "string" and step.title ~= ""
+                    and type(step.status) == "string" and valid_status[step.status], "无效的计划步骤")
+                steps[index] = { title = step.title, status = step.status }
+            end
+            s.plan = steps
         elseif kind == "finish" then
             assert(d.status == enum.message_status.completed or d.status == enum.message_status.cancelled or
                 d.status == enum.message_status.failed)

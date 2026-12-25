@@ -61,6 +61,7 @@ import { AgentSettings } from "./AgentSettings";
 import { focusAfterModalClose } from "./AgentSurface";
 import { Connection } from "./Connection";
 import { MessageRow } from "./Messages";
+import { PlanBar } from "./PlanBar";
 import { ProjectFiles } from "./ProjectFiles";
 import { QuestionCard } from "./QuestionCard";
 import { SessionDrawer, SessionSideNav } from "./SessionSidebar";
@@ -943,44 +944,55 @@ function Agent() {
                                         shortViewport ? null : undefined
                                     }
                                     composer={
-                                        currentQuestion ? (
+                                        currentQuestion ||
+                                        (session?.session.plan?.length ?? 0) >
+                                            0 ? (
                                             <VStack
                                                 className="agent-question-dock"
                                                 gap={2}
                                                 width="100%"
                                             >
-                                                <QuestionCard
-                                                    key={`${state.selectedId}:${currentQuestion.run_id}:${currentQuestion.call_id}`}
-                                                    question={currentQuestion}
-                                                    disabled={
-                                                        !online ||
-                                                        state.syncing ||
-                                                        cancellingRun
-                                                    }
-                                                    submitting={
-                                                        answeringQuestion
-                                                    }
-                                                    onSubmit={(answers) =>
-                                                        void send(
-                                                            "question.answer",
-                                                            {
-                                                                target: state.selectedId,
-                                                                runId: currentQuestion.run_id,
-                                                                callId: currentQuestion.call_id,
-                                                                answers:
-                                                                    answers.map(
-                                                                        ({
-                                                                            question_id,
-                                                                            selected,
-                                                                            other_text,
-                                                                        }) => ({
-                                                                            question_id,
-                                                                            selected,
-                                                                            other_text,
-                                                                        }),
-                                                                    ),
-                                                            },
-                                                        )
+                                                {currentQuestion && (
+                                                    <QuestionCard
+                                                        key={`${state.selectedId}:${currentQuestion.run_id}:${currentQuestion.call_id}`}
+                                                        question={
+                                                            currentQuestion
+                                                        }
+                                                        disabled={
+                                                            !online ||
+                                                            state.syncing ||
+                                                            cancellingRun
+                                                        }
+                                                        submitting={
+                                                            answeringQuestion
+                                                        }
+                                                        onSubmit={(answers) =>
+                                                            void send(
+                                                                "question.answer",
+                                                                {
+                                                                    target: state.selectedId,
+                                                                    runId: currentQuestion.run_id,
+                                                                    callId: currentQuestion.call_id,
+                                                                    answers:
+                                                                        answers.map(
+                                                                            ({
+                                                                                question_id,
+                                                                                selected,
+                                                                                other_text,
+                                                                            }) => ({
+                                                                                question_id,
+                                                                                selected,
+                                                                                other_text,
+                                                                            }),
+                                                                        ),
+                                                                },
+                                                            )
+                                                        }
+                                                    />
+                                                )}
+                                                <PlanBar
+                                                    steps={
+                                                        session?.session.plan
                                                     }
                                                 />
                                                 {composerElement}

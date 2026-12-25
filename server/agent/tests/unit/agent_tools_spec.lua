@@ -66,6 +66,7 @@ describe("Agent 工作区与内置工具", function()
             assert.are.same({
                 "ai_review_release", "apply_patch", "ask_user", "browser", "deploy_test_app", "exec_command",
                 "find_files", "get_test_logs", "grep_search", "read_file", "read_skill", "submit_release",
+                "update_plan",
             }, names)
             local instance = Tools:new({ tool_registry = registry, workspace = root, tools = {}, permission = {} }, {})
             assert.is_false(instance:supports_parallel("ai_review_release"))
@@ -80,6 +81,9 @@ describe("Agent 工作区与内置工具", function()
             assert.is_false(instance:supports_parallel("exec_command"))
             assert.is_false(instance:supports_parallel("browser"))
             assert.is_false(instance:supports_parallel("submit_release"))
+            assert.is_false(instance:supports_parallel("update_plan"))
+            assert.is_false(instance:aborts_batch_on_error("update_plan"))
+            assert.is_true(instance:aborts_batch_on_error("apply_patch"))
 
             local probe = {
                 spec = {

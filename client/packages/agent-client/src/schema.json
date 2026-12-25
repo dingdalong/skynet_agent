@@ -562,6 +562,12 @@
                     "run_id": { "id": 1, "type": "string" }
                   }
                 },
+                "PlanStep": {
+                  "fields": {
+                    "status": { "id": 2, "type": "string" },
+                    "title": { "id": 1, "type": "string" }
+                  }
+                },
                 "ProviderModel": {
                   "fields": {
                     "context_window": { "id": 4, "type": "uint32" },
@@ -637,6 +643,11 @@
                       "type": "SteerMessage"
                     },
                     "pinned": { "id": 13, "type": "bool" },
+                    "plan": {
+                      "id": 11,
+                      "rule": "repeated",
+                      "type": "PlanStep"
+                    },
                     "revision": { "id": 4, "type": "uint32" },
                     "run_id": { "id": 6, "type": "string" },
                     "status_notice": { "id": 12, "type": "string" },

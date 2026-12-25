@@ -42,6 +42,7 @@ local MESSAGE_OVERHEAD = 6
 ---@field has_session_meta boolean
 ---@field _title_generating boolean
 ---@field _title_run agent.Run?
+---@field plan table[]
 ---@field updated_at integer
 ---@field revision integer
 ---@field messages agent.session.Message[]
@@ -261,6 +262,7 @@ function AgentSession:ctor(owner, model_id, existing_id, cloud_project, reasonin
     self.has_session_meta = false
     self._title_generating = false
     self._title_run = nil
+    self.plan = {}
     self.updated_at = now_ms()
     self.pending_delta = nil
     self.revision = 0
@@ -454,6 +456,8 @@ function AgentSession:_build_snapshot(start, messages)
                 and table.deep_copy(self.run.pending_question) or nil,
             pending_steers = self.run and #self.run.pending_steers > 0
                 and table.deep_copy(self.run.pending_steers) or nil,
+            plan = type(self.plan) == "table" and #self.plan > 0
+                and table.deep_copy(self.plan) or nil,
             status_notice = self.run and self.run.status_notice or "",
             pinned = self.pinned == true,
             title_locked = self.title_locked == true,
@@ -788,6 +792,31 @@ function AgentSession:finish_compaction(run, block, status, after_tokens, saved_
     self:_publish()
 end
 
+---@param plan table[]?
+---@return boolean
+local function is_plan_finished(plan)
+    if type(plan) ~= "table" or #plan == 0 then return false end
+    for _, step in ipairs(plan) do
+        if step.status ~= "done" and step.status ~= "skipped" then
+            return false
+        end
+    end
+    return true
+end
+
+---@param run agent.Run
+---@param steps table[]
+function AgentSession:set_plan(run, steps)
+    if self.read_only or self.storage_failed then return end
+    local copy = table.deep_copy(steps)
+    self:record("plan", {
+        run = run and run.id or "",
+        steps = copy,
+    })
+    self.plan = copy
+    self:_publish()
+end
+
 ---@param run agent.Run
 ---@param steer agent.SteerMessage
 function AgentSession:commit_steer(run, steer)
@@ -921,6 +950,9 @@ function AgentSession:send_message(args)
     run.assistant.ret = nil
     if self.sequence == 0 and not self.title_locked then
         self.title = session_title(text, attachments)
+    end
+    if is_plan_finished(self.plan) then
+        self.plan = {}
     end
     self.updated_at = now_ms()
     self.run = run

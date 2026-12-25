@@ -73,6 +73,10 @@ export interface SteerMessage {
     created_at: number;
     position: number;
 }
+export interface PlanStep {
+    title: string;
+    status: "pending" | "in_progress" | "done" | "skipped" | string;
+}
 export interface ChatAttachment {
     name: string;
     mime_type: string;
@@ -112,6 +116,7 @@ export interface ChatSession {
         cancelling: boolean;
         pending_question?: PendingQuestion | null;
         pending_steers?: SteerMessage[];
+        plan?: PlanStep[];
         status_notice?: string;
         pinned?: boolean;
         title_locked?: boolean;
