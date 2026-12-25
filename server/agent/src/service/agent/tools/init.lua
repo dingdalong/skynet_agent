@@ -14,6 +14,7 @@ local builtin_modules = {
     "agent.tools.buildin.apply_patch",
     "agent.tools.buildin.ask_user",
     "agent.tools.buildin.browser",
+    "agent.tools.buildin.cancel_task",
     "agent.tools.buildin.deploy_test_app",
     "agent.tools.buildin.exec_command",
     "agent.tools.buildin.find_files",
@@ -24,6 +25,7 @@ local builtin_modules = {
     "agent.tools.buildin.read_skill",
     "agent.tools.buildin.submit_release",
     "agent.tools.buildin.update_plan",
+    "agent.tools.buildin.wait_tasks",
     "agent.tools.buildin.web_fetch",
 }
 

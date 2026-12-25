@@ -20,6 +20,11 @@ defaults.agent = {
         max_output_bytes = 1048576,
     },
     permission = { timeout_ticks = 3000 },
+    tasks = {
+        max_active_tasks = 5,
+        max_background_commands = 3,
+        subagent_max_steps = 20,
+    },
     max_message_length = 20000,
     session_title_length = 24,
     llm = {

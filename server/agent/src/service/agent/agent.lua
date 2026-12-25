@@ -278,6 +278,10 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
     assert(type(on_text_delta) == "function", "Agent 的文本回调必须是函数")
 
     local FilesHttp = require("agent.files_http")
+    local Scheduler = require("agent.scheduler")
+    if not run.is_subagent and not run.scheduler then
+        run.scheduler = Scheduler:new(run, self.options)
+    end
     run.stage = "initialize_tools"
     if self.options and not self.tools then
         self.tools = require("agent.tools"):new(self.options, self.permission_llm_config)
@@ -331,28 +335,53 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
         and FilesHttp.summarize_attachments_text(user_input, attachments)
         or user_input
 
-    local function inject_pending_steers()
-        if not run or run.cancelled or type(run.drain_steers) ~= "function" then return false end
-        local drained = run:drain_steers()
-        if not drained then return false end
-        for _, steer in ipairs(drained) do
-            steer.position = run:next_position()
-            if run.owner then
-                run.stage = "save_steer"
-                run.owner:commit_steer(run, steer)
+    local function inject_pending_events_and_steers()
+        if not run or run.cancelled then return false end
+        local injected = false
+        if run.scheduler and run.scheduler:has_pending_inbox() then
+            local events = run.scheduler:drain_inbox()
+            for _, event in ipairs(events) do
+                -- 必须先落盘 task_notification，再入 messages，再推进 run.context_count，防止与同批 steer 一起漏持久化。
+                if run.owner and type(run.owner.commit_task_notification) == "function" then
+                    run.stage = "save_task_notification"
+                    run.owner:commit_task_notification(run, event)
+                end
+                messages[#messages + 1] = {
+                    role = "user",
+                    content = event.content,
+                    source = "task_event",
+                    _turn_run_id = run.id,
+                }
+                run.context_count = #messages
+                injected = true
             end
-            messages[#messages + 1] = {
-                role = "user",
-                content = steer.text,
-                source = "user",
-                _turn_run_id = run.id,
-            }
-            latest_user_input = steer.text
-            run.context_count = #messages
         end
-        self.messages, self.project_loaded = messages, project_loaded
-        run.context_tokens = self:estimate_context_tokens(messages)
-        return true
+        if type(run.drain_steers) == "function" then
+            local drained = run:drain_steers()
+            if drained then
+                for _, steer in ipairs(drained) do
+                    steer.position = run:next_position()
+                    if run.owner then
+                        run.stage = "save_steer"
+                        run.owner:commit_steer(run, steer)
+                    end
+                    messages[#messages + 1] = {
+                        role = "user",
+                        content = steer.text,
+                        source = "user",
+                        _turn_run_id = run.id,
+                    }
+                    latest_user_input = steer.text
+                    run.context_count = #messages
+                    injected = true
+                end
+            end
+        end
+        if injected then
+            self.messages, self.project_loaded = messages, project_loaded
+            run.context_tokens = self:estimate_context_tokens(messages)
+        end
+        return injected
     end
 
     local function current_trigger_tokens()
@@ -551,8 +580,21 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
         end
         turn_has_response = true
         if #response.calls == 0 then
-            if not run.cancelled and inject_pending_steers() then
-                -- 本轮未调工具但已有排队插话，注入后继续下一轮主模型请求。
+            if not run.cancelled and inject_pending_events_and_steers() then
+                -- 本轮未调工具但已有待处理任务事件或排队插话，注入后继续下一轮主模型请求。
+            elseif not run.cancelled and run.scheduler and run.scheduler:has_active() then
+                -- 仍有活跃异步任务：零 Token 休眠待命，任一任务完成或用户插话毫秒级唤醒。
+                self.messages, self.project_loaded = messages, project_loaded
+                run.stage = "wait_tasks"
+                run.scheduler:sleep_until_event()
+                if run.cancelled then
+                    return nil, Run.error("llm_cancelled", "用户已取消生成")
+                end
+                if not inject_pending_events_and_steers() and not run.scheduler:has_active() then
+                    run.finalizing = true
+                    self.messages, self.project_loaded = messages, project_loaded
+                    return table.concat(text)
+                end
             else
                 -- 原子切入收尾状态，防止落盘 finish 期间到达的新插话被静默丢弃。
                 run.finalizing = true
@@ -614,7 +656,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
                 return nil, Run.error("llm_cancelled", "用户已取消生成")
             end
             run.context_tokens = self:estimate_context_tokens(messages)
-            inject_pending_steers()
+            inject_pending_events_and_steers()
         end
     end
 end
@@ -635,6 +677,30 @@ function Agent:chat(user_input, on_text_delta, run, on_reasoning_delta, attachme
     local ok, text, err = xpcall(function()
         return self:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachments)
     end, debug.traceback)
+    if run.scheduler then
+        local abnormal = (not ok) or (text == nil) or run.cancelled
+        if abnormal then
+            pcall(run.scheduler.cancel_all, run.scheduler)
+            pcall(run.scheduler.await_all_stopped, run.scheduler)
+            local interrupted = run.scheduler:unnotified_interruption_tasks()
+            if #interrupted > 0 then
+                local note = require("agent.scheduler").build_interruption_reminder(interrupted)
+                if note then
+                    if run.owner and type(run.owner.commit_task_interruption) == "function" then
+                        pcall(run.owner.commit_task_interruption, run.owner, run, note, interrupted)
+                    end
+                    self.messages[#self.messages + 1] = {
+                        role = "developer",
+                        source = "environment",
+                        content = note,
+                    }
+                    run.context_count = #self.messages
+                end
+            end
+        else
+            pcall(run.scheduler.await_all_stopped, run.scheduler)
+        end
+    end
     self.running = false
     if not ok then
         if Run.is_error(text) then return nil, text end

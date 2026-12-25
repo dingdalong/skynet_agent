@@ -250,9 +250,16 @@ function Compaction.split(messages, at_turn_start)
     end
 
     local cursor = total
-    -- 先吸收末尾连续的 environment 提醒（如重启恢复中断工具时补上的副作用核查提醒）。
-    while cursor > prefix_end and messages[cursor].source == "environment" do
-        cursor = cursor - 1
+    -- 先吸收末尾连续尚未被主模型回复的 environment 提醒、task_event 通知与轮中同批插话（steer）。
+    while cursor > prefix_end do
+        local src = messages[cursor].source
+        if src == "environment" or src == "task_event" then
+            cursor = cursor - 1
+        elseif not at_turn_start and src == "user" then
+            cursor = cursor - 1
+        else
+            break
+        end
     end
 
     if cursor > prefix_end then

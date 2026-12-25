@@ -260,6 +260,42 @@ local function settle(s, state)
     state.calls, state.results = {}, {}
 end
 
+---仅在轮次切换（新 ask）或会话恢复末尾结算未终结/未通知的异步协作任务，严禁在同轮 response 中误标在途任务中断。
+local function settle_tasks(s, state)
+    if type(state.task_order) ~= "table" or #state.task_order == 0 then
+        return
+    end
+    local unfinished = {}
+    for _, tid in ipairs(state.task_order) do
+        local task = state.tasks[tid]
+        if task and not state.settled_tasks[tid] and not state.notified_tasks[tid] then
+            if task.status == enum.task_status.running then
+                task.status = enum.task_status.interrupted
+                if task.card then
+                    task.card.status = enum.task_status.interrupted
+                    task.card.error = task.card.error or "服务中断，任务已停止"
+                end
+            end
+            state.settled_tasks[tid] = true
+            unfinished[#unfinished + 1] = task
+        end
+    end
+    if #unfinished > 0 then
+        local note = require("agent.scheduler").build_interruption_reminder(unfinished)
+        if note then
+            table.insert(s.saved_context, {
+                role = "developer",
+                source = "environment",
+                content = note,
+            })
+        end
+    end
+    state.tasks = {}
+    state.task_order = {}
+    state.notified_tasks = {}
+    state.settled_tasks = {}
+end
+
 local function validate_attachments(list)
     if list == nil then return nil end
     assert(type(list) == "table")
@@ -353,6 +389,7 @@ local function apply(s, state, kind, d)
         assert(type(d.user_message) == "string" and type(d.model_id) == "string")
         close_question(s, state)
         settle(s, state)
+        settle_tasks(s, state)
         s.model_id = d.model_id
         if type(d.reasoning_effort) == "string" then
             s.reasoning_effort = d.reasoning_effort
@@ -402,6 +439,7 @@ local function apply(s, state, kind, d)
             replies = {},
             compactions = {},
             steers = {},
+            tasks = {},
             error = { message = "服务中断，可发送消息继续（如有尚未执行的排队插话请重新发送）" },
         }
         table.insert(s.messages, state.message)
@@ -556,6 +594,96 @@ local function apply(s, state, kind, d)
                 source = "user",
             })
             s.updated_at = math.tointeger(d.time) or s.updated_at
+        elseif kind == "task_notification" then
+            settle(s, state)
+            assert(type(d.event_id) == "string" and d.event_id ~= ""
+                and type(d.task_id) == "string" and d.task_id ~= ""
+                and type(d.content) == "string" and d.content ~= "",
+                "无效的任务通知记录")
+            state.notified_tasks[d.task_id] = true
+            table.insert(s.saved_context, {
+                role = "user",
+                content = d.content,
+                source = "task_event",
+            })
+            s.updated_at = math.tointeger(d.time) or s.updated_at
+        elseif kind == "task_interruption" then
+            assert(type(d.content) == "string" and d.content ~= "", "无效的任务中断提醒")
+            if type(d.task_ids) == "table" then
+                for _, tid in ipairs(d.task_ids) do
+                    if type(tid) == "string" and tid ~= "" then
+                        state.settled_tasks[tid] = true
+                    end
+                end
+            end
+            table.insert(s.saved_context, {
+                role = "developer",
+                source = "environment",
+                content = d.content,
+            })
+            s.updated_at = math.tointeger(d.time) or s.updated_at
+        elseif kind == "task_event" then
+            assert(type(d.task) == "table" and type(d.task.id) == "string" and d.task.id ~= "",
+                "无效的任务状态记录")
+            local raw = d.task
+            local tid = raw.id
+            msg.tasks = msg.tasks or {}
+            local tracked = state.tasks[tid]
+            if not tracked then
+                local card = {
+                    id = tid,
+                    kind = type(raw.kind) == "string" and raw.kind or "",
+                    title = type(raw.title) == "string" and raw.title or tid,
+                    status = type(raw.status) == "string" and raw.status or enum.task_status.running,
+                    turn_count = math.tointeger(raw.turn_count) or 1,
+                    output_path = type(raw.output_path) == "string" and raw.output_path or "",
+                    summary = type(raw.summary) == "string" and raw.summary or "",
+                    exit_code = raw.exit_code,
+                    error = type(raw.error) == "string" and raw.error or nil,
+                    resumable = raw.resumable == true,
+                    created_at = math.tointeger(raw.created_at) or s.updated_at,
+                    finished_at = math.tointeger(raw.finished_at) or 0,
+                    position = message_position(state, math.tointeger(raw.position)),
+                    run_id = type(raw.run_id) == "string" and raw.run_id or d.run,
+                }
+                msg.tasks[#msg.tasks + 1] = card
+                tracked = {
+                    id = tid,
+                    kind = card.kind,
+                    status = card.status,
+                    output_path = card.output_path,
+                    turn_count = card.turn_count,
+                    card = card,
+                }
+                state.tasks[tid] = tracked
+                state.task_order[#state.task_order + 1] = tid
+            else
+                if type(raw.status) == "string" and raw.status ~= "" then
+                    tracked.status = raw.status
+                    tracked.card.status = raw.status
+                end
+                if type(raw.output_path) == "string" and raw.output_path ~= "" then
+                    tracked.output_path = raw.output_path
+                    tracked.card.output_path = raw.output_path
+                end
+                if math.tointeger(raw.turn_count) then
+                    tracked.turn_count = math.tointeger(raw.turn_count)
+                    tracked.card.turn_count = tracked.turn_count
+                end
+                if type(raw.title) == "string" and raw.title ~= "" then
+                    tracked.card.title = raw.title
+                end
+                if type(raw.summary) == "string" then
+                    tracked.card.summary = raw.summary
+                end
+                if raw.exit_code ~= nil then tracked.card.exit_code = raw.exit_code end
+                if raw.error ~= nil then tracked.card.error = raw.error end
+                if raw.resumable ~= nil then tracked.card.resumable = raw.resumable == true end
+                if math.tointeger(raw.finished_at) then
+                    tracked.card.finished_at = math.tointeger(raw.finished_at)
+                end
+            end
+            s.updated_at = math.tointeger(d.time) or s.updated_at
         elseif kind == "checkpoint" then
             assert(type(d.checkpoint_id) == "string" and d.checkpoint_id ~= "")
             if state.user_message and (d.user_message == nil or state.user_message.id == d.user_message) then
@@ -637,7 +765,16 @@ end
 local function restore_session(app, id, rows)
     local s = Session:new(app, "", id)
     s.updated_at = 0
-    local state = { calls = {}, results = {}, resolved = {}, seen = {} }
+    local state = {
+        calls = {},
+        results = {},
+        resolved = {},
+        seen = {},
+        tasks = {},
+        task_order = {},
+        notified_tasks = {},
+        settled_tasks = {},
+    }
     table.sort(rows, function(a, b)
         return a.seq < b.seq or a.seq == b.seq and tostring(a._id) < tostring(b._id)
     end)
@@ -680,6 +817,7 @@ local function restore_session(app, id, rows)
         end
     end
     settle(s, state)
+    settle_tasks(s, state)
     close_question(s, state)
     s.title = state.fallback_title or "会话"
     s.project_loaded = (state.had_response == true) or (state.had_compaction == true)

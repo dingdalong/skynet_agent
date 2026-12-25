@@ -857,6 +857,77 @@ function AgentSession:commit_steer(run, steer)
     self:_publish()
 end
 
+---@param run agent.Run
+---@param event agent.TaskInboxEvent
+function AgentSession:commit_task_notification(run, event)
+    self:record("task_notification", {
+        run = run.id,
+        event_id = event.event_id,
+        task_id = event.task_id,
+        kind = event.kind,
+        status = event.status,
+        turn = event.turn,
+        title = event.title,
+        output_path = event.output_path,
+        content = event.content,
+        time = event.time or now_ms(),
+    })
+    self.updated_at = event.time or now_ms()
+end
+
+---@param run agent.Run
+---@param note string
+---@param interrupted_tasks table[]
+function AgentSession:commit_task_interruption(run, note, interrupted_tasks)
+    local task_ids = {}
+    for _, task in ipairs(interrupted_tasks or {}) do
+        if type(task.id) == "string" and task.id ~= "" then
+            task_ids[#task_ids + 1] = task.id
+        end
+    end
+    local now = now_ms()
+    self:record("task_interruption", {
+        run = run.id,
+        task_ids = task_ids,
+        content = note,
+        time = now,
+    })
+    self.updated_at = now
+end
+
+---@param run agent.Run
+---@param task_record table
+function AgentSession:on_task_update(run, task_record)
+    if self.run ~= run or type(task_record) ~= "table" then return end
+    run.assistant.tasks = run.assistant.tasks or {}
+    local replaced = false
+    for index, existing in ipairs(run.assistant.tasks) do
+        if existing.id == task_record.id then
+            run.assistant.tasks[index] = task_record
+            replaced = true
+            break
+        end
+    end
+    if not replaced then
+        run.assistant.tasks[#run.assistant.tasks + 1] = task_record
+    end
+    pcall(self.record, self, "task_event", {
+        run = run.id,
+        task = task_record,
+        time = now_ms(),
+    })
+end
+
+---@param run agent.Run
+---@param summary string?
+function AgentSession:set_waiting_summary(run, summary)
+    if self.run ~= run then return end
+    local normalized = type(summary) == "string" and summary or ""
+    if (run.waiting_summary or "") == normalized then return end
+    run.waiting_summary = normalized
+    self:_publish()
+end
+
 ---@param args table
 ---@return table
 function AgentSession:send_message(args)
@@ -942,6 +1013,7 @@ function AgentSession:send_message(args)
     run.id = make_id("run")
     run.owner = self
     run.session_id = self.id
+    run.identity = self.owner and self.owner.identity or nil
     local user_msg = {
         id = make_id("message"),
         role = 1,
@@ -1333,6 +1405,13 @@ function AgentSession:_run_request(run, text, attachments)
     local ok, result, err = xpcall(function()
         return self.agent:chat(text, on_text, run, on_reasoning, attachments)
     end, debug.traceback)
+    -- 兜底确保释放 session.run 前所有子任务协程均已彻底退出。
+    if run.scheduler then
+        if run.cancelled or not ok or not result then
+            pcall(run.scheduler.cancel_all, run.scheduler)
+        end
+        pcall(run.scheduler.await_all_stopped, run.scheduler)
+    end
     -- 终态先整理已收到的正文与思考并一次落盘，再释放占用。
     local assistant = run.assistant
     if assistant.replies and #assistant.replies > 0 then

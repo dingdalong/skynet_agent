@@ -28,4 +28,19 @@ enum.ai_review_severity = {
     block = "block",
 }
 
+---@enum enum.task_kind
+enum.task_kind = {
+    subagent = "subagent",
+    command = "command",
+}
+
+---@enum enum.task_status
+enum.task_status = {
+    running = "running",
+    completed = "completed",
+    failed = "failed",
+    cancelled = "cancelled",
+    interrupted = "interrupted",
+}
+
 return enum

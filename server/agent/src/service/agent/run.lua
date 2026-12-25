@@ -38,6 +38,9 @@ local MAX_OTHER_TEXT_BYTES = 4096
 ---@class agent.Run
 ---@field new fun(self: agent.Run): agent.Run
 ---@field cancelled boolean
+---@field is_subagent boolean
+---@field scheduler agent.Scheduler?
+---@field waiting_summary string
 ---@field llm_request llm.Request?
 ---@field permission_request llm.Request?
 ---@field executions table<string, agent.ToolRuntime> 按运行或进程 ID 取消调用
@@ -144,13 +147,16 @@ end
 function Run:ctor()
     self.stage = "start"
     self.cancelled, self.executions = false, {}
+    self.is_subagent = false
+    self.scheduler = nil
+    self.waiting_summary = ""
     self.llm_request = nil
     self.permission_request = nil
     self.close_error = nil
     self.id = nil
     self.session_id = nil
     self.message_id = nil
-    self.assistant = { reasoning = {}, tool_calls = {}, replies = {}, compactions = {}, steers = {} }
+    self.assistant = { reasoning = {}, tool_calls = {}, replies = {}, compactions = {}, steers = {}, tasks = {} }
     self.owner = nil
     self.message_position = 0
     self.context_count = nil
@@ -318,6 +324,9 @@ function Run:enqueue_steer(steer)
         created_at = steer.created_at,
         position = 0,
     }
+    if self.scheduler then
+        self.scheduler:wake_for_steer()
+    end
     return true, nil
 end
 
@@ -398,10 +407,14 @@ function Run:cancel()
     self.pending_question = nil
     self.pending_steers = {}
     self.status_notice = ""
+    self.waiting_summary = ""
     local waiter = self.question_waiter
     self.question_waiter = nil
     local retry_waiter = self.retry_waiter
     self.retry_waiter = nil
+    if self.scheduler then
+        pcall(self.scheduler.cancel_all, self.scheduler)
+    end
     local main, permission = self.llm_request, self.permission_request
     local ok = not main or main:cancel()
     if permission and not permission:cancel() then ok = false end
