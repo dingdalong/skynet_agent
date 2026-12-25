@@ -146,7 +146,7 @@ flowchart LR
 
 Agent 管理员在「Agent 设置 → 模型服务」按供应商分类管理模型服务（1–16 个供应商，单供应商可启用 1–64 个模型，全局启用的模型总数上限为 128 个）。
 每个供应商配置名称（最多 64 字节）、API 模式（服务端注册表预留 `openai_responses`、`openai_chat`、`anthropic`、`gemini`，当前已实现并可选 `openai_responses`）、HTTP 或 HTTPS 基础地址（可含路径前缀，OpenAI Responses 模式下请求时分别追加 `/responses` 与 `/models`）、API Key 以及供应商级 5 档思考深度（`low`、`medium`、`high`、`xhigh`、`max`，新建默认全选，全不选表示该供应商不支持思考）。HTTPS 连接严格校验服务端证书与主机名/IP，默认使用容器系统根证书；若对接自建私有 CA 网关，须将私有根证书装入镜像或通过 `SSL_CERT_FILE` / `SSL_CERT_DIR` 指定。新增供应商和变更服务地址时须填写 API Key，地址不变时留空沿用已存密钥。
-管理员可在供应商内点击「获取模型列表」由服务端只读代理拉取远端模型（10 秒超时、2 MiB 上限、最多返回 500 个去重模型）并勾选启用，也可通过「手动添加模型」兜底补充；同一供应商下模型 ID 唯一（最多 256 字节，跨供应商允许同名模型，系统内部以 `<provider_id>/<model_id>` 隔离），显示名称最多 128 字节，并可配置「支持图片输入」（`image_input`，可用值 `true`、`false`，缺省为 `false`）和可选的「上下文窗口」（`context_window`，可用值 `0` 或 `1–4000000` 的整数，留空或 `0` 时采用 `agent.llm.default_context_window`）。工具截图的原图保留在会话历史中。关闭图片输入的模型收到本次请求的纯文本说明，切回开启图片输入的模型后，同一张历史截图会随请求提供。
+管理员可在供应商内点击「获取模型列表」由服务端只读代理拉取远端模型（10 秒超时、2 MiB 上限、最多返回 500 个去重模型）并勾选启用，也可通过「手动添加模型」兜底补充；同一供应商下模型 ID 唯一（最多 256 字节，跨供应商允许同名模型，系统内部以 `<provider_id>/<model_id>` 隔离），显示名称最多 128 字节，并可配置「支持图片输入」（`image_input`，可用值 `true`、`false`，缺省为 `false`）、「支持官方联网搜索」（`web_search`，可用值 `true`、`false`，缺省为 `false`；开启后在 OpenAI Responses 请求中注入官方 `web_search` 工具，由模型供应商云端发起搜索，独立于工作区沙盒出网策略）和可选的「上下文窗口」（`context_window`，可用值 `0` 或 `1–4000000` 的整数，留空或 `0` 时采用 `agent.llm.default_context_window`）。工具截图的原图保留在会话历史中。关闭图片输入的模型收到本次请求的纯文本说明，切回开启图片输入的模型后，同一张历史截图会随请求提供。
 全局默认模型必须在已启用的模型清单中，权限判断模型可从清单选择或跟随会话模型。
 
 设置以 `schema_version = 2` 保存在 Agent 专属库，管理界面只显示密钥配置状态。两人同时编辑时，后保存的一方重新加载后再提交。
@@ -172,7 +172,7 @@ Agent 管理员在「Agent 设置 → 模型服务」按供应商分类管理模
 所有 `_ticks` 字段单位为厘秒，工具执行的 `timeout_ms` 单位为毫秒。工具调用次数不设上限。
 权限检查按风险分级自动执行，不转交人工审批；具体免检范围、独立权限模型与安检单边界见[独立权限判断](architecture/PROMPTS.md#独立权限判断)。
 
-所有工具统一由平台 `Sandbox Manager` 调度在同生共死项目沙盒组（`runner` + `browser`）内执行：根文件系统只读，仅 `/workspace` 与 `/tmp` 可写，出站 TCP 端口由 `deploy.json` 声明并由平台注入 `SKYNET_SANDBOX_TCP_PORTS` 统一约束（宿主机 Linux 内核需 ≥ 6.12 支持 Landlock ABI 6）。
+所有工具统一由平台 `Sandbox Manager` 调度在同生共死项目沙盒组（`runner` + `browser`）内执行：根文件系统只读，仅 `/workspace` 与 `/tmp` 可写，工作区基础镜像在 `server/env/Dockerfile` 预装 `git`/`ripgrep`/`ffmpeg`，出站 TCP 端口由 `deploy.json` 声明并由平台注入 `SKYNET_SANDBOX_TCP_PORTS` 统一约束（宿主机 Linux 内核需 ≥ 6.12 支持 Landlock ABI 6）。Agent 主容器在 `server/env/Dockerfile` 预装 `git` 并通过 Landlock `git-sandbox` 在 `<workspace_root>/<user_id>/checkpoints/<storage_key>.git` 执行影子快照与回滚，严禁工作区沙盒触碰影子库。
 项目文件独立保留在磁盘卷，不随清空聊天历史或服务端重启自动删除。
 
 执行、取消和重试机制见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。

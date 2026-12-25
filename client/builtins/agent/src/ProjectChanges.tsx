@@ -164,7 +164,7 @@ export function ProjectChanges({
         const list = [{ value: "baseline", label: "首次改动前（默认基线）" }];
         for (const cp of summary?.checkpoints ?? []) {
             const label = cp.created_at
-                ? `${cp.id.slice(0, 14)} · ${formatFileMtime(cp.created_at)}`
+                ? `${cp.id.slice(0, 14)} · ${formatFileMtime(Math.floor(cp.created_at / 1000))}`
                 : cp.id;
             list.push({ value: cp.id, label });
         }
