@@ -572,6 +572,15 @@ describe("settings presentation helpers", () => {
         expect(appearanceSection).toContain('from "@skynet/ui/s1"');
         expect(appearanceSection).toContain("<LiquidGlassRegion");
         expect(appearanceSection).toContain("<LiquidGlass");
+        expect(appearanceSection).toContain("InfoPopover");
+        expect(appearanceSection).toContain('data-appearance-effective=""');
+        expect(appearanceSection).toContain("当前{effectiveLabel}");
+        expect(appearanceSection).not.toContain("当前跟随系统：");
+        expect(appearanceSection).not.toContain(
+            "预览效果与桌面保持一致，降低透明度时自动退回实底",
+        );
+        expect(appearanceSection).toContain('label="液态玻璃说明"');
+        expect(appearanceSection).toContain('label="动态效果说明"');
         expect(settingsAppIcon).toContain("builtinAppArtworkSrc");
         expect(appsSection).toContain('from "./SettingsAppIcon"');
         expect(appsSection).toContain('label="运行异常"');
@@ -589,6 +598,8 @@ describe("settings presentation helpers", () => {
         expect(userPermissions).toContain(
             'data-permissions-role-consequence="true"',
         );
+        expect(userPermissions).toContain('title="注意权限影响"');
+        expect(userPermissions).not.toContain("权限变更说明");
         expect(settingsCss).toContain(
             '.skynet-wallpaper-card[data-selected="true"]',
         );

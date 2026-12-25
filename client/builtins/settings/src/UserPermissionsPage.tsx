@@ -241,30 +241,21 @@ export function UserPermissionsPage({
         if (!canEditRole || draftRole === baseline.system_role) return "";
         if (isSelf) {
             if (draftRole === "user") {
-                return "保存后，当前账号将立即失去用户管理与系统管理权限。";
+                return "保存后将失去用户管理与系统管理权限。";
             }
             if (draftRole === "admin") {
-                return "保存后，当前账号将降级为系统管理员，不再拥有系统角色修改与全部应用的隐式管理权限。";
+                return "保存后将降级为系统管理员，不再自动管理全部应用。";
             }
             return "保存后，当前账号的系统角色将立即变更。";
         }
         if (draftRole === "super_admin") {
-            return "保存后，该账号将拥有所有应用的管理权限以及管理其他账号和系统配置的权限。";
-        }
-        if (baseline.system_role === "user" && draftRole === "admin") {
-            return "保存后，该账号将获得管理其他普通账号与应用管理权限的能力。";
+            return "保存后将拥有全部应用与系统管理权限。";
         }
         if (baseline.system_role === "super_admin") {
-            return "保存后，该账号将不再自动拥有全部应用权限，仅保留下方勾选的显式应用管理权限。";
+            return "保存后仅保留下方勾选的应用管理权限。";
         }
         return "";
     }, [canEditRole, draftRole, baseline.system_role, isSelf]);
-
-    const isHighImpactRoleChange =
-        Boolean(roleConsequence) &&
-        (isSelf ||
-            draftRole === "super_admin" ||
-            baseline.system_role === "super_admin");
 
     const identitySubtitle = useMemo(() => {
         if (isSelf && duplicateUsername) {
@@ -704,16 +695,8 @@ export function UserPermissionsPage({
                                                 {roleConsequence && (
                                                     <Banner
                                                         data-permissions-role-consequence="true"
-                                                        status={
-                                                            isHighImpactRoleChange
-                                                                ? "warning"
-                                                                : "info"
-                                                        }
-                                                        title={
-                                                            isHighImpactRoleChange
-                                                                ? "注意权限影响"
-                                                                : "权限变更说明"
-                                                        }
+                                                        status="warning"
+                                                        title="注意权限影响"
                                                         description={
                                                             roleConsequence
                                                         }

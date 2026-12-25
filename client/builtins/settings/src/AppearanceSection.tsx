@@ -39,7 +39,7 @@ import {
     type Preferences,
     type Wallpaper,
 } from "@skynet/contracts";
-import { LiquidGlass } from "@skynet/ui";
+import { InfoPopover, LiquidGlass } from "@skynet/ui";
 import { LiquidGlassRegion } from "@skynet/ui/s1";
 import {
     APPEARANCE_OPTIONS,
@@ -61,7 +61,7 @@ const GLASS_SLIDER_MARKS = [
 ];
 
 const REDUCED_TRANSPARENCY_REASON =
-    "系统已开启降低透明度或增强对比度，当前以实底显示；关闭后将自动恢复已保存的质感设置";
+    "系统已开启降低透明度或增强对比度，当前以实底显示";
 
 function wallpaperCardStyle(
     wallpaper: Wallpaper,
@@ -307,14 +307,23 @@ export function AppearanceSection({
                     wrap="wrap"
                     width="100%"
                 >
-                    <VStack gap={0.5} style={{ minWidth: 0 }}>
+                    <HStack
+                        gap={2}
+                        vAlign="center"
+                        wrap="wrap"
+                        style={{ minWidth: 0 }}
+                    >
                         <Heading level={2}>外观模式</Heading>
                         {preferences.appearance === "system" && (
-                            <Text type="supporting" color="secondary">
-                                当前跟随系统：{effectiveLabel}
+                            <Text
+                                type="supporting"
+                                color="secondary"
+                                data-appearance-effective=""
+                            >
+                                当前{effectiveLabel}
                             </Text>
                         )}
-                    </VStack>
+                    </HStack>
                     <SegmentedControl
                         label="外观模式"
                         size={coarsePointer ? "lg" : compact ? "sm" : "md"}
@@ -349,7 +358,7 @@ export function AppearanceSection({
                         wrap="wrap"
                         width="100%"
                     >
-                        <HStack gap={2} vAlign="center" wrap="wrap">
+                        <HStack gap={1.5} vAlign="center" wrap="wrap">
                             <Heading level={2}>液态玻璃</Heading>
                             <Text
                                 type="supporting"
@@ -358,6 +367,10 @@ export function AppearanceSection({
                             >
                                 {formatGlassIntensityLabel(draftIntensity)}
                             </Text>
+                            <InfoPopover label="液态玻璃说明">
+                                松手保存后同步更新桌面顶栏、Dock
+                                与浮层；系统开启降低透明度或增强对比度时自动退回实底，关闭后恢复已保存设置。
+                            </InfoPopover>
                         </HStack>
                         <Button
                             label="恢复默认"
@@ -461,11 +474,11 @@ export function AppearanceSection({
                         />
                     </VStack>
 
-                    <Text type="supporting" color="secondary">
-                        {transparencyBlocked
-                            ? REDUCED_TRANSPARENCY_REASON
-                            : "松手保存后同步更新桌面顶栏、Dock 与浮层；预览效果与桌面保持一致，降低透明度时自动退回实底"}
-                    </Text>
+                    {transparencyBlocked && (
+                        <Text type="supporting" color="secondary">
+                            {REDUCED_TRANSPARENCY_REASON}
+                        </Text>
+                    )}
                 </VStack>
 
                 <Divider />
@@ -601,21 +614,21 @@ export function AppearanceSection({
             </VStack>
 
             <VStack gap={2} width="100%">
-                <Text
-                    data-macos-section-label="true"
-                    type="label"
-                    weight="semibold"
-                    color="secondary"
-                >
-                    动态效果
-                </Text>
+                <HStack data-macos-section-label="true" gap={1} vAlign="center">
+                    <Text type="label" weight="semibold" color="secondary">
+                        动态效果
+                    </Text>
+                    <InfoPopover label="动态效果说明">
+                        系统开启「减少动态效果」时优先遵循系统设置。
+                    </InfoPopover>
+                </HStack>
                 <VStack data-macos-group="true" padding={4} width="100%">
                     <Switch
                         label="减少动态效果"
                         description={
                             systemReduced
-                                ? "系统已开启减少动态效果，当前优先遵循系统设置"
-                                : "关闭缩放和位移动画，系统开启减少动态效果时优先遵循系统设置"
+                                ? "已遵循系统设置"
+                                : "关闭缩放和位移动画"
                         }
                         labelPosition="start"
                         labelSpacing="spread"
