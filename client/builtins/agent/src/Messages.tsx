@@ -771,6 +771,7 @@ export const MessageRow = memo(function MessageRow({
     reduceMotion = false,
     canRetry,
     onRetry,
+    statusNotice,
 }: {
     message: Message;
     projectId?: string;
@@ -778,6 +779,7 @@ export const MessageRow = memo(function MessageRow({
     reduceMotion?: boolean;
     canRetry?: boolean;
     onRetry?: () => void;
+    statusNotice?: string;
 }) {
     const showToast = useToast();
     const { copy, isCopied } = useClipboard({ announce: "已复制到剪贴板" });
@@ -853,7 +855,9 @@ export const MessageRow = memo(function MessageRow({
         />
     );
     const failed = message.status === 4;
-    const hasAssistantBody = !user && (parts.length > 0 || failed);
+    const activeNotice = streaming && statusNotice ? statusNotice : "";
+    const hasAssistantBody =
+        !user && (parts.length > 0 || failed || Boolean(activeNotice));
     return (
         <ChatMessage
             data-history-message={message.id}
@@ -943,6 +947,20 @@ export const MessageRow = memo(function MessageRow({
                                 })}
                             </VStack>
                         ))}
+                        {activeNotice && (
+                            <HStack
+                                gap={2}
+                                vAlign="center"
+                                role="status"
+                                aria-live="polite"
+                                data-agent-retry-notice="true"
+                            >
+                                <Spinner size="sm" aria-label="正在重试" />
+                                <Text type="supporting" color="secondary">
+                                    {activeNotice}
+                                </Text>
+                            </HStack>
+                        )}
                         {failed && (
                             <Banner
                                 status="error"

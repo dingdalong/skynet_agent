@@ -7,6 +7,7 @@ local MAX_OTHER_TEXT_BYTES = 4096
 ---@field code string 可公开的结构化错误码
 ---@field message string 内部诊断说明（不直接写入外发日志）
 ---@field provider_code string? 经白名单校验的供应商错误码
+---@field _retry_meta table? 仅供内部重试策略分类使用的运行期元数据（不外发、不落库）
 
 ---@class agent.QuestionOption
 ---@field label string
@@ -53,6 +54,8 @@ local MAX_OTHER_TEXT_BYTES = 4096
 ---@field pending_question agent.PendingQuestion?
 ---@field question_waiter thread?
 ---@field question_answers agent.QuestionAnswer[]?
+---@field retry_waiter thread?
+---@field status_notice string
 ---@field pending_steers agent.SteerMessage[]
 ---@field finalizing boolean 任务是否已进入收尾阶段（拒绝新插话避免丢失）
 local Run = class()
@@ -71,6 +74,10 @@ local provider_codes = {
     authentication_error = true,
     insufficient_quota = true,
     insufficient_balance = true,
+    insufficient_credits = true,
+    billing_hard_limit_reached = true,
+    account_deactivated = true,
+    usage_limit_reached = true,
     invalid_request_error = true,
     invalid_request = true,
     model_not_found = true,
@@ -149,6 +156,8 @@ function Run:ctor()
     self.pending_question = nil
     self.question_waiter = nil
     self.question_answers = nil
+    self.retry_waiter = nil
+    self.status_notice = ""
     self.pending_steers = {}
     self.finalizing = false
 end
@@ -316,17 +325,55 @@ function Run:drain_steers()
     return drained
 end
 
+---在退避等待期间可被 cancel() 或关服立即唤醒中断。
+---@param delay_ms integer
+---@return boolean completed 正常等满返回 true；等待前或等待期间被取消返回 false
+function Run:wait_retry(delay_ms)
+    if self.cancelled then return false end
+    local ticks = math.max(1, math.ceil((delay_ms or 0) / 10))
+    local skynet = require("skynet")
+    local co = coroutine.running()
+    if type(skynet.wait) == "function" and type(skynet.wakeup) == "function" and type(skynet.timeout) == "function" then
+        local done = false
+        self.retry_waiter = co
+        skynet.timeout(ticks, function()
+            if not done and self.retry_waiter == co then
+                done = true
+                self.retry_waiter = nil
+                skynet.wakeup(co)
+            end
+        end)
+        while not done and not self.cancelled do
+            skynet.wait(co)
+        end
+        done = true
+        if self.retry_waiter == co then
+            self.retry_waiter = nil
+        end
+        return not self.cancelled
+    end
+    if type(skynet.sleep) == "function" then
+        skynet.sleep(ticks)
+    end
+    return not self.cancelled
+end
+
 function Run:cancel()
     self.cancelled = true
     self.pending_question = nil
     self.pending_steers = {}
+    self.status_notice = ""
     local waiter = self.question_waiter
     self.question_waiter = nil
+    local retry_waiter = self.retry_waiter
+    self.retry_waiter = nil
     local main, permission = self.llm_request, self.permission_request
     local ok = not main or main:cancel()
     if permission and not permission:cancel() then ok = false end
     for id, runtime in pairs(self.executions) do runtime:terminate(id) end
-    if waiter then require("skynet").wakeup(waiter) end
+    local skynet = require("skynet")
+    if waiter then skynet.wakeup(waiter) end
+    if retry_waiter then skynet.wakeup(retry_waiter) end
     self.close_error = main and main.close_error or permission and permission.close_error
     return ok
 end

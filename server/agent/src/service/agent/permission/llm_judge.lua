@@ -177,9 +177,25 @@ end
 function Judge:decide(action, context, run)
     if run.cancelled then return false, "任务已停止" end
     local input = permission_input(action, context)
+    local owner = run.owner
+    local callbacks = {
+        on_text = function() end,
+        on_rollback_partial = function() end,
+        on_retry_notice = (owner and type(owner.set_status_notice) == "function")
+            and function(notice) owner:set_status_notice(run, notice) end or nil,
+        refresh_attempt = (owner and type(owner.refresh_llm_for_retry) == "function")
+            and function()
+                local refreshed_cfg, fatal_err = owner:refresh_llm_for_retry(nil, "permission")
+                if fatal_err then return nil, nil, fatal_err end
+                if type(refreshed_cfg) == "table" then
+                    return self:llm_config(refreshed_cfg), { text = DECISION_FORMAT }, nil
+                end
+                return nil, { text = DECISION_FORMAT }, nil
+            end or nil,
+    }
     local ok, result, err = pcall(function()
         return self.llm:stream(Prompts.permission_messages(self.templates, input),
-            function() end, run, { text = DECISION_FORMAT })
+            callbacks, run, { text = DECISION_FORMAT })
     end)
     if run.cancelled then return false, "任务已停止" end
     if not ok or not result then

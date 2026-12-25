@@ -112,6 +112,7 @@ export interface ChatSession {
         cancelling: boolean;
         pending_question?: PendingQuestion | null;
         pending_steers?: SteerMessage[];
+        status_notice?: string;
     };
     model_id: string;
     permission_model_id: string;

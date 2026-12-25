@@ -434,7 +434,8 @@ describe("agent.llm.base", function()
                 }),
             },
         })
-        text, err = stream(new_model(failed), { { role = "user", content = "hello" } }, function() end)
+        text, err = stream(new_model(failed), { { role = "user", content = "hello" } },
+            { on_text = function() end, no_retry = true })
         luassert.is_nil(text)
         luassert.are.equal("llm_response_failed", err.code)
         luassert.are.equal("server_error", err.provider_code)

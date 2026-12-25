@@ -1032,6 +1032,13 @@ function Agent() {
                                             const isRetryableLast =
                                                 canRetryLast &&
                                                 message.id === last?.id;
+                                            const activeStatusNotice =
+                                                message.id === last?.id &&
+                                                message.status === 1 &&
+                                                session?.session.run_id
+                                                    ? session.session
+                                                          .status_notice
+                                                    : undefined;
                                             return (
                                                 <Fragment key={message.id}>
                                                     {dateLabel && (
@@ -1055,6 +1062,9 @@ function Agent() {
                                                             isRetryableLast
                                                                 ? retryLast
                                                                 : undefined
+                                                        }
+                                                        statusNotice={
+                                                            activeStatusNotice
                                                         }
                                                     />
                                                 </Fragment>

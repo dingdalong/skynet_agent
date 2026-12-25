@@ -2143,4 +2143,79 @@ describe("Agent actor", () => {
             44800,
         );
     });
+
+    it("propagates transient status_notice and replaces rolled-back partial streaming output cleanly", () => {
+        const client = new Client();
+        const chat = session(1, 1);
+        client.login([chat]);
+        client.open(chat);
+
+        // 1. 收到半截流式正文与思考块
+        client.resource("AgentReasoningDeltaNtf", {
+            session_id: "s1",
+            message_id: "m1",
+            revision: 2,
+            block: {
+                id: "r1:main:1:rs_1",
+                run_id: "r1",
+                model_id: "model1",
+                text: "半截思考",
+                status: "streaming",
+                position: 1,
+            },
+        });
+        client.resource("AgentMessageDeltaNtf", {
+            session_id: "s1",
+            message_id: "m1",
+            run_id: "r1",
+            delta: "半截回答",
+            position: 2,
+            revision: 3,
+        });
+        expect(client.state.sessions.s1.session.messages[0].content).toBe(
+            "半截回答",
+        );
+        expect(
+            client.state.sessions.s1.session.messages[0].reasoning,
+        ).toHaveLength(1);
+
+        // 2. 服务端触发第 2 类断线撤回并推送带 status_notice 的更高版本快照
+        const rolledBack = session(4, 1);
+        rolledBack.session.status_notice =
+            "连接中断，第 1 次重试中（2 秒后重试，可随时停止）";
+        client.resource("AgentSessionUpdatedNtf", {
+            chat_session: rolledBack,
+        });
+        expect(client.state.sessions.s1.session.revision).toBe(4);
+        expect(client.state.sessions.s1.session.status_notice).toBe(
+            "连接中断，第 1 次重试中（2 秒后重试，可随时停止）",
+        );
+        expect(client.state.sessions.s1.session.messages[0].content).toBe("");
+        expect(client.state.sessions.s1.session.messages[0].replies).toEqual(
+            [],
+        );
+        expect(client.state.sessions.s1.session.messages[0].reasoning).toEqual(
+            [],
+        );
+
+        // 3. 重试成功恢复首字后清空 status_notice 并正常接收新正文，不拼接旧半截内容
+        const cleared = session(5, 1);
+        cleared.session.status_notice = "";
+        client.resource("AgentSessionUpdatedNtf", {
+            chat_session: cleared,
+        });
+        expect(client.state.sessions.s1.session.status_notice).toBe("");
+
+        client.resource("AgentMessageDeltaNtf", {
+            session_id: "s1",
+            message_id: "m1",
+            run_id: "r1",
+            delta: "完整新回答",
+            position: 3,
+            revision: 6,
+        });
+        expect(client.state.sessions.s1.session.messages[0].content).toBe(
+            "完整新回答",
+        );
+    });
 });

@@ -312,8 +312,9 @@ Web 与原生核心均检查版本连续性，出现缺口重新获取当前会�
 
 模型清单、默认模型和服务凭据由 Agent 管理员配置，保存在 Agent 专属库的 `app_settings` 集合中。Agent 快照只包含公开模型描述。`AgentSessionModelSetReq/Res` 按会话设置模型，
 `ChatSession` 包装同时返回当前模型和实际权限模型 ID。切换不取消正在进行的模型请求，后续请求获取最新配置快照。
-`agent.llm.base` 统一管理模型配置、客户端生命周期、回调派发与用量日志；
-`server/agent/src/service/agent/llm/openai/client.lua` 经 `transport.lua` 与 `sse.lua` 访问 Responses API（`POST <base_url>/responses`）：HTTPS 连接由 `server/agent/native/agent_tls.c`（`luaclib/agent_tls.so`）基于 OpenSSL 启用 `SSL_VERIFY_PEER` 与系统根证书校验，并按目标主机自动执行 DNS 主机名（含 SNI）或 IP SAN 严格比对；流式边读边解析且每次请求持有独立截止时间与取消句柄。
+`agent.llm.base` 统一管理模型配置、客户端生命周期、三类按花钱风险分级的自动退避重试、回调派发与用量日志；
+`server/agent/src/service/agent/llm/openai/client.lua` 经 `transport.lua` 与 `sse.lua` 访问 Responses API（`POST <base_url>/responses`）：HTTPS 连接由 `server/agent/native/agent_tls.c`（`luaclib/agent_tls.so`）基于 OpenSSL 启用 `SSL_VERIFY_PEER` 与系统根证书校验（区分 `[TLS_CERT_ERROR]` 证书校验失败与握手期断网），并按目标主机自动执行 DNS 主机名（含 SNI）或 IP SAN 严格比对；流式边读边解析且每次请求持有独立截止时间与取消句柄。
+主对话、权限判断、上下文压缩与 AI 复核共用 `agent.llm.retry` 分级规则（未列出错误默认 fail-closed 不重试）：配置错误、证书校验失败、`400`/`401`/`403`/`404`/`422`、`insufficient_quota` 等欠费错误与 `context_length_exceeded` 立即失败不重试；已吐出流式增量后断线或发包后超过 `paid_failure_threshold_ms`（默认 30 秒）的失败（含超时与慢 504）至多自动重试 `paid_max_retries` 次（默认 1 次），且已吐字场景先经快照撤回界面上尚未落库的半截思考与正文；DNS 失败、建连失败、TLS 握手断网、429 限流、`usage_limit_reached`（滚动额度限流）与 30 秒内返回的 5xx 按阶梯指数退避（默认 `1s..60s` + ±25% 抖动，遵循 `Retry-After` 上限 15 分钟）持续重试直至恢复或用户点停止（无取消入口的后台请求显式关闭重试）。等待期间通过 `SessionState.status_notice` 推送瞬态重试状态，用户点停止或关服立即唤醒睡眠退出；每次重试前重新加载最新供应商配置并按新模型重新计算思考深度等请求参数，使等待期间切换模型或管理员修复配置立即生效。
 主模型与权限模型各持有独立客户端实例，单次 HTTP 请求的取消状态由 `Base.Request` 管理，类表从模块导出以支持原位热修。`agent.Run` 管理整轮任务与结构化错误码日志。
 
 服务端按 run ID 记录失败阶段和结构化错误码。在 Agent 日志中查找 `run=<任务 ID>`，

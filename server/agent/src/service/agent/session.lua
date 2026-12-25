@@ -442,6 +442,7 @@ function AgentSession:_build_snapshot(start, messages)
                 and table.deep_copy(self.run.pending_question) or nil,
             pending_steers = self.run and #self.run.pending_steers > 0
                 and table.deep_copy(self.run.pending_steers) or nil,
+            status_notice = self.run and self.run.status_notice or "",
         },
         recovery_notice = notice,
         read_only = self.read_only or self.storage_failed,
@@ -782,10 +783,107 @@ function AgentSession:_on_tool_update(message_id, record)
 end
 
 ---@param run agent.Run
+---@param notice string?
+function AgentSession:set_status_notice(run, notice)
+    if self.run ~= run then return end
+    local normalized = type(notice) == "string" and notice or ""
+    if (run.status_notice or "") == normalized then return end
+    run.status_notice = normalized
+    self:_publish()
+end
+
+---在 LLM 重试前重读最新供应商配置与当前会话模型选择（绕过运行中 provider_revision 变化跳过同步的问题）。
+---@param target_agent agent?
+---@param purpose "main"|"permission"|"compaction"
+---@return llm.Config?, agent.Error?
+function AgentSession:refresh_llm_for_retry(target_agent, purpose)
+    local ok_doc, latest_doc = pcall(require("agent.persistence").model_provider)
+    if ok_doc and type(latest_doc) == "table" then
+        self.owner.model_provider = latest_doc
+        self.owner.model_provider_loaded = true
+    end
+    local provider = self.owner.model_provider
+    if not provider then
+        return nil, Run.error("llm_invalid_config", "Agent 管理员尚未配置模型服务")
+    end
+    local target_model_id = purpose == "permission" and self:permission_model_id(self.model_id) or self.model_id
+    if not Provider.contains(provider, target_model_id) then
+        return nil, Run.error("llm_invalid_config", "原模型不可用，请重新选择")
+    end
+    local effort = self:effective_reasoning_effort()
+    self.reasoning_effort = effort
+    local main_cfg = Provider.contains(provider, self.model_id)
+        and Provider.resolve(provider, self.model_id, effort) or nil
+    local perm_model_id = self:permission_model_id(self.model_id)
+    local perm_cfg = Provider.contains(provider, perm_model_id)
+        and Provider.resolve(provider, perm_model_id, false) or nil
+    if target_agent and main_cfg then
+        target_agent:set_llm(main_cfg, perm_cfg)
+        self.provider_revision = provider.revision
+    elseif self.agent and main_cfg then
+        self.agent:set_llm(main_cfg, perm_cfg)
+        self.provider_revision = provider.revision
+    end
+    if purpose == "permission" then
+        return perm_cfg, nil
+    end
+    return main_cfg, nil
+end
+
+---@param run agent.Run
+function AgentSession:mark_partial_output(run)
+    if self.run ~= run then return end
+    local assistant = run.assistant
+    run._partial_mark = {
+        content = assistant.content or "",
+        replies_len = type(assistant.replies) == "table" and #assistant.replies or 0,
+        reasoning_len = type(assistant.reasoning) == "table" and #assistant.reasoning or 0,
+    }
+end
+
+---撤回本步尚未落库的半截流式正文与思考，并推送快照覆盖客户端显示，供第 2 类重试安全重发。
+---@param run agent.Run
+function AgentSession:rollback_partial_output(run)
+    if self.run ~= run then return end
+    local mark = run._partial_mark
+    if not mark then return end
+    self.pending_delta = nil
+    local assistant = run.assistant
+    if type(assistant.replies) == "table" then
+        for i = #assistant.replies, mark.replies_len + 1, -1 do
+            local removed = table.remove(assistant.replies, i)
+            if run._replies_by_key and removed then
+                for k, v in pairs(run._replies_by_key) do
+                    if v == removed then run._replies_by_key[k] = nil end
+                end
+            end
+        end
+    end
+    if type(assistant.reasoning) == "table" then
+        for i = #assistant.reasoning, mark.reasoning_len + 1, -1 do
+            local removed = table.remove(assistant.reasoning, i)
+            if run._reasoning_by_key and removed then
+                run._reasoning_by_key[removed.id] = nil
+            end
+        end
+    end
+    if type(assistant.replies) == "table" and #assistant.replies > 0 then
+        local chunks = {}
+        for _, reply in ipairs(assistant.replies) do chunks[#chunks + 1] = reply.text end
+        assistant.content = table.concat(chunks)
+    else
+        assistant.content = mark.content
+    end
+    self:_publish()
+end
+
+---@param run agent.Run
 ---@param text string
 ---@param attachments table[]?
 function AgentSession:_run_request(run, text, attachments)
     local replies_by_key, reasoning_by_key = {}, {}
+    run._replies_by_key = replies_by_key
+    run._reasoning_by_key = reasoning_by_key
     local function on_text(delta, key)
         if run.cancelled then error(Run.error("llm_cancelled", "用户已取消生成"), 0) end
         local position
@@ -875,6 +973,7 @@ function AgentSession:_run_request(run, text, attachments)
     end
     run.pending_question = nil
     run.pending_steers = {}
+    run.status_notice = ""
     self.updated_at = now_ms()
     local final_context_tokens = self:current_context_tokens()
     self.context_tokens = final_context_tokens

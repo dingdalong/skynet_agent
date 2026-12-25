@@ -597,6 +597,7 @@
                     },
                     "revision": { "id": 4, "type": "uint32" },
                     "run_id": { "id": 6, "type": "string" },
+                    "status_notice": { "id": 12, "type": "string" },
                     "title": { "id": 2, "type": "string" },
                     "updated_at": { "id": 3, "type": "uint64" }
                   }

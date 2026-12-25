@@ -54,6 +54,39 @@ static int close_tls(lua_State *L) {
     return 0;
 }
 
+static bool is_cert_or_config_error(long verify, unsigned long code, const char *action) {
+    if (verify != X509_V_OK)
+        return true;
+    if (code != 0) {
+        int lib = ERR_GET_LIB(code);
+        int reason = ERR_GET_REASON(code);
+        if (lib == ERR_LIB_X509 || lib == ERR_LIB_X509V3)
+            return true;
+        if (lib == ERR_LIB_SSL) {
+            if (reason == SSL_R_CERTIFICATE_VERIFY_FAILED
+                || reason == SSL_R_UNSUPPORTED_PROTOCOL
+                || reason == SSL_R_WRONG_VERSION_NUMBER
+                || reason == SSL_R_NO_SHARED_CIPHER
+#ifdef SSL_R_TLSV1_ALERT_UNKNOWN_CA
+                || reason == SSL_R_TLSV1_ALERT_UNKNOWN_CA
+#endif
+#ifdef SSL_R_SSLV3_ALERT_BAD_CERTIFICATE
+                || reason == SSL_R_SSLV3_ALERT_BAD_CERTIFICATE
+#endif
+            )
+                return true;
+        }
+    }
+    if (action && (strcmp(action, "初始化") == 0
+        || strcmp(action, "配置协议版本") == 0
+        || strcmp(action, "加载系统根证书") == 0
+        || strcmp(action, "加载根证书") == 0
+        || strcmp(action, "配置主机校验") == 0
+        || strcmp(action, "配置 SNI") == 0))
+        return true;
+    return false;
+}
+
 static int push_tls_error(lua_State *L, SSL *ssl, const char *action, int ssl_err) {
     long verify = ssl ? SSL_get_verify_result(ssl) : X509_V_OK;
     unsigned long code = ERR_get_error();
@@ -61,15 +94,16 @@ static int push_tls_error(lua_State *L, SSL *ssl, const char *action, int ssl_er
     if (code != 0)
         ERR_error_string_n(code, errbuf, sizeof(errbuf));
     ERR_clear_error();
+    const char *prefix = is_cert_or_config_error(verify, code, action) ? "[TLS_CERT_ERROR] " : "";
     if (verify != X509_V_OK) {
         const char *reason = X509_verify_cert_error_string(verify);
         if (errbuf[0] != '\0')
-            return luaL_error(L, "TLS %s失败: 证书校验失败 (%s): %s", action, reason, errbuf);
-        return luaL_error(L, "TLS %s失败: 证书校验失败 (%s)", action, reason);
+            return luaL_error(L, "%sTLS %s失败: 证书校验失败 (%s): %s", prefix, action, reason, errbuf);
+        return luaL_error(L, "%sTLS %s失败: 证书校验失败 (%s)", prefix, action, reason);
     }
     if (errbuf[0] != '\0')
-        return luaL_error(L, "TLS %s失败: %s", action, errbuf);
-    return luaL_error(L, "TLS %s失败 (ssl_err=%d)", action, ssl_err);
+        return luaL_error(L, "%sTLS %s失败: %s", prefix, action, errbuf);
+    return luaL_error(L, "%sTLS %s失败 (ssl_err=%d)", prefix, action, ssl_err);
 }
 
 static void feed_in_bio(lua_State *L, BIO *bio, int idx) {

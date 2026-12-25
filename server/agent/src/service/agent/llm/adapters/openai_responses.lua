@@ -1,5 +1,6 @@
 local cjson = require("cjson")
 local Client = require("agent.llm.openai.client")
+local Retry = require("agent.llm.retry")
 local Run = require("agent.run")
 
 local MAX_CONTEXT_WINDOW = 4000000
@@ -22,24 +23,39 @@ end
 
 ---@param status integer|string|nil
 ---@param body any
+---@param meta table?
 ---@return agent.Error
-local function http_error(status, body)
-    local detail, provider_code
+local function http_error(status, body, meta)
+    local detail, provider_code, retry_kind
     if type(body) == "table" then
         local api_error = body.error
         if type(api_error) == "table" then
+            -- 在 Run.provider_code 脱敏之前完成欠费与滚动限额判别，避免未入白名单的欠费错误码被误当限流。
+            retry_kind = Retry.classify_provider_error(api_error.code, api_error.type, api_error.message)
             detail, provider_code = api_detail(api_error)
         elseif type(api_error) == "string" then
+            retry_kind = Retry.classify_provider_error(nil, nil, api_error)
             detail = api_error
         else
+            retry_kind = Retry.classify_provider_error(body.code, body.type, body.message)
             detail = body.message
         end
+    elseif type(body) == "string" then
+        retry_kind = Retry.classify_provider_error(nil, nil, body)
     end
     if not detail and body ~= nil then
         detail = tostring(body)
     end
     local code = type(status) == "number" and ("llm_http_" .. tostring(status)) or "llm_http_error"
-    return Run.error(code, string.format("LLM HTTP %s: %s", tostring(status), detail or "未知错误"), provider_code)
+    local err = Run.error(code, string.format("LLM HTTP %s: %s", tostring(status), detail or "未知错误"), provider_code)
+    err._retry_meta = {
+        http_status = type(status) == "number" and status or nil,
+        kind = retry_kind,
+        retry_after_ms = type(meta) == "table" and meta.retry_after_ms or nil,
+        request_sent = type(meta) ~= "table" or meta.request_sent ~= false,
+        elapsed_after_send_ms = type(meta) == "table" and meta.elapsed_after_send_ms or 0,
+    }
+    return err
 end
 
 ---@param event agent.llm.openai.sse.Event
@@ -54,21 +70,32 @@ local function terminal_error(event)
     end
     if event.type == "response.failed" then
         local api_error = response.error
-        local detail, provider_code = api_error, nil
+        local detail, provider_code, retry_kind = api_error, nil, nil
         if type(api_error) == "table" then
+            retry_kind = Retry.classify_provider_error(api_error.code, api_error.type, api_error.message)
             detail, provider_code = api_detail(api_error)
+        elseif type(api_error) == "string" then
+            retry_kind = Retry.classify_provider_error(nil, nil, api_error)
         end
-        return Run.error("llm_response_failed",
+        local err = Run.error("llm_response_failed",
             "LLM 响应失败: " .. tostring(detail or response.status or "未知错误"), provider_code)
+        if retry_kind then err._retry_meta = { kind = retry_kind } end
+        return err
     end
 
-    local detail, provider_code = event.message, nil
+    local detail, provider_code, retry_kind = event.message, nil, nil
     if not detail and type(event.error) == "table" then
+        retry_kind = Retry.classify_provider_error(event.error.code, event.error.type, event.error.message)
         detail, provider_code = api_detail(event.error)
     elseif not detail then
+        retry_kind = Retry.classify_provider_error(event.code, nil, event.error)
         detail = event.error
+    else
+        retry_kind = Retry.classify_provider_error(event.code, nil, detail)
     end
-    return Run.error("llm_error_event", "LLM 返回错误事件: " .. tostring(detail or "未知错误"), provider_code)
+    local err = Run.error("llm_error_event", "LLM 返回错误事件: " .. tostring(detail or "未知错误"), provider_code)
+    if retry_kind then err._retry_meta = { kind = retry_kind } end
+    return err
 end
 
 ---@param output any
@@ -180,9 +207,11 @@ function Adapter.stream(client, input, on_text_delta, request, options, on_reaso
     local output_items = {}
     local request_terminal_error
     local reasoning, finished = {}, {}
+    local emitted_any = false
     local function emit_text(delta, key)
         if not text_parts[key] then text_order[#text_order + 1] = key end
         text_parts[key] = (text_parts[key] or "") .. delta
+        if delta ~= "" then emitted_any = true end
         on_text_delta(delta, key)
     end
     local function complete_text(text, index, part)
@@ -204,7 +233,10 @@ function Adapter.stream(client, input, on_text_delta, request, options, on_reaso
         end
         reasoning[key] = previous .. delta
         if complete then finished[key] = true end
-        if delta ~= "" or complete then on_reasoning(delta, key, complete) end
+        if delta ~= "" or complete then
+            if delta ~= "" then emitted_any = true end
+            on_reasoning(delta, key, complete)
+        end
     end
 
     ---@param event agent.llm.openai.sse.Event
@@ -264,27 +296,46 @@ function Adapter.stream(client, input, on_text_delta, request, options, on_reaso
         end
         messages[index] = message
     end
-    local ok, status, body = pcall(client.create_response, client, messages, request_options, on_event, request)
+    local ok, status, body, response_meta = pcall(client.create_response, client, messages, request_options, on_event,
+        request)
     client.current_request = nil
+    local function attach_retry_meta(err)
+        if Run.is_error(err) then
+            local m = type(err._retry_meta) == "table" and err._retry_meta or {}
+            if emitted_any then m.emitted_any = true end
+            if type(response_meta) == "table" then
+                if m.request_sent == nil then m.request_sent = response_meta.request_sent end
+                if m.elapsed_after_send_ms == nil then
+                    m.elapsed_after_send_ms = response_meta.elapsed_after_send_ms
+                end
+                if m.retry_after_ms == nil and response_meta.retry_after_ms ~= nil then
+                    m.retry_after_ms = response_meta.retry_after_ms
+                end
+                if response_meta.callback_error then m.callback_error = true end
+            end
+            err._retry_meta = m
+        end
+        return err
+    end
     if request.cancelled then
         return nil, Run.error("llm_cancelled", "用户已取消生成")
     end
     if not ok then
-        if Run.is_error(status) then return nil, status end
-        return nil, Run.error("llm_request_failed", "LLM 请求失败: " .. tostring(status))
+        if Run.is_error(status) then return nil, attach_retry_meta(status) end
+        return nil, attach_retry_meta(Run.error("llm_request_failed", "LLM 请求失败: " .. tostring(status)))
     end
     if status == nil then
-        if Run.is_error(body) then return nil, body end
-        return nil, Run.error("llm_request_failed", "LLM 请求失败: " .. tostring(body))
+        if Run.is_error(body) then return nil, attach_retry_meta(body) end
+        return nil, attach_retry_meta(Run.error("llm_request_failed", "LLM 请求失败: " .. tostring(body)))
     end
     if status ~= 200 then
-        return nil, http_error(status, body)
+        return nil, attach_retry_meta(http_error(status, body, response_meta))
     end
     if request_terminal_error then
-        return nil, request_terminal_error
+        return nil, attach_retry_meta(request_terminal_error)
     end
     if type(completed_response) ~= "table" then
-        return nil, Run.error("llm_stream_truncated", "SSE 流在 response.completed 前结束")
+        return nil, attach_retry_meta(Run.error("llm_stream_truncated", "SSE 流在 response.completed 前结束"))
     end
 
     local output = completed_response.output or {}

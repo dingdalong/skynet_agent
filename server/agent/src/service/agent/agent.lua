@@ -420,9 +420,26 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
 
     messages[#messages + 1] = current_user_msg
     run.context_tokens = self:estimate_context_tokens(messages)
+    local req_config = self.llm.config
     local callbacks = {
         on_text = on_text_delta,
         on_reasoning = on_reasoning_delta,
+        on_rollback_partial = (run.owner and type(run.owner.rollback_partial_output) == "function")
+            and function() run.owner:rollback_partial_output(run) end or nil,
+        on_retry_notice = (run.owner and type(run.owner.set_status_notice) == "function")
+            and function(notice) run.owner:set_status_notice(run, notice) end or nil,
+        refresh_attempt = function()
+            if run.owner and type(run.owner.refresh_llm_for_retry) == "function" then
+                local refreshed_cfg, fatal_err = run.owner:refresh_llm_for_retry(self, "main")
+                if fatal_err then
+                    return nil, nil, fatal_err
+                end
+                req_config = refreshed_cfg or self.llm.config
+                return refreshed_cfg, current_model_request_options(), nil
+            end
+            req_config = self.llm.config
+            return self.llm.config, current_model_request_options(), nil
+        end,
     }
     while true do
         -- 检查点 2（轮中）：工具结果写完后、下一次主模型请求之前检查阈值。
@@ -435,7 +452,10 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
         while true do
             run.stage = "request_model"
             local input_count = #messages
-            local req_config = self.llm.config
+            if run.owner and type(run.owner.mark_partial_output) == "function" then
+                run.owner:mark_partial_output(run)
+            end
+            req_config = self.llm.config
             local value, err, resp = self.llm:stream(
                 table.copy(messages), callbacks, run, current_model_request_options()
             )

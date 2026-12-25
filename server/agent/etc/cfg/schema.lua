@@ -58,6 +58,14 @@ function Schema.validate(config, loader)
     local llm = loader.table_field(agent.llm, "agent.llm")
     loader.integer_field(llm.request_timeout_ticks, "agent.llm.request_timeout_ticks", 1)
     loader.integer_field(llm.default_context_window, "agent.llm.default_context_window", 1, 4000000)
+    loader.integer_field(llm.retry_base_delay_ms, "agent.llm.retry_base_delay_ms", 100, 60000)
+    loader.integer_field(llm.retry_max_delay_ms, "agent.llm.retry_max_delay_ms", 1000, 600000)
+    assert(llm.retry_max_delay_ms >= llm.retry_base_delay_ms,
+        "agent.llm.retry_max_delay_ms 不能小于 agent.llm.retry_base_delay_ms")
+    loader.integer_field(llm.retry_after_max_ms, "agent.llm.retry_after_max_ms", 1000, 3600000)
+    loader.integer_field(llm.paid_failure_threshold_ms, "agent.llm.paid_failure_threshold_ms", 1000, 600000)
+    loader.integer_field(llm.paid_max_retries, "agent.llm.paid_max_retries", 0, 2)
+    loader.integer_field(llm.retry_max_elapsed_ms, "agent.llm.retry_max_elapsed_ms", 0, 86400000)
 end
 
 return Schema

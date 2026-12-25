@@ -84,7 +84,12 @@ describe("agent.llm.openai.transport", function()
             new_client = function(host)
                 state.tls_hosts[#state.tls_hosts + 1] = host
                 return {
-                    handshake = function() return nil end,
+                    handshake = function()
+                        if opts.tls_handshake then
+                            return opts.tls_handshake(host, state)
+                        end
+                        return nil
+                    end,
                     finished = function() return true end,
                     read = function() return "", true, nil end,
                     write = function(_, data) return data end,
@@ -187,7 +192,7 @@ describe("agent.llm.openai.transport", function()
         luassert.are.same({ "api.example.com:8443" }, state.http_authorities)
     end)
 
-    it("DNS 解析失败时返回包含域名的错误且不建连", function()
+    it("DNS 解析失败时返回包含域名的结构化 llm_dns_error 且不建连", function()
         local Transport, state = setup({
             now = 100,
             dns_resolve = function(host)
@@ -198,11 +203,13 @@ describe("agent.llm.openai.transport", function()
         local parsed = assert(url.parse("https://nonexistent.invalid/v1/responses"))
         local ok, err = pcall(Transport.request_stream, parsed, "POST", "/v1/responses", {}, "{}", 500)
         luassert.is_false(ok)
-        luassert.matches("nonexistent%.invalid", tostring(err))
+        luassert.is_table(err)
+        luassert.are.equal("llm_dns_error", err.code)
+        luassert.matches("nonexistent%.invalid", tostring(err.message))
         luassert.are.same({}, state.opened)
     end)
 
-    it("DNS 耗时计入总超时预算，超时后不再建连", function()
+    it("DNS 耗时计入总超时预算，超时后返回 llm_connect_failed 且不再建连", function()
         -- 1. DNS 消耗 60 ticks 后成功，剩余握手与读头超时自动扣减为 40 ticks。
         local Transport, state = setup({
             now = 100,
@@ -239,7 +246,8 @@ describe("agent.llm.openai.transport", function()
         local timed_out, timeout_err = coroutine.resume(caller)
         luassert.is_true(timed_out, tostring(timeout_err))
         luassert.is_false(ok)
-        luassert.are.equal("timeout", err)
+        luassert.is_table(err)
+        luassert.are.equal("llm_connect_failed", err.code)
         luassert.are.same({}, state2.opened)
 
         -- 挂起的 DNS 子协程随后返回 IP，因已中止绝不再建连。
@@ -283,5 +291,33 @@ describe("agent.llm.openai.transport", function()
         local resumed, resume_err = coroutine.resume(state.forked[1])
         luassert.is_true(resumed, tostring(resume_err))
         luassert.are.same({}, state.opened)
+    end)
+
+    it("区分 TLS 证书校验失败（llm_tls_cert_error）与 TLS 握手断网（llm_connect_failed）", function()
+        local parsed = assert(url.parse("https://tls.example.com/v1/responses"))
+
+        -- 1. 证书校验失败返回结构化 llm_tls_cert_error（第 1 类不重试）
+        local TransportCert = setup({
+            now = 100,
+            tls_handshake = function()
+                error("[TLS_CERT_ERROR] TLS 握手失败: certificate verify failed", 0)
+            end,
+        })
+        local ok1, err1 = pcall(TransportCert.request_stream, parsed, "POST", "/v1/responses", {}, "{}", 500)
+        luassert.is_false(ok1)
+        luassert.is_table(err1)
+        luassert.are.equal("llm_tls_cert_error", err1.code)
+
+        -- 2. 握手期间网络断开返回结构化 llm_connect_failed（第 3 类可一直重试）
+        local TransportDrop = setup({
+            now = 100,
+            tls_handshake = function()
+                error("socket_error", 0)
+            end,
+        })
+        local ok2, err2 = pcall(TransportDrop.request_stream, parsed, "POST", "/v1/responses", {}, "{}", 500)
+        luassert.is_false(ok2)
+        luassert.is_table(err2)
+        luassert.are.equal("llm_connect_failed", err2.code)
     end)
 end)

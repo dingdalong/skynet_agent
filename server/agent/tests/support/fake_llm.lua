@@ -41,7 +41,7 @@ function FakeLlm.new(overrides)
             if type(err) == "table" then
                 return err.status or 400, { error = { code = err.code, message = err.message or "error" } }
             end
-            return 503, { error = { message = err } }
+            return 400, { error = { message = err } }
         end
         if not streamed and text ~= "" then on_event({ type = "response.output_text.delta", delta = text }) end
         on_event({ type = "response.completed", response = response or {} })

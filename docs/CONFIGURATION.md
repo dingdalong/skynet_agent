@@ -131,6 +131,12 @@ flowchart LR
 | -------------------------------------- | --------------------------------------------------------------- |
 | `agent.storage_limit_mib`              | 1–4294967295 的整数；所有账号统一适用的默认云端存储上限（MiB），由 `AGENT_STORAGE_LIMIT_MIB` 提供，管理员覆盖值保存在 Agent 专属库 `app_settings` |
 | `agent.llm.request_timeout_ticks`      | 正整数；覆盖发送到流结束的请求总时长                            |
+| `agent.llm.retry_base_delay_ms`        | 100–60000 的整数；LLM 自动退避重试初始等待毫秒，默认 `1000`     |
+| `agent.llm.retry_max_delay_ms`         | 1000–300000 的整数；LLM 自动退避重试最大等待毫秒，默认 `60000`  |
+| `agent.llm.retry_after_max_ms`         | 1000–3600000 的整数；`Retry-After` 响应头等待上限毫秒，默认 `900000` |
+| `agent.llm.paid_failure_threshold_ms`  | 1000–300000 的整数；请求发出后超过该时长失败归入「可能已花钱」类，默认 `30000` |
+| `agent.llm.paid_max_retries`           | 0–5 的整数；「可能已花钱」失败的最大自动重试次数，默认 `1`      |
+| `agent.llm.retry_max_elapsed_ms`       | 非负整数；第 3 类重试总时长上限毫秒，`0` 表示不设上限（默认 `0`） |
 | `agent.llm.default_context_window`     | 1–4000000 的整数；模型未配置上下文窗口时的默认窗口大小（tokens） |
 | `agent.max_message_length`             | 1–4294967295 的整数；客户端单条消息输入上限（UTF-8 字节），由服务端通过快照下发给客户端 |
 | `agent.session_title_length`           | 正整数；会话标题长度上限                                        |

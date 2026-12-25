@@ -4,6 +4,7 @@ local skynet = require("skynet")
 local transport = require("agent.llm.openai.transport")
 local sse = require("agent.llm.openai.sse")
 local url = require("agent.llm.openai.url")
+local Retry = require("agent.llm.retry")
 local Run = require("agent.run")
 
 local MAX_ERROR_BODY_BYTES = 65536
@@ -82,22 +83,72 @@ function Client:create_response(input, options, on_event, request)
     end
 
     -- 单一截止时间预算统一覆盖 TCP 建连、TLS 握手、响应头、流式读取和关闭，且任意阶段均可立即取消。
-    local deadline = skynet.now() + self.request_timeout_ticks
-    local request_ok, stream = pcall(transport.request_stream, parsed, "POST", path, headers, body, deadline, request)
+    local start_ticks = skynet.now()
+    local deadline = start_ticks + self.request_timeout_ticks
+    local meta = {
+        request_sent = false,
+        sent_at = nil,
+        elapsed_after_send_ms = 0,
+        retry_after_ms = nil,
+        callback_error = false,
+    }
+    local function finalize_meta()
+        if meta.request_sent then
+            local base = meta.sent_at or start_ticks
+            meta.elapsed_after_send_ms = math.max(0, (skynet.now() - base) * 10)
+        end
+        return meta
+    end
+    local function with_meta(err)
+        if Run.is_error(err) then
+            local m = finalize_meta()
+            err._retry_meta = err._retry_meta or {}
+            err._retry_meta.request_sent = m.request_sent
+            err._retry_meta.elapsed_after_send_ms = m.elapsed_after_send_ms
+            if m.retry_after_ms ~= nil then
+                err._retry_meta.retry_after_ms = m.retry_after_ms
+            end
+            if m.callback_error then
+                err._retry_meta.callback_error = true
+            end
+        end
+        return err
+    end
+
+    local request_ok, stream = pcall(transport.request_stream, parsed, "POST", path, headers, body, deadline, request,
+        meta)
     if request and request.cancelled then
         if request_ok and stream then
             pcall(stream.close, stream)
         end
-        return nil, Run.error("llm_cancelled", "用户已取消生成")
+        return nil, Run.error("llm_cancelled", "用户已取消生成"), finalize_meta()
     end
     if not request_ok then
-        if skynet.now() >= deadline or tostring(stream) == "timeout" then
-            return nil, Run.error("llm_timeout", "LLM 请求超时")
+        if Run.is_error(stream) then
+            return nil, with_meta(stream), finalize_meta()
         end
-        return nil, Run.error("llm_http_request_failed", "Skynet HTTP 请求失败: " .. tostring(stream))
+        if tostring(stream) == "cancelled" then
+            return nil, Run.error("llm_cancelled", "用户已取消生成"), finalize_meta()
+        end
+        if skynet.now() >= deadline or tostring(stream) == "timeout" then
+            if not meta.request_sent then
+                return nil, with_meta(Run.error("llm_connect_failed", "连接建立超时")), finalize_meta()
+            end
+            return nil, with_meta(Run.error("llm_timeout", "LLM 请求超时")), finalize_meta()
+        end
+        if not meta.request_sent then
+            return nil, with_meta(Run.error("llm_connect_failed", "连接失败: " .. tostring(stream))), finalize_meta()
+        end
+        return nil, with_meta(Run.error("llm_http_read_failed", "Skynet HTTP 请求失败: " .. tostring(stream))),
+            finalize_meta()
     end
     if not stream then
-        return nil, Run.error("llm_http_no_stream", "Skynet HTTP 没有返回响应流")
+        return nil, with_meta(Run.error("llm_http_no_stream", "Skynet HTTP 没有返回响应流")), finalize_meta()
+    end
+    -- 兼容不写 meta.request_sent 的单测 mock transport。
+    if not meta.request_sent then
+        meta.request_sent = true
+        meta.sent_at = start_ticks
     end
 
     -- 同时接管 _onclose（覆盖 Skynet internal EOF 路径）与 close，确保先置位再释放，避免重复关闭或 EOF 误判超时。
@@ -141,7 +192,7 @@ function Client:create_response(input, options, on_event, request)
     if remaining <= 0 then
         pcall(stream.close, stream)
         if request and request.stream == stream then request.stream = nil end
-        return nil, Run.error("llm_timeout", "LLM 请求超时")
+        return nil, with_meta(Run.error("llm_timeout", "LLM 请求超时")), finalize_meta()
     end
     skynet.timeout(remaining, function()
         if not finished and not closed then
@@ -151,14 +202,26 @@ function Client:create_response(input, options, on_event, request)
     end)
 
     local status = stream.status
+    if status ~= 200 then
+        meta.retry_after_ms = Retry.parse_retry_after_ms(stream.header)
+    end
     local response_body
+    local in_callback = false
     local stream_ok, stream_error = xpcall(function()
         if request and request.cancelled then
             return
         end
         if status == 200 and on_event then
             -- 流式响应边读边解析，不在内存中积攒整条 SSE 文本。
-            local parser = sse.Parser:new(on_event)
+            local parser = sse.Parser:new(function(ev)
+                in_callback = true
+                local cb_ok, cb_err = pcall(on_event, ev)
+                in_callback = false
+                if not cb_ok then
+                    meta.callback_error = true
+                    error(cb_err, 0)
+                end
+            end)
             for chunk in stream do
                 if request and request.cancelled then
                     break
@@ -197,22 +260,27 @@ function Client:create_response(input, options, on_event, request)
         request.stream = nil
     end
     if request and request.cancelled then
-        return nil, Run.error("llm_cancelled", "用户已取消生成")
+        return nil, Run.error("llm_cancelled", "用户已取消生成"), finalize_meta()
     end
     if not close_ok then
-        return nil, Run.error("llm_http_close_failed", "关闭 HTTP 响应流失败: " .. tostring(close_err))
+        return nil, with_meta(Run.error("llm_http_close_failed", "关闭 HTTP 响应流失败: " .. tostring(close_err))),
+            finalize_meta()
     end
     if timed_out then
-        return nil, Run.error("llm_timeout", "LLM 请求超时")
+        return nil, with_meta(Run.error("llm_timeout", "LLM 请求超时")), finalize_meta()
     end
     if not stream_ok then
-        if Run.is_error(stream_error) then
-            return nil, stream_error
+        if in_callback then
+            meta.callback_error = true
         end
-        return nil, Run.error("llm_http_read_failed", "读取 Skynet HTTP 响应失败: " .. tostring(stream_error))
+        if Run.is_error(stream_error) then
+            return nil, with_meta(stream_error), finalize_meta()
+        end
+        return nil, with_meta(Run.error("llm_http_read_failed", "读取 Skynet HTTP 响应失败: " .. tostring(stream_error))),
+            finalize_meta()
     end
 
-    return status, response_body
+    return status, response_body, finalize_meta()
 end
 
 ---@param config { api_key: string, base_url: string }

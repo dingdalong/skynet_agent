@@ -497,11 +497,6 @@ local function assemble_context(frozen_prefix, recent_users, summary_msg, last_s
     return result
 end
 
-local SILENT_CALLBACKS = {
-    on_text = function() end,
-    on_reasoning = function() end,
-}
-
 ---执行一次缓存友好型上下文自动压缩：先写持久化记录再返回新上下文。
 ---@param agent agent
 ---@param messages llm.Message[]
@@ -549,7 +544,20 @@ function Compaction.run(agent, messages, opts)
             effective_options = table.copy(req_options or {})
             effective_options.omit_images = true
         end
-        local reply, err, response = agent.llm:stream(req_input, SILENT_CALLBACKS, run, effective_options)
+        local callbacks = {
+            on_text = function() end,
+            on_reasoning = function() end,
+            on_rollback_partial = function() end,
+            on_retry_notice = (owner and type(owner.set_status_notice) == "function")
+                and function(notice) owner:set_status_notice(run, notice) end or nil,
+            refresh_attempt = (owner and type(owner.refresh_llm_for_retry) == "function")
+                and function()
+                    local refreshed_cfg, fatal_err = owner:refresh_llm_for_retry(agent, "compaction")
+                    if fatal_err then return nil, nil, fatal_err end
+                    return refreshed_cfg, effective_options, nil
+                end or nil,
+        }
+        local reply, err, response = agent.llm:stream(req_input, callbacks, run, effective_options)
         if Run.is_error(err) and err.code == "llm_cancelled" then
             return "cancelled", err, nil
         end

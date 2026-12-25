@@ -24,6 +24,12 @@ defaults.agent = {
     llm = {
         request_timeout_ticks = 12000,
         default_context_window = 128000,
+        retry_base_delay_ms = 1000,
+        retry_max_delay_ms = 60000,
+        retry_after_max_ms = 900000,
+        paid_failure_threshold_ms = 30000,
+        paid_max_retries = 1,
+        retry_max_elapsed_ms = 0,
     },
 }
 

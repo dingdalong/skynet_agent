@@ -145,6 +145,7 @@ message SessionState {
   uint32 message_start = 8;
   PendingQuestion pending_question = 9;
   repeated SteerMessage pending_steers = 10;
+  string status_notice = 12;
 }
 
 message ChatSession {

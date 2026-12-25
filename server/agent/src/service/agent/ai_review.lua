@@ -348,12 +348,35 @@ function AiReview.run(prepared, opts)
     end
 
     local client = opts.llm_factory and opts.llm_factory(llm_cfg) or Base:new(llm_cfg, "ai_review")
+    local owner = run.owner
+    local callbacks = {
+        on_text = function() end,
+        on_rollback_partial = function() end,
+        on_retry_notice = (owner and type(owner.set_status_notice) == "function")
+            and function(notice) owner:set_status_notice(run, notice) end or nil,
+        refresh_attempt = function()
+            local latest = opts.provider
+            if not latest then
+                local ok_p, loaded = pcall(Persistence.model_provider)
+                if ok_p and type(loaded) == "table" then latest = loaded end
+            end
+            if type(latest) ~= "table" or type(latest.default_model_id) ~= "string" or latest.default_model_id == "" then
+                return nil, nil, Run.error("llm_invalid_config", "Agent 管理员尚未配置模型服务")
+            end
+            local ok_resolve, resolved = pcall(Provider.resolve, latest, latest.default_model_id, false)
+            if not ok_resolve or type(resolved) ~= "table" then
+                return nil, nil, Run.error("llm_invalid_config", "默认审查模型不可用")
+            end
+            llm_cfg = resolved
+            return resolved, { text = REVIEW_FORMAT }, nil
+        end,
+    }
     local corr = string.format("app=%s img=%s model=%s",
         tostring(prepared.app_id or ""),
         tostring(prepared.image_id or ""):sub(-12),
         tostring(llm_cfg.model or ""))
     local ok, raw_result, stream_err = pcall(function()
-        return client:stream(messages, function() end, run, { text = REVIEW_FORMAT })
+        return client:stream(messages, callbacks, run, { text = REVIEW_FORMAT })
     end)
     if run.cancelled then return nil, "任务已停止" end
     if not ok or not raw_result then
