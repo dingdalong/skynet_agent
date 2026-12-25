@@ -2446,4 +2446,261 @@ describe("Agent actor", () => {
         );
         expect(client.state.usageStats?.total?.input_tokens).toBe(9000);
     });
+
+    it("supports session fork, edit-resend (branch & first-turn new session), regenerate, and pending steer edit/cancel", () => {
+        const client = new Client();
+        const chat: ChatSession = {
+            ...session(1, 2),
+            session: {
+                ...session(1, 2).session,
+                message_start: 0,
+                messages: [
+                    {
+                        id: "u1",
+                        role: 1,
+                        content: "第一轮提问",
+                        created_at: 1000,
+                        status: 2,
+                        run_id: "",
+                        error: null,
+                        ret: 0,
+                        tool_calls: [],
+                        reasoning: [],
+                        replies: [],
+                        attachments: [
+                            {
+                                name: "spec.txt",
+                                mime_type: "text/plain",
+                                size_bytes: 12,
+                                kind: "file",
+                                path: ".skynet-attachments/att-1-spec.txt",
+                            },
+                        ],
+                    },
+                    {
+                        id: "a1",
+                        role: 2,
+                        content: "第一轮答复",
+                        created_at: 1100,
+                        status: 2,
+                        run_id: "r1",
+                        error: null,
+                        ret: 0,
+                        tool_calls: [],
+                        reasoning: [],
+                        replies: [],
+                    },
+                    {
+                        id: "u2",
+                        role: 1,
+                        content: "第二轮提问",
+                        created_at: 2000,
+                        status: 2,
+                        run_id: "",
+                        error: null,
+                        ret: 0,
+                        tool_calls: [],
+                        reasoning: [],
+                        replies: [],
+                    },
+                    {
+                        id: "a2",
+                        role: 2,
+                        content: "第二轮答复",
+                        created_at: 2100,
+                        status: 2,
+                        run_id: "r2",
+                        error: null,
+                        ret: 0,
+                        tool_calls: [],
+                        reasoning: [],
+                        replies: [],
+                    },
+                ],
+            },
+        };
+        client.login([chat]);
+        client.open(chat);
+
+        // 1. 普通从此分叉 (mode = after) -> 自动选中新分支并拉历史
+        client.command("session.fork", {
+            session_id: "s1",
+            anchor_message_id: "a1",
+            mode: "after",
+        });
+        const forkReqId = client.pending("AgentSessionForkReq")!;
+        expect(forkReqId).toBeTruthy();
+        const forkedSnap: ChatSession = {
+            ...session(2, 2),
+            session: {
+                ...session(2, 2).session,
+                id: "s-fork-1",
+                title: "会话（分支）",
+                forked_from: {
+                    session_id: "s1",
+                    title: "会话",
+                    message_id: "a1",
+                },
+            },
+        };
+        client.resource(
+            "AgentSessionForkRes",
+            { ret: 1, chat_session: forkedSnap },
+            forkReqId,
+        );
+        expect(client.state.selectedId).toBe("s-fork-1");
+        expect(client.state.sessions["s-fork-1"].session.forked_from).toEqual({
+            session_id: "s1",
+            title: "会话",
+            message_id: "a1",
+        });
+        expect(client.pending("AgentSessionHistoryReq")).toBeTruthy();
+        client.resource(
+            "AgentSessionHistoryRes",
+            { ret: 1, chat_session: forkedSnap },
+            client.pending("AgentSessionHistoryReq")!,
+        );
+
+        // 切回 s1
+        client.open(chat);
+
+        // 2. 编辑并重发第 2 轮 -> 先发 mode="before" 分叉，再自动在新分支发 AgentChatReq
+        client.command("message.edit_resend", {
+            session_id: "s1",
+            message_id: "u2",
+            text: "修改后的第二轮提问",
+        });
+        const editForkReqId = client.pending("AgentSessionForkReq")!;
+        expect(editForkReqId).toBeTruthy();
+        const editForked: ChatSession = {
+            ...session(2, 2),
+            session: {
+                ...session(2, 2).session,
+                id: "s-fork-edit",
+                title: "会话（分支）",
+            },
+        };
+        client.resource(
+            "AgentSessionForkRes",
+            { ret: 1, chat_session: editForked },
+            editForkReqId,
+        );
+        expect(client.state.selectedId).toBe("s-fork-edit");
+        const followUpChatId = client.pending("AgentChatReq")!;
+        expect(followUpChatId).toBeTruthy();
+        expect(client.state.connection.pending[followUpChatId].target).toBe(
+            "s-fork-edit",
+        );
+        client.resource(
+            "AgentChatRes",
+            { ret: 1, chat_session: editForked },
+            followUpChatId,
+        );
+
+        // 切回 s1 测试第 1 轮重新生成 -> 直接同项目新建会话发 AgentChatReq（不发 fork）并保留原附件
+        client.open(chat);
+        client.state.drafts[""] = "用户正在写的新草稿";
+        client.command("message.regenerate", {
+            session_id: "s1",
+            message_id: "a1",
+        });
+        expect(client.pending("AgentSessionForkReq")).toBeUndefined();
+        const regenChatId = client.pending("AgentChatReq")!;
+        expect(regenChatId).toBeTruthy();
+        const regenCreated: ChatSession = {
+            ...session(1, 2),
+            session: {
+                ...session(1, 2).session,
+                id: "s-regen-new",
+            },
+        };
+        client.resource(
+            "AgentChatRes",
+            { ret: 1, chat_session: regenCreated },
+            regenChatId,
+        );
+        expect(client.state.selectedId).toBe("s-regen-new");
+        // 首轮重新生成不应误清新建草稿
+        expect(client.state.drafts[""]).toBe("用户正在写的新草稿");
+        client.resource(
+            "AgentSessionHistoryRes",
+            { ret: 1, chat_session: regenCreated },
+            client.pending("AgentSessionHistoryReq")!,
+        );
+
+        // 3. 运行中排队插话编辑与撤回
+        const running: ChatSession = {
+            ...session(3, 1),
+            session: {
+                ...session(3, 1).session,
+                id: "s-regen-new",
+                run_id: "run-live",
+                pending_steers: [
+                    {
+                        id: "st-1",
+                        text: "旧插话",
+                        created_at: 3000,
+                        position: 0,
+                    },
+                ],
+            },
+        };
+        client.resource("AgentSessionUpdatedNtf", { chat_session: running });
+        client.command("steer.edit", {
+            session_id: "s-regen-new",
+            run_id: "run-live",
+            steer_id: "st-1",
+            text: "新插话",
+        });
+        const steerEditReq = client.pending("AgentSteerEditReq")!;
+        expect(steerEditReq).toBeTruthy();
+        const editedSession: ChatSession = {
+            ...running,
+            session: {
+                ...running.session,
+                revision: 4,
+                pending_steers: [
+                    {
+                        id: "st-1",
+                        text: "新插话",
+                        created_at: 3000,
+                        position: 0,
+                    },
+                ],
+            },
+        };
+        client.resource(
+            "AgentSteerEditRes",
+            { ret: 1, chat_session: editedSession },
+            steerEditReq,
+        );
+        expect(
+            client.state.sessions["s-regen-new"].session.pending_steers?.[0]
+                .text,
+        ).toBe("新插话");
+
+        client.command("steer.cancel", {
+            session_id: "s-regen-new",
+            run_id: "run-live",
+            steer_id: "st-1",
+        });
+        const steerCancelReq = client.pending("AgentSteerCancelReq")!;
+        expect(steerCancelReq).toBeTruthy();
+        const cancelledSession: ChatSession = {
+            ...editedSession,
+            session: {
+                ...editedSession.session,
+                revision: 5,
+                pending_steers: [],
+            },
+        };
+        client.resource(
+            "AgentSteerCancelRes",
+            { ret: 1, chat_session: cancelledSession },
+            steerCancelReq,
+        );
+        expect(
+            client.state.sessions["s-regen-new"].session.pending_steers ?? [],
+        ).toEqual([]);
+    });
 });

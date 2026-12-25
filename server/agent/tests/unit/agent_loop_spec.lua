@@ -1,21 +1,38 @@
 local FakeLlm = require("tests.support.fake_llm")
+local lfs = require("lfs")
+local filesystem = require("agent_filesystem")
+local workspace = require("agent.workspace")
 local templates = { base = "system", tools = "工具", permissions = "权限", permission_judge = "判断" }
+
+local function remove_tree(path)
+    if lfs.symlinkattributes(path, "mode") == "directory" then
+        for name in lfs.dir(path) do
+            if name ~= "." and name ~= ".." then remove_tree(path .. "/" .. name) end
+        end
+        assert(lfs.rmdir(path))
+    elseif lfs.symlinkattributes(path) then
+        assert(os.remove(path))
+    end
+end
 
 describe("Agent 工具循环检查点", function()
     local scope, fake_llm, agent, model, effects, calls, request
-    local instructions, loads, load_error
+    local project_root, sandbox_project_calls
     before_each(function()
-        effects, calls = 0, 0
-        instructions, loads, load_error = { workspace = "/test" }, 0, nil
+        effects, calls, sandbox_project_calls = 0, 0, 0
+        project_root = os.tmpname()
+        assert(os.remove(project_root))
+        workspace.mkdir(project_root)
+        project_root = assert(filesystem.realpath(project_root))
+
         local Tools = require("class")()
         Tools.format_model_output = require("cjson").encode
         Tools.cap_tool_display = function(record) return record end
         function Tools:ctor()
             self.runtime = {
                 project = function()
-                    loads = loads + 1
-                    if load_error then error(load_error, 0) end
-                    return table.deep_copy(instructions)
+                    sandbox_project_calls = sandbox_project_calls + 1
+                    error("不应经沙盒读取 AGENTS.md", 0)
                 end,
             }
         end
@@ -37,12 +54,19 @@ describe("Agent 工具循环检查点", function()
             calls = calls + 1
             return model(calls, input)
         end
-        agent = require("agent.agent"):new({ context_window = 128000 }, templates,
-            { workspace = "/test", tools = {}, tool_registry = { specs = {} } })
+        agent = require("agent.agent"):new({ context_window = 128000 }, templates, {
+            workspace = "/test",
+            project_root = project_root,
+            tools = {},
+            tool_registry = { specs = {} },
+        })
         request = require("agent.run"):new()
         request.id = "r1"
     end)
-    after_each(function() scope:restore() end)
+    after_each(function()
+        scope:restore()
+        remove_tree(project_root)
+    end)
 
     local function tool_response()
         local call = {
@@ -55,7 +79,13 @@ describe("Agent 工具循环检查点", function()
     end
 
     local function set_rules(text)
-        instructions = { workspace = "/test", path = "/test/AGENTS.md", text = text }
+        if text == nil then
+            if lfs.symlinkattributes(project_root .. "/AGENTS.md") then
+                assert(os.remove(project_root .. "/AGENTS.md"))
+            end
+        else
+            filesystem.atomic_write(project_root .. "/AGENTS.md", text, false)
+        end
     end
 
     local function has_text(input, text)
@@ -127,17 +157,19 @@ describe("Agent 工具循环检查点", function()
         assert.are.equal(2, created)
     end)
 
-    it("工具完成后模型失败保留已执行事实，新一轮提问可见结果且不重读规则", function()
+    it("工具完成后模型失败保留已执行事实，新一轮提问可见结果且在规则变更时于尾部追加", function()
         set_rules("失败前规则")
         model = function(index, input)
             if index == 1 then return tool_response() end
             assert.is_true(has_text(input, "失败前规则"))
-            assert.is_false(has_text(input, "失败后规则"))
             if index == 2 then
+                assert.is_false(has_text(input, "失败后规则"))
                 assert.are.equal("function_call_output", input[#input].type)
                 return nil, "模型暂时失败"
             end
-            assert.are.equal("function_call_output", input[#input - 1].type)
+            assert.is_true(has_text(input, "失败后规则"))
+            assert.are.equal("function_call_output", input[#input - 2].type)
+            assert.is_not_nil(input[#input - 1].content:find("# AGENTS.md instructions updated", 1, true))
             assert.are.equal("继续处理", input[#input].content)
             return "最终回答"
         end
@@ -156,47 +188,62 @@ describe("Agent 工具循环检查点", function()
         assert.is_nil(err)
         assert.are.equal("最终回答", text)
         assert.are.equal(1, effects)
-        assert.are.equal(1, loads)
+        assert.are.equal(0, sandbox_project_calls)
     end)
 
-    it("AGENTS.md 仅在会话首次成功启动时读取一次，后续轮次不重读，新会话才生效", function()
+    it("AGENTS.md 由主进程直接读取，未修改不追加、修改后尾部追加且旧前缀不变", function()
         set_rules("初始规则")
+        local first_input
         model = function(_, input)
+            first_input = table.deep_copy(input)
             assert.is_true(has_text(input, "初始规则"))
             assert.is_false(has_text(input, "修改后规则"))
             return "首轮完成"
         end
         assert.are.equal("首轮完成", agent:chat("首轮任务", function() end, request))
-        assert.are.equal(1, loads)
         assert.is_true(agent.project_loaded)
+        assert.are.equal(0, sandbox_project_calls)
 
+        -- 未修改时不追加新的 project 消息
+        model = function(_, input)
+            local project_count = 0
+            for _, item in ipairs(input) do
+                if type(item.content) == "string" and item.content:find("# AGENTS.md instructions", 1, true) then
+                    project_count = project_count + 1
+                end
+            end
+            assert.are.equal(1, project_count)
+            return "次轮未变"
+        end
+        assert.are.equal("次轮未变", agent:chat("次轮任务", function() end))
+
+        -- 修改后旧前缀逐条不变，最新规则追加在本次用户消息之前
         set_rules("修改后规则")
         model = function(_, input)
-            assert.is_true(has_text(input, "初始规则"))
-            assert.is_false(has_text(input, "修改后规则"))
-            return "次轮完成"
+            for idx = 1, #first_input do
+                assert.are.same(first_input[idx], input[idx])
+            end
+            assert.is_not_nil(input[#input - 1].content:find("修改后规则", 1, true))
+            assert.are.equal("三轮任务", input[#input].content)
+            return "三轮完成"
         end
-        assert.are.equal("次轮完成", agent:chat("次轮任务", function() end))
-        assert.are.equal(1, loads)
-
-        local next_agent = require("agent.agent"):new({ context_window = 128000 }, templates,
-            { workspace = "/test", tools = {}, tool_registry = { specs = {} } })
-        model = function(_, input)
-            assert.is_true(has_text(input, "修改后规则"))
-            return "新会话完成"
+        assert.are.equal("三轮完成", agent:chat("三轮任务", function() end))
+        assert.are.equal(0, sandbox_project_calls)
+        local project_sources = 0
+        for _, item in ipairs(agent.messages) do
+            if item.source == "project" then project_sources = project_sources + 1 end
         end
-        assert.are.equal("新会话完成", next_agent:chat("新会话任务", function() end))
-        assert.are.equal(2, loads)
+        assert.are.equal(2, project_sources)
     end)
 
     it("首轮读取规则失败后修复再提问，重新读取规则且不携带失败任务", function()
         model = function() return nil, "上个任务失败" end
         assert.is_nil(agent:chat("上个任务", function() end, request))
         assert.is_false(agent.project_loaded)
-        load_error = "规则读取失败"
+        -- 写入非法 UTF-8 触发规则读取失败
+        set_rules("\255")
         assert.is_nil(agent:chat("本次任务", function() end, request))
         assert.is_false(agent.project_loaded)
-        load_error = nil
         set_rules("修复规则")
         model = function(_, input)
             assert.are.equal("本次任务", input[#input].content)
@@ -206,6 +253,7 @@ describe("Agent 工具循环检查点", function()
         end
         assert.are.equal("完成", agent:chat("本次任务", function() end, request))
         assert.is_true(agent.project_loaded)
+        assert.are.equal(0, sandbox_project_calls)
     end)
 
     it("来源由宿主覆盖，工具结果与用户输入保留各自来源", function()

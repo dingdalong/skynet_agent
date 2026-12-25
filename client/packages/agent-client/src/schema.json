@@ -275,6 +275,20 @@
                     "ret": { "id": 1, "type": "int32" }
                   }
                 },
+                "AgentSessionForkReq": {
+                  "fields": {
+                    "anchor_message_id": { "id": 2, "type": "string" },
+                    "mode": { "id": 3, "type": "string" },
+                    "session_id": { "id": 1, "type": "string" }
+                  }
+                },
+                "AgentSessionForkRes": {
+                  "fields": {
+                    "chat_session": { "id": 3, "type": "ChatSession" },
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
                 "AgentSessionHistoryReq": {
                   "fields": {
                     "before": { "id": 2, "type": "uint32" },
@@ -374,6 +388,35 @@
                     "error": { "id": 3, "type": "ErrorInfo" },
                     "ret": { "id": 2, "type": "int32" },
                     "snapshot": { "id": 4, "type": "AgentSnapshot" }
+                  }
+                },
+                "AgentSteerCancelReq": {
+                  "fields": {
+                    "run_id": { "id": 2, "type": "string" },
+                    "session_id": { "id": 1, "type": "string" },
+                    "steer_id": { "id": 3, "type": "string" }
+                  }
+                },
+                "AgentSteerCancelRes": {
+                  "fields": {
+                    "chat_session": { "id": 3, "type": "ChatSession" },
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AgentSteerEditReq": {
+                  "fields": {
+                    "run_id": { "id": 2, "type": "string" },
+                    "session_id": { "id": 1, "type": "string" },
+                    "steer_id": { "id": 3, "type": "string" },
+                    "text": { "id": 4, "type": "string" }
+                  }
+                },
+                "AgentSteerEditRes": {
+                  "fields": {
+                    "chat_session": { "id": 3, "type": "ChatSession" },
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
                   }
                 },
                 "AgentStoragePolicy": {
@@ -565,6 +608,13 @@
                   },
                   "reserved": [[1, 1], "code"]
                 },
+                "ForkSource": {
+                  "fields": {
+                    "message_id": { "id": 3, "type": "string" },
+                    "session_id": { "id": 1, "type": "string" },
+                    "title": { "id": 2, "type": "string" }
+                  }
+                },
                 "MessageRole": {
                   "values": {
                     "MESSAGE_ROLE_ASSISTANT": 2,
@@ -722,6 +772,7 @@
                 "SessionState": {
                   "fields": {
                     "cancelling": { "id": 7, "type": "bool" },
+                    "forked_from": { "id": 15, "type": "ForkSource" },
                     "id": { "id": 1, "type": "string" },
                     "message_start": { "id": 8, "type": "uint32" },
                     "messages": {

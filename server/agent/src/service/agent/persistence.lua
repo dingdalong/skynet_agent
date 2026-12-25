@@ -49,6 +49,19 @@ end
 
 local MAX_SEARCH_TEXT_BYTES = 16 * 1024
 
+---@param raw any
+---@return table?
+local function normalize_forked_from(raw)
+    if type(raw) ~= "table" then return nil end
+    local sid = raw.session_id
+    if type(sid) ~= "string" or sid == "" then return nil end
+    return {
+        session_id = sid,
+        title = type(raw.title) == "string" and raw.title or "",
+        message_id = type(raw.message_id) == "string" and raw.message_id or "",
+    }
+end
+
 ---@param session agent.session.AgentSession
 ---@param overrides table?
 ---@return table
@@ -66,6 +79,10 @@ local function session_meta_fields(session, overrides)
         reasoning_effort = session.reasoning_effort or "",
         context_tokens = session.context_tokens or 0,
     }
+    local forked_from = normalize_forked_from(session.forked_from)
+    if forked_from then
+        fields.forked_from = forked_from
+    end
     if overrides then
         for key, value in pairs(overrides) do
             fields[key] = value
@@ -666,6 +683,7 @@ function Store.restore(app)
             session.pinned = row.pinned == true
             session.title_locked = row.title_locked == true
             session.title_auto_generated = row.title_auto_generated == true
+            session.forked_from = normalize_forked_from(row.forked_from)
             session.has_session_meta = true
             session.updated_at = tonumber(row.updated_at) or 0
             session.context_tokens = math.max(0, math.floor(tonumber(row.context_tokens) or 0))
@@ -715,14 +733,15 @@ function Store.reload(app, old)
     end
     local restored = restore_session(app, old.id, valid)
     if damaged then warn(restored, "部分历史未能恢复", true) end
-    -- sessions 集合为标题、置顶、锁定、自动标题标记与最新时间的唯一真源，重放历史不得覆盖。
-    if old.has_session_meta or old.title_locked or old.title_auto_generated or old.pinned then
+    -- sessions 集合为标题、置顶、锁定、自动标题标记、分叉来源与最新时间的唯一真源，重放历史不得覆盖。
+    if old.has_session_meta or old.title_locked or old.title_auto_generated or old.pinned or old.forked_from then
         if type(old.title) == "string" and old.title ~= "" then
             restored.title = old.title
         end
         restored.pinned = old.pinned == true
         restored.title_locked = old.title_locked == true
         restored.title_auto_generated = old.title_auto_generated == true
+        restored.forked_from = normalize_forked_from(old.forked_from)
         restored.has_session_meta = true
         restored.updated_at = math.max(old.updated_at or 0, restored.updated_at or 0)
     end
@@ -739,6 +758,179 @@ function Store.reload(app, old)
     end
     old:close()
     app.sessions[old.id] = restored
+end
+
+local FORK_COPY_BATCH_SIZE = 64
+
+---扫描父会话原始 history 事件，校验完整轮次边界并定位精确截止序号 cutoff_seq。
+---支持从压缩点之前的任意历史轮次分叉；禁止在未完成或工具缺结果的半截状态分叉。
+---@param user_id string
+---@param session_id string
+---@param anchor_message_id string
+---@param mode "after"|"before"
+---@return integer? cutoff_seq
+---@return string? err_message
+function Store.locate_fork_cutoff(user_id, session_id, anchor_message_id, mode)
+    local after_seq = 0
+    local expected_seq = 1
+    local turns = {}
+    local current_turn = nil
+    local target_index = nil
+
+    while true do
+        local rows = Store.find_history_seq_page(user_id, session_id, after_seq, 128)
+        if #rows == 0 then break end
+        for _, row in ipairs(rows) do
+            if math.tointeger(row.seq) ~= expected_seq then
+                return nil, "会话历史不完整，无法分叉"
+            end
+            if row.schema_version ~= 1
+                or (row.session_schema_version ~= nil and row.session_schema_version ~= 1) then
+                return nil, "当前版本无法分叉该历史记录"
+            end
+            local ok_decode, d = pcall(json.decode, row.payload)
+            if not ok_decode or type(d) ~= "table" then
+                return nil, "会话历史记录损坏，无法分叉"
+            end
+            local kind = row.kind
+            if kind == "ask" then
+                current_turn = {
+                    index = #turns + 1,
+                    run_id = d.run,
+                    user_message = d.user_message,
+                    assistant_message = d.message,
+                    ask_seq = expected_seq,
+                    finish_seq = nil,
+                    finished = false,
+                    pending_calls = {},
+                    unsettled_tools = false,
+                }
+                turns[#turns + 1] = current_turn
+                if d.user_message == anchor_message_id or d.message == anchor_message_id then
+                    target_index = #turns
+                end
+            elseif kind == "response" then
+                if current_turn and d.run == current_turn.run_id then
+                    if next(current_turn.pending_calls) ~= nil then
+                        current_turn.unsettled_tools = true
+                    end
+                    current_turn.pending_calls = {}
+                    if type(d.calls) == "table" then
+                        for _, call in ipairs(d.calls) do
+                            if type(call) == "table" and type(call.call_id) == "string" then
+                                current_turn.pending_calls[call.call_id] = true
+                            end
+                        end
+                    end
+                end
+            elseif kind == "result" then
+                if current_turn and d.run == current_turn.run_id and type(d.id) == "string" then
+                    current_turn.pending_calls[d.id] = nil
+                end
+            elseif kind == "compaction" or kind == "steer" then
+                if current_turn and d.run == current_turn.run_id then
+                    if next(current_turn.pending_calls) ~= nil then
+                        current_turn.unsettled_tools = true
+                    end
+                    current_turn.pending_calls = {}
+                end
+            elseif kind == "finish" then
+                if current_turn and d.run == current_turn.run_id then
+                    if next(current_turn.pending_calls) ~= nil then
+                        current_turn.unsettled_tools = true
+                    end
+                    current_turn.finished = true
+                    current_turn.finish_seq = expected_seq
+                end
+            end
+            after_seq = expected_seq
+            expected_seq = expected_seq + 1
+        end
+    end
+
+    if not target_index then
+        return nil, "未找到指定的消息，请刷新会话后重试"
+    end
+
+    if mode == "before" then
+        if target_index <= 1 then
+            return nil, "该消息前没有历史轮次，请直接新建会话"
+        end
+        local prev_turn = turns[target_index - 1]
+        if not prev_turn or not prev_turn.finished or prev_turn.unsettled_tools then
+            return nil, "前序轮次未完整结束或工具结果未确认，无法从此处分叉"
+        end
+        local target_turn = turns[target_index]
+        local cutoff = target_turn.ask_seq - 1
+        if cutoff < 1 then
+            return nil, "该消息前没有历史轮次，请直接新建会话"
+        end
+        return cutoff, nil
+    end
+
+    local target_turn = turns[target_index]
+    if not target_turn.finished or not target_turn.finish_seq or target_turn.unsettled_tools then
+        return nil, "所选消息所在轮次未完整结束或工具结果未确认，无法从此处分叉"
+    end
+    return target_turn.finish_seq, nil
+end
+
+---按 cutoff_seq 逐条复制父会话历史事件到新会话，先校验重放完整性，最后再写入 sessions 元数据。
+---任何中间步骤失败时都不会暴露半成品 sessions 元数据，并尽力清理已写入的残留历史事件。
+---@param app agent.App
+---@param src_session_id string
+---@param dst_session_id string
+---@param cutoff_seq integer
+---@param meta { title: string, forked_from: table, updated_at: integer }
+---@return agent.session.AgentSession
+function Store.fork_session(app, src_session_id, dst_session_id, cutoff_seq, meta)
+    local user = app.identity.user_id
+    assert(math.type(cutoff_seq) == "integer" and cutoff_seq >= 1, "无效的分叉截止序号")
+
+    local function cleanup_partial()
+        pcall(Store.delete_session, app, dst_session_id)
+    end
+
+    local ok_fork, result = pcall(function()
+        local from_seq = 1
+        while from_seq <= cutoff_seq do
+            local to_seq = math.min(cutoff_seq, from_seq + FORK_COPY_BATCH_SIZE - 1)
+            local copied = database("clone_history", user, src_session_id, dst_session_id, from_seq, to_seq)
+            assert(copied == (to_seq - from_seq + 1), "分叉历史复制数量不匹配")
+            from_seq = to_seq + 1
+        end
+
+        local valid, after_seq = {}, 0
+        while true do
+            local rows = Store.find_history_seq_page(user, dst_session_id, after_seq, 128)
+            if #rows == 0 then break end
+            for _, row in ipairs(rows) do
+                valid[#valid + 1] = row
+                after_seq = row.seq
+            end
+        end
+        assert(#valid == cutoff_seq, "分叉后历史记录数量不完整")
+
+        local restored = restore_session(app, dst_session_id, valid)
+        assert(not restored.read_only and restored.cloud_project, "分叉后的会话历史不完整")
+
+        restored.title = meta.title
+        restored.pinned = false
+        restored.title_locked = false
+        restored.title_auto_generated = true
+        restored.forked_from = normalize_forked_from(meta.forked_from)
+        restored.updated_at = math.max(math.tointeger(meta.updated_at) or 0, restored.updated_at or 0)
+        restored.has_session_meta = true
+        -- 最后写入 sessions 元数据，保证分叉过程原子对外可见。
+        save_session_meta(restored, session_meta_fields(restored))
+        return restored
+    end)
+
+    if not ok_fork then
+        cleanup_partial()
+        error(result, 0)
+    end
+    return result
 end
 
 return Store

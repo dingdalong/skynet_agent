@@ -160,6 +160,25 @@ export function isPreviewableImageName(filename: string): boolean {
     return /\.(?:png|jpe?g|webp|gif)$/i.test(filename.trim());
 }
 
+/** 仅允许合法的 http:// 或 https:// 外部链接；严禁 javascript:、data:、file: 等危险协议。 */
+export function parseSafeHttpUrl(
+    raw?: string | null,
+): { href: string; host: string } | null {
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            return null;
+        }
+        if (!parsed.host) return null;
+        return { href: parsed.href, host: parsed.host };
+    } catch {
+        return null;
+    }
+}
+
 const CODE_LANGUAGE_BY_EXT: Record<string, string> = {
     ts: "typescript",
     tsx: "tsx",

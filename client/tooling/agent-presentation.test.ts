@@ -53,6 +53,7 @@ import {
     isPreviewableImageName,
     isValidTimestampMs,
     messageDateLabel,
+    parseSafeHttpUrl,
     partitionToolCalls,
     presentToolCall,
     projectGroupStatusKind,
@@ -2643,5 +2644,45 @@ describe("agent UI presentation helpers", () => {
             descriptionError: expect.stringContaining("单行纯文本"),
             contentError: expect.stringContaining("不能为空"),
         });
+    });
+
+    it("only allows http/https links in Markdown and blocks javascript/data/file protocols", () => {
+        expect(parseSafeHttpUrl("https://example.com/docs?a=1")).toEqual({
+            href: "https://example.com/docs?a=1",
+            host: "example.com",
+        });
+        expect(parseSafeHttpUrl("http://localhost:8080/path")).toEqual({
+            href: "http://localhost:8080/path",
+            host: "localhost:8080",
+        });
+        expect(parseSafeHttpUrl("javascript:alert(1)")).toBeNull();
+        expect(parseSafeHttpUrl("JAVASCRIPT:alert(1)")).toBeNull();
+        expect(
+            parseSafeHttpUrl("data:text/html,<script>1</script>"),
+        ).toBeNull();
+        expect(parseSafeHttpUrl("file:///etc/passwd")).toBeNull();
+        expect(parseSafeHttpUrl("vbscript:msgbox(1)")).toBeNull();
+        expect(parseSafeHttpUrl("")).toBeNull();
+
+        const html = renderToStaticMarkup(
+            createElement(MessageRow, {
+                message: makeMessage({
+                    role: 2,
+                    status: 2,
+                    content:
+                        "安全 [官方文档](https://example.com/guide) 与危险 [恶意点击](javascript:alert(1)) 及 [数据链接](data:text/html,hi)",
+                }),
+                canRegenerate: true,
+                onRegenerate: () => {},
+                canFork: true,
+                onFork: () => {},
+            }),
+        );
+        expect(html).toContain('href="https://example.com/guide"');
+        expect(html).not.toMatch(/href\s*=\s*"javascript:/i);
+        expect(html).not.toMatch(/href\s*=\s*"data:/i);
+        expect(html).toContain("恶意点击");
+        expect(html).toContain('data-message-action="regenerate"');
+        expect(html).toContain('data-message-action="fork"');
     });
 });

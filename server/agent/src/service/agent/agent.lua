@@ -280,16 +280,20 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
     local messages = table.copy(self.messages)
     local text = {}
     local project_loaded = self.project_loaded
-    -- 会话根目录规则仅在会话开始时读取一次，后续轮次不再重读或改写前缀。
-    if self.tools and not project_loaded then
+    local project_root = self.options and self.options.project_root or nil
+    -- 主进程直接安全读取项目根目录 AGENTS.md / AGENTS.override.md（不触碰沙盒），
+    -- 与上下文末条 source=="project" 消息直比；仅在发生新增、修改或移除时向尾部追加更新消息。
+    if type(project_root) == "string" and project_root ~= "" then
         run.stage = "load_project"
-        local ok_rules, instructions = pcall(self.tools.runtime.project, self.tools.runtime, run,
-            self.options.project_instructions_max_bytes or 32768)
+        local workspace_label = (self.options and type(self.options.workspace) == "string"
+            and self.options.workspace ~= "") and self.options.workspace or "/workspace"
+        local max_bytes = (self.options and self.options.project_instructions_max_bytes) or 32768
+        local ok_rules, instructions = pcall(project.load, project_root, max_bytes, workspace_label)
         if not ok_rules then
             if Run.is_error(instructions) then error(instructions, 0) end
             error(Run.error("project_rules_error", tostring(instructions)), 0)
         end
-        local rule_message = project.message(instructions)
+        local rule_message = project.diff_message(messages, instructions)
         if rule_message then messages[#messages + 1] = rule_message end
         project_loaded = true
     end
@@ -307,7 +311,6 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
     local turn_has_response = false
     local auto_compact_disabled = false
     local consecutive_compactions = 0
-    local project_root = self.options and self.options.project_root or nil
     local current_user_msg = has_attachments
         and FilesHttp.build_user_message(project_root, user_input, attachments)
         or { role = "user", content = user_input, source = "user" }

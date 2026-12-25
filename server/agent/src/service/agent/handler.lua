@@ -176,6 +176,18 @@ function REQUEST:AgentSessionUpdateReq(args)
     return self:update_session(args)
 end
 
+function REQUEST:AgentSessionForkReq(args)
+    return self:fork_session(args)
+end
+
+function REQUEST:AgentSteerCancelReq(args)
+    return self:cancel_steer(args)
+end
+
+function REQUEST:AgentSteerEditReq(args)
+    return self:edit_steer(args)
+end
+
 local function clone_user_skills_for_proto(list)
     local out = {}
     for _, item in ipairs(list or {}) do

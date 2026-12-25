@@ -1,4 +1,4 @@
-import { memo, useId, useRef, useState } from "react";
+import { memo, useId, useRef, useState, type ReactNode } from "react";
 import {
     Avatar,
     Badge,
@@ -12,16 +12,23 @@ import {
     ChatToolCalls,
     CodeBlock,
     Collapsible,
+    Dialog,
+    DialogHeader,
     Divider,
     HStack,
     Icon,
     IconButton,
+    Layout,
+    LayoutContent,
+    LayoutFooter,
     Lightbox,
+    Link,
     Markdown,
     MetadataList,
     MetadataListItem,
     Spinner,
     Text,
+    TextArea,
     Thumbnail,
     Timestamp,
     Tooltip,
@@ -33,12 +40,19 @@ import {
 import {
     ArrowDownTrayIcon,
     ArrowPathIcon,
+    ArrowTopRightOnSquareIcon,
     CheckCircleIcon,
+    DocumentDuplicateIcon,
     DocumentTextIcon,
+    PencilSquareIcon,
     PhotoIcon,
     XCircleIcon,
 } from "@heroicons/react/24/outline";
 import { http } from "@skynet/app-sdk";
+import {
+    DEFAULT_MAX_MESSAGE_BYTES,
+    utf8ByteLength,
+} from "@skynet/agent-client/selectors";
 import { useOnlineImageAsset } from "./useOnlineImageAsset";
 import type {
     ChatAttachment,
@@ -59,6 +73,7 @@ import {
     formatTokenUsageDetail,
     formatToolImageName,
     isValidTimestampMs,
+    parseSafeHttpUrl,
     presentToolCall,
     type AssistantPart,
     type ToolCallPresentation,
@@ -68,12 +83,135 @@ import { AppliedPatchDiff, PatchFileHeader } from "./PatchDiff";
 
 const CHANGED_FILES_PAGE_SIZE = 24;
 
+function SafeMarkdownLink({
+    href,
+    children,
+}: {
+    href?: string;
+    children?: ReactNode;
+}) {
+    const [open, setOpen] = useState(false);
+    const showToast = useToast();
+    const { copy, isCopied } = useClipboard({ announce: "已复制链接" });
+    const safe = parseSafeHttpUrl(href);
+    if (!safe) {
+        return <Text>{children}</Text>;
+    }
+    return (
+        <>
+            <Link
+                href={safe.href}
+                hasUnderline
+                onClick={(event) => {
+                    event.preventDefault();
+                    setOpen(true);
+                }}
+            >
+                {children}
+            </Link>
+            {open && (
+                <Dialog
+                    isOpen
+                    width={460}
+                    purpose="form"
+                    data-safe-link-dialog="true"
+                    onOpenChange={(nextOpen) => {
+                        if (!nextOpen) setOpen(false);
+                    }}
+                >
+                    <Layout
+                        header={
+                            <DialogHeader
+                                title="打开外部链接"
+                                hasDivider
+                                onOpenChange={(nextOpen) => {
+                                    if (!nextOpen) setOpen(false);
+                                }}
+                            />
+                        }
+                        content={
+                            <LayoutContent>
+                                <VStack gap={2} width="100%">
+                                    <Text type="supporting" color="secondary">
+                                        {`目标站点：${safe.host}。请确认链接来源可信后再打开。`}
+                                    </Text>
+                                    <Card
+                                        variant="muted"
+                                        padding={2}
+                                        width="100%"
+                                    >
+                                        <Text
+                                            type="code"
+                                            style={{ overflowWrap: "anywhere" }}
+                                        >
+                                            {safe.href}
+                                        </Text>
+                                    </Card>
+                                </VStack>
+                            </LayoutContent>
+                        }
+                        footer={
+                            <LayoutFooter hasDivider>
+                                <HStack
+                                    hAlign="end"
+                                    gap={2}
+                                    wrap="wrap"
+                                    width="100%"
+                                >
+                                    <Button
+                                        label="取消"
+                                        variant="ghost"
+                                        onClick={() => setOpen(false)}
+                                    />
+                                    <Button
+                                        label={
+                                            isCopied ? "已复制链接" : "复制链接"
+                                        }
+                                        variant="secondary"
+                                        onClick={() => {
+                                            void copy(safe.href).then((ok) => {
+                                                showToast({
+                                                    uniqueID: "agent-link-copy",
+                                                    body: ok
+                                                        ? "已复制链接到剪贴板"
+                                                        : "无法写入剪贴板，请手动复制",
+                                                    type: ok ? "info" : "error",
+                                                    autoHideDuration: 2200,
+                                                });
+                                            });
+                                        }}
+                                    />
+                                    <Button
+                                        label="确认打开"
+                                        variant="primary"
+                                        icon={
+                                            <Icon
+                                                icon={ArrowTopRightOnSquareIcon}
+                                                size="sm"
+                                            />
+                                        }
+                                        onClick={() => {
+                                            setOpen(false);
+                                            window.open(
+                                                safe.href,
+                                                "_blank",
+                                                "noopener,noreferrer",
+                                            );
+                                        }}
+                                    />
+                                </HStack>
+                            </LayoutFooter>
+                        }
+                    />
+                </Dialog>
+            )}
+        </>
+    );
+}
+
 const safeContent: Partial<MarkdownComponents> = {
     link: ({ href, children }) => (
-        <Text>
-            {children}
-            {href?.trim() ? ` (${href.trim()})` : ""}
-        </Text>
+        <SafeMarkdownLink href={href}>{children}</SafeMarkdownLink>
     ),
     image: ({ alt }) => <Text>{alt || "图片"}</Text>,
     code: ({ code, language }) => (
@@ -909,6 +1047,13 @@ export const MessageRow = memo(function MessageRow({
     reduceMotion = false,
     canRetry,
     onRetry,
+    canEditResend,
+    onEditResend,
+    canRegenerate,
+    onRegenerate,
+    canFork,
+    onFork,
+    maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES,
     statusNotice,
 }: {
     message: Message;
@@ -917,10 +1062,20 @@ export const MessageRow = memo(function MessageRow({
     reduceMotion?: boolean;
     canRetry?: boolean;
     onRetry?: () => void;
+    canEditResend?: boolean;
+    onEditResend?: (message: Message, text: string) => void;
+    canRegenerate?: boolean;
+    onRegenerate?: (message: Message) => void;
+    canFork?: boolean;
+    onFork?: (message: Message) => void;
+    maxMessageBytes?: number;
     statusNotice?: string;
 }) {
     const showToast = useToast();
     const { copy, isCopied } = useClipboard({ announce: "已复制到剪贴板" });
+    const [editOpen, setEditOpen] = useState(false);
+    const [editText, setEditText] = useState("");
+    const [editError, setEditError] = useState("");
     const user = message.role === 1;
     const streaming = message.status === 1;
     const attachments = message.attachments ?? [];
@@ -936,14 +1091,44 @@ export const MessageRow = memo(function MessageRow({
           ? "已取消"
           : undefined;
     const canCopy = !!message.content && !streaming;
+    const showEditResend = Boolean(user && canEditResend && onEditResend);
+    const showRegenerate = Boolean(
+        !user && !streaming && canRegenerate && onRegenerate,
+    );
+    const showFork = Boolean(!user && !streaming && canFork && onFork);
     const messageUsage =
         !user && !streaming && message.usage && message.usage.requests > 0
             ? message.usage
             : null;
     const usageRef = useRef<HTMLSpanElement>(null);
+
+    const openEditDialog = () => {
+        setEditText(message.content);
+        setEditError("");
+        setEditOpen(true);
+    };
+    const submitEditResend = () => {
+        if (!editText.trim() && attachments.length === 0) {
+            setEditError("请输入消息内容");
+            return;
+        }
+        if (utf8ByteLength(editText) > maxMessageBytes) {
+            setEditError(`消息长度不能超过 ${maxMessageBytes} 字节`);
+            return;
+        }
+        setEditOpen(false);
+        setEditError("");
+        onEditResend?.(message, editText);
+    };
+
     const footer =
-        status || messageUsage || canCopy ? (
-            <HStack gap={1.5} vAlign="center">
+        status ||
+        messageUsage ||
+        canCopy ||
+        showEditResend ||
+        showRegenerate ||
+        showFork ? (
+            <HStack gap={1} vAlign="center">
                 {status && (
                     <Text type="supporting" color="secondary">
                         {status}
@@ -997,6 +1182,39 @@ export const MessageRow = memo(function MessageRow({
                                 }
                             });
                         }}
+                    />
+                )}
+                {showEditResend && (
+                    <IconButton
+                        data-message-action="edit-resend"
+                        label="编辑并重发"
+                        tooltip="编辑并从此处分叉重发"
+                        variant="ghost"
+                        size="sm"
+                        icon={<Icon icon={PencilSquareIcon} size="sm" />}
+                        onClick={openEditDialog}
+                    />
+                )}
+                {showRegenerate && (
+                    <IconButton
+                        data-message-action="regenerate"
+                        label="重新生成"
+                        tooltip="创建分支并重新生成此回复"
+                        variant="ghost"
+                        size="sm"
+                        icon={<Icon icon={ArrowPathIcon} size="sm" />}
+                        onClick={() => onRegenerate?.(message)}
+                    />
+                )}
+                {showFork && (
+                    <IconButton
+                        data-message-action="fork"
+                        label="从此分叉"
+                        tooltip="从此创建独立分支会话（共享同一项目文件）"
+                        variant="ghost"
+                        size="sm"
+                        icon={<Icon icon={DocumentDuplicateIcon} size="sm" />}
+                        onClick={() => onFork?.(message)}
                     />
                 )}
             </HStack>
@@ -1152,6 +1370,81 @@ export const MessageRow = memo(function MessageRow({
                         )}
                     </VStack>
                 </ChatMessageBubble>
+            )}
+            {editOpen && (
+                <Dialog
+                    isOpen
+                    width={520}
+                    purpose="form"
+                    data-edit-resend-dialog="true"
+                    onOpenChange={(open) => {
+                        if (!open) setEditOpen(false);
+                    }}
+                >
+                    <Layout
+                        header={
+                            <DialogHeader
+                                title="编辑并重发"
+                                hasDivider
+                                onOpenChange={(open) => {
+                                    if (!open) setEditOpen(false);
+                                }}
+                            />
+                        }
+                        content={
+                            <LayoutContent>
+                                <VStack gap={3} width="100%">
+                                    <Text type="supporting" color="secondary">
+                                        将基于此位置之前的内容创建新分支会话并发送修改后的消息，原会话历史保持不变（分支与原会话共享同一云端项目文件）。
+                                    </Text>
+                                    {attachments.length > 0 && (
+                                        <Badge
+                                            variant="info"
+                                            label={`保留原消息的 ${attachments.length} 个附件`}
+                                        />
+                                    )}
+                                    <TextArea
+                                        label="消息内容"
+                                        rows={5}
+                                        value={editText}
+                                        onChange={(value) => {
+                                            setEditText(value);
+                                            if (editError) setEditError("");
+                                        }}
+                                        status={
+                                            editError
+                                                ? {
+                                                      type: "error",
+                                                      message: editError,
+                                                  }
+                                                : undefined
+                                        }
+                                    />
+                                </VStack>
+                            </LayoutContent>
+                        }
+                        footer={
+                            <LayoutFooter hasDivider>
+                                <HStack hAlign="end" gap={2} width="100%">
+                                    <Button
+                                        label="取消"
+                                        variant="secondary"
+                                        onClick={() => setEditOpen(false)}
+                                    />
+                                    <Button
+                                        label="分叉并重发"
+                                        variant="primary"
+                                        isDisabled={
+                                            !editText.trim() &&
+                                            attachments.length === 0
+                                        }
+                                        onClick={submitEditResend}
+                                    />
+                                </HStack>
+                            </LayoutFooter>
+                        }
+                    />
+                </Dialog>
             )}
         </ChatMessage>
     );

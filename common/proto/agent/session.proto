@@ -279,3 +279,41 @@ message AgentCustomSkillDeleteRes {
   ErrorInfo error = 2;
   repeated CustomSkill skills = 3;
 }
+
+message AgentSessionForkReq {
+  string session_id = 1;
+  string anchor_message_id = 2;
+  // "after" | "before"
+  string mode = 3;
+}
+
+message AgentSessionForkRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  ChatSession chat_session = 3;
+}
+
+message AgentSteerCancelReq {
+  string session_id = 1;
+  string run_id = 2;
+  string steer_id = 3;
+}
+
+message AgentSteerCancelRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  ChatSession chat_session = 3;
+}
+
+message AgentSteerEditReq {
+  string session_id = 1;
+  string run_id = 2;
+  string steer_id = 3;
+  string text = 4;
+}
+
+message AgentSteerEditRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  ChatSession chat_session = 3;
+}

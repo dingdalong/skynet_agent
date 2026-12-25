@@ -148,6 +148,11 @@ export interface ChatMessage {
     attachments?: ChatAttachment[];
     usage?: TokenUsage | null;
 }
+export interface ForkSource {
+    session_id: string;
+    title: string;
+    message_id: string;
+}
 export interface ChatSession {
     cloud_project?: string;
     recovery_notice?: string;
@@ -168,6 +173,7 @@ export interface ChatSession {
         status_notice?: string;
         pinned?: boolean;
         title_locked?: boolean;
+        forked_from?: ForkSource | null;
     };
     model_id: string;
     permission_model_id: string;
@@ -269,6 +275,11 @@ export interface PendingRequest {
     cursor?: string;
     page?: number;
     chain?: number;
+    selectOnResponse?: boolean;
+    followUpChat?: {
+        text: string;
+        attachmentPaths: string[];
+    };
 }
 export interface CloudStorageUsage {
     used_bytes: number;

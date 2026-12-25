@@ -39,6 +39,7 @@ local MESSAGE_OVERHEAD = 6
 ---@field pinned boolean
 ---@field title_locked boolean
 ---@field title_auto_generated boolean
+---@field forked_from table?
 ---@field has_session_meta boolean
 ---@field _title_generating boolean
 ---@field _title_run agent.Run?
@@ -259,6 +260,7 @@ function AgentSession:ctor(owner, model_id, existing_id, cloud_project, reasonin
     self.pinned = false
     self.title_locked = false
     self.title_auto_generated = false
+    self.forked_from = nil
     self.has_session_meta = false
     self._title_generating = false
     self._title_run = nil
@@ -464,6 +466,7 @@ function AgentSession:_build_snapshot(start, messages)
             status_notice = self.run and self.run.status_notice or "",
             pinned = self.pinned == true,
             title_locked = self.title_locked == true,
+            forked_from = self.forked_from and table.deep_copy(self.forked_from) or nil,
         },
         recovery_notice = notice,
         read_only = self.read_only or self.storage_failed,
@@ -1259,6 +1262,50 @@ function AgentSession:answer_question(args)
         return failure(error_code.invalid_param, err or "回答内容无效")
     end
     return response or { ret = error_code.succ, chat_session = self:snapshot() }
+end
+
+---@param args table
+---@return table
+function AgentSession:cancel_steer(args)
+    if self.read_only or self.storage_failed then return failure(error_code.fail, "历史不完整，请另开会话") end
+    if type(args.run_id) ~= "string" or args.run_id == ""
+        or type(args.steer_id) ~= "string" or args.steer_id == "" then
+        return failure(error_code.invalid_param, "插话标识无效")
+    end
+    local run = self.run
+    if not run or run.id ~= args.run_id then
+        return failure(error_code.fail, "该插话已注入任务，无法撤回")
+    end
+    local ok, err = run:cancel_steer(args.steer_id)
+    if not ok then
+        return failure(error_code.fail, err or "该插话已注入任务，无法撤回")
+    end
+    self:_publish()
+    return { ret = error_code.succ, chat_session = self:snapshot() }
+end
+
+---@param args table
+---@return table
+function AgentSession:edit_steer(args)
+    if self.read_only or self.storage_failed then return failure(error_code.fail, "历史不完整，请另开会话") end
+    if type(args.run_id) ~= "string" or args.run_id == ""
+        or type(args.steer_id) ~= "string" or args.steer_id == "" then
+        return failure(error_code.invalid_param, "插话标识无效")
+    end
+    local text = args.text
+    if not self.valid_text(text) or not text:match("%S") then
+        return failure(error_code.invalid_param, "插话内容不能为空且不能超过长度限制")
+    end
+    local run = self.run
+    if not run or run.id ~= args.run_id then
+        return failure(error_code.fail, "该插话已注入任务，无法修改")
+    end
+    local ok, err = run:edit_steer(args.steer_id, text)
+    if not ok then
+        return failure(error_code.fail, err or "该插话已注入任务，无法修改")
+    end
+    self:_publish()
+    return { ret = error_code.succ, chat_session = self:snapshot() }
 end
 
 ---@param args table

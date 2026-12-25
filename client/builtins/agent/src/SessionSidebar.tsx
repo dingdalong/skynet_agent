@@ -32,6 +32,7 @@ import {
     BookmarkIcon,
     CloudIcon,
     Cog6ToothIcon,
+    DocumentDuplicateIcon,
     EllipsisHorizontalIcon,
     MagnifyingGlassIcon,
     SignalIcon,
@@ -439,7 +440,11 @@ function SessionGroups({
                                                       icon={
                                                           chat.session.pinned
                                                               ? BookmarkIcon
-                                                              : undefined
+                                                              : chat.session
+                                                                      .forked_from
+                                                                      ?.session_id
+                                                                ? DocumentDuplicateIcon
+                                                                : undefined
                                                       }
                                                       showTooltip={!isCollapsed}
                                                       isSelected={

@@ -1,6 +1,20 @@
 local cjson = require("cjson")
+local lfs = require("lfs")
+local filesystem = require("agent_filesystem")
+local workspace = require("agent.workspace")
 local FakeLlm = require("tests.support.fake_llm")
 local Prompts = require("agent.prompts")
+
+local function remove_tree(path)
+    if lfs.symlinkattributes(path, "mode") == "directory" then
+        for name in lfs.dir(path) do
+            if name ~= "." and name ~= ".." then remove_tree(path .. "/" .. name) end
+        end
+        assert(lfs.rmdir(path))
+    elseif lfs.symlinkattributes(path) then
+        assert(os.remove(path))
+    end
+end
 
 local VALID_SUMMARY = table.concat({
     "## 用户目标与要求",
@@ -62,9 +76,14 @@ local function make_tools_class(on_execute)
 end
 
 describe("Agent 上下文自动压缩", function()
-    local scope, fake_llm, agent, request, templates, tool_outputs, executed_calls, Compaction, Judge
+    local scope, fake_llm, agent, request, templates, tool_outputs, executed_calls, Compaction, Judge, project_root
 
     before_each(function()
+        project_root = os.tmpname()
+        assert(os.remove(project_root))
+        workspace.mkdir(project_root)
+        project_root = assert(filesystem.realpath(project_root))
+        filesystem.atomic_write(project_root .. "/AGENTS.md", "项目静态规则", false)
         templates = make_templates()
         tool_outputs = {}
         executed_calls = {}
@@ -88,6 +107,7 @@ describe("Agent 上下文自动压缩", function()
 
     after_each(function()
         scope:restore()
+        if project_root then remove_tree(project_root) end
     end)
 
     local function make_owner(recorded)
@@ -128,6 +148,7 @@ describe("Agent 上下文自动压缩", function()
             context_window = context_window or 600,
         }, templates, {
             workspace = "/workspace",
+            project_root = project_root,
             project_name = "测试项目",
             tools = {},
             tool_registry = { specs = TOOL_SPECS },

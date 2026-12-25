@@ -12,6 +12,7 @@ local Database = setmetatable(class(), { __index = Base })
 Database.commands = setmetatable({
     append_once = true,
     delete_session = true,
+    clone_history = true,
     search_history = true,
     inc_usage = true,
     query_usage = true,
@@ -101,6 +102,63 @@ function Database:delete_session(_, collection, user, session)
     self:write("delete", "history", "deletes", { q = { user_id = user, session_id = session }, limit = 0 })
     return self:write("delete", "sessions", "deletes",
         { q = { _id = user .. "/" .. session, user_id = user, session_id = session }, limit = 1 })
+end
+
+---按严格递增 seq 区间逐条复制父会话历史事件到新分叉会话（避免单文档 16 MiB 上限与压缩后丢失早期上下文）。
+---@param _ base.CommandContext
+---@param user_id string
+---@param src_session_id string
+---@param dst_session_id string
+---@param from_seq integer
+---@param to_seq integer
+---@return integer copied
+function Database:clone_history(_, user_id, src_session_id, dst_session_id, from_seq, to_seq)
+    assert(type(user_id) == "string" and user_id ~= "", "用户标识无效")
+    assert(type(src_session_id) == "string" and src_session_id ~= "", "源会话标识无效")
+    assert(type(dst_session_id) == "string" and dst_session_id ~= "" and dst_session_id ~= src_session_id,
+        "目标会话标识无效")
+    from_seq = math.tointeger(from_seq)
+    to_seq = math.tointeger(to_seq)
+    assert(from_seq and to_seq and from_seq >= 1 and to_seq >= from_seq, "复制序号范围无效")
+
+    local filter = {
+        user_id = user_id,
+        session_id = src_session_id,
+        seq = { ["$gte"] = from_seq, ["$lte"] = to_seq },
+    }
+    local cursor = self.get_collection(self.db, "history")
+        :find(filter)
+        :sort(bson.encode_order("seq", 1))
+    local _guard <close> = setmetatable({ cursor = cursor }, CURSOR_GUARD_MT)
+    local _ = _guard
+
+    local expected = from_seq
+    local copied = 0
+    while cursor:hasNext() do
+        local row = cursor:next()
+        assert(math.tointeger(row.seq) == expected, "源会话历史序号不连续")
+        local copy = {
+            _id = user_id .. "/" .. dst_session_id .. "/" .. expected,
+            user_id = user_id,
+            session_id = dst_session_id,
+            seq = expected,
+            schema_version = row.schema_version,
+            kind = row.kind,
+            created_at = row.created_at,
+            payload = row.payload,
+        }
+        if row.session_schema_version ~= nil then
+            copy.session_schema_version = row.session_schema_version
+        end
+        if row.search_text ~= nil then
+            copy.search_text = row.search_text
+        end
+        assert(self:append_once(nil, "history", copy) == 1, "复制历史事件写入未确认")
+        expected = expected + 1
+        copied = copied + 1
+    end
+    assert(copied == (to_seq - from_seq + 1), "源会话历史记录数量不完整")
+    return copied
 end
 
 ---按 created_at 倒序检索当前用户的会话历史正文，并按 session_id 去重合并会话元数据。

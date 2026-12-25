@@ -89,8 +89,8 @@ describe("任务 1.4 可见的任务计划清单（update_plan）", function()
             ["agent.tools.runtime"] = Runtime,
             ["agent.workspace"] = {
                 valid_name = function(name) return name == "项目" end,
-                existing = function() return "/workspace" end,
-                create = function() return "/workspace" end,
+                existing = function() return "/tmp" end,
+                create = function() return "/tmp" end,
                 binding = function(_, u, item)
                     return { directory = u .. "/projects-by-id/" .. item.storage_key, project_id = item.id }
                 end,

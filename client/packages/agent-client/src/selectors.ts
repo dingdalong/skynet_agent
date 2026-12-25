@@ -208,6 +208,22 @@ export function isCancellingRun(state: AgentState, target: string): boolean {
     );
 }
 
+export function isForkingSession(state: AgentState, target: string): boolean {
+    return Object.values(state.connection.pending).some(
+        (request) =>
+            request.name === "AgentSessionForkReq" && request.target === target,
+    );
+}
+
+export function isMutatingSteer(state: AgentState, target: string): boolean {
+    return Object.values(state.connection.pending).some(
+        (request) =>
+            (request.name === "AgentSteerCancelReq" ||
+                request.name === "AgentSteerEditReq") &&
+            request.target === target,
+    );
+}
+
 const REASONING_EFFORT_RANK: Record<ReasoningEffort, number> = {
     low: 0,
     medium: 1,

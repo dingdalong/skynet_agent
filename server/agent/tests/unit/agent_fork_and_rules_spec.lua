@@ -1,0 +1,784 @@
+local Scope = require("testkit.modules")
+local FakeLlm = require("tests.support.fake_llm")
+local error_code = require("error_code")
+local enum = require("enum")
+local cjson = require("cjson")
+local lfs = require("lfs")
+local filesystem = require("agent_filesystem")
+local workspace = require("agent.workspace")
+local protobuf = require("helper.protobuf")
+---@type luassert
+---@diagnostic disable-next-line: assign-type-mismatch
+local luassert = assert
+
+protobuf.load("../../common/proto", "agent/schema.proto")
+
+local function remove_tree(path)
+    if lfs.symlinkattributes(path, "mode") == "directory" then
+        for name in lfs.dir(path) do
+            if name ~= "." and name ~= ".." then remove_tree(path .. "/" .. name) end
+        end
+        assert(lfs.rmdir(path))
+    elseif lfs.symlinkattributes(path) then
+        assert(os.remove(path))
+    end
+end
+
+describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉与排队插话管理", function()
+    describe("AGENTS.md 主进程直读、尾部追加与压缩去重", function()
+        local root, scope, fake_llm
+
+        before_each(function()
+            root = os.tmpname()
+            assert(os.remove(root))
+            workspace.mkdir(root)
+            root = assert(filesystem.realpath(root))
+        end)
+
+        after_each(function()
+            if scope then
+                scope:restore()
+                scope = nil
+            end
+            remove_tree(root)
+        end)
+
+        it("纯聊天零沙盒调用，连续修改两次后压缩仅留最新版在冻结前缀；删除后压缩彻底清除", function()
+            local sandbox_starts = 0
+            local FakeRuntime = require("class")()
+            function FakeRuntime:ctor() end
+
+            function FakeRuntime:start()
+                sandbox_starts = sandbox_starts + 1
+                error("纯聊天不应启动沙盒", 0)
+            end
+
+            function FakeRuntime:project()
+                sandbox_starts = sandbox_starts + 1
+                error("不应通过沙盒读项目规则", 0)
+            end
+
+            function FakeRuntime:close() end
+
+            fake_llm, scope = FakeLlm.new({
+                ["agent.agent"] = false,
+                ["agent.compaction"] = false,
+                ["agent.prompts.project"] = false,
+                ["agent.tools.runtime"] = FakeRuntime,
+            })
+
+            local templates = {
+                base = "系统基础提示词",
+                tools = "工具提示词",
+                permissions = "权限提示词",
+                permission_judge = "判断提示词",
+                compaction = "请总结对话的目标、进度、下一步",
+            }
+            local Agent = require("agent.agent")
+            local Compaction = require("agent.compaction")
+            local Project = require("agent.prompts.project")
+
+            -- 写 v1 规则
+            filesystem.atomic_write(root .. "/AGENTS.md", "规则第一版：使用严格模式\n", false)
+            local agent = Agent:new({ context_window = 128000 }, templates, {
+                workspace = "/workspace",
+                project_root = root,
+                tools = { workspace_root = root, max_processes = 4, max_output_bytes = 65536, timeout_ms = 5000 },
+                tool_registry = { specs = {}, by_name = {} },
+                permission = { timeout_ticks = 100 },
+                session_id = "s-rules",
+            })
+
+            local seen_inputs = {}
+            fake_llm.response_handler = function(_, input)
+                seen_inputs[#seen_inputs + 1] = table.deep_copy(input)
+                if type(input[#input].content) == "string"
+                    and input[#input].content:find("请总结对话的目标", 1, true) then
+                    return "目标：核对规则；进度：已更新规则；下一步：继续执行。"
+                end
+                return "收到回复"
+            end
+
+            -- 第 1 轮：主进程读取 v1
+            luassert.are.equal("收到回复", agent:chat("第一轮问题", function() end))
+            luassert.are.equal(0, sandbox_starts)
+            local p1_idx
+            for idx, item in ipairs(seen_inputs[1]) do
+                if type(item.content) == "string"
+                    and item.content:find("# AGENTS.md instructions", 1, true) then
+                    p1_idx = idx
+                end
+            end
+            luassert.is_number(p1_idx)
+            luassert.is_not_nil(seen_inputs[1][p1_idx].content:find("规则第一版", 1, true))
+            luassert.is_not_nil(seen_inputs[1][p1_idx].content:find("/workspace/AGENTS.md", 1, true))
+            luassert.is_nil(seen_inputs[1][p1_idx].content:find(root, 1, true))
+
+            -- 第 2 轮：规则未变 → 零追加
+            luassert.are.equal("收到回复", agent:chat("第二轮问题", function() end))
+            local project_msgs_r2 = 0
+            for _, item in ipairs(seen_inputs[2]) do
+                if type(item.content) == "string"
+                    and item.content:find("# AGENTS.md instructions", 1, true) then
+                    project_msgs_r2 = project_msgs_r2 + 1
+                end
+            end
+            luassert.are.equal(1, project_msgs_r2)
+
+            -- 第 3 轮：改为 v2 → 旧前缀不变，v2 追加在尾部
+            local snapshot_before_v2 = table.deep_copy(seen_inputs[2])
+            filesystem.atomic_write(root .. "/AGENTS.md", "规则第二版：优先补充单测\n", false)
+            luassert.are.equal("收到回复", agent:chat("第三轮问题", function() end))
+            for i = 1, #snapshot_before_v2 do
+                luassert.are.same(snapshot_before_v2[i], seen_inputs[3][i])
+            end
+            luassert.is_not_nil(seen_inputs[3][#seen_inputs[3] - 1].content:find("规则第二版", 1, true))
+            luassert.are.equal("project", agent.messages[#agent.messages - 2].source)
+
+            -- 第 4 轮：改为 v3 → 再次尾部追加
+            filesystem.atomic_write(root .. "/AGENTS.md", "规则第三版：只输出中文\n", false)
+            luassert.are.equal("收到回复", agent:chat("第四轮问题", function() end))
+
+            -- 触发压缩：冻结前缀仅保留唯一最新版 v3，旧版 v1/v2 被去重清理
+            local run = require("agent.run"):new()
+            run.id = "r-compact"
+            local outcome = Compaction.run(agent, agent.messages, {
+                run = run,
+                at_turn_start = true,
+                mode = "proactive",
+                tools_specs = {},
+                current_run_id = run.id,
+            })
+            luassert.are.equal("completed", outcome.status)
+            local project_items = {}
+            for idx, item in ipairs(outcome.messages) do
+                if item.source == "project" then
+                    project_items[#project_items + 1] = { idx = idx, content = item.content }
+                end
+            end
+            luassert.are.equal(1, #project_items)
+            luassert.is_not_nil(project_items[1].content:find("规则第三版", 1, true))
+            luassert.is_nil(project_items[1].content:find("规则第一版", 1, true))
+            luassert.is_nil(project_items[1].content:find("规则第二版", 1, true))
+
+            -- 应用压缩后删除 AGENTS.md → 下一轮追加 removed 声明，再压缩后彻底丢弃
+            agent.messages = outcome.messages
+            luassert.is_true(os.remove(root .. "/AGENTS.md"))
+            luassert.are.equal("收到回复", agent:chat("第五轮问题", function() end))
+            local has_removed = false
+            for _, item in ipairs(agent.messages) do
+                if Project.is_removed_message(item) then has_removed = true end
+            end
+            luassert.is_true(has_removed)
+
+            local outcome2 = Compaction.run(agent, agent.messages, {
+                run = run,
+                at_turn_start = true,
+                mode = "proactive",
+                tools_specs = {},
+                current_run_id = run.id,
+            })
+            luassert.are.equal("completed", outcome2.status)
+            for _, item in ipairs(outcome2.messages) do
+                luassert.are_not.equal("project", item.source)
+            end
+            luassert.are.equal(0, sandbox_starts)
+        end)
+    end)
+
+    describe("克隆式会话分叉与排队插话撤回/编辑", function()
+        local scope
+
+        after_each(function()
+            if scope then
+                scope:restore()
+                scope = nil
+            end
+        end)
+
+        local function setup_service(opts)
+            opts = opts or {}
+            local storage_key = string.rep("c", 32)
+            local tasks, events, next_id, random_id = {}, {}, 0, 0
+            local db_sessions, db_history = {}, {}
+            local fail_clone_after = opts.fail_clone_after
+            local clone_calls = 0
+            local current_time = opts.start_time or 1700000000
+            local chat_handler = opts.chat_handler
+            local tool_gate = false
+
+            local provider = {
+                revision = "rev-1",
+                schema_version = 2,
+                default_model_id = "p1/m1",
+                permission_model_id = "",
+                providers = {
+                    {
+                        id = "p1",
+                        name = "供应商",
+                        api_mode = "openai_responses",
+                        base_url = "http://localhost",
+                        api_key = "k",
+                        reasoning_efforts = { "low", "medium", "high" },
+                        models = { { id = "m1", name = "模型1", context_window = 128000 } },
+                    },
+                },
+            }
+
+            local FakeAgent = require("class")()
+            function FakeAgent:ctor(llm_config, prompt_templates, options)
+                self.messages = {}
+                self.llm = { config = llm_config }
+                self.templates = prompt_templates
+                self.options = options
+                self.project_loaded = false
+            end
+
+            function FakeAgent:set_llm(main) self.llm = { config = main } end
+
+            function FakeAgent:estimate_context_tokens() return 100 end
+
+            function FakeAgent:close() end
+
+            function FakeAgent:chat(text, on_delta, run)
+                if chat_handler then
+                    return chat_handler(self, text, on_delta, run)
+                end
+                if tool_gate then coroutine.yield("paused") end
+                if run.cancelled then return nil, require("agent.run").error("llm_cancelled", "用户已取消生成") end
+                local reply = "回复：" .. text
+                on_delta(reply, "1:0:0:text")
+                if run.owner then
+                    run.owner:record("response", {
+                        run = run.id,
+                        text = reply,
+                        calls = {},
+                        items = {
+                            { role = "user",      content = text,  source = "user" },
+                            { role = "assistant", content = reply, source = "model" },
+                        },
+                    })
+                end
+                return reply
+            end
+
+            local FakeLlmBase = require("class")()
+            function FakeLlmBase:ctor(cfg, purpose)
+                self.config, self.purpose = cfg, purpose
+            end
+
+            function FakeLlmBase:stream() return "测试会话标题" end
+
+            local orig_os_time = os.time
+            scope = Scope.new({
+                agent = false,
+                ["agent.app"] = false,
+                ["agent.handler"] = false,
+                ["agent.session"] = false,
+                ["agent.persistence"] = false,
+                ["agent.projects"] = false,
+                ["agent.run"] = false,
+                ["agent.tools"] = false,
+                ["agent.agent"] = FakeAgent,
+                ["agent.llm.base"] = FakeLlmBase,
+                ["agent.workspace"] = {
+                    valid_name = function(name) return type(name) == "string" and name ~= "" end,
+                    existing = function() return "/tmp/test-fork-ws" end,
+                    create = function() return "/tmp/test-fork-ws" end,
+                    binding = function(_, u, item)
+                        return { directory = u .. "/projects-by-id/" .. item.storage_key, project_id = item.id }
+                    end,
+                },
+                ["agent.tools.runtime"] = { release = function() end },
+                ["skynet.crypt"] = {
+                    randomkey = function()
+                        random_id = random_id + 1
+                        return string.format("%08x", random_id)
+                    end,
+                    hexencode = function(v) return v end,
+                },
+                ["helper.protobuf"] = { attach = function() end, encode = protobuf.encode },
+                ["skynet.queue"] = function() return function(fn, ...) return fn(...) end end,
+                ["agent.prompts"] = {
+                    load_templates = function()
+                        return {
+                            base = "base",
+                            tools = "tools",
+                            permissions = "perm",
+                            permission_judge = "judge",
+                            compaction = "compact",
+                            ai_review = "review",
+                            title_summary = "总结标题",
+                        }
+                    end,
+                    title_summary_messages = function(_, u, a)
+                        return {
+                            { role = "system", content = "总结标题" },
+                            { role = "user", content = u .. "\n" .. a },
+                        }
+                    end,
+                },
+                ["etc.cfg"] = {
+                    agent = {
+                        storage_limit_mib = 5120,
+                        llm = { request_timeout_ticks = 100, default_context_window = 128000 },
+                        project_instructions_max_bytes = 32768,
+                        tools = { workspace_root = "/tmp/test-fork-ws" },
+                        permission = {},
+                        max_message_length = 20000,
+                        session_title_length = 24,
+                    },
+                },
+                skynet = {
+                    localname = function(name) return ({ [".app_endpoint"] = 10 })[name] end,
+                    now = function() return current_time * 100 end,
+                    timeout = function() end,
+                    genid = function()
+                        next_id = next_id + 1
+                        return next_id
+                    end,
+                    fork = function(cb) tasks[#tasks + 1] = coroutine.create(cb) end,
+                    sleep = function() end,
+                    yield = function() end,
+                    error = function() end,
+                },
+                log = { info = function() end, failure = function() end },
+                rpc = {
+                    call_timeout = function(_, _, cmd, a1, a2, a3, a4, a5)
+                        if cmd == "find_one" and a1 == "app_settings" then
+                            return error_code.succ, provider
+                        end
+                        if cmd == "find" and a1 == "settings" then
+                            return error_code.succ, {
+                                {
+                                    _id = a2.user_id .. "/projects",
+                                    user_id = a2.user_id,
+                                    schema_version = 1,
+                                    catalog = cjson.encode({
+                                        records = {
+                                            ["cloud/分叉项目"] = {
+                                                id = "project/" .. storage_key,
+                                                cloud_project = "分叉项目",
+                                                storage_key = storage_key,
+                                            },
+                                        },
+                                    }),
+                                },
+                            }
+                        end
+                        if cmd == "find" and a1 == "sessions" then
+                            local out = {}
+                            for _, doc in pairs(db_sessions) do
+                                if doc.user_id == a2.user_id then out[#out + 1] = table.deep_copy(doc) end
+                            end
+                            return error_code.succ, out
+                        end
+                        if cmd == "find" and a1 == "history" then
+                            local out = {}
+                            local gt_seq = type(a2.seq) == "table" and a2.seq["$gt"] or 0
+                            for _, doc in ipairs(db_history) do
+                                if doc.user_id == a2.user_id and doc.session_id == a2.session_id
+                                    and doc.seq > gt_seq then
+                                    out[#out + 1] = table.deep_copy(doc)
+                                end
+                            end
+                            table.sort(out, function(x, y) return x.seq < y.seq end)
+                            local limit = type(a3) == "table" and a3.limit or 64
+                            while #out > limit do table.remove(out) end
+                            return error_code.succ, out
+                        end
+                        if cmd == "find_page" and a1 == "history" then
+                            local out = {}
+                            for _, doc in ipairs(db_history) do
+                                if doc.user_id == a2.user_id and doc.session_id == a2.session_id then
+                                    out[#out + 1] = table.deep_copy(doc)
+                                end
+                            end
+                            return error_code.succ, { rows = out }
+                        end
+                        if cmd == "append_once" and a1 == "history" then
+                            db_history[#db_history + 1] = table.deep_copy(a2)
+                            return error_code.succ, 1
+                        end
+                        if cmd == "clone_history" then
+                            clone_calls = clone_calls + 1
+                            if fail_clone_after and clone_calls >= fail_clone_after then
+                                return error_code.call_fail, nil
+                            end
+                            local user_id, src_id, dst_id, from_seq, to_seq = a1, a2, a3, a4, a5
+                            local matched = {}
+                            for _, doc in ipairs(db_history) do
+                                if doc.user_id == user_id and doc.session_id == src_id
+                                    and doc.seq >= from_seq and doc.seq <= to_seq then
+                                    matched[#matched + 1] = doc
+                                end
+                            end
+                            table.sort(matched, function(x, y) return x.seq < y.seq end)
+                            for _, doc in ipairs(matched) do
+                                local copy = table.deep_copy(doc)
+                                copy._id = user_id .. "/" .. dst_id .. "/" .. copy.seq
+                                copy.session_id = dst_id
+                                db_history[#db_history + 1] = copy
+                            end
+                            return error_code.succ, #matched
+                        end
+                        if cmd == "delete_session" and a1 == "history" then
+                            local user_id, sid = a2, a3
+                            for i = #db_history, 1, -1 do
+                                if db_history[i].user_id == user_id and db_history[i].session_id == sid then
+                                    table.remove(db_history, i)
+                                end
+                            end
+                            db_sessions[user_id .. "/" .. sid] = nil
+                            return error_code.succ, 1
+                        end
+                        if cmd == "store_fields" and a1 == "sessions" then
+                            local existing = db_sessions[a2._id]
+                            if not existing then
+                                if type(a4) == "table" and a4.upsert == false then
+                                    return error_code.succ, 0
+                                end
+                                existing = table.deep_copy(a2)
+                                db_sessions[a2._id] = existing
+                            end
+                            for k, v in pairs(a3) do existing[k] = table.deep_copy(v) end
+                            return error_code.succ, 1
+                        end
+                        return error_code.succ, 1
+                    end,
+                    send = function(_, command, username, name, args)
+                        if command == "publish" then
+                            events[#events + 1] = { username = username, name = name, args = table.deep_copy(args) }
+                            assert(protobuf.encode("skynet.agent.v1." .. name, args))
+                        end
+                        return error_code.succ
+                    end,
+                },
+            })
+            os.time = function() return current_time end
+            local orig_restore = scope.restore
+            scope.restore = function(s)
+                os.time = orig_os_time
+                orig_restore(s)
+            end
+
+            require("agent.tools").discover = function() return { specs = {}, by_name = {} } end
+            local Service = require("agent")
+            local service = Service:new()
+            service:init()
+
+            return {
+                service = service,
+                tasks = tasks,
+                events = events,
+                db_sessions = db_sessions,
+                db_history = db_history,
+                set_time = function(t) current_time = t end,
+                set_tool_gate = function(v) tool_gate = v end,
+                req = function(name, args)
+                    local res = service:handle_request(
+                        { source = 10 },
+                        { username = "alice", user_id = "u-alice" },
+                        name,
+                        args or {}
+                    )
+                    local res_name = name:gsub("Req$", "Res")
+                    assert(protobuf.encode("skynet.agent.v1." .. res_name, res))
+                    return res
+                end,
+            }
+        end
+
+        it("压缩后的长会话可从压缩点之前的第 2 轮分叉，还原完整早期上下文与历史 plan，重启不丢标题与时间", function()
+            local turn = 0
+            local env = setup_service({
+                start_time = 1700000100,
+                chat_handler = function(_, text, on_delta, run)
+                    turn = turn + 1
+                    local reply = "第" .. turn .. "轮答复：" .. text
+                    on_delta(reply, "1:0:0:text")
+                    if turn == 2 then
+                        run.owner:set_plan(run, {
+                            { title = "步骤一", status = "done" },
+                            { title = "步骤二", status = "in_progress" },
+                        })
+                    elseif turn == 3 then
+                        -- 第 3 轮写入一次压缩事件，把内存旧上下文替换为摘要
+                        local block = run.owner:begin_compaction(run, 90000)
+                        run.owner:finish_compaction(run, block, "completed", 12000, {
+                            { role = "user", source = "compaction", content = "<conversation_summary>已压缩第1-2轮</conversation_summary>" },
+                        })
+                    end
+                    run.owner:record("response", {
+                        run = run.id,
+                        text = reply,
+                        calls = {},
+                        items = {
+                            { role = "user",      content = text,  source = "user" },
+                            { role = "assistant", content = reply, source = "model" },
+                        },
+                    })
+                    return reply
+                end,
+            })
+
+            env.req("AgentSnapshotReq")
+            -- 第 1 轮
+            local r1 = env.req("AgentChatReq", { cloud_project = "分叉项目", text = "第一轮早期需求" })
+            local parent_id = r1.chat_session.session.id
+            luassert.is_true(coroutine.resume(env.tasks[1]))
+            -- 把父会话置顶并手动锁名，确认分叉后子会话不继承 pinned / title_locked
+            env.req("AgentSessionUpdateReq", { session_id = parent_id, title = "主需求讨论" })
+            env.req("AgentSessionUpdateReq", { session_id = parent_id, pinned = true })
+
+            -- 第 2 轮（带 plan）
+            env.set_time(1700000200)
+            env.req("AgentChatReq", { session_id = parent_id, text = "第二轮方案细化" })
+            local t2_idx = #env.tasks
+            luassert.is_true(coroutine.resume(env.tasks[t2_idx]))
+            local parent_session = env.service.users.alice.sessions[parent_id]
+            local turn2_assistant_id = parent_session.messages[4].id
+            local turn2_user_id = parent_session.messages[3].id
+            local turn1_user_id = parent_session.messages[1].id
+
+            -- 第 3 轮（发生压缩）
+            env.set_time(1700000300)
+            env.req("AgentChatReq", { session_id = parent_id, text = "第三轮触发压缩" })
+            luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+
+            -- 时间前进到 1700001000，从压缩点之前的第 2 轮助手消息分叉（mode = "after"）
+            env.set_time(1700001000)
+            local fork_res = env.req("AgentSessionForkReq", {
+                session_id = parent_id,
+                anchor_message_id = turn2_assistant_id,
+                mode = "after",
+            })
+            luassert.are.equal(error_code.succ, fork_res.ret)
+            local child_snap = fork_res.chat_session.session
+            local child_id = child_snap.id
+            luassert.are_not.equal(parent_id, child_id)
+            luassert.are.equal("主需求讨论（分支）", child_snap.title)
+            luassert.is_false(child_snap.pinned)
+            luassert.is_false(child_snap.title_locked)
+            luassert.are.equal(1700001000 * 1000, child_snap.updated_at)
+            luassert.are.same({
+                session_id = parent_id,
+                title = "主需求讨论",
+                message_id = turn2_assistant_id,
+            }, child_snap.forked_from)
+            luassert.are.same({
+                { title = "步骤一", status = "done" },
+                { title = "步骤二", status = "in_progress" },
+            }, child_snap.plan)
+
+            -- 核对子会话内存还原的早期完整上下文（不含第 3 轮压缩摘要，完整保留第 1-2 轮）
+            local child_obj = env.service.users.alice.sessions[child_id]
+            luassert.are.equal(4, #child_obj.messages)
+            luassert.are.equal("第一轮早期需求", child_obj.messages[1].content)
+            luassert.are.equal("第二轮方案细化", child_obj.messages[3].content)
+            local found_turn1_ctx, found_compaction_ctx = false, false
+            for _, item in ipairs(child_obj.saved_context) do
+                if item.content == "第一轮早期需求" then found_turn1_ctx = true end
+                if item.source == "compaction" then found_compaction_ctx = true end
+            end
+            luassert.is_true(found_turn1_ctx)
+            luassert.is_false(found_compaction_ctx)
+
+            -- 测试 mode="before" 第 2 轮：只保留第 1 轮（2 条消息）
+            local before_res = env.req("AgentSessionForkReq", {
+                session_id = parent_id,
+                anchor_message_id = turn2_user_id,
+                mode = "before",
+            })
+            luassert.are.equal(error_code.succ, before_res.ret)
+            local before_obj = env.service.users.alice.sessions[before_res.chat_session.session.id]
+            luassert.are.equal(2, #before_obj.messages)
+            luassert.are.equal("第一轮早期需求", before_obj.messages[1].content)
+
+            -- 首轮 mode="before" 拒绝
+            local first_before = env.req("AgentSessionForkReq", {
+                session_id = parent_id,
+                anchor_message_id = turn1_user_id,
+                mode = "before",
+            })
+            luassert.are.equal(error_code.invalid_param, first_before.ret)
+
+            -- 模拟服务重启 + 删除父会话 → 首次打开子会话触发 Store.reload 重放
+            local del_res = env.req("AgentSessionDeleteReq", { session_id = parent_id })
+            luassert.are.equal(error_code.succ, del_res.ret)
+            env.service.users.alice = nil
+            local snap_after_restart = env.req("AgentSnapshotReq")
+            luassert.are.equal(error_code.succ, snap_after_restart.ret)
+            local hist_res = env.req("AgentSessionHistoryReq", { session_id = child_id, before = 0 })
+            luassert.are.equal(error_code.succ, hist_res.ret)
+            local reloaded = hist_res.chat_session.session
+            -- 关键验收：重放旧历史后，“（分支）”标题、forked_from、pinned=false、title_locked=false、以及较新 updated_at 原样保持
+            luassert.are.equal("主需求讨论（分支）", reloaded.title)
+            luassert.is_false(reloaded.pinned)
+            luassert.is_false(reloaded.title_locked)
+            luassert.are.equal(1700001000 * 1000, reloaded.updated_at)
+            luassert.are.same({
+                session_id = parent_id,
+                title = "主需求讨论",
+                message_id = turn2_assistant_id,
+            }, reloaded.forked_from)
+            luassert.are.equal(4, #reloaded.messages)
+            luassert.are.same({
+                { title = "步骤一", status = "done" },
+                { title = "步骤二", status = "in_progress" },
+            }, reloaded.plan)
+        end)
+
+        it("流式中禁止分叉；复制中途失败不暴露半成品 sessions 且清理残留 history", function()
+            local env = setup_service({ fail_clone_after = 1 })
+            env.req("AgentSnapshotReq")
+            env.set_tool_gate(true)
+            local r1 = env.req("AgentChatReq", { cloud_project = "分叉项目", text = "运行中任务" })
+            local sid = r1.chat_session.session.id
+            local msg_id = r1.chat_session.session.messages[2].id
+            -- 协程挂起在运行中
+            luassert.is_true(coroutine.resume(env.tasks[1]))
+
+            local running_fork = env.req("AgentSessionForkReq", {
+                session_id = sid,
+                anchor_message_id = msg_id,
+                mode = "after",
+            })
+            luassert.are.equal(error_code.server_busy, running_fork.ret)
+
+            -- 让首轮结束，再测 clone_history 失败时的回滚清理
+            env.set_tool_gate(false)
+            luassert.is_true(coroutine.resume(env.tasks[1]))
+            local history_before = #env.db_history
+            local failed_fork = env.req("AgentSessionForkReq", {
+                session_id = sid,
+                anchor_message_id = msg_id,
+                mode = "after",
+            })
+            luassert.are.equal(error_code.call_fail, failed_fork.ret)
+            -- sessions 中仅存在父会话，没有任何半成品分支
+            local session_count = 0
+            for _ in pairs(env.db_sessions) do session_count = session_count + 1 end
+            luassert.are.equal(1, session_count)
+            luassert.are.equal(history_before, #env.db_history)
+        end)
+
+        it("工具缺结果的半截历史边界禁止分叉", function()
+            local env = setup_service({
+                chat_handler = function(_, text, _on_delta, run)
+                    -- 写入含未决工具调用的 response，但故意不写 result 直接结束（模拟异常中断半截态）
+                    run.owner:record("response", {
+                        run = run.id,
+                        text = "",
+                        calls = { { call_id = "call-missing", name = "read_file", arguments = '{"path":"a.lua"}' } },
+                        items = {
+                            { role = "user", content = text, source = "user" },
+                            {
+                                type = "function_call",
+                                call_id = "call-missing",
+                                name = "read_file",
+                                arguments = '{"path":"a.lua"}',
+                                source = "model",
+                            },
+                        },
+                    })
+                    return nil, require("agent.run").error("llm_cancelled", "中断")
+                end,
+            })
+            env.req("AgentSnapshotReq")
+            local r1 = env.req("AgentChatReq", { cloud_project = "分叉项目", text = "带未决工具的任务" })
+            local sid = r1.chat_session.session.id
+            local msg_id = r1.chat_session.session.messages[2].id
+            luassert.is_true(coroutine.resume(env.tasks[1]))
+
+            local fork_res = env.req("AgentSessionForkReq", {
+                session_id = sid,
+                anchor_message_id = msg_id,
+                mode = "after",
+            })
+            luassert.are.equal(error_code.invalid_param, fork_res.ret)
+            luassert.is_not_nil(fork_res.error.message:find("工具结果未确认", 1, true))
+        end)
+
+        it("排队插话在未消费时支持编辑与撤回，消费后返回明确拒绝提示", function()
+            local env
+            env = setup_service({
+                chat_handler = function(_, text, on_delta, run)
+                    coroutine.yield("before_drain")
+                    local drained = run:drain_steers()
+                    coroutine.yield({ drained = drained })
+                    local reply = "处理完成：" .. text
+                    on_delta(reply, "1:0:0:text")
+                    run.owner:record("response", {
+                        run = run.id,
+                        text = reply,
+                        calls = {},
+                        items = {
+                            { role = "user",      content = text,  source = "user" },
+                            { role = "assistant", content = reply, source = "model" },
+                        },
+                    })
+                    return reply
+                end,
+            })
+
+            env.req("AgentSnapshotReq")
+            local r1 = env.req("AgentChatReq", { cloud_project = "分叉项目", text = "长任务" })
+            local sid = r1.chat_session.session.id
+            local run_id = r1.chat_session.session.run_id
+            luassert.is_true(coroutine.resume(env.tasks[1]))
+
+            -- 发送两条排队插话
+            local s1 = env.req("AgentChatReq", { session_id = sid, text = "插话一" })
+            local s2 = env.req("AgentChatReq", { session_id = sid, text = "插话二" })
+            luassert.are.equal(error_code.succ, s1.ret)
+            luassert.are.equal(error_code.succ, s2.ret)
+            local steers = s2.chat_session.session.pending_steers
+            luassert.are.equal(2, #steers)
+
+            -- 编辑第一条插话
+            local edited = env.req("AgentSteerEditReq", {
+                session_id = sid,
+                run_id = run_id,
+                steer_id = steers[1].id,
+                text = "插话一（已修改）",
+            })
+            luassert.are.equal(error_code.succ, edited.ret)
+            luassert.are.equal("插话一（已修改）", edited.chat_session.session.pending_steers[1].text)
+
+            -- 撤回第二条插话
+            local cancelled = env.req("AgentSteerCancelReq", {
+                session_id = sid,
+                run_id = run_id,
+                steer_id = steers[2].id,
+            })
+            luassert.are.equal(error_code.succ, cancelled.ret)
+            luassert.are.equal(1, #cancelled.chat_session.session.pending_steers)
+            luassert.are.equal(steers[1].id, cancelled.chat_session.session.pending_steers[1].id)
+
+            -- 推进协程触发 drain_steers() 消费剩余的第一条插话
+            local ok_step, yielded = coroutine.resume(env.tasks[1])
+            luassert.is_true(ok_step)
+            luassert.are.equal(1, #yielded.drained)
+            luassert.are.equal("插话一（已修改）", yielded.drained[1].text)
+
+            -- 消费后再编辑或撤回同一条插话，明确拒绝提示
+            local late_edit = env.req("AgentSteerEditReq", {
+                session_id = sid,
+                run_id = run_id,
+                steer_id = steers[1].id,
+                text = "太晚了",
+            })
+            luassert.are.equal(error_code.fail, late_edit.ret)
+            luassert.is_not_nil(late_edit.error.message:find("已注入任务", 1, true))
+
+            local late_cancel = env.req("AgentSteerCancelReq", {
+                session_id = sid,
+                run_id = run_id,
+                steer_id = steers[1].id,
+            })
+            luassert.are.equal(error_code.fail, late_cancel.ret)
+            luassert.is_not_nil(late_cancel.error.message:find("已注入任务", 1, true))
+        end)
+    end)
+end)

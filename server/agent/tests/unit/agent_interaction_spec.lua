@@ -90,8 +90,8 @@ local function create_service_harness(opts)
         ["agent.tools.runtime"] = Runtime,
         ["agent.workspace"] = {
             valid_name = function(name) return name == "项目" end,
-            existing = function() return "/workspace" end,
-            create = function(_, _, key) return "/workspace/" .. key end,
+            existing = function() return "/tmp" end,
+            create = function(_, _, key) return "/tmp/" .. key end,
             binding = function(_, username, item)
                 return {
                     directory = username .. "/projects-by-id/" .. item.storage_key,

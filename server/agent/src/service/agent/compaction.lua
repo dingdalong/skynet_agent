@@ -626,13 +626,25 @@ function Compaction.run(agent, messages, opts)
         }
     end
 
-    -- 首轮崩溃恢复后 AGENTS.md 可能曾被追加在恢复的用户消息之后；重建时将其归位到冻结前缀尾部以免丢失。
+    -- 合并去重上下文中所有历史版本的根目录项目规则（AGENTS.md）：仅保留最后一条最新版并归位到冻结前缀尾部；
+    -- 若最新版为“已移除”声明则一并丢弃，避免旧版本继续占用上下文。
+    local Project = require("agent.prompts.project")
     local rebuilt_prefix = {}
-    for _, item in ipairs(frozen_prefix) do rebuilt_prefix[#rebuilt_prefix + 1] = item end
+    local latest_project = nil
+    for _, item in ipairs(frozen_prefix) do
+        if item.source == "project" then
+            latest_project = item
+        else
+            rebuilt_prefix[#rebuilt_prefix + 1] = item
+        end
+    end
     for _, item in ipairs(compactable_history) do
         if item.source == "project" then
-            rebuilt_prefix[#rebuilt_prefix + 1] = table.deep_copy(item)
+            latest_project = item
         end
+    end
+    if latest_project and not Project.is_removed_message(latest_project) then
+        rebuilt_prefix[#rebuilt_prefix + 1] = table.deep_copy(latest_project)
     end
 
     local MediaImage = require("agent.media_image")

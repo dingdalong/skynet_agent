@@ -10,6 +10,7 @@ import {
 import { createRoot } from "react-dom/client";
 import {
     AppShell,
+    Badge,
     Banner,
     Button,
     Center,
@@ -51,9 +52,11 @@ import {
     creatingProject,
     isAnsweringQuestion,
     isCancellingRun,
+    isForkingSession,
     isSending,
     latestAssistant,
     pendingQuestion,
+    resolveMaxMessageBytes,
 } from "@skynet/agent-client/selectors";
 import type { AgentState, ChatMessage } from "@skynet/agent-client/types";
 import { Composer, type ComposerHandle, type Send } from "./Composer";
@@ -303,6 +306,38 @@ function Agent() {
             runId: lastRunIdForRetry,
         });
     }, [lastRunIdForRetry, selectedIdForRetry, send]);
+    const editResendMessage = useCallback(
+        (message: ChatMessage, text: string) => {
+            if (!selectedIdForRetry) return;
+            void send("message.edit_resend", {
+                session_id: selectedIdForRetry,
+                message_id: message.id,
+                text,
+            });
+        },
+        [selectedIdForRetry, send],
+    );
+    const regenerateMessage = useCallback(
+        (message: ChatMessage) => {
+            if (!selectedIdForRetry) return;
+            void send("message.regenerate", {
+                session_id: selectedIdForRetry,
+                message_id: message.id,
+            });
+        },
+        [selectedIdForRetry, send],
+    );
+    const forkFromMessage = useCallback(
+        (message: ChatMessage) => {
+            if (!selectedIdForRetry) return;
+            void send("session.fork", {
+                session_id: selectedIdForRetry,
+                anchor_message_id: message.id,
+                mode: "after",
+            });
+        },
+        [selectedIdForRetry, send],
+    );
     const toggleSidebar = () => {
         if (wide) setSidebarCollapsed((collapsed) => !collapsed);
         else setDrawerOpen((open) => !open);
@@ -539,6 +574,23 @@ function Agent() {
         !state.syncing &&
         online &&
         !isSending(state, state.selectedId);
+    const canOperateMessages =
+        !!session &&
+        !session.session.run_id &&
+        !session.read_only &&
+        !session.needs_workspace &&
+        !state.syncing &&
+        online &&
+        !isSending(state, state.selectedId) &&
+        !isForkingSession(state, state.selectedId);
+    const maxMessageBytes = resolveMaxMessageBytes(state);
+    const forkedFrom = session?.session.forked_from?.session_id
+        ? session.session.forked_from
+        : null;
+    const forkParentExists = Boolean(
+        forkedFrom && state.sessions[forkedFrom.session_id],
+    );
+    const showForkBanner = Boolean(forkedFrom && !shortViewport);
     const reduceMotion = snapshot?.preferences.reduceMotion ?? false;
     const showOfflineBanner =
         !!session && !online && !error && !state.notice && !!connection;
@@ -550,6 +602,7 @@ function Agent() {
     ].includes(state.connection.status);
     const hasHeaderContent =
         showProjectTopBar ||
+        showForkBanner ||
         showOfflineBanner ||
         Boolean(session?.recovery_notice) ||
         Boolean(error || state.notice);
@@ -770,6 +823,54 @@ function Agent() {
                                                     />
                                                 </HStack>
                                             )}
+                                        {showForkBanner && forkedFrom && (
+                                            <HStack
+                                                data-agent-fork-banner="true"
+                                                hAlign="between"
+                                                vAlign="center"
+                                                gap={2}
+                                                width="100%"
+                                                paddingInline={wide ? 5 : 3}
+                                                paddingBlock={1}
+                                            >
+                                                <HStack
+                                                    gap={1.5}
+                                                    vAlign="center"
+                                                    style={{
+                                                        minWidth: 0,
+                                                        flex: 1,
+                                                    }}
+                                                >
+                                                    <Badge
+                                                        variant="neutral"
+                                                        label="分支"
+                                                    />
+                                                    <Text
+                                                        type="supporting"
+                                                        color="secondary"
+                                                        maxLines={1}
+                                                        style={{ minWidth: 0 }}
+                                                    >
+                                                        {`源自「${forkedFrom.title || "原会话"}」· 独立对话，共享同一云端项目文件`}
+                                                    </Text>
+                                                </HStack>
+                                                {forkParentExists && (
+                                                    <Button
+                                                        label="查看原会话"
+                                                        size="sm"
+                                                        variant="ghost"
+                                                        style={{
+                                                            flexShrink: 0,
+                                                        }}
+                                                        onClick={() =>
+                                                            selectSession(
+                                                                forkedFrom.session_id,
+                                                            )
+                                                        }
+                                                    />
+                                                )}
+                                            </HStack>
+                                        )}
                                         {showOfflineBanner && (
                                             <Banner
                                                 status={
@@ -1051,6 +1152,26 @@ function Agent() {
                                                     ? session.session
                                                           .status_notice
                                                     : undefined;
+                                            const canEditThis =
+                                                canOperateMessages &&
+                                                message.role === 1 &&
+                                                message.status === 2;
+                                            const pairedUser =
+                                                message.role === 2 &&
+                                                previous?.role === 1
+                                                    ? previous
+                                                    : undefined;
+                                            const canRegenerateThis =
+                                                canOperateMessages &&
+                                                message.role === 2 &&
+                                                message.status !== 1 &&
+                                                canRetryUserMessage(pairedUser);
+                                            const canForkThis =
+                                                canOperateMessages &&
+                                                message.role === 2 &&
+                                                (message.status === 2 ||
+                                                    message.status === 3 ||
+                                                    message.status === 4);
                                             return (
                                                 <Fragment key={message.id}>
                                                     {dateLabel && (
@@ -1074,6 +1195,31 @@ function Agent() {
                                                             isRetryableLast
                                                                 ? retryLast
                                                                 : undefined
+                                                        }
+                                                        canEditResend={
+                                                            canEditThis
+                                                        }
+                                                        onEditResend={
+                                                            canEditThis
+                                                                ? editResendMessage
+                                                                : undefined
+                                                        }
+                                                        canRegenerate={
+                                                            canRegenerateThis
+                                                        }
+                                                        onRegenerate={
+                                                            canRegenerateThis
+                                                                ? regenerateMessage
+                                                                : undefined
+                                                        }
+                                                        canFork={canForkThis}
+                                                        onFork={
+                                                            canForkThis
+                                                                ? forkFromMessage
+                                                                : undefined
+                                                        }
+                                                        maxMessageBytes={
+                                                            maxMessageBytes
                                                         }
                                                         statusNotice={
                                                             activeStatusNotice

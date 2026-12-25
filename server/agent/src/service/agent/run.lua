@@ -329,6 +329,37 @@ function Run:drain_steers()
     return drained
 end
 
+---撤回尚未被 drain_steers() 注入的排队插话。
+---@param steer_id string
+---@return boolean, string?
+function Run:cancel_steer(steer_id)
+    if self.cancelled then return false, "任务已停止，无法撤回插话" end
+    if self.finalizing then return false, "当前任务正在收尾，该插话已无法撤回" end
+    for index, item in ipairs(self.pending_steers) do
+        if item.id == steer_id then
+            table.remove(self.pending_steers, index)
+            return true, nil
+        end
+    end
+    return false, "该插话已注入任务，无法撤回"
+end
+
+---修改尚未被 drain_steers() 注入的排队插话正文。
+---@param steer_id string
+---@param text string
+---@return boolean, string?
+function Run:edit_steer(steer_id, text)
+    if self.cancelled then return false, "任务已停止，无法修改插话" end
+    if self.finalizing then return false, "当前任务正在收尾，该插话已无法修改" end
+    for _, item in ipairs(self.pending_steers) do
+        if item.id == steer_id then
+            item.text = text
+            return true, nil
+        end
+    end
+    return false, "该插话已注入任务，无法修改"
+end
+
 ---在退避等待期间可被 cancel() 或关服立即唤醒中断。
 ---@param delay_ms integer
 ---@return boolean completed 正常等满返回 true；等待前或等待期间被取消返回 false

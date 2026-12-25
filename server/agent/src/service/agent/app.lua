@@ -247,6 +247,116 @@ function App:update_session(args)
     return session:update_meta(args)
 end
 
+---@param raw_title string?
+---@return string
+local function make_fork_title(raw_title)
+    local base = type(raw_title) == "string" and (raw_title:match("^%s*(.-)%s*$") or "") or ""
+    if base == "" then base = "会话" end
+    local suffix = "（分支）"
+    if #base >= #suffix and base:sub(- #suffix) == suffix then
+        return base
+    end
+    local max_chars = 64 - (utf8.len(suffix) or 4)
+    local char_len = utf8.len(base)
+    if char_len and char_len > max_chars then
+        local cut = utf8.offset(base, max_chars + 1)
+        if cut then base = base:sub(1, cut - 1) end
+    end
+    local max_bytes = 255 - #suffix
+    if #base > max_bytes then
+        base = require("agent.tools").utf8_prefix(base, max_bytes)
+    end
+    return base .. suffix
+end
+
+---@param args table
+---@return table
+function App:fork_session(args)
+    local parent = self.sessions[args.session_id]
+    if not parent then return failure(error_code.fail, "会话不存在或已经失效") end
+    if parent.read_only or parent.storage_failed then
+        return failure(error_code.fail, "会话历史不完整，无法分叉")
+    end
+    if parent.needs_workspace then
+        return failure(error_code.fail, "原项目目录不可用，请先重建项目目录")
+    end
+    if parent.run then
+        return failure(error_code.server_busy, "当前会话有任务正在执行，请等待完成或停止后再分叉", true)
+    end
+    local anchor_message_id = type(args.anchor_message_id) == "string" and args.anchor_message_id or ""
+    if anchor_message_id == "" then
+        return failure(error_code.invalid_param, "缺少分叉锚点消息标识")
+    end
+    local mode = type(args.mode) == "string" and args.mode ~= "" and args.mode or "after"
+    if mode ~= "after" and mode ~= "before" then
+        return failure(error_code.invalid_param, "无效的分叉模式")
+    end
+
+    local Store = require("agent.persistence")
+    local ok_loc, cutoff_seq, loc_err = pcall(
+        Store.locate_fork_cutoff,
+        self.identity.user_id,
+        parent.id,
+        anchor_message_id,
+        mode
+    )
+    if not ok_loc then
+        log.failure("agent.app", "fork locate_cutoff session=" .. parent.id, cutoff_seq)
+        return failure(error_code.call_fail, "读取会话历史失败，请稍后重试", true)
+    end
+    if not cutoff_seq then
+        return failure(error_code.invalid_param, loc_err or "无法从所选位置分叉")
+    end
+
+    local crypt = require("skynet.crypt")
+    local skynet = require("skynet")
+    local dst_session_id = string.format("session-%s-%s", crypt.hexencode(crypt.randomkey()), tostring(skynet.genid()))
+    local fork_time_ms = os.time() * 1000
+    local ok_fork, forked = pcall(Store.fork_session, self, parent.id, dst_session_id, cutoff_seq, {
+        title = make_fork_title(parent.title),
+        forked_from = {
+            session_id = parent.id,
+            title = parent.title or "会话",
+            message_id = anchor_message_id,
+        },
+        updated_at = fork_time_ms,
+    })
+    if not ok_fork then
+        log.failure("agent.app", "fork_session src=" .. parent.id .. " dst=" .. dst_session_id, forked)
+        return failure(error_code.call_fail, "创建会话分支未确认，请重试", true)
+    end
+
+    self.sessions[forked.id] = forked
+    table.insert(self.session_order, 1, forked.id)
+    table.sort(self.session_order, function(a, b)
+        local sa, sb = self.sessions[a], self.sessions[b]
+        if (sa.pinned == true) ~= (sb.pinned == true) then
+            return sa.pinned == true
+        end
+        local x, y = sa.updated_at, sb.updated_at
+        return x > y or x == y and a < b
+    end)
+    local snap = forked:snapshot()
+    self:publish("AgentSessionUpdatedNtf", { chat_session = snap })
+    return { ret = error_code.succ, chat_session = snap }
+end
+
+---@param args table
+---@return table
+function App:cancel_steer(args)
+    local session = self.sessions[args.session_id]
+    if not session then return failure(error_code.fail, "会话不存在或已经失效") end
+    return session:cancel_steer(args)
+end
+
+---@param args table
+---@return table
+function App:edit_steer(args)
+    local session = self.sessions[args.session_id]
+    if not session then return failure(error_code.fail, "会话不存在或已经失效") end
+    return session:edit_steer(args)
+end
+
 function App:close()
     if next(self.active_streams) then
         require("agent.files_http").abort_all_streams(nil, self)
@@ -265,6 +375,7 @@ end
 local needs_provider = {
     AgentSnapshotReq = true,
     AgentChatReq = true,
+    AgentSessionForkReq = true,
     AgentSessionModelSetReq = true,
     AgentPreferenceSetReq = true,
 }

@@ -15,13 +15,19 @@ import {
     ChatComposerInput,
     ChatComposerDrawer,
     ChatSendButton,
+    Dialog,
+    DialogHeader,
     FileInput,
     HStack,
     Icon,
     IconButton,
+    Layout,
+    LayoutContent,
+    LayoutFooter,
     Popover,
     Spinner,
     Text,
+    TextArea,
     Thumbnail,
     VStack,
     type ChatComposerInputHandle,
@@ -32,6 +38,7 @@ import {
     ExclamationTriangleIcon,
     FolderOpenIcon,
     PaperClipIcon,
+    PencilIcon,
     XMarkIcon,
 } from "@heroicons/react/24/outline";
 import { http } from "@skynet/app-sdk";
@@ -49,6 +56,7 @@ import {
     creatingProject,
     draftProject,
     isCancellingRun,
+    isMutatingSteer,
     isSending,
     messageBytesWarningThreshold,
     pendingQuestion,
@@ -124,6 +132,11 @@ export function Composer({
     const imeGuard = useImeCompositionGuard();
     const [draft, setDraft] = useState(saved);
     const [stoppingRun, setStoppingRun] = useState("");
+    const [editingSteer, setEditingSteer] = useState<{
+        id: string;
+        text: string;
+        error: string;
+    } | null>(null);
     const [projectHint, setProjectHint] = useState(false);
     const [overflowNotice, setOverflowNotice] = useState<
         "paste" | "clipped" | null
@@ -858,277 +871,494 @@ export function Composer({
             : ""
     }`;
 
+    const steerMutating = isMutatingSteer(state, state.selectedId);
+
+    const submitSteerEdit = () => {
+        if (!editingSteer || !session?.session.run_id) return;
+        if (!editingSteer.text.trim()) {
+            setEditingSteer((prev) =>
+                prev ? { ...prev, error: "插话内容不能为空" } : null,
+            );
+            return;
+        }
+        if (utf8ByteLength(editingSteer.text) > maxMessageBytes) {
+            setEditingSteer((prev) =>
+                prev
+                    ? {
+                          ...prev,
+                          error: `插话内容不能超过 ${maxMessageBytes} 字节`,
+                      }
+                    : null,
+            );
+            return;
+        }
+        const { id, text } = editingSteer;
+        setEditingSteer(null);
+        void send("steer.edit", {
+            session_id: state.selectedId,
+            run_id: session.session.run_id,
+            steer_id: id,
+            text,
+        });
+    };
+
     return (
-        <ChatComposer
-            className="agent-composer"
-            data-waiting-question={waitingQuestion ? "true" : undefined}
-            density={wide && !shortViewport ? "balanced" : "compact"}
-            drawer={
-                showDrawer ? (
-                    <ChatComposerDrawer
-                        className="composer-drawer"
-                        data-project-selected={
-                            !session ? (project ? "true" : "false") : undefined
-                        }
-                        data-pending-steers={
-                            queuedSteers.length > 0 ? "true" : undefined
-                        }
-                    >
-                        <VStack gap={2} width="100%">
-                            {!session && (
-                                <HStack
-                                    hAlign="between"
-                                    vAlign="center"
-                                    gap={2}
-                                    wrap="wrap"
-                                    width="100%"
-                                >
-                                    <ProjectPicker
-                                        state={state}
-                                        send={send}
-                                        disabled={
-                                            !online ||
-                                            sending ||
-                                            state.syncing ||
-                                            creating
-                                        }
-                                    />
-                                    {projectId && onOpenProjectFiles ? (
-                                        <Button
-                                            label="项目文件"
-                                            size="sm"
-                                            variant="ghost"
-                                            icon={
-                                                <Icon
-                                                    icon={FolderOpenIcon}
-                                                    size="sm"
-                                                />
-                                            }
-                                            isDisabled={!online}
-                                            onClick={() =>
-                                                onOpenProjectFiles(projectId)
-                                            }
-                                        />
-                                    ) : (
-                                        <Text
-                                            type="supporting"
-                                            color="secondary"
-                                        >
-                                            {creating
-                                                ? "正在创建项目…"
-                                                : "请先选择项目"}
-                                        </Text>
-                                    )}
-                                </HStack>
-                            )}
-                            {queuedSteers.length > 0 && (
-                                <VStack
-                                    gap={1.5}
-                                    width="100%"
-                                    role="status"
-                                    aria-live="polite"
-                                >
-                                    <HStack
-                                        gap={1.5}
-                                        vAlign="center"
-                                        wrap="wrap"
-                                    >
-                                        <Badge
-                                            variant="info"
-                                            label={`待注入插话 ${queuedSteers.length}/${MAX_PENDING_STEERS}`}
-                                        />
-                                        <Text
-                                            type="supporting"
-                                            color="secondary"
-                                        >
-                                            当前步骤完成后自动并入任务
-                                        </Text>
-                                    </HStack>
-                                    <VStack gap={0.5} width="100%">
-                                        {queuedSteers.map((item, index) => (
-                                            <Text
-                                                key={
-                                                    item.id ||
-                                                    `${index}-${item.created_at}`
-                                                }
-                                                type="supporting"
-                                                color="primary"
-                                                maxLines={1}
-                                            >
-                                                {`${index + 1}. ${item.text.replace(/\s+/g, " ").trim()}`}
-                                            </Text>
-                                        ))}
-                                    </VStack>
-                                </VStack>
-                            )}
-                            {attachmentTray}
-                        </VStack>
-                    </ChatComposerDrawer>
-                ) : undefined
-            }
-            onSubmit={submit}
-            value={draft}
-            status={composerStatus}
-            statusPosition="bottom"
-            input={
-                <ChatComposerInput
-                    id="agent-message"
-                    ref={editorRoot}
-                    handleRef={inputHandle}
-                    label="发送给 Agent"
-                    hasHistory={false}
-                    pasteAsToken={false}
-                    enterKeyHint={coarsePointer ? "enter" : "send"}
-                    value={draft}
-                    placeholder={
-                        session?.read_only
-                            ? "当前会话只读，请新建会话继续…"
-                            : session?.needs_workspace
-                              ? "请重建原项目目录或新建会话…"
-                              : active && cancelling
-                                ? "正在停止当前任务…"
-                                : active && currentQuestion
-                                  ? "请先回答上方问题，或停止任务…"
-                                  : active && steerLimitReached
-                                    ? "插话队列已满，请稍候…"
-                                    : active
-                                      ? "输入中途插话，当前步骤完成后注入…"
-                                      : "描述任务，或粘贴/拖入图片与文件…"
-                    }
-                    onChange={changeDraft}
-                    onPaste={handlePaste}
-                    onFiles={enqueueFiles}
-                    onCompositionStartCapture={
-                        imeGuard.onCompositionStartCapture
-                    }
-                    onCompositionEndCapture={imeGuard.onCompositionEndCapture}
-                    onKeyDownCapture={(event) => {
-                        if (event.key !== "Enter" || event.shiftKey) return;
-                        event.stopPropagation();
-                        if (imeGuard.isImeComposingEvent(event)) return;
-                        if (coarsePointer && !event.metaKey && !event.ctrlKey)
-                            return;
-                        event.preventDefault();
-                        submit();
-                    }}
-                />
-            }
-            footerActions={
-                waitingQuestion ? (
-                    <Text
-                        data-agent-waiting-summary="true"
-                        type="supporting"
-                        color="secondary"
-                        role="status"
-                        maxLines={1}
-                        style={{ minWidth: 0 }}
-                    >
-                        {waitingSummary}
-                    </Text>
-                ) : (
-                    <HStack
-                        className="composer-options"
-                        gap={1}
-                        wrap="wrap"
-                        vAlign="center"
-                        style={{ minWidth: 0, maxWidth: "100%" }}
-                    >
-                        <Popover
-                            presentation="adaptive"
-                            placement="above"
-                            alignment="start"
-                            label="添加聊天附件"
-                            width={320}
-                            isEnabled={!attachDisabled}
-                            isOpen={attachPopoverOpen && !attachDisabled}
-                            onOpenChange={setAttachPopoverOpen}
-                            content={
-                                <VStack gap={2} width="100%">
-                                    <FileInput
-                                        label="添加聊天图片或文件"
-                                        description={`支持图片与常见文件；单条最多 ${MAX_CHAT_ATTACHMENTS} 个附件（图片最多 ${MAX_CHAT_IMAGES} 张，上传前自动缩放大图）`}
-                                        mode="dropzone"
-                                        isMultiple
-                                        maxFiles={MAX_CHAT_ATTACHMENTS}
-                                        maxSize={MAX_UPLOAD_FILE_BYTES}
-                                        placeholder="点击选择或拖入图片、文件"
-                                        value={null}
-                                        onChange={handleFileInputChange}
-                                        width="100%"
-                                    />
-                                </VStack>
+        <>
+            <ChatComposer
+                className="agent-composer"
+                data-waiting-question={waitingQuestion ? "true" : undefined}
+                density={wide && !shortViewport ? "balanced" : "compact"}
+                drawer={
+                    showDrawer ? (
+                        <ChatComposerDrawer
+                            className="composer-drawer"
+                            data-project-selected={
+                                !session
+                                    ? project
+                                        ? "true"
+                                        : "false"
+                                    : undefined
+                            }
+                            data-pending-steers={
+                                queuedSteers.length > 0 ? "true" : undefined
                             }
                         >
-                            <IconButton
-                                label="添加附件"
-                                tooltip={
-                                    attachDisabledReason ??
-                                    "添加图片或文件（也可直接粘贴或拖入输入框）"
+                            <VStack gap={2} width="100%">
+                                {!session && (
+                                    <HStack
+                                        hAlign="between"
+                                        vAlign="center"
+                                        gap={2}
+                                        wrap="wrap"
+                                        width="100%"
+                                    >
+                                        <ProjectPicker
+                                            state={state}
+                                            send={send}
+                                            disabled={
+                                                !online ||
+                                                sending ||
+                                                state.syncing ||
+                                                creating
+                                            }
+                                        />
+                                        {projectId && onOpenProjectFiles ? (
+                                            <Button
+                                                label="项目文件"
+                                                size="sm"
+                                                variant="ghost"
+                                                icon={
+                                                    <Icon
+                                                        icon={FolderOpenIcon}
+                                                        size="sm"
+                                                    />
+                                                }
+                                                isDisabled={!online}
+                                                onClick={() =>
+                                                    onOpenProjectFiles(
+                                                        projectId,
+                                                    )
+                                                }
+                                            />
+                                        ) : (
+                                            <Text
+                                                type="supporting"
+                                                color="secondary"
+                                            >
+                                                {creating
+                                                    ? "正在创建项目…"
+                                                    : "请先选择项目"}
+                                            </Text>
+                                        )}
+                                    </HStack>
+                                )}
+                                {queuedSteers.length > 0 && (
+                                    <VStack
+                                        gap={1.5}
+                                        width="100%"
+                                        role="status"
+                                        aria-live="polite"
+                                    >
+                                        <HStack
+                                            gap={1.5}
+                                            vAlign="center"
+                                            wrap="wrap"
+                                        >
+                                            <Badge
+                                                variant="info"
+                                                label={`待注入插话 ${queuedSteers.length}/${MAX_PENDING_STEERS}`}
+                                            />
+                                            <Text
+                                                type="supporting"
+                                                color="secondary"
+                                            >
+                                                当前步骤完成后自动并入任务
+                                            </Text>
+                                        </HStack>
+                                        <VStack gap={0.5} width="100%">
+                                            {queuedSteers.map((item, index) => (
+                                                <HStack
+                                                    key={
+                                                        item.id ||
+                                                        `${index}-${item.created_at}`
+                                                    }
+                                                    data-pending-steer-id={
+                                                        item.id
+                                                    }
+                                                    hAlign="between"
+                                                    vAlign="center"
+                                                    gap={1.5}
+                                                    width="100%"
+                                                    style={{ minWidth: 0 }}
+                                                >
+                                                    <Text
+                                                        type="supporting"
+                                                        color="primary"
+                                                        maxLines={1}
+                                                        style={{
+                                                            flex: 1,
+                                                            minWidth: 0,
+                                                        }}
+                                                    >
+                                                        {`${index + 1}. ${item.text.replace(/\s+/g, " ").trim()}`}
+                                                    </Text>
+                                                    <HStack
+                                                        gap={0.5}
+                                                        vAlign="center"
+                                                        style={{
+                                                            flexShrink: 0,
+                                                        }}
+                                                    >
+                                                        <IconButton
+                                                            data-steer-action="edit"
+                                                            label={`编辑排队插话 ${index + 1}`}
+                                                            tooltip="编辑插话"
+                                                            size="sm"
+                                                            variant="ghost"
+                                                            isDisabled={
+                                                                !online ||
+                                                                cancelling ||
+                                                                steerMutating ||
+                                                                !session
+                                                                    ?.session
+                                                                    .run_id
+                                                            }
+                                                            icon={
+                                                                <Icon
+                                                                    icon={
+                                                                        PencilIcon
+                                                                    }
+                                                                    size="sm"
+                                                                />
+                                                            }
+                                                            onClick={() =>
+                                                                setEditingSteer(
+                                                                    {
+                                                                        id: item.id,
+                                                                        text: item.text,
+                                                                        error: "",
+                                                                    },
+                                                                )
+                                                            }
+                                                        />
+                                                        <IconButton
+                                                            data-steer-action="cancel"
+                                                            label={`撤回排队插话 ${index + 1}`}
+                                                            tooltip="撤回插话"
+                                                            size="sm"
+                                                            variant="ghost"
+                                                            isDisabled={
+                                                                !online ||
+                                                                cancelling ||
+                                                                steerMutating ||
+                                                                !session
+                                                                    ?.session
+                                                                    .run_id
+                                                            }
+                                                            icon={
+                                                                <Icon
+                                                                    icon={
+                                                                        XMarkIcon
+                                                                    }
+                                                                    size="sm"
+                                                                />
+                                                            }
+                                                            onClick={() => {
+                                                                if (
+                                                                    !session
+                                                                        ?.session
+                                                                        .run_id
+                                                                )
+                                                                    return;
+                                                                void send(
+                                                                    "steer.cancel",
+                                                                    {
+                                                                        session_id:
+                                                                            state.selectedId,
+                                                                        run_id: session
+                                                                            .session
+                                                                            .run_id,
+                                                                        steer_id:
+                                                                            item.id,
+                                                                    },
+                                                                );
+                                                            }}
+                                                        />
+                                                    </HStack>
+                                                </HStack>
+                                            ))}
+                                        </VStack>
+                                    </VStack>
+                                )}
+                                {attachmentTray}
+                            </VStack>
+                        </ChatComposerDrawer>
+                    ) : undefined
+                }
+                onSubmit={submit}
+                value={draft}
+                status={composerStatus}
+                statusPosition="bottom"
+                input={
+                    <ChatComposerInput
+                        id="agent-message"
+                        ref={editorRoot}
+                        handleRef={inputHandle}
+                        label="发送给 Agent"
+                        hasHistory={false}
+                        pasteAsToken={false}
+                        enterKeyHint={coarsePointer ? "enter" : "send"}
+                        value={draft}
+                        placeholder={
+                            session?.read_only
+                                ? "当前会话只读，请新建会话继续…"
+                                : session?.needs_workspace
+                                  ? "请重建原项目目录或新建会话…"
+                                  : active && cancelling
+                                    ? "正在停止当前任务…"
+                                    : active && currentQuestion
+                                      ? "请先回答上方问题，或停止任务…"
+                                      : active && steerLimitReached
+                                        ? "插话队列已满，请稍候…"
+                                        : active
+                                          ? "输入中途插话，当前步骤完成后注入…"
+                                          : "描述任务，或粘贴/拖入图片与文件…"
+                        }
+                        onChange={changeDraft}
+                        onPaste={handlePaste}
+                        onFiles={enqueueFiles}
+                        onCompositionStartCapture={
+                            imeGuard.onCompositionStartCapture
+                        }
+                        onCompositionEndCapture={
+                            imeGuard.onCompositionEndCapture
+                        }
+                        onKeyDownCapture={(event) => {
+                            if (event.key !== "Enter" || event.shiftKey) return;
+                            event.stopPropagation();
+                            if (imeGuard.isImeComposingEvent(event)) return;
+                            if (
+                                coarsePointer &&
+                                !event.metaKey &&
+                                !event.ctrlKey
+                            )
+                                return;
+                            event.preventDefault();
+                            submit();
+                        }}
+                    />
+                }
+                footerActions={
+                    waitingQuestion ? (
+                        <Text
+                            data-agent-waiting-summary="true"
+                            type="supporting"
+                            color="secondary"
+                            role="status"
+                            maxLines={1}
+                            style={{ minWidth: 0 }}
+                        >
+                            {waitingSummary}
+                        </Text>
+                    ) : (
+                        <HStack
+                            className="composer-options"
+                            gap={1}
+                            wrap="wrap"
+                            vAlign="center"
+                            style={{ minWidth: 0, maxWidth: "100%" }}
+                        >
+                            <Popover
+                                presentation="adaptive"
+                                placement="above"
+                                alignment="start"
+                                label="添加聊天附件"
+                                width={320}
+                                isEnabled={!attachDisabled}
+                                isOpen={attachPopoverOpen && !attachDisabled}
+                                onOpenChange={setAttachPopoverOpen}
+                                content={
+                                    <VStack gap={2} width="100%">
+                                        <FileInput
+                                            label="添加聊天图片或文件"
+                                            description={`支持图片与常见文件；单条最多 ${MAX_CHAT_ATTACHMENTS} 个附件（图片最多 ${MAX_CHAT_IMAGES} 张，上传前自动缩放大图）`}
+                                            mode="dropzone"
+                                            isMultiple
+                                            maxFiles={MAX_CHAT_ATTACHMENTS}
+                                            maxSize={MAX_UPLOAD_FILE_BYTES}
+                                            placeholder="点击选择或拖入图片、文件"
+                                            value={null}
+                                            onChange={handleFileInputChange}
+                                            width="100%"
+                                        />
+                                    </VStack>
                                 }
-                                icon={
-                                    <Icon
-                                        icon={PaperClipIcon}
-                                        size="sm"
-                                        color="secondary"
-                                    />
-                                }
-                                size="sm"
-                                variant="ghost"
-                                isDisabled={attachDisabled}
-                            />
-                        </Popover>
-                        {active && cancelling ? (
-                            <Text
-                                type="supporting"
-                                color="secondary"
-                                role="status"
                             >
-                                正在停止…
-                            </Text>
-                        ) : active ? (
-                            <Button
-                                label="发送插话"
-                                tooltip={
-                                    steerLimitReached
-                                        ? "排队插话已达上限"
-                                        : "当前步骤完成后注入任务（Enter 发送）"
-                                }
-                                size="sm"
-                                variant={canSend ? "primary" : "secondary"}
-                                isLoading={sending}
-                                isDisabled={!canSend}
-                                onClick={submit}
-                            />
-                        ) : null}
-                    </HStack>
-                )
-            }
-            sendActions={
-                waitingQuestion ? undefined : (
-                    <ModelControl state={state} session={session} send={send} />
-                )
-            }
-            sendButton={
-                <ChatSendButton
-                    isStopShown={active}
-                    isDisabled={!canSend}
-                    aria-disabled={active ? !!cancelling || !online : !canSend}
-                    onSend={submit}
-                    onStop={() => {
-                        if (!active || cancelling || !online) return;
-                        const runId = session.session.run_id;
-                        setStoppingRun(runId);
-                        void send("chat.cancel", {
-                            target: state.selectedId,
-                            runId,
-                        }).finally(() =>
-                            setStoppingRun((current) =>
-                                current === runId ? "" : current,
-                            ),
-                        );
+                                <IconButton
+                                    label="添加附件"
+                                    tooltip={
+                                        attachDisabledReason ??
+                                        "添加图片或文件（也可直接粘贴或拖入输入框）"
+                                    }
+                                    icon={
+                                        <Icon
+                                            icon={PaperClipIcon}
+                                            size="sm"
+                                            color="secondary"
+                                        />
+                                    }
+                                    size="sm"
+                                    variant="ghost"
+                                    isDisabled={attachDisabled}
+                                />
+                            </Popover>
+                            {active && cancelling ? (
+                                <Text
+                                    type="supporting"
+                                    color="secondary"
+                                    role="status"
+                                >
+                                    正在停止…
+                                </Text>
+                            ) : active ? (
+                                <Button
+                                    label="发送插话"
+                                    tooltip={
+                                        steerLimitReached
+                                            ? "排队插话已达上限"
+                                            : "当前步骤完成后注入任务（Enter 发送）"
+                                    }
+                                    size="sm"
+                                    variant={canSend ? "primary" : "secondary"}
+                                    isLoading={sending}
+                                    isDisabled={!canSend}
+                                    onClick={submit}
+                                />
+                            ) : null}
+                        </HStack>
+                    )
+                }
+                sendActions={
+                    waitingQuestion ? undefined : (
+                        <ModelControl
+                            state={state}
+                            session={session}
+                            send={send}
+                        />
+                    )
+                }
+                sendButton={
+                    <ChatSendButton
+                        isStopShown={active}
+                        isDisabled={!canSend}
+                        aria-disabled={
+                            active ? !!cancelling || !online : !canSend
+                        }
+                        onSend={submit}
+                        onStop={() => {
+                            if (!active || cancelling || !online) return;
+                            const runId = session.session.run_id;
+                            setStoppingRun(runId);
+                            void send("chat.cancel", {
+                                target: state.selectedId,
+                                runId,
+                            }).finally(() =>
+                                setStoppingRun((current) =>
+                                    current === runId ? "" : current,
+                                ),
+                            );
+                        }}
+                    />
+                }
+            />
+            {editingSteer && (
+                <Dialog
+                    isOpen
+                    width={460}
+                    purpose="form"
+                    data-steer-edit-dialog="true"
+                    onOpenChange={(open) => {
+                        if (!open) setEditingSteer(null);
                     }}
-                />
-            }
-        />
+                >
+                    <Layout
+                        header={
+                            <DialogHeader
+                                title="编辑待注入插话"
+                                hasDivider
+                                onOpenChange={(open) => {
+                                    if (!open) setEditingSteer(null);
+                                }}
+                            />
+                        }
+                        content={
+                            <LayoutContent>
+                                <TextArea
+                                    label="插话内容"
+                                    rows={4}
+                                    value={editingSteer.text}
+                                    onChange={(value) =>
+                                        setEditingSteer((prev) =>
+                                            prev
+                                                ? {
+                                                      ...prev,
+                                                      text: value,
+                                                      error: "",
+                                                  }
+                                                : null,
+                                        )
+                                    }
+                                    status={
+                                        editingSteer.error
+                                            ? {
+                                                  type: "error",
+                                                  message: editingSteer.error,
+                                              }
+                                            : undefined
+                                    }
+                                />
+                            </LayoutContent>
+                        }
+                        footer={
+                            <LayoutFooter hasDivider>
+                                <HStack hAlign="end" gap={2} width="100%">
+                                    <Button
+                                        label="取消"
+                                        variant="secondary"
+                                        onClick={() => setEditingSteer(null)}
+                                    />
+                                    <Button
+                                        label="保存"
+                                        variant="primary"
+                                        isDisabled={!editingSteer.text.trim()}
+                                        onClick={submitSteerEdit}
+                                    />
+                                </HStack>
+                            </LayoutFooter>
+                        }
+                    />
+                </Dialog>
+            )}
+        </>
     );
 }

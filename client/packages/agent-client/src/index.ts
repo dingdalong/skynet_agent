@@ -40,10 +40,12 @@ import {
     MAX_PENDING_STEERS,
     MAX_QUESTION_OTHER_TEXT_BYTES,
     activeCloudProjects,
+    canRetryUserMessage,
     creatingProject,
     draftProject,
     isAnsweringQuestion,
     isCancellingRun,
+    isForkingSession,
     isReasoningEffort,
     isSending,
     modelReasoningEfforts,
@@ -222,6 +224,7 @@ class Turn {
         page?: number,
         chain?: number,
         reasoningEffort?: string,
+        extra?: Pick<PendingRequest, "selectOnResponse" | "followUpChat">,
     ) {
         const { connection } = this.state;
         if (!connection.gatewayOnline) throw Error("请先连接服务器");
@@ -241,6 +244,7 @@ class Turn {
             page,
             chain: chain ?? (name === "AgentSnapshotReq" ? seq : undefined),
             draftVersion: this.state.draftVersion,
+            ...extra,
         };
         this.effects.push({
             id: effectId,
@@ -915,37 +919,89 @@ class Turn {
             }
             case "AgentChatReq": {
                 const session = packet.body.chat_session as ChatSession;
-                const remaining =
-                    (this.state.drafts[pending.target] ?? "") === pending.text
-                        ? ""
-                        : (this.state.drafts[pending.target] ?? "");
-                if (pending.target)
-                    this.state.drafts[pending.target] = remaining;
-                else if (pending.draftVersion === this.state.draftVersion) {
-                    this.state.drafts[session.session.id] = remaining;
-                    this.state.drafts[""] = "";
+                if (!pending.selectOnResponse) {
+                    const remaining =
+                        (this.state.drafts[pending.target] ?? "") ===
+                        pending.text
+                            ? ""
+                            : (this.state.drafts[pending.target] ?? "");
+                    if (pending.target)
+                        this.state.drafts[pending.target] = remaining;
+                    else if (pending.draftVersion === this.state.draftVersion) {
+                        this.state.drafts[session.session.id] = remaining;
+                        this.state.drafts[""] = "";
+                    }
                 }
                 if (
-                    this.state.selectedId === pending.target &&
-                    (pending.target !== "" ||
-                        pending.draftVersion === this.state.draftVersion)
-                )
+                    pending.selectOnResponse ||
+                    (this.state.selectedId === pending.target &&
+                        (pending.target !== "" ||
+                            pending.draftVersion === this.state.draftVersion))
+                ) {
+                    if (
+                        this.state.selectedId &&
+                        this.state.selectedId !== session.session.id
+                    ) {
+                        const prev = this.state.sessions[this.state.selectedId];
+                        if (prev) prev.session.messages = [];
+                    }
                     this.state.selectedId = session.session.id;
+                }
                 this.updateSession(session);
                 if (
-                    !pending.target &&
+                    (!pending.target || pending.selectOnResponse) &&
                     this.state.selectedId === session.session.id
                 )
                     this.history();
-                if (!pending.target) this.state.draftVersion++;
+                if (!pending.target && !pending.selectOnResponse)
+                    this.state.draftVersion++;
                 this.state.chatAcceptedSeq =
                     (this.state.chatAcceptedSeq ?? 0) + 1;
                 this.state.notice = "";
                 break;
             }
+            case "AgentSessionForkReq": {
+                const forked = packet.body.chat_session as ChatSession;
+                const forkedId = forked?.session?.id;
+                if (!forkedId) throw Error("服务器返回了无效分支会话");
+                this.discardHistoryRequests();
+                if (
+                    this.state.selectedId &&
+                    this.state.selectedId !== forkedId
+                ) {
+                    const prev = this.state.sessions[this.state.selectedId];
+                    if (prev) prev.session.messages = [];
+                }
+                this.state.selectedId = forkedId;
+                this.state.error = "";
+                if (pending.followUpChat) {
+                    this.updateSession(forked, true);
+                    const { text, attachmentPaths } = pending.followUpChat;
+                    this.request(
+                        "AgentChatReq",
+                        {
+                            session_id: forkedId,
+                            text,
+                            model_id:
+                                forked.model_id || this.state.defaultModelId,
+                            ...(attachmentPaths.length > 0
+                                ? { attachment_paths: attachmentPaths }
+                                : {}),
+                        },
+                        forkedId,
+                        "",
+                    );
+                } else {
+                    this.updateSession(forked, false);
+                    this.history(0);
+                }
+                break;
+            }
             case "AgentSessionModelSetReq":
             case "AgentQuestionAnswerReq":
             case "AgentSessionUpdateReq":
+            case "AgentSteerCancelReq":
+            case "AgentSteerEditReq":
                 this.updateSession(packet.body.chat_session as ChatSession);
                 break;
             case "AgentSessionSearchReq": {
@@ -1319,6 +1375,344 @@ export function reduceAgent(
                 }
                 state.error = "";
                 turn.request("AgentSessionUpdateReq", payload, sessionId);
+                break;
+            }
+            case "session.fork": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const sessionId = String(body.session_id ?? "").trim();
+                const anchorMessageId = String(
+                    body.anchor_message_id ?? "",
+                ).trim();
+                const mode =
+                    body.mode === "before"
+                        ? "before"
+                        : body.mode === undefined || body.mode === "after"
+                          ? "after"
+                          : "";
+                if (!sessionId || !state.sessions[sessionId])
+                    throw Error("会话不存在");
+                const session = state.sessions[sessionId];
+                if (session.read_only) throw Error("只读会话无法分叉");
+                if (session.needs_workspace)
+                    throw Error("原项目目录不可用，请先重建项目目录");
+                if (session.session.run_id)
+                    throw Error(
+                        "当前会话有任务正在执行，请等待完成或停止后再分叉",
+                    );
+                if (isForkingSession(state, sessionId))
+                    throw Error("正在创建会话分支，请稍候");
+                if (!anchorMessageId) throw Error("缺少分叉锚点消息");
+                if (!mode) throw Error("无效的分叉模式");
+                state.error = "";
+                turn.request(
+                    "AgentSessionForkReq",
+                    {
+                        session_id: sessionId,
+                        anchor_message_id: anchorMessageId,
+                        mode,
+                    },
+                    sessionId,
+                );
+                break;
+            }
+            case "message.edit_resend": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const sessionId = String(body.session_id ?? "").trim();
+                const messageId = String(body.message_id ?? "").trim();
+                const text = typeof body.text === "string" ? body.text : "";
+                if (!sessionId || !state.sessions[sessionId])
+                    throw Error("会话不存在");
+                const session = state.sessions[sessionId];
+                if (session.read_only)
+                    throw Error("此会话仅可阅读，请另开会话");
+                if (session.needs_workspace)
+                    throw Error("原项目目录不可用，请先重建项目目录");
+                if (session.session.run_id)
+                    throw Error(
+                        "当前会话有任务正在执行，请等待完成或停止后再操作",
+                    );
+                if (
+                    isSending(state, sessionId) ||
+                    isForkingSession(state, sessionId)
+                )
+                    throw Error("正在处理请求，请稍候");
+                const messages = session.session.messages;
+                const msgIndex = messages.findIndex(
+                    (item) => item.id === messageId,
+                );
+                const targetMsg =
+                    msgIndex >= 0 ? messages[msgIndex] : undefined;
+                if (!targetMsg || targetMsg.role !== 1)
+                    throw Error("未找到要编辑的历史消息");
+                const attachments = targetMsg.attachments ?? [];
+                const attachmentPaths = attachments
+                    .map((item) => item.path)
+                    .filter((path) => path.length > 0);
+                const limit = resolveMaxMessageBytes(state);
+                if (utf8ByteLength(text) > limit)
+                    throw Error(`输入不能超过 ${limit} 字节`);
+                if (!text.trim() && attachmentPaths.length === 0)
+                    throw Error("请输入消息内容");
+                const modelId = session.model_id || state.defaultModelId;
+                const selectedModel = state.models.find(
+                    (item) => item.id === modelId,
+                );
+                if (!state.models.length)
+                    throw Error("Agent 管理员尚未配置模型服务");
+                if (!selectedModel) throw Error("原模型不可用，请重新选择");
+                if (
+                    attachments.some((item) => item.kind === "image") &&
+                    !selectedModel.image_input
+                )
+                    throw Error(
+                        "当前所选模型不支持图片输入，请切换支持识图的模型后再重发",
+                    );
+                state.error = "";
+                const isFirstTurn =
+                    (session.session.message_start ?? 0) === 0 &&
+                    msgIndex === 0;
+                if (isFirstTurn) {
+                    const cloudProject = session.cloud_project;
+                    if (!cloudProject) throw Error("原项目不可用，请新建会话");
+                    const projectId = state.projects.find(
+                        (item) =>
+                            !item.removed &&
+                            item.cloud_project === cloudProject,
+                    )?.id;
+                    const effort = resolveReasoningEffort(
+                        selectedModel,
+                        session.reasoning_effort ||
+                            state.defaultReasoningEffort,
+                    );
+                    turn.request(
+                        "AgentChatReq",
+                        {
+                            session_id: "",
+                            text,
+                            model_id: modelId,
+                            cloud_project: cloudProject,
+                            ...(projectId ? { project_id: projectId } : {}),
+                            ...(effort ? { reasoning_effort: effort } : {}),
+                            ...(attachmentPaths.length > 0
+                                ? { attachment_paths: attachmentPaths }
+                                : {}),
+                        },
+                        "",
+                        "",
+                        undefined,
+                        undefined,
+                        undefined,
+                        undefined,
+                        undefined,
+                        { selectOnResponse: true },
+                    );
+                } else {
+                    turn.request(
+                        "AgentSessionForkReq",
+                        {
+                            session_id: sessionId,
+                            anchor_message_id: messageId,
+                            mode: "before",
+                        },
+                        sessionId,
+                        "",
+                        undefined,
+                        undefined,
+                        undefined,
+                        undefined,
+                        undefined,
+                        {
+                            followUpChat: {
+                                text,
+                                attachmentPaths,
+                            },
+                        },
+                    );
+                }
+                break;
+            }
+            case "message.regenerate": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const sessionId = String(body.session_id ?? "").trim();
+                const messageId = String(body.message_id ?? "").trim();
+                if (!sessionId || !state.sessions[sessionId])
+                    throw Error("会话不存在");
+                const session = state.sessions[sessionId];
+                if (session.read_only)
+                    throw Error("此会话仅可阅读，请另开会话");
+                if (session.needs_workspace)
+                    throw Error("原项目目录不可用，请先重建项目目录");
+                if (session.session.run_id)
+                    throw Error(
+                        "当前会话有任务正在执行，请等待完成或停止后再操作",
+                    );
+                if (
+                    isSending(state, sessionId) ||
+                    isForkingSession(state, sessionId)
+                )
+                    throw Error("正在处理请求，请稍候");
+                const messages = session.session.messages;
+                const msgIndex = messages.findIndex(
+                    (item) => item.id === messageId,
+                );
+                const assistantMsg =
+                    msgIndex >= 0 ? messages[msgIndex] : undefined;
+                if (
+                    !assistantMsg ||
+                    assistantMsg.role !== 2 ||
+                    assistantMsg.status === 1
+                )
+                    throw Error("仅支持重新生成已结束的助手回复");
+                const pairedUser =
+                    msgIndex > 0 && messages[msgIndex - 1]?.role === 1
+                        ? messages[msgIndex - 1]
+                        : undefined;
+                if (!pairedUser || !canRetryUserMessage(pairedUser))
+                    throw Error("无法找到对应的原提问内容，请先加载更早消息");
+                const attachments = pairedUser.attachments ?? [];
+                const attachmentPaths = attachments
+                    .map((item) => item.path)
+                    .filter((path) => path.length > 0);
+                const modelId = session.model_id || state.defaultModelId;
+                const selectedModel = state.models.find(
+                    (item) => item.id === modelId,
+                );
+                if (!state.models.length)
+                    throw Error("Agent 管理员尚未配置模型服务");
+                if (!selectedModel) throw Error("原模型不可用，请重新选择");
+                if (
+                    attachments.some((item) => item.kind === "image") &&
+                    !selectedModel.image_input
+                )
+                    throw Error(
+                        "当前所选模型不支持图片输入，请切换支持识图的模型后再重新生成",
+                    );
+                state.error = "";
+                const isFirstTurn =
+                    (session.session.message_start ?? 0) === 0 &&
+                    msgIndex - 1 === 0;
+                if (isFirstTurn) {
+                    const cloudProject = session.cloud_project;
+                    if (!cloudProject) throw Error("原项目不可用，请新建会话");
+                    const projectId = state.projects.find(
+                        (item) =>
+                            !item.removed &&
+                            item.cloud_project === cloudProject,
+                    )?.id;
+                    const effort = resolveReasoningEffort(
+                        selectedModel,
+                        session.reasoning_effort ||
+                            state.defaultReasoningEffort,
+                    );
+                    turn.request(
+                        "AgentChatReq",
+                        {
+                            session_id: "",
+                            text: pairedUser.content,
+                            model_id: modelId,
+                            cloud_project: cloudProject,
+                            ...(projectId ? { project_id: projectId } : {}),
+                            ...(effort ? { reasoning_effort: effort } : {}),
+                            ...(attachmentPaths.length > 0
+                                ? { attachment_paths: attachmentPaths }
+                                : {}),
+                        },
+                        "",
+                        "",
+                        undefined,
+                        undefined,
+                        undefined,
+                        undefined,
+                        undefined,
+                        { selectOnResponse: true },
+                    );
+                } else {
+                    turn.request(
+                        "AgentSessionForkReq",
+                        {
+                            session_id: sessionId,
+                            anchor_message_id: pairedUser.id,
+                            mode: "before",
+                        },
+                        sessionId,
+                        "",
+                        undefined,
+                        undefined,
+                        undefined,
+                        undefined,
+                        undefined,
+                        {
+                            followUpChat: {
+                                text: pairedUser.content,
+                                attachmentPaths,
+                            },
+                        },
+                    );
+                }
+                break;
+            }
+            case "steer.cancel": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const sessionId = String(body.session_id ?? "").trim();
+                const runId = String(body.run_id ?? "").trim();
+                const steerId = String(body.steer_id ?? "").trim();
+                const session = state.sessions[sessionId];
+                if (
+                    !session ||
+                    !session.session.run_id ||
+                    session.session.run_id !== runId
+                )
+                    throw Error("该插话已注入任务，无法撤回");
+                if (isCancellingRun(state, sessionId))
+                    throw Error("正在停止当前任务");
+                if (!steerId) throw Error("插话标识无效");
+                state.error = "";
+                turn.request(
+                    "AgentSteerCancelReq",
+                    {
+                        session_id: sessionId,
+                        run_id: runId,
+                        steer_id: steerId,
+                    },
+                    sessionId,
+                );
+                break;
+            }
+            case "steer.edit": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const sessionId = String(body.session_id ?? "").trim();
+                const runId = String(body.run_id ?? "").trim();
+                const steerId = String(body.steer_id ?? "").trim();
+                const text = typeof body.text === "string" ? body.text : "";
+                const session = state.sessions[sessionId];
+                if (
+                    !session ||
+                    !session.session.run_id ||
+                    session.session.run_id !== runId
+                )
+                    throw Error("该插话已注入任务，无法修改");
+                if (isCancellingRun(state, sessionId))
+                    throw Error("正在停止当前任务");
+                if (!steerId) throw Error("插话标识无效");
+                const limit = resolveMaxMessageBytes(state);
+                if (!text.trim() || utf8ByteLength(text) > limit)
+                    throw Error(`插话内容不能为空且不能超过 ${limit} 字节`);
+                state.error = "";
+                turn.request(
+                    "AgentSteerEditReq",
+                    {
+                        session_id: sessionId,
+                        run_id: runId,
+                        steer_id: steerId,
+                        text,
+                    },
+                    sessionId,
+                );
                 break;
             }
             case "session.search": {
