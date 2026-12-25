@@ -966,17 +966,26 @@ describe("Agent 聊天多模态、16 MiB 压缩触发、缓存稳定与重启一
             pending_runs = {},
             model_provider = {
                 revision = "r1",
-                base_url = "http://localhost",
-                api_key = "k",
-                default_model_id = "text-only",
+                schema_version = 2,
+                default_model_id = "p1/text-only",
                 permission_model_id = "",
-                models = {
-                    { id = "text-only", name = "TextOnly", image_input = false, context_window = 64000 },
+                providers = {
+                    {
+                        id = "p1",
+                        name = "默认供应商",
+                        api_mode = "openai_responses",
+                        base_url = "http://localhost",
+                        api_key = "k",
+                        reasoning_efforts = {},
+                        models = {
+                            { id = "text-only", name = "TextOnly", image_input = false, context_window = 64000 },
+                        },
+                    },
                 },
             },
             publish = function() end,
         }
-        local sess = Session:new(fake_app, "text-only", "sess-1", "demo")
+        local sess = Session:new(fake_app, "p1/text-only", "sess-1", "demo")
         sess.project_id = "project/" .. string.rep("b", 32)
         -- 1. 运行中插话带附件显式拒绝
         sess.run = {

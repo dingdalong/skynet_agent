@@ -391,21 +391,49 @@ local function storage_flow(login, fixture_admin)
 end
 
 local function configure_fixture(admin, login, config)
-    local get, set = "AgentModelProviderGetReq", "AgentModelProviderSetReq"
+    local get, set, fetch = "AgentModelProviderGetReq", "AgentModelProviderSetReq", "AgentModelProviderFetchModelsReq"
     local empty = admin:request(get).model_provider
     support.equal(empty.revision or "", "")
-    assert(not empty.api_key_configured)
+    support.equal(#(empty.providers or {}), 0)
+    support.equal(#(empty.supported_api_modes or {}), 1)
+    support.equal(empty.supported_api_modes[1].id, "openai_responses")
     local user, snapshot = login("skynet-test-history")
     support.equal(#(snapshot.models or {}), 0)
     assert(not user:request(get).model_provider)
     support.equal(user:request("AgentChatReq", { text = "问题" }).error.message, "Agent 管理员尚未配置模型服务")
-    local create = {
+
+    -- 非管理员拒绝拉取模型列表；管理员传入地址与密钥可成功拉取。
+    assert(user:request(fetch, {
+        api_mode = "openai_responses",
         base_url = config.model_url,
         api_key = "first-fixture-key",
-        models = {
-            { id = "e2e-test-model", name = "测试 Flash" }, { id = "e2e-second-model", name = "测试 Pro" },
+    }).ret ~= 1)
+    local fetched = admin:request(fetch, {
+        api_mode = "openai_responses",
+        base_url = config.model_url,
+        api_key = "first-fixture-key",
+    })
+    support.equal(fetched.ret, 1)
+    support.equal(#(fetched.models or {}), 2)
+    support.equal(fetched.models[1].id, "e2e-second-model")
+    support.equal(fetched.models[2].id, "e2e-test-model")
+
+    local create = {
+        providers = {
+            {
+                id = "fixture",
+                name = "测试供应商",
+                api_mode = "openai_responses",
+                base_url = config.model_url,
+                api_key = "first-fixture-key",
+                reasoning_efforts = { "low", "medium", "high" },
+                models = {
+                    { id = "e2e-test-model", name = "测试 Flash" },
+                    { id = "e2e-second-model", name = "测试 Pro" },
+                },
+            },
         },
-        default_model_id = "e2e-test-model"
+        default_model_id = "fixture/e2e-test-model",
     }
     local function rejected(client, args, message)
         local response = client:request(set, args)
@@ -413,9 +441,19 @@ local function configure_fixture(admin, login, config)
         support.equal(response.error.message, message)
     end
     rejected(user, create, "需要 Agent 管理员权限")
-    rejected(admin, {}, "请输入有效的 HTTP 或 HTTPS 基础地址，不含用户信息、查询或片段")
-    rejected(admin, { base_url = create.base_url, models = create.models, default_model_id = create.default_model_id },
-        "首次配置时请输入 API Key")
+    rejected(admin, {}, "请配置 1–16 个模型供应商")
+    rejected(admin, {
+        providers = {
+            {
+                id = "fixture",
+                name = "测试供应商",
+                api_mode = "openai_responses",
+                base_url = config.model_url,
+                models = create.providers[1].models,
+            },
+        },
+        default_model_id = create.default_model_id,
+    }, "新增供应商时请输入 API Key")
     support.equal(admin:request(set, create).ret, 1)
     local first = user:send_message(nil, "[e2e:before-rotation]")
     support.equal(last(first).content, "E2E 成功")
@@ -464,25 +502,48 @@ local function configure_fixture(admin, login, config)
     support.equal(#(revoked_center.account.app_admin_ids or {}), 1)
     support.equal(revoked_center.account.app_admin_ids[1], "agent")
     local view = peer:request(get).model_provider
-    assert(view.api_key_configured and not view.api_key)
-    local rotated = { base_url = create.base_url, models = create.models, default_model_id = create.default_model_id }
-    rotated.revision, rotated.api_key = view.revision, "rotated-fixture-key"
+    assert(view.providers[1].api_key_configured and not view.providers[1].api_key)
+    local rotated = {
+        revision = view.revision,
+        providers = {
+            {
+                id = "fixture",
+                name = "测试供应商",
+                api_mode = "openai_responses",
+                base_url = config.model_url,
+                api_key = "rotated-fixture-key",
+                reasoning_efforts = { "low", "medium", "high" },
+                models = create.providers[1].models,
+            },
+        },
+        default_model_id = create.default_model_id,
+    }
     support.equal(admin:request(set, rotated).ret, 1)
-    rotated.api_key = ""
+    -- 已保存供应商地址未变时可留空密钥拉取模型列表。
+    local fetched_saved = peer:request(fetch, {
+        provider_id = "fixture",
+        api_mode = "openai_responses",
+        base_url = config.model_url,
+        api_key = "",
+    })
+    support.equal(fetched_saved.ret, 1)
+    support.equal(#(fetched_saved.models or {}), 2)
+
+    rotated.providers[1].api_key = ""
     rejected(peer, rotated, "模型服务配置已被修改，请重新加载")
     rotated.revision = peer:request(get).model_provider.revision
-    rotated.base_url = config.model_url .. "/other"
+    rotated.providers[1].base_url = config.model_url .. "/other"
     rejected(peer, rotated, "服务地址已变更，请重新输入 API Key")
-    rotated.base_url = config.model_url
+    rotated.providers[1].base_url = config.model_url
     support.equal(peer:request(set, rotated).ret, 1)
     support.equal(last(user:send_message(first.id, "[e2e:success]")).content, "E2E 成功")
-    support.equal(user:request("AgentPreferenceSetReq", { model_id = "e2e-second-model" }).ret, 1)
+    support.equal(user:request("AgentPreferenceSetReq", { model_id = "fixture/e2e-second-model" }).ret, 1)
     local removed = user:send_message(nil, "[e2e:success]")
     support.equal(last(removed).content, "E2E 成功")
     rotated.revision = admin:request(get).model_provider.revision
-    rotated.models = { create.models[1] }
+    rotated.providers[1].models = { create.providers[1].models[1] }
     support.equal(admin:request(set, rotated).ret, 1)
-    support.equal(user:request("AgentSnapshotReq").snapshot.default_model_id, "e2e-test-model")
+    support.equal(user:request("AgentSnapshotReq").snapshot.default_model_id, "fixture/e2e-test-model")
     support.equal(last(user:send_message(nil, "[e2e:success]")).content, "E2E 成功")
 end
 
@@ -572,16 +633,16 @@ function M.run(config)
             support.equal(admin:request("AppCenterListReq").services[1].instances, 2)
             support.equal(#admin:request("AgentSnapshotReq").snapshot.chat_sessions, 0)
             local provider = admin:request("AgentModelProviderGetReq").model_provider
-            assert(provider.api_key_configured and provider.models[1].id == "e2e-test-model")
+            assert(provider.providers[1].api_key_configured and provider.providers[1].models[1].id == "e2e-test-model")
             local user, snapshot = login("skynet-test-history")
             local removed, retained = false, false
             for _, summary in ipairs(snapshot.chat_sessions) do
                 assert((summary.recovery_notice or "") == "")
                 local chat = user:request("AgentSessionHistoryReq", { session_id = summary.session.id }).chat_session
-                if chat.model_id == "e2e-second-model" then
+                if chat.model_id == "fixture/e2e-second-model" then
                     support.equal(chat.recovery_notice, "原模型不可用，请重新选择")
                     support.equal(user:request("AgentSessionModelSetReq", {
-                        session_id = chat.session.id, model_id = "e2e-test-model" }).ret, 1)
+                        session_id = chat.session.id, model_id = "fixture/e2e-test-model" }).ret, 1)
                     removed = true
                 else
                     assert((chat.recovery_notice or "") == "")
@@ -603,10 +664,14 @@ function M.run(config)
                 support.equal(admin:request("AgentModelProviderSetReq", settings).ret, 1)
             end
             local alternate
-            for _, option in ipairs(provider.models) do
-                if option.id ~= provider.default_model_id then
-                    alternate = option.id; break
+            for _, entry in ipairs(provider.providers or {}) do
+                for _, option in ipairs(entry.models or {}) do
+                    local composite = entry.id .. "/" .. option.id
+                    if composite ~= provider.default_model_id then
+                        alternate = composite; break
+                    end
                 end
+                if alternate then break end
             end
             if alternate then permission_model(alternate) end
             local client = login()
@@ -688,10 +753,20 @@ function M.run(config)
         if config.mode == "dns_failure" then
             local admin = fixture_admin()
             local current = admin:request("AgentModelProviderGetReq").model_provider
+            local broken_providers = {}
+            for index, entry in ipairs(current.providers or {}) do
+                broken_providers[index] = {
+                    id = entry.id,
+                    name = entry.name,
+                    api_mode = entry.api_mode,
+                    base_url = "https://nonexistent.invalid",
+                    api_key = "dns-failure-probe-key",
+                    reasoning_efforts = entry.reasoning_efforts,
+                    models = entry.models,
+                }
+            end
             support.equal(admin:request("AgentModelProviderSetReq", {
-                base_url = "https://nonexistent.invalid",
-                api_key = "dns-failure-probe-key",
-                models = current.models,
+                providers = broken_providers,
                 default_model_id = current.default_model_id,
                 permission_model_id = current.permission_model_id,
                 revision = current.revision,

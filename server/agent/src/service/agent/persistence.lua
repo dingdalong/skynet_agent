@@ -25,12 +25,12 @@ end
 
 function Store.model_provider()
     local doc = database("find_one", "app_settings", { _id = "model_provider" })
-    assert(not doc or doc.schema_version == 1, "模型服务配置版本无效")
+    assert(not doc or doc.schema_version == 2, "模型服务配置版本无效")
     return doc
 end
 
 function Store.save_model_provider(base, doc)
-    doc._id, doc.schema_version = "model_provider", 1
+    doc._id, doc.schema_version = "model_provider", 2
     doc.revision = crypt.hexencode(crypt.randomkey() .. crypt.randomkey())
     local ok, count
     if base == "" then

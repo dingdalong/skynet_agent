@@ -17,6 +17,7 @@ describe("agent.llm.openai.client", function()
         now_ticks = 0
         scope = Scope.new({
             ["agent.llm.openai.client"] = false,
+            ["agent.llm.adapters.openai_responses"] = false,
             ["agent.llm.openai.transport"] = transport_mock or {
                 request_stream = function()
                     error("测试未配置 Skynet HTTP 客户端")
@@ -393,6 +394,51 @@ describe("agent.llm.openai.client", function()
             luassert.is_nil(status)
             luassert.are.equal("llm_invalid_url", err.code)
             luassert.are.equal(0, #fake.requests)
+        end)
+
+        it("list_models 发送 GET /models 并解析列表、拒绝超限响应体", function()
+            local fake = FakeHttp.new({
+                status = 200,
+                chunks = {
+                    cjson.encode({
+                        object = "list",
+                        data = {
+                            { id = "zeta", display_name = "Zeta", context_length = 256000, vision = true },
+                            { id = "alpha" },
+                            { id = "alpha" },
+                            { id = "   " },
+                        },
+                    }),
+                },
+            })
+            load_client(fake:as_transport())
+            local Adapter = require("agent.llm.adapters.openai_responses")
+            local models, err = Adapter.list_models({
+                api_key = "secret-key",
+                base_url = "https://api.example.com/v1/",
+            }, 500)
+            luassert.is_nil(err)
+            luassert.are.equal("GET", fake.requests[1].method)
+            luassert.are.equal("/v1/models", fake.requests[1].path)
+            luassert.are.equal("Bearer secret-key", fake.requests[1].headers.Authorization)
+            luassert.are.same({
+                { id = "alpha", name = "alpha", context_window = 0, image_input = false },
+                { id = "zeta", name = "Zeta", context_window = 256000, image_input = true },
+            }, models)
+
+            local huge = FakeHttp.new({
+                status = 200,
+                chunks = { string.rep("a", 2 * 1024 * 1024 + 10) },
+            })
+            load_client(huge:as_transport())
+            Adapter = require("agent.llm.adapters.openai_responses")
+            local oversized, oversized_err = Adapter.list_models({
+                api_key = "secret-key",
+                base_url = "https://api.example.com/v1",
+            }, 500)
+            luassert.is_nil(oversized)
+            luassert.are.equal("llm_models_too_large", oversized_err.code)
+            luassert.is_true(huge.closed)
         end)
     end)
 

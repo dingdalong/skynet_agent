@@ -263,7 +263,9 @@ function App:handle_request(name, args, administrator)
     local method = assert(handler.REQUEST[name], "未知 Agent 请求")
     local first_history = name == "AgentSessionHistoryReq" and not self.model_provider_loaded
     if first_history or needs_provider[name]
-        or administrator and (name == "AgentModelProviderGetReq" or name == "AgentModelProviderSetReq") then
+        or administrator and (name == "AgentModelProviderGetReq"
+            or name == "AgentModelProviderSetReq"
+            or name == "AgentModelProviderFetchModelsReq") then
         local ok, doc = pcall(require("agent.persistence").model_provider)
         if not ok then
             log.failure("agent.model_provider", "load request=" .. name, doc)

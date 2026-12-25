@@ -7,6 +7,8 @@ local url = require("agent.llm.openai.url")
 local Run = require("agent.run")
 
 local MAX_ERROR_BODY_BYTES = 65536
+local MAX_MODELS_BODY_BYTES = 2 * 1024 * 1024
+local DEFAULT_LIST_MODELS_TIMEOUT_TICKS = 1000
 
 ---@class agent.llm.openai.ResponseStream
 ---@field status integer
@@ -208,6 +210,137 @@ function Client:create_response(input, options, on_event, request)
             return nil, stream_error
         end
         return nil, Run.error("llm_http_read_failed", "读取 Skynet HTTP 响应失败: " .. tostring(stream_error))
+    end
+
+    return status, response_body
+end
+
+---@param config { api_key: string, base_url: string }
+---@param timeout_ticks integer?
+---@return integer|nil
+---@return any
+function Client.list_models(config, timeout_ticks)
+    assert(type(config) == "table", "LLM 配置必须是 table")
+    local api_key = config.api_key
+    local base_url = config.base_url
+    assert(type(api_key) == "string" and api_key ~= "", "LLM API Key 不能为空")
+    assert(type(base_url) == "string" and base_url ~= "", "LLM base_url 不能为空")
+
+    local api_base = base_url:gsub("/+$", "")
+    local parsed, parse_error = url.parse(api_base .. "/models")
+    if not parsed then
+        return nil, Run.error("llm_invalid_url", "解析 HTTP URL 失败: " .. tostring(parse_error))
+    end
+
+    local headers = {
+        Host = parsed.authority,
+        Accept = "application/json",
+        Authorization = "Bearer " .. api_key,
+    }
+    local path = parsed.path
+    if parsed.query then
+        path = path .. "?" .. parsed.query
+    end
+
+    local deadline = skynet.now() + (timeout_ticks or DEFAULT_LIST_MODELS_TIMEOUT_TICKS)
+    local request_ok, stream = pcall(transport.request_stream, parsed, "GET", path, headers, "", deadline)
+    if not request_ok then
+        if skynet.now() >= deadline or tostring(stream) == "timeout" then
+            return nil, Run.error("llm_timeout", "获取模型列表超时")
+        end
+        return nil, Run.error("llm_http_request_failed", "获取模型列表失败: " .. tostring(stream))
+    end
+    if not stream then
+        return nil, Run.error("llm_http_no_stream", "Skynet HTTP 没有返回响应流")
+    end
+
+    local original_onclose = stream._onclose
+    local original_close = stream.close
+    local closed = false
+    local finished = false
+    local close_error
+    local timed_out = false
+    local function perform_close(target)
+        if close_error then
+            error(close_error, 0)
+        end
+        if not closed then
+            closed = true
+            local ok, err
+            if original_onclose then
+                ok, err = pcall(original_onclose, target)
+            elseif original_close then
+                ok, err = pcall(original_close, target)
+            else
+                ok = true
+            end
+            if not ok then
+                close_error = err
+                error(err, 0)
+            end
+        end
+    end
+    if original_onclose then
+        stream._onclose = perform_close
+    end
+    function stream:close()
+        perform_close(self)
+    end
+
+    local remaining = deadline - skynet.now()
+    if remaining <= 0 then
+        pcall(stream.close, stream)
+        return nil, Run.error("llm_timeout", "获取模型列表超时")
+    end
+    skynet.timeout(remaining, function()
+        if not finished and not closed then
+            timed_out = true
+            pcall(stream.close, stream)
+        end
+    end)
+
+    local status = stream.status
+    local body_limit = status == 200 and MAX_MODELS_BODY_BYTES or MAX_ERROR_BODY_BYTES
+    local too_large = false
+    local response_body
+    local stream_ok, stream_error = xpcall(function()
+        local chunks, total = {}, 0
+        for chunk in stream do
+            if chunk and chunk ~= "" then
+                if status == 200 and total + #chunk > body_limit then
+                    too_large = true
+                    break
+                end
+                if total < body_limit then
+                    local take = chunk:sub(1, body_limit - total)
+                    chunks[#chunks + 1] = take
+                    total = total + #take
+                end
+            end
+        end
+        if not too_large then
+            local raw = table.concat(chunks)
+            local decoded_ok, decoded = pcall(cjson.decode, raw)
+            response_body = decoded_ok and decoded or raw
+        end
+    end, debug.traceback)
+    finished = true
+
+    local close_ok, close_err = pcall(stream.close, stream)
+    if timed_out then
+        return nil, Run.error("llm_timeout", "获取模型列表超时")
+    end
+    if too_large then
+        return nil, Run.error("llm_models_too_large", "远端模型列表响应过大")
+    end
+    if not close_ok then
+        return nil, Run.error("llm_http_close_failed", "关闭 HTTP 响应流失败: " .. tostring(close_err))
+    end
+    if not stream_ok then
+        if Run.is_error(stream_error) then
+            return nil, stream_error
+        end
+        return nil, Run.error("llm_http_read_failed", "读取模型列表响应失败: " .. tostring(stream_error))
     end
 
     return status, response_body

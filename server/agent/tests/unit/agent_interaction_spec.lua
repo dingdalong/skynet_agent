@@ -13,14 +13,22 @@ local function create_service_harness(opts)
     local storage_key = opts.storage_key or string.rep("b", 32)
     local provider = {
         revision = "rev-1",
-        schema_version = 1,
-        api_key = "test-key",
-        base_url = "http://localhost",
-        default_model_id = "test",
-        permission_model_id = "perm",
-        models = {
-            { id = "test", name = "测试", context_window = 128000 },
-            { id = "perm", name = "权限", context_window = 128000 },
+        schema_version = 2,
+        default_model_id = "p1/test",
+        permission_model_id = "p1/perm",
+        providers = {
+            {
+                id = "p1",
+                name = "默认供应商",
+                api_mode = "openai_responses",
+                base_url = "http://localhost",
+                api_key = "test-key",
+                reasoning_efforts = { "low", "medium", "high" },
+                models = {
+                    { id = "test", name = "测试", context_window = 128000 },
+                    { id = "perm", name = "权限", context_window = 128000 },
+                },
+            },
         },
     }
 

@@ -17,6 +17,8 @@ local function setup_env()
     end
     scope = Scope.new({
         ["agent.llm.base"] = false,
+        ["agent.llm.registry"] = false,
+        ["agent.llm.adapters.openai_responses"] = false,
         ["agent.llm.openai.client"] = false,
         ["agent.llm.openai.transport"] = transport_proxy,
         skynet = { now = function() return 0 end, timeout = function() end },
@@ -652,5 +654,34 @@ describe("agent.llm.base", function()
         assert.are.same({ decision = "allow", reason = "符合目标" }, require("cjson").decode(text))
         assert.are.equal(0, reasoning_seen)
         assert.is_nil(run.permission_request)
+    end)
+
+    it("openai_responses 适配器将语义 reasoning_effort 翻译为 reasoning.effort，并拒绝未实现的 API 模式", function()
+        local fake = FakeHttp.new({
+            chunks = {
+                event({ type = "response.output_text.delta", delta = "完成" }),
+                completed_event(),
+            },
+        })
+        local model = new_model(fake)
+        local text, err = stream(model, { { role = "user", content = "你好" } }, function() end, nil,
+            { reasoning_effort = "high" })
+        luassert.is_nil(err)
+        luassert.are.equal("完成", text)
+        local payload = cjson.decode(fake.requests[1].body)
+        luassert.are.same({ effort = "high" }, payload.reasoning)
+        luassert.is_nil(payload.reasoning_effort)
+
+        for _, unsupported in ipairs({ "openai_chat", "anthropic", "gemini", "unknown_mode" }) do
+            local bad_model = llm:new({
+                api_mode = unsupported,
+                api_key = "secret",
+                base_url = "https://api.example.com",
+                model = "m",
+            }, "main")
+            local bad_text, bad_err = stream(bad_model, { { role = "user", content = "hi" } }, function() end)
+            luassert.is_nil(bad_text)
+            luassert.are.equal("llm_unsupported_api_mode", bad_err.code)
+        end
     end)
 end)

@@ -69,16 +69,38 @@
                 },
                 "AgentModelProvider": {
                   "fields": {
-                    "api_key_configured": { "id": 3, "type": "bool" },
-                    "base_url": { "id": 2, "type": "string" },
-                    "default_model_id": { "id": 5, "type": "string" },
-                    "models": {
-                      "id": 4,
+                    "default_model_id": { "id": 3, "type": "string" },
+                    "permission_model_id": { "id": 4, "type": "string" },
+                    "providers": {
+                      "id": 2,
                       "rule": "repeated",
-                      "type": "ModelOption"
+                      "type": "ModelProviderEntry"
                     },
-                    "permission_model_id": { "id": 6, "type": "string" },
-                    "revision": { "id": 1, "type": "string" }
+                    "revision": { "id": 1, "type": "string" },
+                    "supported_api_modes": {
+                      "id": 5,
+                      "rule": "repeated",
+                      "type": "ApiModeOption"
+                    }
+                  }
+                },
+                "AgentModelProviderFetchModelsReq": {
+                  "fields": {
+                    "api_key": { "id": 4, "type": "string" },
+                    "api_mode": { "id": 2, "type": "string" },
+                    "base_url": { "id": 3, "type": "string" },
+                    "provider_id": { "id": 1, "type": "string" }
+                  }
+                },
+                "AgentModelProviderFetchModelsRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "models": {
+                      "id": 3,
+                      "rule": "repeated",
+                      "type": "RemoteModelInfo"
+                    },
+                    "ret": { "id": 1, "type": "int32" }
                   }
                 },
                 "AgentModelProviderGetReq": { "fields": {} },
@@ -91,15 +113,13 @@
                 },
                 "AgentModelProviderSetReq": {
                   "fields": {
-                    "api_key": { "id": 3, "type": "string" },
-                    "base_url": { "id": 2, "type": "string" },
-                    "default_model_id": { "id": 5, "type": "string" },
-                    "models": {
-                      "id": 4,
+                    "default_model_id": { "id": 3, "type": "string" },
+                    "permission_model_id": { "id": 4, "type": "string" },
+                    "providers": {
+                      "id": 2,
                       "rule": "repeated",
-                      "type": "ModelOption"
+                      "type": "ModelProviderEntryInput"
                     },
-                    "permission_model_id": { "id": 6, "type": "string" },
                     "revision": { "id": 1, "type": "string" }
                   }
                 },
@@ -327,6 +347,18 @@
                     "tool": { "id": 3, "type": "ToolCall" }
                   }
                 },
+                "ApiModeOption": {
+                  "fields": {
+                    "default_reasoning_efforts": {
+                      "id": 3,
+                      "rule": "repeated",
+                      "type": "string"
+                    },
+                    "id": { "id": 1, "type": "string" },
+                    "label": { "id": 2, "type": "string" },
+                    "url_hint": { "id": 4, "type": "string" }
+                  }
+                },
                 "ChatAttachment": {
                   "fields": {
                     "kind": { "id": 4, "type": "string" },
@@ -429,7 +461,10 @@
                     "context_window": { "id": 5, "type": "uint32" },
                     "id": { "id": 1, "type": "string" },
                     "image_input": { "id": 4, "type": "bool" },
+                    "model_id": { "id": 9, "type": "string" },
                     "name": { "id": 2, "type": "string" },
+                    "provider_id": { "id": 7, "type": "string" },
+                    "provider_name": { "id": 8, "type": "string" },
                     "reasoning_efforts": {
                       "id": 6,
                       "rule": "repeated",
@@ -437,6 +472,44 @@
                     }
                   },
                   "reserved": [[3, 3]]
+                },
+                "ModelProviderEntry": {
+                  "fields": {
+                    "api_key_configured": { "id": 5, "type": "bool" },
+                    "api_mode": { "id": 3, "type": "string" },
+                    "base_url": { "id": 4, "type": "string" },
+                    "id": { "id": 1, "type": "string" },
+                    "models": {
+                      "id": 7,
+                      "rule": "repeated",
+                      "type": "ProviderModel"
+                    },
+                    "name": { "id": 2, "type": "string" },
+                    "reasoning_efforts": {
+                      "id": 6,
+                      "rule": "repeated",
+                      "type": "string"
+                    }
+                  }
+                },
+                "ModelProviderEntryInput": {
+                  "fields": {
+                    "api_key": { "id": 5, "type": "string" },
+                    "api_mode": { "id": 3, "type": "string" },
+                    "base_url": { "id": 4, "type": "string" },
+                    "id": { "id": 1, "type": "string" },
+                    "models": {
+                      "id": 7,
+                      "rule": "repeated",
+                      "type": "ProviderModel"
+                    },
+                    "name": { "id": 2, "type": "string" },
+                    "reasoning_efforts": {
+                      "id": 6,
+                      "rule": "repeated",
+                      "type": "string"
+                    }
+                  }
                 },
                 "PatchFileDiff": {
                   "fields": {
@@ -455,6 +528,14 @@
                       "type": "UserQuestion"
                     },
                     "run_id": { "id": 1, "type": "string" }
+                  }
+                },
+                "ProviderModel": {
+                  "fields": {
+                    "context_window": { "id": 4, "type": "uint32" },
+                    "id": { "id": 1, "type": "string" },
+                    "image_input": { "id": 3, "type": "bool" },
+                    "name": { "id": 2, "type": "string" }
                   }
                 },
                 "QuestionAnswer": {
@@ -482,6 +563,14 @@
                     "run_id": { "id": 2, "type": "string" },
                     "status": { "id": 5, "type": "string" },
                     "text": { "id": 4, "type": "string" }
+                  }
+                },
+                "RemoteModelInfo": {
+                  "fields": {
+                    "context_window": { "id": 3, "type": "uint32" },
+                    "id": { "id": 1, "type": "string" },
+                    "image_input": { "id": 4, "type": "bool" },
+                    "name": { "id": 2, "type": "string" }
                   }
                 },
                 "ReplyBlock": {

@@ -91,8 +91,27 @@ function REQUEST:AgentModelProviderSetReq(args, administrator)
         return conflict
     end
     self.model_provider = doc
-    log.info("agent.model_provider", "set", "已更新 user=%s revision=%s models=%d", user, doc.revision, #doc.models)
+    log.info("agent.model_provider", "set", "已更新 user=%s revision=%s providers=%d models=%d",
+        user, doc.revision, #doc.providers, Provider.total_models(doc))
     return { ret = error_code.succ }
+end
+
+-- 只读探测远端供应商模型列表，日志只记录账号、模式与数量，绝不记录地址与密钥。
+function REQUEST:AgentModelProviderFetchModelsReq(args, administrator)
+    local user = self.identity.user_id
+    if not administrator then return { ret = error_code.fail, error = { message = "需要 Agent 管理员权限" } } end
+    local models, err, invalid_param = Provider.fetch_models(args, self.model_provider)
+    if not models then
+        log.info("agent.model_provider", "fetch_models", "获取失败 user=%s api_mode=%s reason=%s",
+            user, tostring(args and args.api_mode or ""), tostring(err))
+        return {
+            ret = invalid_param and error_code.invalid_param or error_code.call_fail,
+            error = { message = err, retryable = not invalid_param },
+        }
+    end
+    log.info("agent.model_provider", "fetch_models", "已获取 user=%s api_mode=%s models=%d",
+        user, tostring(args.api_mode or ""), #models)
+    return { ret = error_code.succ, models = models }
 end
 
 local function attempt(method, owner, args)

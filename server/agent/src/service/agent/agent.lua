@@ -84,6 +84,7 @@ function Agent:set_llm(llm_config, permission_config)
     assert_llm_config(llm_config)
     local prev = self.llm.config
     local same_model_surface = prev
+        and (prev.api_mode or "") == (llm_config.api_mode or "")
         and prev.model == llm_config.model
         and prev.base_url == llm_config.base_url
         and prev.api_key == llm_config.api_key
@@ -300,7 +301,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
             return base_request_options
         end
         local opts = base_request_options and table.copy(base_request_options) or {}
-        opts.reasoning = { effort = effort }
+        opts.reasoning_effort = effort
         return opts
     end
     local turn_has_response = false
@@ -461,7 +462,8 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
             end
 
             -- 若流式等待期间用户切换了模型，避免旧模型的 usage 覆盖新模型的清空基线；仅改思考深度时继续沿用。
-            local same_model_surface = self.llm.config.model == req_config.model
+            local same_model_surface = (self.llm.config.api_mode or "") == (req_config.api_mode or "")
+                and self.llm.config.model == req_config.model
                 and self.llm.config.base_url == req_config.base_url
                 and self.llm.config.context_window == req_config.context_window
             if same_model_surface and not run.cancelled

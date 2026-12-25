@@ -177,8 +177,14 @@ describe("平台 protobuf 与公共帧协议", function()
         local vectors = load_protocol_vectors().frames
         local requests = {
             UserManagementSelfReq = {},
-            AgentPreferenceSetReq = { model_id = "model-1", reasoning_effort = "high" },
-            AgentSessionModelSetReq = { session_id = "session-1", model_id = "model-1", reasoning_effort = "xhigh" },
+            AgentPreferenceSetReq = { model_id = "p1/model-1", reasoning_effort = "high" },
+            AgentSessionModelSetReq = { session_id = "session-1", model_id = "p1/model-1", reasoning_effort = "xhigh" },
+            AgentModelProviderFetchModelsReq = {
+                provider_id = "p1",
+                api_mode = "openai_responses",
+                base_url = "https://api.example.com/v1",
+                api_key = "sk-test",
+            },
             AgentToolUpdatedNtf = { session_id = "session-1", message_id = "msg-1", revision = 2, context_tokens = 42000 },
             AgentCloudProjectCreateReq = { name = "demo" },
             AgentCloudProjectCreatedNtf = { name = "demo" },

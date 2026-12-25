@@ -151,6 +151,21 @@ function FakeModel:_handle(request)
         })
         return
     end
+    if method == "GET" and url == "/models" then
+        local auth = headers.authorization
+        if auth ~= "Bearer first-fixture-key" and auth ~= "Bearer rotated-fixture-key" then
+            json_response(id, 401, { error = { message = "测试密钥不匹配" } })
+            return
+        end
+        json_response(id, 200, {
+            object = "list",
+            data = {
+                { id = "e2e-test-model", display_name = "测试 Flash", context_window = 128000 },
+                { id = "e2e-second-model", display_name = "测试 Pro", context_window = 200000, vision = true },
+            },
+        })
+        return
+    end
     if method ~= "POST" or url ~= "/responses" then
         json_response(id, 404, { error = "not found" })
         return

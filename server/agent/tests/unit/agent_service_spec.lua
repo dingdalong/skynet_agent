@@ -18,12 +18,20 @@ describe("Agent 应用服务、会话与持久化", function()
         provider_unavailable = false
         provider = {
             revision = "initial",
-            schema_version = 1,
-            api_key = "test",
-            base_url = "http://localhost",
-            default_model_id = "test",
+            schema_version = 2,
+            default_model_id = "p1/test",
             permission_model_id = "",
-            models = { { id = "test", name = "测试" }, { id = "pro", name = "Pro" } },
+            providers = {
+                {
+                    id = "p1",
+                    name = "默认供应商",
+                    api_mode = "openai_responses",
+                    base_url = "http://localhost",
+                    api_key = "test",
+                    reasoning_efforts = { "low", "medium", "high", "xhigh", "max" },
+                    models = { { id = "test", name = "测试" }, { id = "pro", name = "Pro" } },
+                },
+            },
         }
         local Agent = require("class")()
         function Agent:ctor(llm_config, prompt_templates, options)
@@ -243,20 +251,20 @@ describe("Agent 应用服务、会话与持久化", function()
     it("首次快照列出项目，首条有效消息才创建会话并绑定项目", function()
         local snapshot = open("a", "alice")
         assert.same({}, snapshot.chat_sessions)
-        assert.are.equal("test", snapshot.default_model_id)
+        assert.are.equal("p1/test", snapshot.default_model_id)
         assert.are.equal("", snapshot.permission_model_id)
         assert.are.equal(100, snapshot.max_message_length)
         assert.are.equal(2, #snapshot.models)
         assert.same(snapshot, require("agent.handler").REQUEST.AgentSnapshotReq(apps.alice).snapshot)
         assert.are.equal(0, #tasks)
         assert.are.equal(0, #events)
-        local created = first("第一条消息", { model_id = "pro" })
+        local created = first("第一条消息", { model_id = "p1/pro" })
         local session = apps.alice.sessions[created.id]
         assert.are.equal(require("agent.app"), getmetatable(apps.alice))
         assert.are.equal(require("agent.session"), getmetatable(session))
         assert.are.equal("项目", session:snapshot().cloud_project)
         assert.are.equal(1, #tasks)
-        assert.are.equal("pro", session.model_id)
+        assert.are.equal("p1/pro", session.model_id)
         assert.are.equal(session, session.agent.options.owner)
         assert.are.equal(session, session.run.owner)
         assert.are.equal(2, #created.messages)
@@ -326,34 +334,34 @@ describe("Agent 应用服务、会话与持久化", function()
     it("首发模型、权限策略和运行中模型切换返回一致包装", function()
         open("a", "alice")
         model.yield = true
-        local created = first("任务", { model_id = "pro" })
+        local created = first("任务", { model_id = "p1/pro" })
         local user = apps.alice
         local session = user.sessions[created.id]
         assert.are.equal("pro", session.agent.options.permission_llm.model)
         assert.is_true(coroutine.resume(tasks[1]))
         local run = session.run
-        local switched = request("AgentSessionModelSetReq", { session_id = session.id, model_id = "test" })
+        local switched = request("AgentSessionModelSetReq", { session_id = session.id, model_id = "p1/test" })
         assert.are.equal(error_code.succ, switched.ret)
-        assert.are.equal("test", switched.chat_session.model_id)
-        assert.are.equal("test", switched.chat_session.permission_model_id)
+        assert.are.equal("p1/test", switched.chat_session.model_id)
+        assert.are.equal("p1/test", switched.chat_session.permission_model_id)
         assert.are.equal(run, session.run)
         assert.are.equal("test", session.agent.llm_config.model)
-        provider.permission_model_id = "pro"
-        request("AgentSessionModelSetReq", { session_id = session.id, model_id = "test" })
+        provider.permission_model_id = "p1/pro"
+        request("AgentSessionModelSetReq", { session_id = session.id, model_id = "p1/test" })
         assert.are.equal("pro", session.agent.permission_config.model)
-        assert.are.equal("pro", user:snapshot().permission_model_id)
+        assert.are.equal("p1/pro", user:snapshot().permission_model_id)
         local denied = request("AgentSessionModelSetReq", { session_id = session.id, model_id = "unknown" })
         assert.are.equal(error_code.invalid_param, denied.ret)
-        assert.are.equal("test", session.model_id)
+        assert.are.equal("p1/test", session.model_id)
         assert.are.equal(error_code.fail, request("AgentSessionModelSetReq", {
-            session_id = "unknown", model_id = "pro",
+            session_id = "unknown", model_id = "p1/pro",
         }).ret)
         assert.is_true(coroutine.resume(tasks[1]))
     end)
 
     it("首次直接查历史会加载模型配置，读库失败后可重试", function()
         local app = require("agent.app"):new(identity_of("alice"), 10, templates, {})
-        local saved = require("agent.session"):new(app, "test", "saved")
+        local saved = require("agent.session"):new(app, "p1/test", "saved")
         app.sessions[saved.id] = saved
         local function history()
             return app:handle_request("AgentSessionHistoryReq", { session_id = saved.id })
@@ -365,7 +373,7 @@ describe("Agent 应用服务、会话与持久化", function()
         provider_unavailable = false
         local loaded = history()
         assert.are.equal(error_code.succ, loaded.ret)
-        assert.are.equal("test", loaded.chat_session.model_id)
+        assert.are.equal("p1/test", loaded.chat_session.model_id)
         assert.is_nil(loaded.chat_session.recovery_notice)
     end)
 
@@ -393,7 +401,9 @@ describe("Agent 应用服务、会话与持久化", function()
         local created = first("首轮")
         local session = apps.alice.sessions[created.id]
         assert.is_true(coroutine.resume(tasks[1]))
-        provider.revision, provider.api_key, provider.permission_model_id = "second", "rotated", "pro"
+        provider.revision = "second"
+        provider.providers[1].api_key = "rotated"
+        provider.permission_model_id = "p1/pro"
         assert.are.equal(error_code.succ, send(created.id, "继续").ret)
         assert.are.equal("test", session.agent.llm_config.model)
         assert.are.equal("pro", session.agent.permission_config.model)
@@ -609,7 +619,7 @@ describe("Agent 应用服务、会话与持久化", function()
             text = "问题",
             user_message = "question",
             message = "answer",
-            model_id = "test",
+            model_id = "p1/test",
             cloud_project = "项目",
         })
         append("response",
@@ -649,8 +659,8 @@ describe("Agent 应用服务、会话与持久化", function()
             status = enum.message_status.completed,
             content = "答复",
             reasoning = {
-                { id = "main", run_id = run, model_id = "test", text = "主助手分析", status = "completed", position = 1 },
-                { id = "verify-thought", run_id = run, model_id = "test", text = "核对结果", status = "completed", position = 3 },
+                { id = "main", run_id = run, model_id = "p1/test", text = "主助手分析", status = "completed", position = 1 },
+                { id = "verify-thought", run_id = run, model_id = "p1/test", text = "核对结果", status = "completed", position = 3 },
             },
             replies = {
                 { position = 6, text = "复" },
@@ -674,7 +684,7 @@ describe("Agent 应用服务、会话与持久化", function()
         assert.is_true(restored.project_loaded)
         assert.are.equal(1, healed_meta.schema_version)
         assert.are.equal("项目", healed_meta.cloud_project)
-        assert.are.equal("test", healed_meta.model_id)
+        assert.are.equal("p1/test", healed_meta.model_id)
         assert.are.equal("问题", restored.messages[1].content)
         assert.are.equal("答复", answer.content)
         assert.are.equal("主助手分析", answer.reasoning[1].text)
@@ -722,7 +732,7 @@ describe("Agent 应用服务、会话与持久化", function()
         end
         assert.are.equal(1, last_meta.schema_version)
         assert.are.equal("项目", last_meta.cloud_project)
-        assert.are.equal("test", last_meta.model_id)
+        assert.are.equal("p1/test", last_meta.model_id)
 
         -- 未加载会话执行删除时直接删库，不触发 find_page 历史重放。
         session.unloaded = true
@@ -1033,7 +1043,7 @@ describe("Agent 应用服务、会话与持久化", function()
             text = "问题一",
             user_message = "u1",
             message = "a1",
-            model_id = "test",
+            model_id = "p1/test",
             cloud_project = "项目",
         })
         append("response", run1, {
@@ -1048,7 +1058,7 @@ describe("Agent 应用服务、会话与持久化", function()
             text = "问题二",
             user_message = "u2",
             message = "a2",
-            model_id = "test",
+            model_id = "p1/test",
             cloud_project = "项目",
         })
         append("compaction", run2, {
@@ -1185,14 +1195,14 @@ describe("Agent 应用服务、会话与持久化", function()
             text = "崩溃提问",
             user_message = "u1",
             message = "a1",
-            model_id = "test",
+            model_id = "p1/test",
             cloud_project = "项目",
         })
         append("ask", "r2", {
             text = "恢复后提问",
             user_message = "u2",
             message = "a2",
-            model_id = "test",
+            model_id = "p1/test",
             cloud_project = "项目",
         })
         append("compaction", "r2", {
@@ -1219,54 +1229,70 @@ describe("Agent 应用服务、会话与持久化", function()
         assert.are.equal("project", restored.saved_context[1].source)
     end)
 
-    it("支持默认及会话级思考深度设置、跨模型对齐、上下文占比下发与持久化恢复", function()
-        provider.models = {
+    it("支持默认及会话级思考深度设置、跨供应商对齐、上下文占比下发与持久化恢复", function()
+        provider.providers = {
             {
-                id = "test",
-                name = "测试",
-                context_window = 100000,
+                id = "p1",
+                name = "全档供应商",
+                api_mode = "openai_responses",
+                base_url = "http://localhost",
+                api_key = "test",
                 reasoning_efforts = { "low", "medium", "high", "xhigh", "max" },
+                models = {
+                    { id = "test", name = "测试", context_window = 100000 },
+                },
             },
             {
-                id = "pro",
-                name = "Pro",
-                context_window = 200000,
+                id = "p2",
+                name = "两档供应商",
+                api_mode = "openai_responses",
+                base_url = "http://localhost",
+                api_key = "test2",
                 reasoning_efforts = { "low", "high" },
+                models = {
+                    { id = "pro", name = "Pro", context_window = 200000 },
+                },
             },
             {
-                id = "plain",
-                name = "普通",
-                context_window = 64000,
+                id = "p3",
+                name = "普通供应商",
+                api_mode = "openai_responses",
+                base_url = "http://localhost",
+                api_key = "test3",
                 reasoning_efforts = {},
+                models = {
+                    { id = "plain", name = "普通", context_window = 64000 },
+                },
             },
         }
+        provider.default_model_id = "p1/test"
         open("a", "alice")
         local snap = request("AgentSnapshotReq", {}).snapshot
         assert.are.equal("medium", snap.default_reasoning_effort)
         assert.are.equal(128000, snap.default_context_window)
 
-        -- 更新个人默认思考深度为 max，再切到仅支持 low/high 的 pro 自动对齐到 high。
+        -- 更新个人默认思考深度为 max，再切到仅支持 low/high 的 p2/pro 自动对齐到 high。
         local pref_max = request("AgentPreferenceSetReq", { reasoning_effort = "max" })
         assert.are.equal(error_code.succ, pref_max.ret)
-        assert.are.equal("test", pref_max.model_id)
+        assert.are.equal("p1/test", pref_max.model_id)
         assert.are.equal("max", pref_max.reasoning_effort)
 
-        local pref_bad = request("AgentPreferenceSetReq", { model_id = "pro", reasoning_effort = "invalid" })
+        local pref_bad = request("AgentPreferenceSetReq", { model_id = "p2/pro", reasoning_effort = "invalid" })
         assert.are.equal(error_code.invalid_param, pref_bad.ret)
 
-        local pref_pro = request("AgentPreferenceSetReq", { model_id = "pro" })
+        local pref_pro = request("AgentPreferenceSetReq", { model_id = "p2/pro" })
         assert.are.equal(error_code.succ, pref_pro.ret)
-        assert.are.equal("pro", pref_pro.model_id)
+        assert.are.equal("p2/pro", pref_pro.model_id)
         assert.are.equal("high", pref_pro.reasoning_effort)
 
         -- 不支持该档位时（仅改思考深度）明确拒绝。
-        local pref_unsupported = request("AgentPreferenceSetReq", { model_id = "pro", reasoning_effort = "max" })
+        local pref_unsupported = request("AgentPreferenceSetReq", { model_id = "p2/pro", reasoning_effort = "max" })
         assert.are.equal(error_code.invalid_param, pref_unsupported.ret)
 
-        -- 首发新会话指定模型 test 与思考深度 xhigh，检验上下文占用指标与工具通知透传。
+        -- 首发新会话指定模型 p1/test 与思考深度 xhigh，检验上下文占用指标与工具通知透传。
         model.context_tokens = 32000
         model.yield = true
-        local created = first("深度思考任务", { model_id = "test", reasoning_effort = "xhigh" })
+        local created = first("深度思考任务", { model_id = "p1/test", reasoning_effort = "xhigh" })
         local user = apps.alice
         local session = user.sessions[created.id]
         assert.are.equal("xhigh", session.reasoning_effort)
@@ -1298,22 +1324,22 @@ describe("Agent 应用服务、会话与持久化", function()
             reasoning_effort = "max",
         })
         assert.are.equal(error_code.succ, set_effort.ret)
-        assert.are.equal("test", set_effort.chat_session.model_id)
+        assert.are.equal("p1/test", set_effort.chat_session.model_id)
         assert.are.equal("max", set_effort.chat_session.reasoning_effort)
         assert.are.equal("max", session.agent.llm_config.reasoning_effort)
 
-        -- 切换到不支持思考的 plain 模型：自动清空思考深度且按 64k 窗口重算自动压缩阈值。
+        -- 切换到不支持思考的 p3/plain 模型：自动清空思考深度且按 64k 窗口重算自动压缩阈值。
         local set_plain = request("AgentSessionModelSetReq", {
             session_id = session.id,
-            model_id = "plain",
+            model_id = "p3/plain",
         })
         assert.are.equal(error_code.succ, set_plain.ret)
-        assert.are.equal("plain", set_plain.chat_session.model_id)
+        assert.are.equal("p3/plain", set_plain.chat_session.model_id)
         assert.are.equal("", set_plain.chat_session.reasoning_effort)
         assert.are.equal(64000, set_plain.chat_session.context_window)
         assert.are.equal(44800, set_plain.chat_session.context_compaction_tokens)
 
-        -- 在不支持思考的 plain 模型上显式指定思考深度被拒绝。
+        -- 在不支持思考的 p3/plain 模型上显式指定思考深度被拒绝。
         local deny_plain = request("AgentSessionModelSetReq", {
             session_id = session.id,
             reasoning_effort = "low",

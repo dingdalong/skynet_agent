@@ -8,6 +8,8 @@ local FakeLlm = {}
 function FakeLlm.new(overrides)
     overrides = table.copy(overrides or {})
     overrides["agent.llm.base"] = false
+    overrides["agent.llm.registry"] = false
+    overrides["agent.llm.adapters.openai_responses"] = false
     overrides.log = { info = function() end, failure = function() end }
     if overrides.skynet == nil then
         overrides.skynet = {

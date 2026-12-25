@@ -54,10 +54,10 @@ check_evidence() {
         set -- "$@" --mount "type=bind,src=$PWD/client/test-artifacts/web,dst=/web,readonly"
     fi
     leaked=$(daily_provider | docker run -i --rm --network none "$@" skynet-agent-server-dev:local sh -eu -c '
-        key=$(jq -er ".api_key | select(length > 0)")
+        keys=$(jq -er "[.providers[]?.api_key | select(type == \"string\" and length > 0)] | if length == 0 then error(\"missing api_key\") else .[] end")
         set -- /evidence
         if [ -d /web ]; then set -- "$@" /web; fi
-        printf "%s\n" "$key" | grep -arlF -f - "$@" || test "$?" = 1') || return 1
+        printf "%s\n" "$keys" | grep -arlF -f - "$@" || test "$?" = 1') || return 1
     test -n "$leaked" || return 0
     printf '%s\n' "$leaked" | sed -n "s#^/web/#$PWD/client/test-artifacts/web/#p" | while IFS= read -r file; do
         rm -f -- "$file"

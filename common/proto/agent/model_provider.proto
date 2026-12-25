@@ -3,15 +3,47 @@ syntax = "proto3";
 package skynet.agent.v1;
 
 import "common.proto";
-import "agent/types.proto";
+
+message ApiModeOption {
+  string id = 1;
+  string label = 2;
+  repeated string default_reasoning_efforts = 3;
+  string url_hint = 4;
+}
+
+message ProviderModel {
+  string id = 1;
+  string name = 2;
+  bool image_input = 3;
+  uint32 context_window = 4;
+}
+
+message ModelProviderEntry {
+  string id = 1;
+  string name = 2;
+  string api_mode = 3;
+  string base_url = 4;
+  bool api_key_configured = 5;
+  repeated string reasoning_efforts = 6;
+  repeated ProviderModel models = 7;
+}
+
+message ModelProviderEntryInput {
+  string id = 1;
+  string name = 2;
+  string api_mode = 3;
+  string base_url = 4;
+  string api_key = 5;
+  repeated string reasoning_efforts = 6;
+  repeated ProviderModel models = 7;
+}
 
 message AgentModelProvider {
   string revision = 1;
-  string base_url = 2;
-  bool api_key_configured = 3;
-  repeated ModelOption models = 4;
-  string default_model_id = 5;
-  string permission_model_id = 6;
+  repeated ModelProviderEntry providers = 2;
+  string default_model_id = 3;
+  string permission_model_id = 4;
+  repeated ApiModeOption supported_api_modes = 5;
 }
 
 message AgentModelProviderGetReq {}
@@ -23,13 +55,31 @@ message AgentModelProviderGetRes {
 
 message AgentModelProviderSetReq {
   string revision = 1;
-  string base_url = 2;
-  string api_key = 3;
-  repeated ModelOption models = 4;
-  string default_model_id = 5;
-  string permission_model_id = 6;
+  repeated ModelProviderEntryInput providers = 2;
+  string default_model_id = 3;
+  string permission_model_id = 4;
 }
 message AgentModelProviderSetRes {
   int32 ret = 1;
   ErrorInfo error = 2;
+}
+
+message RemoteModelInfo {
+  string id = 1;
+  string name = 2;
+  uint32 context_window = 3;
+  bool image_input = 4;
+}
+
+message AgentModelProviderFetchModelsReq {
+  string provider_id = 1;
+  string api_mode = 2;
+  string base_url = 3;
+  string api_key = 4;
+}
+
+message AgentModelProviderFetchModelsRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  repeated RemoteModelInfo models = 3;
 }

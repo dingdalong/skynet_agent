@@ -8,11 +8,22 @@ describe("Agent 上架前无状态 AI 审查引擎（agent.ai_review）", functi
 
     local function default_provider(window)
         return {
-            base_url = "https://llm.internal.example/v1",
-            api_key = "sk-secret-provider-key-123456",
-            default_model_id = "review-default",
-            models = {
-                { id = "review-default", name = "Default", image_input = false, context_window = window or 128000 },
+            revision = "rev-review",
+            schema_version = 2,
+            default_model_id = "review-provider/review-default",
+            permission_model_id = "",
+            providers = {
+                {
+                    id = "review-provider",
+                    name = "审查供应商",
+                    api_mode = "openai_responses",
+                    base_url = "https://llm.internal.example/v1",
+                    api_key = "sk-secret-provider-key-123456",
+                    reasoning_efforts = {},
+                    models = {
+                        { id = "review-default", name = "Default", image_input = false, context_window = window or 128000 },
+                    },
+                },
             },
         }
     end

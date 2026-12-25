@@ -324,7 +324,7 @@ function AiReview.run(prepared, opts)
     if type(provider) ~= "table" or type(provider.default_model_id) ~= "string" or provider.default_model_id == "" then
         return build_failed_report(AiReview.ERR_UNCONFIGURED, "", prepared), nil
     end
-    local ok_cfg, llm_cfg = pcall(Provider.resolve, provider, provider.default_model_id)
+    local ok_cfg, llm_cfg = pcall(Provider.resolve, provider, provider.default_model_id, false)
     if not ok_cfg or type(llm_cfg) ~= "table" then
         return build_failed_report(AiReview.ERR_UNCONFIGURED, provider.default_model_id, prepared), nil
     end

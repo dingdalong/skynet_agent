@@ -98,6 +98,9 @@ message ModelOption {
   bool image_input = 4;
   uint32 context_window = 5;
   repeated string reasoning_efforts = 6;
+  string provider_id = 7;
+  string provider_name = 8;
+  string model_id = 9;
 }
 
 message PatchFileDiff {
