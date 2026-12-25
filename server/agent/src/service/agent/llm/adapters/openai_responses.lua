@@ -5,6 +5,7 @@ local Run = require("agent.run")
 
 local MAX_CONTEXT_WINDOW = 4000000
 local MAX_REMOTE_MODELS = 500
+local MAX_CITATIONS = 32
 local IMAGE_INCLUDED = "这张工具截图的原图已附在本次请求中。回答图中细节时请直接读图；历史回复描述的是当时模型的视图。"
 local IMAGE_OMITTED = "这张工具截图保存在会话中。本次请求使用纯文本视图，可继续引用历史文字；支持图片输入的模型会收到原图。"
 
@@ -147,6 +148,69 @@ local function truncate_utf8(text, limit)
     return cut > 0 and text:sub(1, cut) or text:sub(1, limit)
 end
 
+---@param raw_url any
+---@param raw_title any
+---@return { url: string, title: string }?
+local function normalize_citation(raw_url, raw_title)
+    if type(raw_url) ~= "string" then return nil end
+    local trimmed = raw_url:match("^%s*(.-)%s*$")
+    if trimmed == "" or #trimmed > 2048 or not utf8.len(trimmed) then return nil end
+    local scheme = trimmed:match("^([%a][%w%+%-%.]*):")
+    if not scheme then return nil end
+    scheme = scheme:lower()
+    if scheme ~= "http" and scheme ~= "https" then return nil end
+    local host = trimmed:match("^[%a][%w%+%-%.]*://([^/%?#]+)")
+    if not host or host == "" then return nil end
+    local title = ""
+    if type(raw_title) == "string" then
+        title = raw_title:gsub("[%c]+", " "):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+        if title ~= "" and not utf8.len(title) then title = "" end
+        if #title > 256 then title = truncate_utf8(title, 256) end
+    end
+    if title == "" then title = host end
+    return { url = trimmed, title = title }
+end
+
+---@param output table[]
+---@return { url: string, title: string }[]
+local function extract_citations(output)
+    local citations, seen = {}, {}
+    local function push(raw_url, raw_title)
+        if #citations >= MAX_CITATIONS then return end
+        local entry = normalize_citation(raw_url, raw_title)
+        if entry and not seen[entry.url] then
+            seen[entry.url] = true
+            citations[#citations + 1] = entry
+        end
+    end
+    for _, item in ipairs(output or {}) do
+        if type(item) == "table" and type(item.content) == "table" then
+            for _, part in ipairs(item.content) do
+                if type(part) == "table" and type(part.annotations) == "table" then
+                    for _, ann in ipairs(part.annotations) do
+                        if type(ann) == "table" and ann.type == "url_citation" then
+                            push(ann.url, ann.title)
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if #citations == 0 then
+        for _, item in ipairs(output or {}) do
+            if type(item) == "table" and item.type == "web_search_call"
+                and type(item.action) == "table" and type(item.action.sources) == "table" then
+                for _, src in ipairs(item.action.sources) do
+                    if type(src) == "table" then
+                        push(src.url, src.title)
+                    end
+                end
+            end
+        end
+    end
+    return citations
+end
+
 local function list_contains_image(list)
     if type(list) ~= "table" then return false end
     for _, value in ipairs(list) do
@@ -191,10 +255,11 @@ end
 ---@param options table?
 ---@param on_reasoning llm.OnReasoningDelta?
 ---@param allow_image_input boolean?
+---@param on_status (fun(notice: string))?
 ---@return string|nil
 ---@return agent.Error|string|nil
 ---@return llm.Response|nil
-function Adapter.stream(client, input, on_text_delta, request, options, on_reasoning, allow_image_input)
+function Adapter.stream(client, input, on_text_delta, request, options, on_reasoning, allow_image_input, on_status)
     assert(type(client) == "table", "LLM 响应客户端必须是 table")
     assert(type(input) == "table", "LLM 输入必须是消息数组")
     assert(type(on_text_delta) == "function", "LLM 文本回调必须是函数")
@@ -211,7 +276,10 @@ function Adapter.stream(client, input, on_text_delta, request, options, on_reaso
     local function emit_text(delta, key)
         if not text_parts[key] then text_order[#text_order + 1] = key end
         text_parts[key] = (text_parts[key] or "") .. delta
-        if delta ~= "" then emitted_any = true end
+        if delta ~= "" then
+            emitted_any = true
+            if type(on_status) == "function" then on_status("") end
+        end
         on_text_delta(delta, key)
     end
     local function complete_text(text, index, part)
@@ -257,6 +325,11 @@ function Adapter.stream(client, input, on_text_delta, request, options, on_reaso
                 if part.type == "output_text" then complete_text(part.text, event.output_index or 0, n - 1) end
             end
             output_items[(event.output_index or #output_items) + 1] = event.item
+        elseif event.type == "response.web_search_call.in_progress"
+            or event.type == "response.web_search_call.searching" then
+            if type(on_status) == "function" then on_status("正在联网搜索…") end
+        elseif event.type == "response.web_search_call.completed" then
+            if type(on_status) == "function" then on_status("") end
         elseif event.type == "response.completed" then
             completed_response = event.response
         elseif event.type == "response.incomplete"
@@ -270,6 +343,22 @@ function Adapter.stream(client, input, on_text_delta, request, options, on_reaso
     local request_options = table.copy(options or {})
     local omit_images = request_options.omit_images == true
     request_options.omit_images = nil
+    local web_search = request_options.web_search == true
+    request_options.web_search = nil
+    if web_search then
+        local tools = {}
+        local has_web_search = false
+        for _, spec in ipairs(request_options.tools or {}) do
+            tools[#tools + 1] = spec
+            if type(spec) == "table" and spec.type == "web_search" then
+                has_web_search = true
+            end
+        end
+        if not has_web_search then
+            tools[#tools + 1] = { type = "web_search" }
+        end
+        request_options.tools = tools
+    end
     local reasoning_effort = request_options.reasoning_effort
     request_options.reasoning_effort = nil
     if type(reasoning_effort) == "string" and reasoning_effort ~= "" then
@@ -278,24 +367,26 @@ function Adapter.stream(client, input, on_text_delta, request, options, on_reaso
     request_options.stream = true
     local effective_image_input = allow_image_input == true and not omit_images
     local messages = {}
-    for index, item in ipairs(input) do
-        local message = table.copy(item)
-        for key in pairs(message) do
-            if type(key) == "string" and key:sub(1, 1) == "_" then
-                message[key] = nil
+    for _, item in ipairs(input) do
+        if web_search or item.type ~= "web_search_call" then
+            local message = table.copy(item)
+            for key in pairs(message) do
+                if type(key) == "string" and key:sub(1, 1) == "_" then
+                    message[key] = nil
+                end
             end
+            message.source = nil
+            message.attachments = nil
+            message.image_paths = nil
+            message.keep_images = nil
+            message.images_compacted = nil
+            if message.type == "function_call_output" then
+                message.output = model_tool_output(message.output, effective_image_input)
+            elseif message.role == "user" then
+                message.content = model_user_content(message.content, effective_image_input)
+            end
+            messages[#messages + 1] = message
         end
-        message.source = nil
-        message.attachments = nil
-        message.image_paths = nil
-        message.keep_images = nil
-        message.images_compacted = nil
-        if message.type == "function_call_output" then
-            message.output = model_tool_output(message.output, effective_image_input)
-        elseif message.role == "user" then
-            message.content = model_user_content(message.content, effective_image_input)
-        end
-        messages[index] = message
     end
     local ok, status, body, response_meta = pcall(client.create_response, client, messages, request_options, on_event,
         request)
@@ -386,9 +477,11 @@ function Adapter.stream(client, input, on_text_delta, request, options, on_reaso
     if assistant_text ~= "" and not has_message then
         output[#output + 1] = { role = "assistant", content = assistant_text }
     end
+    local citations = extract_citations(output)
     return assistant_text, nil, {
         output = output,
         calls = calls,
+        citations = #citations > 0 and citations or nil,
         usage = completed_response.usage,
         model = completed_response.model,
     }
@@ -427,6 +520,7 @@ function Adapter.list_models(config, timeout_ticks)
                 name = display_name,
                 context_window = detect_context_window(entry),
                 image_input = detect_image_input(entry),
+                web_search = entry.web_search == true,
             }
             if #models >= MAX_REMOTE_MODELS then break end
         end

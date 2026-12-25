@@ -18,6 +18,7 @@ end
 ---@field name string 显示名称
 ---@field image_input boolean
 ---@field context_window integer
+---@field web_search boolean?
 
 ---@class agent.ModelProviderEntry
 ---@field id string 供应商唯一标识（仅含字母、数字、下划线与连字符）
@@ -283,6 +284,9 @@ function Provider.validate(args, existing)
             if model.image_input ~= nil and type(model.image_input) ~= "boolean" then
                 return nil, "模型的支持图片输入配置必须是布尔值"
             end
+            if model.web_search ~= nil and type(model.web_search) ~= "boolean" then
+                return nil, "模型的官方联网搜索配置必须是布尔值"
+            end
             local context_window = model.context_window
             if context_window == nil then
                 context_window = 0
@@ -304,6 +308,7 @@ function Provider.validate(args, existing)
                 name = model.name,
                 image_input = model.image_input == true,
                 context_window = context_window,
+                web_search = model.web_search == true,
             }
         end
 
@@ -412,6 +417,7 @@ function Provider.public(config)
                 provider_id = entry.id,
                 provider_name = entry.name,
                 model_id = model.id,
+                web_search = model.web_search == true,
             }
         end
     end
@@ -440,6 +446,7 @@ function Provider.admin_view(config)
                 name = model.name,
                 image_input = model.image_input == true,
                 context_window = model.context_window or 0,
+                web_search = model.web_search == true,
             }
         end
         providers[#providers + 1] = {
@@ -478,6 +485,7 @@ function Provider.resolve(config, composite_id, reasoning_effort)
         base_url = entry.base_url,
         api_key = entry.api_key,
         image_input = model.image_input == true,
+        web_search = model.web_search == true,
         context_window = (model.context_window and model.context_window > 0)
             and model.context_window or llm_cfg.default_context_window,
         reasoning_effort = resolved_effort,

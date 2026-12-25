@@ -67,6 +67,7 @@ describe("Agent 多供应商模型服务", function()
                 id = "deepseek/fast",
                 name = "快速",
                 image_input = false,
+                web_search = false,
                 context_window = 0,
                 reasoning_efforts = { "low", "medium", "high" },
                 provider_id = "deepseek",
@@ -77,6 +78,7 @@ describe("Agent 多供应商模型服务", function()
                 id = "deepseek/review",
                 name = "复核",
                 image_input = false,
+                web_search = false,
                 context_window = 0,
                 reasoning_efforts = { "low", "medium", "high" },
                 provider_id = "deepseek",
@@ -87,6 +89,7 @@ describe("Agent 多供应商模型服务", function()
                 id = "proxy-a/fast",
                 name = "中转快速",
                 image_input = true,
+                web_search = false,
                 context_window = 200000,
                 reasoning_efforts = {},
                 provider_id = "proxy-a",
@@ -97,6 +100,7 @@ describe("Agent 多供应商模型服务", function()
                 id = "proxy-a/openai/gpt-5",
                 name = "GPT-5",
                 image_input = true,
+                web_search = false,
                 context_window = 400000,
                 reasoning_efforts = {},
                 provider_id = "proxy-a",
@@ -260,7 +264,7 @@ describe("Agent 多供应商模型服务", function()
         -- 1. 已保存供应商地址未变时可留空 API Key 拉取。
         stub_result = {
             { id = "deepseek-chat", name = "DeepSeek Chat", context_window = 128000, image_input = false },
-            { id = "deepseek-v4", name = "DeepSeek V4", context_window = 256000, image_input = true },
+            { id = "deepseek-v4",   name = "DeepSeek V4",   context_window = 256000, image_input = true },
         }
         local models, err, invalid_param = Provider.fetch_models({
             provider_id = "deepseek",

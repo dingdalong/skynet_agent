@@ -15,6 +15,7 @@ local log = require("log")
 ---@field refresh_attempt (fun(): llm.Config?, table?, agent.Error?)? 每次重试前刷新最新模型配置与请求选项
 ---@field on_rollback_partial (fun())? 第 2 类已吐字断线重试前撤回本步未落库半截输出
 ---@field on_retry_notice (fun(notice: string))? 更新/清除前端瞬态重试状态提示
+---@field on_status (fun(notice: string))? 更新/清除瞬态执行状态提示（如官方联网搜索）
 ---@field rand_fn (fun(): number)? 测试可注入的确定性随机数函数
 
 ---@class llm.Message
@@ -30,6 +31,7 @@ local log = require("log")
 ---@class llm.Response
 ---@field output llm.Message[]
 ---@field calls llm.Message[]
+---@field citations { url: string, title: string }[]?
 ---@field usage table?
 ---@field model string?
 
@@ -39,6 +41,7 @@ local log = require("log")
 ---@field base_url string
 ---@field model string
 ---@field image_input boolean?
+---@field web_search boolean?
 ---@field context_window integer?
 ---@field reasoning_effort string?
 ---@field request_timeout_ticks integer?
@@ -117,7 +120,7 @@ function Base:stream(input, callbacks, run, options)
     if run.cancelled then return nil, Run.error("llm_cancelled", "用户已取消生成") end
     local on_text, on_reasoning
     local call_purpose = self.purpose
-    local no_retry, refresh_attempt, on_rollback_partial, on_retry_notice, rand_fn
+    local no_retry, refresh_attempt, on_rollback_partial, on_retry_notice, on_status, rand_fn
     local has_external_stream_output = false
     if type(callbacks) == "function" then
         on_text = callbacks
@@ -132,6 +135,7 @@ function Base:stream(input, callbacks, run, options)
         refresh_attempt = callbacks.refresh_attempt
         on_rollback_partial = callbacks.on_rollback_partial
         on_retry_notice = callbacks.on_retry_notice
+        on_status = callbacks.on_status
         rand_fn = callbacks.rand_fn
         has_external_stream_output = callbacks.on_text ~= nil or callbacks.on_reasoning ~= nil
     else
@@ -222,8 +226,14 @@ function Base:stream(input, callbacks, run, options)
             end
         end
 
+        local status_cb = (not permission and type(on_status) == "function") and function(notice)
+            if run.cancelled then return end
+            on_status(type(notice) == "string" and notice or "")
+        end or nil
+
         local ok, text, err, response = pcall(adapter.stream, client, input, text_cb, request, current_options,
-            reasoning_cb, config.image_input == true)
+            reasoning_cb, config.image_input == true, status_cb)
+        if status_cb then status_cb("") end
         if run[field] == request then run[field] = nil end
         if response and response.usage then
             local usage = response.usage

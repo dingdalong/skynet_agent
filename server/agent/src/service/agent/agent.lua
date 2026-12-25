@@ -301,11 +301,18 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
     local base_request_options = tools_specs and { tools = tools_specs, parallel_tool_calls = true } or nil
     local function current_model_request_options()
         local effort = self.llm.config.reasoning_effort
-        if type(effort) ~= "string" or effort == "" then
+        local has_effort = type(effort) == "string" and effort ~= ""
+        local web_search = self.llm.config.web_search == true
+        if not has_effort and not web_search then
             return base_request_options
         end
         local opts = base_request_options and table.copy(base_request_options) or {}
-        opts.reasoning_effort = effort
+        if has_effort then
+            opts.reasoning_effort = effort
+        end
+        if web_search then
+            opts.web_search = true
+        end
         return opts
     end
     local turn_has_response = false
@@ -431,6 +438,8 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
             and function() run.owner:rollback_partial_output(run) end or nil,
         on_retry_notice = (run.owner and type(run.owner.set_status_notice) == "function")
             and function(notice) run.owner:set_status_notice(run, notice) end or nil,
+        on_status = (run.owner and type(run.owner.set_status_notice) == "function")
+            and function(notice) run.owner:set_status_notice(run, notice) end or nil,
         refresh_attempt = function()
             if run.owner and type(run.owner.refresh_llm_for_retry) == "function" then
                 local refreshed_cfg, fatal_err = run.owner:refresh_llm_for_retry(self, "main")
@@ -526,8 +535,13 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
                 items = items,
                 text = reply,
                 calls = response.calls,
+                citations = response.citations,
                 tool_position = tool_position,
             })
+            if type(response.citations) == "table" and #response.citations > 0
+                and type(run.owner.merge_citations) == "function" then
+                run.owner:merge_citations(run, response.citations)
+            end
             run.context_count = #messages
         end
         turn_has_response = true

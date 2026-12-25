@@ -62,6 +62,7 @@ import type {
     ReasoningBlock,
     SteerMessage,
     ToolCall,
+    WebCitation,
 } from "@skynet/agent-client/types";
 import {
     assistantParts,
@@ -81,6 +82,52 @@ import {
 } from "./format";
 import type { PatchFile } from "./patch";
 import { AppliedPatchDiff, PatchFileHeader } from "./PatchDiff";
+
+function MessageCitations({ citations }: { citations: WebCitation[] }) {
+    const valid = citations.filter((item) => parseSafeHttpUrl(item.url));
+    if (valid.length === 0) return null;
+    return (
+        <VStack gap={1.5} width="100%" data-message-citations="true">
+            <Divider variant="subtle" />
+            <HStack gap={1.5} vAlign="center" wrap="wrap">
+                <Text type="supporting" color="secondary" weight="semibold">
+                    参考来源
+                </Text>
+                <Badge
+                    variant="neutral"
+                    label={valid.length.toLocaleString("zh-CN")}
+                />
+            </HStack>
+            <VStack gap={1} width="100%">
+                {valid.map((item, idx) => {
+                    const safe = parseSafeHttpUrl(item.url);
+                    if (!safe) return null;
+                    const label = item.title?.trim() || safe.host;
+                    return (
+                        <HStack
+                            key={item.url}
+                            gap={1.5}
+                            vAlign="center"
+                            wrap="wrap"
+                        >
+                            <Text type="supporting" color="secondary">
+                                {`${idx + 1}.`}
+                            </Text>
+                            <SafeMarkdownLink href={safe.href}>
+                                {label}
+                            </SafeMarkdownLink>
+                            {label !== safe.host && (
+                                <Text type="supporting" color="secondary">
+                                    {`(${safe.host})`}
+                                </Text>
+                            )}
+                        </HStack>
+                    );
+                })}
+            </VStack>
+        </VStack>
+    );
+}
 
 const CHANGED_FILES_PAGE_SIZE = 24;
 
@@ -1249,8 +1296,13 @@ export const MessageRow = memo(function MessageRow({
     );
     const failed = message.status === 4;
     const activeNotice = streaming && statusNotice ? statusNotice : "";
+    const citations = !user ? (message.citations ?? []) : [];
     const hasAssistantBody =
-        !user && (parts.length > 0 || failed || Boolean(activeNotice));
+        !user &&
+        (parts.length > 0 ||
+            failed ||
+            Boolean(activeNotice) ||
+            citations.length > 0);
     return (
         <ChatMessage
             data-history-message={message.id}
@@ -1342,6 +1394,9 @@ export const MessageRow = memo(function MessageRow({
                                 })}
                             </VStack>
                         ))}
+                        {citations.length > 0 && (
+                            <MessageCitations citations={citations} />
+                        )}
                         {activeNotice && (
                             <HStack
                                 gap={2}

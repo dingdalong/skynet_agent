@@ -868,7 +868,12 @@ export function formatReasoningEffort(effort?: string): string {
 export function formatModelCapabilities(
     model: Pick<
         ModelOption,
-        "id" | "name" | "image_input" | "reasoning_efforts" | "model_id"
+        | "id"
+        | "name"
+        | "image_input"
+        | "web_search"
+        | "reasoning_efforts"
+        | "model_id"
     >,
 ): string {
     const parts: string[] = [];
@@ -879,6 +884,7 @@ export function formatModelCapabilities(
         efforts.length > 0 ? `支持思考（${efforts.length} 档）` : "不支持思考",
     );
     if (model.image_input) parts.push("支持图片");
+    if (model.web_search) parts.push("联网搜索");
     return parts.join(" · ");
 }
 
@@ -1352,6 +1358,29 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
                       code: JSON.stringify(parsed, null, 2),
                   }
                 : undefined,
+        };
+    }
+
+    if (tool.name === "web_fetch" && typeof parsed?.url === "string") {
+        let hostLabel = truncateLine(parsed.url, 64);
+        try {
+            const u = new URL(parsed.url);
+            hostLabel =
+                u.pathname && u.pathname !== "/"
+                    ? truncateLine(`${u.host}${u.pathname}`, 64)
+                    : u.host;
+        } catch {
+            // keep truncated raw url
+        }
+        return {
+            ...presentation,
+            node: "网页抓取",
+            target: hostLabel,
+            detailCode: {
+                title: "网页抓取参数",
+                language: "json",
+                code: JSON.stringify(parsed, null, 2),
+            },
         };
     }
 

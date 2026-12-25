@@ -16,6 +16,7 @@ message ProviderModel {
   string name = 2;
   bool image_input = 3;
   uint32 context_window = 4;
+  bool web_search = 5;
 }
 
 message ModelProviderEntry {
@@ -69,6 +70,7 @@ message RemoteModelInfo {
   string name = 2;
   uint32 context_window = 3;
   bool image_input = 4;
+  bool web_search = 5;
 }
 
 message AgentModelProviderFetchModelsReq {

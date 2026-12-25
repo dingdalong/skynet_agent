@@ -1264,12 +1264,14 @@ describe("agent UI presentation helpers", () => {
                         id: "text-only",
                         name: "纯文本",
                         image_input: false,
+                        web_search: false,
                         context_window: 0,
                     },
                     {
                         id: "vision",
                         name: "视觉模型",
                         image_input: true,
+                        web_search: false,
                         context_window: 200000,
                     },
                 ],
@@ -2703,5 +2705,124 @@ describe("agent UI presentation helpers", () => {
         expect(viewSource).toContain(
             "const target = Math.max(0, el.scrollHeight - el.clientHeight);",
         );
+    });
+
+    it("supports model web_search toggle, web_fetch presentation, and safe web citations", () => {
+        const rows = initialModelRows([
+            {
+                id: "gpt-5",
+                name: "GPT-5",
+                image_input: true,
+                web_search: true,
+                context_window: 128000,
+            },
+        ]);
+        expect(rows[0].web_search).toBe(true);
+        const serialized = serializeProviderInputs([
+            {
+                row: 0,
+                id: "p1",
+                name: "OpenAI",
+                api_mode: "openai_responses",
+                base_url: "https://api.openai.com/v1",
+                saved_base_url: "https://api.openai.com/v1",
+                api_key: "",
+                api_key_configured: true,
+                reasoning_efforts: ["medium"],
+                models: rows,
+                remoteOpen: false,
+                remoteQuery: "",
+            },
+        ]);
+        expect(serialized[0].models[0].web_search).toBe(true);
+        expect(
+            formatModelCapabilities({
+                id: "p1/gpt-5",
+                name: "GPT-5",
+                model_id: "gpt-5",
+                image_input: true,
+                web_search: true,
+                reasoning_efforts: ["medium"],
+            }),
+        ).toContain("联网搜索");
+
+        const settingsHtml = renderToStaticMarkup(
+            createElement(ModelProviderSettings, {
+                settings: {
+                    revision: "1",
+                    default_model_id: "p1/gpt-5",
+                    permission_model_id: "",
+                    providers: [
+                        {
+                            id: "p1",
+                            name: "OpenAI",
+                            api_mode: "openai_responses",
+                            base_url: "https://api.openai.com/v1",
+                            api_key_configured: true,
+                            reasoning_efforts: ["medium"],
+                            models: [
+                                {
+                                    id: "gpt-5",
+                                    name: "GPT-5",
+                                    image_input: true,
+                                    web_search: true,
+                                    context_window: 128000,
+                                },
+                            ],
+                        },
+                    ],
+                },
+                busy: false,
+                send: async () => {},
+            }),
+        );
+        expect(settingsHtml).toContain("官方联网搜索");
+        expect(settingsHtml).toContain("不经过本地沙盒代理");
+
+        const wfPresentation = presentToolCall({
+            position: 1,
+            id: "wf-1",
+            name: "web_fetch",
+            arguments: JSON.stringify({
+                url: "https://developers.openai.com/api/docs/guides/tools-web-search",
+            }),
+            status: "completed",
+            permission_reason: "读取公开文档",
+            permission_allowed: true,
+            output: "标题: Web Search",
+            truncated: false,
+            changed_files: [],
+            error: "",
+            process_id: "",
+            run_id: "run-1",
+            working_directory: "/workspace",
+        });
+        expect(wfPresentation.node).toBe("网页抓取");
+        expect(wfPresentation.target).toContain("developers.openai.com");
+
+        const citedHtml = renderToStaticMarkup(
+            createElement(MessageRow, {
+                message: makeMessage({
+                    role: 2,
+                    status: 2,
+                    content: "根据官方文档说明如下。",
+                    citations: [
+                        {
+                            url: "https://developers.openai.com/api/docs/guides/tools-web-search",
+                            title: "OpenAI Web Search",
+                        },
+                        {
+                            url: "javascript:alert(1)",
+                            title: "Blocked",
+                        },
+                    ],
+                }),
+            }),
+        );
+        expect(citedHtml).toContain('data-message-citations="true"');
+        expect(citedHtml).toContain("参考来源");
+        expect(citedHtml).toContain("OpenAI Web Search");
+        expect(citedHtml).not.toMatch(/href\s*=\s*"javascript:/i);
+        expect(citedHtml).not.toContain("Blocked");
     });
 });

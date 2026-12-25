@@ -160,7 +160,7 @@ local function permission_input(action, context)
     end
     append_field(parts, "工作区", action.workspace)
     append_field(parts, "实际工作目录", action.cwd)
-    append_field(parts, "目标网址", action.browser_url)
+    append_field(parts, "目标网址", action.target_url or action.browser_url)
     for _, path in ipairs(action.paths or {}) do append_field(parts, "目标路径", path) end
     append_field(parts, "执行超时毫秒", action.timeout)
     append_field(parts, "输出 token 上限", action.max_tokens)

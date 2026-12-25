@@ -23,6 +23,7 @@ local builtin_modules = {
     "agent.tools.buildin.read_skill",
     "agent.tools.buildin.submit_release",
     "agent.tools.buildin.update_plan",
+    "agent.tools.buildin.web_fetch",
 }
 
 ---@class agent.ToolConfig
@@ -32,6 +33,7 @@ local builtin_modules = {
 ---@field app_builder_addr string?
 ---@field app_id string?
 ---@field browser_handler (fun(task: table, run: agent.Run, record: agent.ToolCall): table)?
+---@field web_fetch_handler (fun(task: table, run: agent.Run, record: agent.ToolCall): table)?
 ---@field workspace_root string
 ---@field timeout_ms integer
 ---@field max_processes integer

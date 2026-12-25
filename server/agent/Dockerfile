@@ -67,7 +67,9 @@ COPY --from=platform-runtime /opt/skynet/server/platform_sdk/luaclib/agent_files
 COPY --from=platform-runtime /opt/skynet/server/platform_sdk/luaclib/agent_process.so /usr/local/libexec/skynet/luaclib/
 COPY --from=platform-runtime /opt/skynet/server/skynet_base/luaclib/posix /usr/local/libexec/skynet/luaclib/posix
 COPY --from=platform-runtime /usr/share/doc/luaposix/copyright /usr/share/doc/luaposix/copyright
-COPY server/agent/deploy/project/task.lua server/agent/deploy/project/readonly.lua server/agent/deploy/project/stream.lua server/agent/deploy/project/wire.lua \
+COPY server/agent/deploy/browser/net_guard.mjs \
+    /usr/local/libexec/skynet/lua_lib/deploy/browser/
+COPY server/agent/deploy/project/task.lua server/agent/deploy/project/readonly.lua server/agent/deploy/project/stream.lua server/agent/deploy/project/wire.lua server/agent/deploy/project/web_fetch.mjs \
     /usr/local/libexec/skynet/lua_lib/deploy/project/
 COPY server/agent/src/service/agent/workspace.lua server/agent/src/service/agent/base64.lua \
     /usr/local/libexec/skynet/lua_lib/agent/

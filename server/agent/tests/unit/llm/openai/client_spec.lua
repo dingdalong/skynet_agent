@@ -422,8 +422,8 @@ describe("agent.llm.openai.client", function()
             luassert.are.equal("/v1/models", fake.requests[1].path)
             luassert.are.equal("Bearer secret-key", fake.requests[1].headers.Authorization)
             luassert.are.same({
-                { id = "alpha", name = "alpha", context_window = 0, image_input = false },
-                { id = "zeta", name = "Zeta", context_window = 256000, image_input = true },
+                { id = "alpha", name = "alpha", context_window = 0,      image_input = false, web_search = false },
+                { id = "zeta",  name = "Zeta",  context_window = 256000, image_input = true,  web_search = false },
             }, models)
 
             local huge = FakeHttp.new({

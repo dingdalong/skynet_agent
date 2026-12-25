@@ -35,6 +35,11 @@ message TokenUsage {
   uint64 requests = 4;
 }
 
+message WebCitation {
+  string url = 1;
+  string title = 2;
+}
+
 message ChatMessage {
   string id = 1;
   MessageRole role = 2;
@@ -51,6 +56,7 @@ message ChatMessage {
   repeated SteerMessage steers = 13;
   repeated ChatAttachment attachments = 14;
   TokenUsage usage = 15;
+  repeated WebCitation citations = 16;
 }
 
 message QuestionOption {
@@ -127,6 +133,7 @@ message ModelOption {
   string provider_id = 7;
   string provider_name = 8;
   string model_id = 9;
+  bool web_search = 10;
 }
 
 message PatchFileDiff {

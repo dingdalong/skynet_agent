@@ -549,6 +549,11 @@
                       "rule": "repeated",
                       "type": "ChatAttachment"
                     },
+                    "citations": {
+                      "id": 16,
+                      "rule": "repeated",
+                      "type": "WebCitation"
+                    },
                     "compactions": {
                       "id": 12,
                       "rule": "repeated",
@@ -659,7 +664,8 @@
                       "id": 6,
                       "rule": "repeated",
                       "type": "string"
-                    }
+                    },
+                    "web_search": { "id": 10, "type": "bool" }
                   },
                   "reserved": [[3, 3]]
                 },
@@ -731,7 +737,8 @@
                     "context_window": { "id": 4, "type": "uint32" },
                     "id": { "id": 1, "type": "string" },
                     "image_input": { "id": 3, "type": "bool" },
-                    "name": { "id": 2, "type": "string" }
+                    "name": { "id": 2, "type": "string" },
+                    "web_search": { "id": 5, "type": "bool" }
                   }
                 },
                 "QuestionAnswer": {
@@ -766,7 +773,8 @@
                     "context_window": { "id": 3, "type": "uint32" },
                     "id": { "id": 1, "type": "string" },
                     "image_input": { "id": 4, "type": "bool" },
-                    "name": { "id": 2, "type": "string" }
+                    "name": { "id": 2, "type": "string" },
+                    "web_search": { "id": 5, "type": "bool" }
                   }
                 },
                 "ReplyBlock": {
@@ -902,6 +910,12 @@
                       "type": "QuestionOption"
                     },
                     "question": { "id": 2, "type": "string" }
+                  }
+                },
+                "WebCitation": {
+                  "fields": {
+                    "title": { "id": 2, "type": "string" },
+                    "url": { "id": 1, "type": "string" }
                   }
                 }
               }

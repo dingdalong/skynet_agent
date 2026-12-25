@@ -283,6 +283,31 @@ local function validate_attachments(list)
     return #normalized > 0 and normalized or nil
 end
 
+local function merge_restored_citations(target, raw_list)
+    if type(raw_list) ~= "table" or #raw_list == 0 then return target end
+    local out = type(target) == "table" and target or {}
+    local seen = {}
+    for _, item in ipairs(out) do
+        if type(item) == "table" and type(item.url) == "string" then
+            seen[item.url] = true
+        end
+    end
+    for _, item in ipairs(raw_list) do
+        if #out >= 32 then break end
+        assert(type(item) == "table" and type(item.url) == "string" and item.url ~= ""
+            and (item.url:sub(1, 7) == "http://" or item.url:sub(1, 8) == "https://")
+            and (item.title == nil or type(item.title) == "string"))
+        if not seen[item.url] then
+            seen[item.url] = true
+            out[#out + 1] = {
+                url = item.url,
+                title = (type(item.title) == "string" and item.title ~= "") and item.title or item.url,
+            }
+        end
+    end
+    return #out > 0 and out or nil
+end
+
 local function close_question(s, state)
     if state.message and not state.has_response and not state.finished then
         table.insert(s.saved_context, {
@@ -449,6 +474,10 @@ local function apply(s, state, kind, d)
                 state.seen[call.call_id] = tool
             end
             assert(not next(calls) and has_question and has_output, "缺少模型上下文")
+            if d.citations ~= nil then
+                assert(type(d.citations) == "table")
+                msg.citations = merge_restored_citations(msg.citations, d.citations)
+            end
             msg.content = reply_text(replies, 1)
             state.has_response = true
             state.had_response = true
@@ -555,6 +584,10 @@ local function apply(s, state, kind, d)
                 end
             else
                 reply_text(msg.replies, 1)
+            end
+            if d.citations ~= nil then
+                assert(type(d.citations) == "table")
+                msg.citations = merge_restored_citations(nil, d.citations)
             end
             state.finished = true
             msg.content, msg.status = d.content or msg.content, d.status

@@ -131,6 +131,10 @@ export interface UsageStatsState {
     by_user: UsageUserEntry[];
     error: string;
 }
+export interface WebCitation {
+    url: string;
+    title: string;
+}
 export interface ChatMessage {
     id: string;
     role: number;
@@ -147,6 +151,7 @@ export interface ChatMessage {
     steers?: SteerMessage[];
     attachments?: ChatAttachment[];
     usage?: TokenUsage | null;
+    citations?: WebCitation[];
 }
 export interface ForkSource {
     session_id: string;
@@ -186,6 +191,7 @@ export interface ModelOption {
     id: string;
     name: string;
     image_input?: boolean;
+    web_search?: boolean;
     context_window?: number;
     reasoning_efforts?: ReasoningEffort[];
     provider_id?: string;
@@ -202,6 +208,7 @@ export interface ProviderModel {
     id: string;
     name: string;
     image_input?: boolean;
+    web_search?: boolean;
     context_window?: number;
 }
 export interface ModelProviderEntry {
@@ -218,6 +225,7 @@ export interface RemoteModelInfo {
     name: string;
     context_window?: number;
     image_input?: boolean;
+    web_search?: boolean;
 }
 export interface RemoteModelsState {
     status: "idle" | "loading" | "ready" | "error";

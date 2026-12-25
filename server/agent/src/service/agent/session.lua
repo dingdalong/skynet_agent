@@ -205,6 +205,10 @@ function AgentSession.fit_message(original, budget)
         table.remove(msg.steers, 1)
         base_size = encode_message_size(msg)
     end
+    while base_size > budget - 512 and type(msg.citations) == "table" and #msg.citations > 0 do
+        table.remove(msg.citations)
+        base_size = encode_message_size(msg)
+    end
     local text_budget = math.max(0, budget - base_size - 64)
     if #raw_replies > 0 then
         local content_cap = math.floor(text_budget / 2)
@@ -1025,6 +1029,36 @@ function AgentSession:set_status_notice(run, notice)
     self:_publish()
 end
 
+---将本步模型响应返回的官方联网搜索引用合并去重到当前助手消息上（上限 32 条）。
+---@param run agent.Run
+---@param citations { url: string, title: string }[]?
+function AgentSession:merge_citations(run, citations)
+    if self.run ~= run or type(citations) ~= "table" or #citations == 0 then return end
+    local assistant = run.assistant
+    assistant.citations = assistant.citations or {}
+    local seen = {}
+    for _, existing in ipairs(assistant.citations) do
+        if type(existing) == "table" and type(existing.url) == "string" then
+            seen[existing.url] = true
+        end
+    end
+    local changed = false
+    for _, item in ipairs(citations) do
+        if #assistant.citations >= 32 then break end
+        if type(item) == "table" and type(item.url) == "string" and item.url ~= "" and not seen[item.url] then
+            seen[item.url] = true
+            assistant.citations[#assistant.citations + 1] = {
+                url = item.url,
+                title = type(item.title) == "string" and item.title ~= "" and item.title or item.url,
+            }
+            changed = true
+        end
+    end
+    if changed then
+        self:_publish()
+    end
+end
+
 ---在 LLM 重试前重读最新供应商配置与当前会话模型选择（绕过运行中 provider_revision 变化跳过同步的问题）。
 ---@param target_agent agent?
 ---@param purpose "main"|"permission"|"compaction"
@@ -1219,6 +1253,7 @@ function AgentSession:_run_request(run, text, attachments)
         error = assistant.error,
         reasoning = assistant.reasoning,
         replies = assistant.replies,
+        citations = (type(assistant.citations) == "table" and #assistant.citations > 0) and assistant.citations or nil,
         context_tokens = final_context_tokens,
         usage = assistant.usage,
     })

@@ -420,6 +420,44 @@ function Runtime:read_only_tool(task, run, record)
     return result
 end
 
+---在项目工作区沙盒内执行受控网页抓取（复用校验后 IP 直连，防 DNS 换址）。
+---@param task table
+---@param run agent.Run
+---@param record agent.ToolCall?
+---@return table
+function Runtime:web_fetch(task, run, record)
+    if type(self.config.web_fetch_handler) == "function" then
+        return self.config.web_fetch_handler(task, run, record)
+    end
+    local internal = { output = "", internal = true }
+    local outer_timeout = self.config.timeout_ms or 300000
+    local request = table.copy(task)
+    request.timeout_ms = math.min(15000, math.max(1000, tonumber(task.timeout_ms) or 15000))
+    local process = self:start(request, outer_timeout, run, internal)
+    if record then record.process_id = process.id end
+    while not process.done do skynet.sleep(1) end
+    local raw = process.pending
+    process.pending, process.record.output = "", ""
+    if run and run.cancelled then
+        if record then record.status = "cancelled" end
+        return { ok = false, error = "任务已停止" }
+    end
+    if process.sandbox_error then
+        error(Run.error("runtime_unavailable", process.sandbox_error), 0)
+    end
+    if process.timed_out then
+        return { ok = false, error = "网页抓取超时" }
+    end
+    if process.exit_code ~= 0 or process.truncated then
+        error(Run.error("runtime_unavailable", "网页抓取执行环境不可用"), 0)
+    end
+    local ok, result = pcall(json.decode, raw)
+    if not ok or type(result) ~= "table" then
+        error(Run.error("runtime_unavailable", "网页抓取返回格式无效"), 0)
+    end
+    return result
+end
+
 function Runtime:release_client()
     if not self.app_release then
         self.app_release = require("agent.tools.app_release_client")

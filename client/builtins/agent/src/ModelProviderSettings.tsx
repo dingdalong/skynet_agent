@@ -55,6 +55,7 @@ export interface ProviderModelRow {
     id: string;
     name: string;
     image_input: boolean;
+    web_search: boolean;
     context_window: string;
     row: number;
 }
@@ -108,6 +109,7 @@ export function initialModelRows(
         id: item.id,
         name: item.name,
         image_input: Boolean(item.image_input),
+        web_search: Boolean(item.web_search),
         context_window:
             typeof item.context_window === "number" &&
             Number.isInteger(item.context_window) &&
@@ -150,10 +152,11 @@ export function serializeProviderInputs(drafts: ProviderDraft[]) {
             provider.reasoning_efforts,
         ),
         models: provider.models.map(
-            ({ id, name, image_input, context_window }) => ({
+            ({ id, name, image_input, web_search, context_window }) => ({
                 id,
                 name,
                 image_input: Boolean(image_input),
+                web_search: Boolean(web_search),
                 context_window: parseContextWindow(context_window) ?? 0,
             }),
         ),
@@ -366,6 +369,7 @@ export function ModelProviderSettings({
                         id: "",
                         name: "",
                         image_input: false,
+                        web_search: false,
                         context_window: "",
                         row: modelSeq.current++,
                     },
@@ -429,6 +433,19 @@ export function ModelProviderSettings({
         }));
     }
 
+    function toggleModelWebSearch(
+        providerRow: number,
+        modelRow: number,
+        checked: boolean,
+    ) {
+        updateProvider(providerRow, (provider) => ({
+            ...provider,
+            models: provider.models.map((item) =>
+                item.row === modelRow ? { ...item, web_search: checked } : item,
+            ),
+        }));
+    }
+
     function removeModel(providerRow: number, modelRow: number) {
         const next = providers.map((provider) =>
             provider.row === providerRow
@@ -469,6 +486,7 @@ export function ModelProviderSettings({
                             id: remote.id,
                             name: remote.name || remote.id,
                             image_input: Boolean(remote.image_input),
+                            web_search: Boolean(remote.web_search),
                             context_window:
                                 typeof remote.context_window === "number" &&
                                 remote.context_window > 0
@@ -1241,21 +1259,42 @@ export function ModelProviderSettings({
                                                             wrap="wrap"
                                                             width="100%"
                                                         >
-                                                            <CheckboxInput
-                                                                label="支持图片输入"
-                                                                value={
-                                                                    item.image_input
-                                                                }
-                                                                onChange={(
-                                                                    checked,
-                                                                ) =>
-                                                                    toggleModelImageInput(
-                                                                        provider.row,
-                                                                        item.row,
+                                                            <HStack
+                                                                gap={3}
+                                                                vAlign="center"
+                                                                wrap="wrap"
+                                                            >
+                                                                <CheckboxInput
+                                                                    label="支持图片输入"
+                                                                    value={
+                                                                        item.image_input
+                                                                    }
+                                                                    onChange={(
                                                                         checked,
-                                                                    )
-                                                                }
-                                                            />
+                                                                    ) =>
+                                                                        toggleModelImageInput(
+                                                                            provider.row,
+                                                                            item.row,
+                                                                            checked,
+                                                                        )
+                                                                    }
+                                                                />
+                                                                <CheckboxInput
+                                                                    label="官方联网搜索"
+                                                                    value={
+                                                                        item.web_search
+                                                                    }
+                                                                    onChange={(
+                                                                        checked,
+                                                                    ) =>
+                                                                        toggleModelWebSearch(
+                                                                            provider.row,
+                                                                            item.row,
+                                                                            checked,
+                                                                        )
+                                                                    }
+                                                                />
+                                                            </HStack>
                                                             <IconButton
                                                                 label={`移除模型 ${i + 1}`}
                                                                 icon={
@@ -1282,6 +1321,11 @@ export function ModelProviderSettings({
                                             ))}
                                         </VStack>
                                     )}
+                                    <Text type="supporting" color="secondary">
+                                        说明：开启「官方联网搜索」后，主对话将向
+                                        OpenAI Responses API 注入 web_search
+                                        工具，搜索出口经由上游模型供应商，不经过本地沙盒代理；纯内网或不支持原生搜索的中转模型请保持关闭。
+                                    </Text>
                                 </VStack>
                             </VStack>
                         );
