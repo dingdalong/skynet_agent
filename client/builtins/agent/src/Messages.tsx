@@ -45,6 +45,7 @@ import {
     ArrowUturnLeftIcon,
     CheckCircleIcon,
     DocumentTextIcon,
+    FilmIcon,
     PencilSquareIcon,
     PhotoIcon,
     XCircleIcon,
@@ -996,6 +997,7 @@ function MessageAttachments({
                             padding={2}
                             width="100%"
                             data-message-file-attachment={attachment.name}
+                            data-message-attachment-kind={attachment.kind}
                         >
                             <HStack gap={2} vAlign="center" hAlign="between">
                                 <HStack
@@ -1004,7 +1006,11 @@ function MessageAttachments({
                                     style={{ minWidth: 0 }}
                                 >
                                     <Icon
-                                        icon={DocumentTextIcon}
+                                        icon={
+                                            attachment.kind === "video"
+                                                ? FilmIcon
+                                                : DocumentTextIcon
+                                        }
                                         size="sm"
                                         color="secondary"
                                     />

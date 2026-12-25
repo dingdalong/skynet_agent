@@ -22,7 +22,7 @@ message ChatAttachment {
   string name = 1;
   string mime_type = 2;
   uint64 size_bytes = 3;
-  // "image" | "file"
+  // "image" | "video" | "file"
   string kind = 4;
   // Project-relative path, e.g. .skynet-attachments/<id>-<safe_name>.
   string path = 5;

@@ -19,6 +19,7 @@ local builtin_modules = {
     "agent.tools.buildin.find_files",
     "agent.tools.buildin.get_test_logs",
     "agent.tools.buildin.grep_search",
+    "agent.tools.buildin.inspect_video",
     "agent.tools.buildin.read_file",
     "agent.tools.buildin.read_skill",
     "agent.tools.buildin.submit_release",
@@ -34,6 +35,7 @@ local builtin_modules = {
 ---@field app_id string?
 ---@field browser_handler (fun(task: table, run: agent.Run, record: agent.ToolCall): table)?
 ---@field web_fetch_handler (fun(task: table, run: agent.Run, record: agent.ToolCall): table)?
+---@field video_slice_handler (fun(task: table, run: agent.Run, record: agent.ToolCall): table)?
 ---@field workspace_root string
 ---@field timeout_ms integer
 ---@field max_processes integer

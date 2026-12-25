@@ -23,6 +23,7 @@ export const MAX_PENDING_STEERS = 5;
 export const MAX_QUESTION_OTHER_TEXT_BYTES = 4096;
 export const MAX_CHAT_ATTACHMENTS = 6;
 export const MAX_CHAT_IMAGES = 4;
+export const MAX_CHAT_VIDEOS = 1;
 export const MAX_ATTACHMENT_IMAGE_BYTES = 2 * 1024 * 1024;
 export const MAX_MESSAGE_IMAGE_BYTES = 4 * 1024 * 1024;
 export const MAX_UPLOAD_FILE_BYTES = 50 * 1024 * 1024;

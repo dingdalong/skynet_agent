@@ -302,7 +302,12 @@ export function formatAttachmentMeta(attachment: {
     kind: string;
     size_bytes: number;
 }): string {
-    const kindLabel = attachment.kind === "image" ? "图片" : "文件";
+    const kindLabel =
+        attachment.kind === "image"
+            ? "图片"
+            : attachment.kind === "video"
+              ? "视频"
+              : "文件";
     return `${kindLabel} · ${formatStorageBytes(attachment.size_bytes)}`;
 }
 
@@ -787,11 +792,34 @@ const RISK_BOUNDARY_TOOLS = new Set([
     "ai_review_release",
 ]);
 
-/** 从不可变副本相对路径提取可读展示文件名（去除系统随机前缀）。 */
+function formatVideoFrameTimestamp(seconds: number): string {
+    if (!Number.isFinite(seconds) || seconds < 0) return "00:00";
+    const mins = Math.floor(seconds / 60);
+    const secs = seconds - mins * 60;
+    const wholeSecs = Math.floor(secs);
+    const frac = Math.round((secs - wholeSecs) * 100);
+    const mm = String(mins).padStart(2, "0");
+    const ss = String(wholeSecs).padStart(2, "0");
+    if (frac > 0) {
+        const ff = String(frac).padStart(2, "0").replace(/0+$/, "");
+        return `${mm}:${ss}.${ff}`;
+    }
+    return `${mm}:${ss}`;
+}
+
+/** 从不可变副本相对路径提取可读展示文件名（去除系统随机前缀，视频关键帧格式化为帧号与时间戳）。 */
 export function formatToolImageName(path: string): string {
     const file = path.replace(/^\.skynet-attachments\//, "");
+    const videoFrame = file.match(
+        /^video-[0-9a-f]{16}-(\d+)_t(\d+(?:\.\d+)?)s\.jpe?g$/i,
+    );
+    if (videoFrame) {
+        const frameNum = Number.parseInt(videoFrame[1], 10);
+        const seconds = Number.parseFloat(videoFrame[2]);
+        return `第 ${frameNum} 帧 · ${formatVideoFrameTimestamp(seconds)}`;
+    }
     const strippedTool = file.replace(
-        /^(?:read|browser|frame)-[0-9a-f]{16}-/i,
+        /^(?:read|browser|frame|video)-[0-9a-f]{16}-/i,
         "",
     );
     if (strippedTool !== file && strippedTool) return strippedTool;
@@ -1504,6 +1532,58 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
             target: `提交正式发布 ${parsed.app_id}`,
             detailCode: {
                 title: "正式发布参数",
+                language: "json",
+                code: JSON.stringify(parsed, null, 2),
+            },
+        };
+    }
+
+    if (tool.name === "inspect_video" && typeof parsed?.path === "string") {
+        const hasFrameParams =
+            typeof parsed.start_seconds === "number" ||
+            typeof parsed.end_seconds === "number" ||
+            typeof parsed.fps === "number" ||
+            typeof parsed.max_frames === "number";
+        const action =
+            parsed.action === "metadata" || parsed.action === "frames"
+                ? parsed.action
+                : hasFrameParams
+                  ? "frames"
+                  : "metadata";
+        let target: string;
+        if (action === "metadata") {
+            target = `查看元信息 · ${parsed.path}`;
+        } else {
+            const start =
+                typeof parsed.start_seconds === "number"
+                    ? `${parsed.start_seconds}s`
+                    : "";
+            const end =
+                typeof parsed.end_seconds === "number"
+                    ? `${parsed.end_seconds}s`
+                    : "";
+            const range =
+                start && end
+                    ? `${start}–${end}`
+                    : start
+                      ? `${start} 起`
+                      : end
+                        ? `0s–${end}`
+                        : "全段抽帧";
+            const maxFrames =
+                typeof parsed.max_frames === "number"
+                    ? `最多 ${parsed.max_frames} 帧`
+                    : "";
+            target = [parsed.path, range, maxFrames]
+                .filter(Boolean)
+                .join(" · ");
+        }
+        return {
+            ...presentation,
+            node: "视频查看",
+            target,
+            detailCode: {
+                title: "视频查看参数",
                 language: "json",
                 code: JSON.stringify(parsed, null, 2),
             },

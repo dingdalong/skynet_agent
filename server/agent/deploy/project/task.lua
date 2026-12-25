@@ -8,6 +8,7 @@ local lfs = require("lfs")
 local json = require("cjson")
 local wire = require("deploy.project.wire")
 local readonly = require("deploy.project.readonly")
+local video_slice = require("deploy.project.video_slice")
 local workspace = require("agent.workspace")
 
 local root = arg[1] or "/workspace"
@@ -137,6 +138,13 @@ local function run_tool(task)
     end
     if kind == "web_fetch" then
         return run_web_fetch(task)
+    end
+    if kind == "video_slice" then
+        return video_slice.run(root, task, {
+            launcher = launcher,
+            sandbox = sandbox,
+            watch_stdin = true,
+        })
     end
     if kind == "read_file" then
         return readonly.read_file(root, task, { extra_roots = READONLY_EXTRA_ROOTS })

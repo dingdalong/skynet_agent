@@ -268,7 +268,7 @@ local function validate_attachments(list)
         assert(type(item) == "table"
             and type(item.name) == "string"
             and type(item.mime_type) == "string"
-            and (item.kind == "image" or item.kind == "file")
+            and (item.kind == "image" or item.kind == "video" or item.kind == "file")
             and type(item.path) == "string" and item.path ~= "")
         local size_bytes = math.tointeger(item.size_bytes) or 0
         assert(size_bytes >= 0)

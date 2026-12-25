@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libarchive13t64
     && rm -rf /var/lib/apt/lists/*
 
 FROM ${BASE_DEV_IMAGE} AS platform-dev
-RUN apt-get update && apt-get install -y --no-install-recommends libarchive-dev ripgrep git \
+RUN apt-get update && apt-get install -y --no-install-recommends libarchive-dev ripgrep git ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=node:26.7.0-trixie-slim /usr/local/bin/node /usr/local/bin/node
 
@@ -44,7 +44,7 @@ FROM scratch AS k8s-tools
 COPY --from=k8s-tools-builder /usr/local/bin/kubectl /usr/local/bin/crane /usr/local/bin/
 
 FROM node:26.7.0-trixie-slim AS agent-workspace-base
-RUN apt-get update && apt-get install -y --no-install-recommends git python3 ripgrep ca-certificates media-types tini libarchive13t64 libssl3t64 \
+RUN apt-get update && apt-get install -y --no-install-recommends git python3 ripgrep ffmpeg ca-certificates media-types tini libarchive13t64 libssl3t64 \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o 65532 -g 65532 /workspace
 

@@ -36,6 +36,7 @@ import { useMediaQuery } from "@astryxdesign/core/hooks";
 import {
     DocumentTextIcon,
     ExclamationTriangleIcon,
+    FilmIcon,
     FolderOpenIcon,
     PaperClipIcon,
     PencilIcon,
@@ -49,6 +50,7 @@ import {
     MAX_ATTACHMENT_IMAGE_BYTES,
     MAX_CHAT_ATTACHMENTS,
     MAX_CHAT_IMAGES,
+    MAX_CHAT_VIDEOS,
     MAX_MESSAGE_IMAGE_BYTES,
     MAX_PENDING_STEERS,
     MAX_UPLOAD_FILE_BYTES,
@@ -73,6 +75,7 @@ import {
 } from "./format";
 import {
     isChatImageCandidate,
+    isChatVideoCandidate,
     prepareChatImageForUpload,
 } from "./image-compress";
 
@@ -89,6 +92,7 @@ interface DraftAttachment {
     name: string;
     sizeBytes: number;
     isImage: boolean;
+    isVideo?: boolean;
     localPreviewUrl?: string;
     status: "uploading" | "ready" | "error";
     uploaded?: ChatAttachment;
@@ -292,6 +296,9 @@ export function Composer({
     const hasImageAttachment = draftAttachments.some(
         (item) => item.uploaded?.kind === "image" || item.isImage,
     );
+    const hasVideoAttachment = draftAttachments.some(
+        (item) => item.uploaded?.kind === "video" || item.isVideo,
+    );
     const totalReadyImageBytes = readyAttachments.reduce(
         (sum, item) => sum + (item.kind === "image" ? item.size_bytes : 0),
         0,
@@ -300,6 +307,11 @@ export function Composer({
     const imageUnsupportedByModel =
         !active &&
         hasImageAttachment &&
+        Boolean(currentModel) &&
+        !currentModel?.image_input;
+    const videoUnsupportedByModel =
+        !active &&
+        hasVideoAttachment &&
         Boolean(currentModel) &&
         !currentModel?.image_input;
     const hasAttachments = draftAttachments.length > 0;
@@ -407,34 +419,40 @@ export function Composer({
                             }
                           : attachmentNotice
                             ? attachmentNotice
-                            : missingProject && projectHint
+                            : videoUnsupportedByModel
                               ? {
                                     type: "warning" as const,
-                                    message: creating
-                                        ? "正在创建云端项目，请稍候…"
-                                        : "请先在上方选择或新建云端项目，再发送消息。",
+                                    message:
+                                        "当前所选模型不支持识图，仅可查看视频元信息；如需分析视频画面请切换支持识图的模型。",
                                 }
-                              : draftBytes > maxMessageBytes
+                              : missingProject && projectHint
                                 ? {
-                                      type: "error" as const,
-                                      message: `输入内容已超出上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                                      type: "warning" as const,
+                                      message: creating
+                                          ? "正在创建云端项目，请稍候…"
+                                          : "请先在上方选择或新建云端项目，再发送消息。",
                                   }
-                                : overflowNotice === "paste"
+                                : draftBytes > maxMessageBytes
                                   ? {
-                                        type: "warning" as const,
-                                        message: `内容超出上限（${maxMessageBytes.toLocaleString("zh-CN")} 字节），未粘贴`,
+                                        type: "error" as const,
+                                        message: `输入内容已超出上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
                                     }
-                                  : overflowNotice === "clipped"
+                                  : overflowNotice === "paste"
                                     ? {
                                           type: "warning" as const,
-                                          message: `输入内容超出上限，已自动截断至 ${maxMessageBytes.toLocaleString("zh-CN")} 字节`,
+                                          message: `内容超出上限（${maxMessageBytes.toLocaleString("zh-CN")} 字节），未粘贴`,
                                       }
-                                    : draftBytes >= warningBytesThreshold
+                                    : overflowNotice === "clipped"
                                       ? {
                                             type: "warning" as const,
-                                            message: `输入内容已接近上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                                            message: `输入内容超出上限，已自动截断至 ${maxMessageBytes.toLocaleString("zh-CN")} 字节`,
                                         }
-                                      : undefined;
+                                      : draftBytes >= warningBytesThreshold
+                                        ? {
+                                              type: "warning" as const,
+                                              message: `输入内容已接近上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                                          }
+                                        : undefined;
 
     async function removeDraftAttachment(localId: string) {
         removedIdsRef.current.add(localId);
@@ -524,6 +542,7 @@ export function Composer({
                 current.map((item) => {
                     if (item.localId !== localId) return item;
                     const isImage = uploaded.kind === "image";
+                    const isVideo = uploaded.kind === "video";
                     let previewUrl = item.localPreviewUrl;
                     if (!isImage && previewUrl) {
                         URL.revokeObjectURL(previewUrl);
@@ -534,6 +553,7 @@ export function Composer({
                         name: uploaded.name || prepared.filename,
                         sizeBytes: uploaded.size_bytes ?? prepared.blob.size,
                         isImage,
+                        isVideo,
                         localPreviewUrl: previewUrl,
                         status: "ready",
                         uploaded,
@@ -596,6 +616,9 @@ export function Composer({
         let imageCount = existing.filter(
             (item) => item.uploaded?.kind === "image" || item.isImage,
         ).length;
+        let videoCount = existing.filter(
+            (item) => item.uploaded?.kind === "video" || item.isVideo,
+        ).length;
         const accepted: { file: File; entry: DraftAttachment }[] = [];
         let skippedReason = "";
         for (const file of files) {
@@ -608,12 +631,19 @@ export function Composer({
                 continue;
             }
             const isImage = isChatImageCandidate(file);
+            const isVideo = !isImage && isChatVideoCandidate(file);
             if (isImage) {
                 if (imageCount >= MAX_CHAT_IMAGES) {
                     skippedReason = `单条消息最多附带 ${MAX_CHAT_IMAGES} 张图片，多余图片已忽略。`;
                     continue;
                 }
                 imageCount += 1;
+            } else if (isVideo) {
+                if (videoCount >= MAX_CHAT_VIDEOS) {
+                    skippedReason = `单条消息最多附带 ${MAX_CHAT_VIDEOS} 个视频，多余视频已忽略。`;
+                    continue;
+                }
+                videoCount += 1;
             }
             const localId = makeLocalAttachmentId();
             const localPreviewUrl = isImage
@@ -626,6 +656,7 @@ export function Composer({
                     name: file.name || "attachment",
                     sizeBytes: file.size,
                     isImage,
+                    isVideo,
                     localPreviewUrl,
                     status: "uploading",
                 },
@@ -809,6 +840,12 @@ export function Composer({
                                         size="sm"
                                         color="error"
                                     />
+                                ) : item.isVideo ? (
+                                    <Icon
+                                        icon={FilmIcon}
+                                        size="sm"
+                                        color="secondary"
+                                    />
                                 ) : (
                                     <Icon
                                         icon={DocumentTextIcon}
@@ -833,9 +870,11 @@ export function Composer({
                                             ? "上传中…"
                                             : item.status === "error"
                                               ? item.error || "上传失败"
-                                              : formatStorageBytes(
-                                                    item.sizeBytes,
-                                                )}
+                                              : item.isVideo
+                                                ? `视频 · ${formatStorageBytes(item.sizeBytes)}`
+                                                : formatStorageBytes(
+                                                      item.sizeBytes,
+                                                  )}
                                     </Text>
                                 </VStack>
                                 <IconButton
@@ -1200,13 +1239,13 @@ export function Composer({
                                 content={
                                     <VStack gap={2} width="100%">
                                         <FileInput
-                                            label="添加聊天图片或文件"
-                                            description={`支持图片与常见文件；单条最多 ${MAX_CHAT_ATTACHMENTS} 个附件（图片最多 ${MAX_CHAT_IMAGES} 张，上传前自动缩放大图）`}
+                                            label="添加聊天图片、视频或文件"
+                                            description={`支持图片、视频（MP4/WebM/MOV）与常见文件；单条最多 ${MAX_CHAT_ATTACHMENTS} 个附件（图片最多 ${MAX_CHAT_IMAGES} 张、视频最多 ${MAX_CHAT_VIDEOS} 个，上传前自动缩放大图）`}
                                             mode="dropzone"
                                             isMultiple
                                             maxFiles={MAX_CHAT_ATTACHMENTS}
                                             maxSize={MAX_UPLOAD_FILE_BYTES}
-                                            placeholder="点击选择或拖入图片、文件"
+                                            placeholder="点击选择或拖入图片、视频或文件"
                                             value={null}
                                             onChange={handleFileInputChange}
                                             width="100%"
@@ -1218,7 +1257,7 @@ export function Composer({
                                     label="添加附件"
                                     tooltip={
                                         attachDisabledReason ??
-                                        "添加图片或文件（也可直接粘贴或拖入输入框）"
+                                        "添加图片、视频或文件（也可直接粘贴或拖入输入框）"
                                     }
                                     icon={
                                         <Icon

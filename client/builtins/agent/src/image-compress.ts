@@ -12,6 +12,12 @@ const COMPRESSIBLE_MIME_TYPES = new Set([
 
 const COMPRESSIBLE_EXT_PATTERN = /\.(?:png|jpe?g|webp)$/i;
 const GIF_EXT_PATTERN = /\.gif$/i;
+const VIDEO_MIME_TYPES = new Set([
+    "video/mp4",
+    "video/webm",
+    "video/quicktime",
+]);
+const VIDEO_EXT_PATTERN = /\.(?:mp4|m4v|webm|mov)$/i;
 
 export interface ImageLikeFile {
     readonly name: string;
@@ -54,6 +60,14 @@ export function isCompressibleRasterImage(file: ImageLikeFile): boolean {
 
 export function isChatImageCandidate(file: ImageLikeFile): boolean {
     return isGifFile(file) || isCompressibleRasterImage(file);
+}
+
+export function isChatVideoCandidate(file: ImageLikeFile): boolean {
+    const mime = file.type.trim().toLowerCase();
+    if (mime && mime !== "application/octet-stream") {
+        return VIDEO_MIME_TYPES.has(mime);
+    }
+    return VIDEO_EXT_PATTERN.test(file.name);
 }
 
 export function shouldCompressChatImage(

@@ -7,6 +7,8 @@ local MAX_ATTACHMENT_IMAGE_BYTES = 2 * 1024 * 1024
 local MAX_MESSAGE_IMAGE_BYTES = 4 * 1024 * 1024
 local MAX_CHAT_ATTACHMENTS = 6
 local MAX_CHAT_IMAGES = 4
+local MAX_CHAT_VIDEOS = 1
+local SNIFF_HEAD_BYTES = 64
 local MAX_PREVIEW_IMAGE_BYTES = 5 * 1024 * 1024
 local MAX_PREVIEW_TEXT_BYTES = 256 * 1024
 local MAX_LIST_ENTRIES = 1000
@@ -30,6 +32,8 @@ local FilesHttp = {
     MAX_MESSAGE_IMAGE_BYTES = MAX_MESSAGE_IMAGE_BYTES,
     MAX_CHAT_ATTACHMENTS = MAX_CHAT_ATTACHMENTS,
     MAX_CHAT_IMAGES = MAX_CHAT_IMAGES,
+    MAX_CHAT_VIDEOS = MAX_CHAT_VIDEOS,
+    SNIFF_HEAD_BYTES = SNIFF_HEAD_BYTES,
     MAX_PREVIEW_IMAGE_BYTES = MAX_PREVIEW_IMAGE_BYTES,
     MAX_PREVIEW_TEXT_BYTES = MAX_PREVIEW_TEXT_BYTES,
     MAX_LIST_ENTRIES = MAX_LIST_ENTRIES,
@@ -118,12 +122,20 @@ local function parse_query(query)
     return out
 end
 
----按文件头魔数识别图片类型：仅 PNG/JPEG/WebP/GIF 为 image，其余（含 SVG）一律为 file。
+---按文件头魔数识别图片与视频类型：PNG/JPEG/WebP/GIF 为 image，MP4/WebM/MOV 为 video，其余（含 SVG）为 file。
 ---@param head string?
 ---@return string mime_type
----@return "image"|"file" kind
+---@return "image"|"video"|"file" kind
 function FilesHttp.sniff_head(head)
-    return require("agent.media_image").sniff_head(head)
+    local img_mime, img_kind = require("agent.media_image").sniff_head(head)
+    if img_kind == "image" then
+        return img_mime, "image"
+    end
+    local vid_mime, vid_kind = require("agent.media_video").sniff_head(head)
+    if vid_kind == "video" then
+        return vid_mime, "video"
+    end
+    return "application/octet-stream", "file"
 end
 
 ---校验项目内相对路径（用于 dir/path 参数），拒绝绝对路径、反斜杠、空字节、. 与 ..。
@@ -516,13 +528,17 @@ local function open_content(service, context, identity, stream_id, query)
         }
 
         if mode == "preview" then
-            local head, read_err = reader:read(16)
+            local head, read_err = reader:read(SNIFF_HEAD_BYTES)
             if read_err then
                 pcall(reader.close, reader)
                 return json_error(500, "读取文件失败")
             end
             head = head or ""
             local mime, kind = FilesHttp.sniff_head(head)
+            if kind == "video" then
+                pcall(reader.close, reader)
+                return json_error(415, "视频文件暂不支持在线预览，请下载查看")
+            end
             if kind == "image" then
                 if size > FilesHttp.MAX_PREVIEW_IMAGE_BYTES then
                     pcall(reader.close, reader)
@@ -889,7 +905,8 @@ local function append_export_row(stream, row, out)
         if type(d.attachments) == "table" and #d.attachments > 0 then
             for _, att in ipairs(d.attachments) do
                 if type(att) == "table" then
-                    local label = att.kind == "image" and "图片附件" or "文件附件"
+                    local label = att.kind == "image" and "图片附件"
+                        or (att.kind == "video" and "视频附件" or "文件附件")
                     out[#out + 1] = string.format("- %s：`%s`\n", label, tostring(att.name or att.path or "attachment"))
                 end
             end
@@ -1196,8 +1213,8 @@ function FilesHttp.write(service, stream_id, chunk)
         abort_stream(service, stream)
         return json_error(413, "单文件上传不能超过 50 MiB")
     end
-    if #stream.head < 16 and #chunk > 0 then
-        local need = 16 - #stream.head
+    if #stream.head < SNIFF_HEAD_BYTES and #chunk > 0 then
+        local need = SNIFF_HEAD_BYTES - #stream.head
         stream.head = stream.head .. chunk:sub(1, need)
     end
     if stream.scope == "attachment" and #stream.head >= 12 then
@@ -1459,6 +1476,7 @@ end
 ---@param attachment_paths string[]
 ---@return table[]? attachments
 ---@return integer|string image_count_or_err
+---@return integer? video_count
 function FilesHttp.inspect_chat_attachments(project_root, attachment_paths)
     local filesystem = require("agent_filesystem")
     if type(attachment_paths) ~= "table" then
@@ -1470,6 +1488,7 @@ function FilesHttp.inspect_chat_attachments(project_root, attachment_paths)
     local seen = {}
     local attachments = {}
     local image_count = 0
+    local video_count = 0
     local total_image_bytes = 0
     for _, raw_path in ipairs(attachment_paths) do
         local rel_path = normalize_rel_path(raw_path, false)
@@ -1488,7 +1507,7 @@ function FilesHttp.inspect_chat_attachments(project_root, attachment_paths)
             return nil, "附件文件不可读取或包含非法符号链接"
         end
         local size_bytes = reader:size()
-        local head, read_err = reader:read(16)
+        local head, read_err = reader:read(SNIFF_HEAD_BYTES)
         if read_err then
             return nil, "读取附件文件头失败"
         end
@@ -1505,6 +1524,14 @@ function FilesHttp.inspect_chat_attachments(project_root, attachment_paths)
             if total_image_bytes > MAX_MESSAGE_IMAGE_BYTES then
                 return nil, "单条消息图片总大小不能超过 4 MiB"
             end
+        elseif kind == "video" then
+            video_count = video_count + 1
+            if video_count > MAX_CHAT_VIDEOS then
+                return nil, string.format("单条消息最多附带 %d 个视频", MAX_CHAT_VIDEOS)
+            end
+            if size_bytes > MAX_UPLOAD_BYTES then
+                return nil, "单个视频附件不能超过 50 MiB"
+            end
         end
         attachments[#attachments + 1] = {
             name = attachment_display_name(rel_path),
@@ -1514,7 +1541,7 @@ function FilesHttp.inspect_chat_attachments(project_root, attachment_paths)
             path = rel_path,
         }
     end
-    return attachments, image_count
+    return attachments, image_count, video_count
 end
 
 ---@param project_root string?
@@ -1570,6 +1597,14 @@ function FilesHttp.build_user_message(project_root, text, attachments, opts)
                     }
                 end
             end
+        elseif att.kind == "video" then
+            parts[#parts + 1] = {
+                type = "input_text",
+                text = string.format(
+                    "[视频附件: %s (%s, %d 字节), 路径: /workspace/%s — 请使用 inspect_video 先查看视频元信息，再按需抽帧查看画面]",
+                    name, tostring(att.mime_type or "video/*"), math.tointeger(att.size_bytes) or 0, path
+                ),
+            }
         else
             parts[#parts + 1] = {
                 type = "input_text",
@@ -1679,7 +1714,9 @@ function FilesHttp.summarize_attachments_text(text, attachments)
     end
     local first = tostring(attachments[1].name or "附件")
     if #attachments == 1 then
-        return (attachments[1].kind == "image" and "图片：" or "附件：") .. first
+        local prefix = attachments[1].kind == "image" and "图片："
+            or (attachments[1].kind == "video" and "视频：" or "附件：")
+        return prefix .. first
     end
     return string.format("%s 等 %d 个附件", first, #attachments)
 end

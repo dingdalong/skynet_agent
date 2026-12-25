@@ -202,10 +202,11 @@ function MediaImage.is_immutable_snapshot_path(rel_path)
     -- 聊天附件：<32hex>-<name>
     local hex32 = file:match("^(%x+)%-.+$")
     if hex32 and #hex32 >= 32 then return true end
-    -- 工具副本：read/browser/frame-<16hex>-<name>
+    -- 工具副本：read/browser/frame/video-<16hex>-<name>
     if file:match("^read%-%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%-.+$") then return true end
     if file:match("^browser%-%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%-.+$") then return true end
     if file:match("^frame%-%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%-.+$") then return true end
+    if file:match("^video%-%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%-.+$") then return true end
     return false
 end
 
@@ -429,6 +430,16 @@ function MediaImage.extract_result_image_paths(result)
     return nil
 end
 
+---@param rel_path string
+---@return integer? frame_index
+---@return string? timestamp_label
+local function parse_video_frame_meta(rel_path)
+    local idx, ts = rel_path:match(
+    "^%.skynet%-attachments/video%-%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%-(%d+)_t([%d%.]+)s%.jpe?g$")
+    if not idx or not ts then return nil, nil end
+    return tonumber(idx), ts
+end
+
 ---从工具结果文本与副本路径按需水合模型 `function_call_output.output` 与原始图片字节估算。
 ---@param project_root string?
 ---@param base_text string
@@ -444,7 +455,15 @@ function MediaImage.hydrate_tool_output(project_root, base_text, image_paths, co
     if compacted == true then
         local notes = { base_text }
         for _, rel_path in ipairs(paths) do
-            notes[#notes + 1] = string.format("[历史工具图片（上下文压缩后已省略图像）: /workspace/%s]", rel_path)
+            local frame_idx, ts = parse_video_frame_meta(rel_path)
+            if frame_idx and ts then
+                notes[#notes + 1] = string.format(
+                    "[历史视频关键帧（上下文压缩后已省略图像）: #%d @ %ss, /workspace/%s]",
+                    frame_idx, ts, rel_path
+                )
+            else
+                notes[#notes + 1] = string.format("[历史工具图片（上下文压缩后已省略图像）: /workspace/%s]", rel_path)
+            end
         end
         return table.concat(notes, "\n"), 0
     end
@@ -452,8 +471,15 @@ function MediaImage.hydrate_tool_output(project_root, base_text, image_paths, co
     local total_bytes = 0
     local hydrated_any = false
     for _, rel_path in ipairs(paths) do
+        local frame_idx, ts = parse_video_frame_meta(rel_path)
         local data, mime = MediaImage.read_snapshot_image(project_root, rel_path)
         if data and mime then
+            if frame_idx and ts then
+                parts[#parts + 1] = {
+                    type = "input_text",
+                    text = string.format("[视频关键帧 #%d @ %ss: /workspace/%s]", frame_idx, ts, rel_path),
+                }
+            end
             parts[#parts + 1] = {
                 type = "input_image",
                 image_url = "data:" .. mime .. ";base64," .. encode_base64(data),

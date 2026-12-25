@@ -17,6 +17,7 @@ import {
     parseContextWindow,
     serializeProviderInputs,
 } from "../builtins/agent/src/ModelProviderSettings";
+import { isChatVideoCandidate } from "../builtins/agent/src/image-compress";
 import { describe, expect, it } from "vitest";
 import type {
     ChatMessage,
@@ -2874,5 +2875,89 @@ describe("agent UI presentation helpers", () => {
         );
         expect(projectFilesSource).toContain('data-project-files-tabs="true"');
         expect(projectFilesSource).toContain('label="改动汇总"');
+    });
+
+    it("formats inspect_video tool calls, video frame timestamps, and renders video attachments", () => {
+        expect(
+            isChatVideoCandidate({
+                name: "demo.mp4",
+                type: "video/mp4",
+                size: 1024,
+            }),
+        ).toBe(true);
+        expect(
+            isChatVideoCandidate({
+                name: "clip.webm",
+                type: "",
+                size: 1024,
+            }),
+        ).toBe(true);
+        expect(
+            isChatVideoCandidate({
+                name: "notes.txt",
+                type: "text/plain",
+                size: 1024,
+            }),
+        ).toBe(false);
+
+        expect(formatAttachmentMeta({ kind: "video", size_bytes: 2048 })).toBe(
+            "视频 · 2 KiB",
+        );
+        expect(
+            formatToolImageName(
+                ".skynet-attachments/video-0123456789abcdef-02_t65.25s.jpg",
+            ),
+        ).toBe("第 2 帧 · 01:05.25");
+
+        const metaPres = presentToolCall(
+            makeToolCall({
+                name: "inspect_video",
+                arguments: JSON.stringify({
+                    path: "recordings/demo.mp4",
+                    action: "metadata",
+                }),
+            }),
+        );
+        expect(metaPres.node).toBe("视频查看");
+        expect(metaPres.target).toBe("查看元信息 · recordings/demo.mp4");
+
+        const framesPres = presentToolCall(
+            makeToolCall({
+                name: "inspect_video",
+                arguments: JSON.stringify({
+                    path: "recordings/demo.mp4",
+                    action: "frames",
+                    start_seconds: 1,
+                    end_seconds: 8,
+                    max_frames: 4,
+                }),
+            }),
+        );
+        expect(framesPres.node).toBe("视频查看");
+        expect(framesPres.target).toContain("1s–8s");
+        expect(framesPres.target).toContain("最多 4 帧");
+
+        const userVideoHtml = renderToStaticMarkup(
+            createElement(MessageRow, {
+                projectId: "proj-1",
+                message: makeMessage({
+                    role: 1,
+                    status: 2,
+                    content: "看看这段录屏",
+                    attachments: [
+                        {
+                            name: "ui-flow.mp4",
+                            mime_type: "video/mp4",
+                            size_bytes: 1_048_576,
+                            kind: "video",
+                            path: ".skynet-attachments/11111111111111111111111111111111-ui-flow.mp4",
+                        },
+                    ],
+                }),
+            }),
+        );
+        expect(userVideoHtml).toContain('data-message-attachment-kind="video"');
+        expect(userVideoHtml).toContain("ui-flow.mp4");
+        expect(userVideoHtml).toContain("视频 · 1 MiB");
     });
 });
