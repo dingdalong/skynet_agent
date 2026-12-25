@@ -379,10 +379,6 @@ function Runtime:project_result(task, run)
     return result
 end
 
-function Runtime:project(run, max_bytes)
-    return self:project_result({ kind = "project", max_bytes = max_bytes }, run)
-end
-
 function Runtime:write_workspace_binary(relative, base64_data, run)
     return self:project_result({ kind = "write_binary", path = relative, data_base64 = base64_data }, run)
 end
