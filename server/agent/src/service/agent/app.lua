@@ -23,6 +23,7 @@ end
 ---@field default_reasoning_effort string? 用户默认思考深度偏好
 ---@field tool_registry agent.ToolRegistry
 ---@field skill_registry agent.SkillRegistry?
+---@field custom_skills agent.SkillEntry[] 个人纯文本自定义技能清单
 ---@field identity table
 ---@field router integer
 ---@field project_catalog table
@@ -42,6 +43,7 @@ end
 function App:ctor(identity, router, templates, tool_registry, skill_registry)
     self.tool_registry = tool_registry
     self.skill_registry = skill_registry
+    self.custom_skills = {}
     self.identity = { user_id = identity.user_id, username = identity.username }
     self.router = router
     self.project_catalog = { records = {} }

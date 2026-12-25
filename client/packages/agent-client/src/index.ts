@@ -10,11 +10,14 @@ import type {
     AgentProject,
     AgentSnapshot,
     AgentState,
+    BuiltinSkillSummary,
     ChatAttachment,
     ChatSession,
     CloudStorage,
     CloudStorageLimit,
     CloudStorageUsage,
+    CustomSkill,
+    CustomSkillsState,
     PendingRequest,
     QuestionAnswer,
     ReasoningBlock,
@@ -88,6 +91,17 @@ function emptyUsageStats(): UsageStatsState {
     };
 }
 
+function emptyCustomSkills(): CustomSkillsState {
+    return {
+        status: "idle",
+        saving: false,
+        skills: [],
+        builtin_skills: [],
+        error: "",
+        notice: "",
+    };
+}
+
 export function initialAgentState(): AgentState {
     return {
         version: 1,
@@ -123,6 +137,7 @@ export function initialAgentState(): AgentState {
         projectPreferences: {},
         sessionSearch: emptySessionSearch(),
         usageStats: emptyUsageStats(),
+        customSkills: emptyCustomSkills(),
         cloudStorage: emptyStorage(),
         modelProvider: emptyModelProvider(),
     };
@@ -155,6 +170,7 @@ class Turn {
         this.state.error = "";
         this.state.sessionSearch = emptySessionSearch();
         this.state.usageStats = emptyUsageStats();
+        this.state.customSkills = emptyCustomSkills();
         this.state.cloudStorage = emptyStorage();
         this.state.modelProvider = emptyModelProvider();
         if (!configuration.enabled || !configuration.userId) {
@@ -185,6 +201,7 @@ class Turn {
         this.state.error = message;
         this.state.sessionSearch = emptySessionSearch();
         this.state.usageStats = emptyUsageStats();
+        this.state.customSkills = emptyCustomSkills();
         this.state.cloudStorage = emptyStorage();
         this.state.modelProvider = emptyModelProvider();
         if (retry && this.state.configuration.enabled) {
@@ -422,6 +439,7 @@ class Turn {
         this.state.error = "";
         this.state.sessionSearch = emptySessionSearch();
         this.state.usageStats = emptyUsageStats();
+        this.state.customSkills = emptyCustomSkills();
         this.state.cloudStorage = emptyStorage();
         this.state.modelProvider = emptyModelProvider();
     }
@@ -692,6 +710,24 @@ class Turn {
                 }
                 return;
             }
+            if (
+                pending.name === "AgentCustomSkillsListReq" ||
+                pending.name === "AgentCustomSkillSaveReq" ||
+                pending.name === "AgentCustomSkillDeleteReq"
+            ) {
+                const current = this.state.customSkills ?? emptyCustomSkills();
+                this.state.customSkills = {
+                    ...current,
+                    status:
+                        pending.name === "AgentCustomSkillsListReq"
+                            ? "error"
+                            : current.status,
+                    saving: false,
+                    error: message,
+                    notice: "",
+                };
+                return;
+            }
             if (pending.name === "AgentStorageUsageReq") {
                 this.state.cloudStorage.usageError = message;
                 return;
@@ -953,6 +989,49 @@ class Turn {
                 }
                 break;
             }
+            case "AgentCustomSkillsListReq": {
+                const current = this.state.customSkills ?? emptyCustomSkills();
+                this.state.customSkills = {
+                    ...current,
+                    status: "ready",
+                    saving: false,
+                    skills:
+                        (packet.body.skills as CustomSkill[] | undefined) ?? [],
+                    builtin_skills:
+                        (packet.body.builtin_skills as
+                            BuiltinSkillSummary[] | undefined) ?? [],
+                    error: "",
+                };
+                break;
+            }
+            case "AgentCustomSkillSaveReq": {
+                const current = this.state.customSkills ?? emptyCustomSkills();
+                this.state.customSkills = {
+                    ...current,
+                    status: "ready",
+                    saving: false,
+                    skills:
+                        (packet.body.skills as CustomSkill[] | undefined) ??
+                        current.skills,
+                    error: "",
+                    notice: "已保存个人技能（新开会话后生效）",
+                };
+                break;
+            }
+            case "AgentCustomSkillDeleteReq": {
+                const current = this.state.customSkills ?? emptyCustomSkills();
+                this.state.customSkills = {
+                    ...current,
+                    status: "ready",
+                    saving: false,
+                    skills:
+                        (packet.body.skills as CustomSkill[] | undefined) ??
+                        current.skills,
+                    error: "",
+                    notice: "已删除个人技能",
+                };
+                break;
+            }
             case "AgentPreferenceSetReq": {
                 this.state.defaultModelId = String(
                     packet.body.model_id || this.state.defaultModelId,
@@ -1032,6 +1111,24 @@ class Turn {
                         error: message,
                     };
                 }
+                return;
+            }
+            if (
+                pending.name === "AgentCustomSkillsListReq" ||
+                pending.name === "AgentCustomSkillSaveReq" ||
+                pending.name === "AgentCustomSkillDeleteReq"
+            ) {
+                const current = this.state.customSkills ?? emptyCustomSkills();
+                this.state.customSkills = {
+                    ...current,
+                    status:
+                        pending.name === "AgentCustomSkillsListReq"
+                            ? "error"
+                            : current.status,
+                    saving: false,
+                    error: message,
+                    notice: "",
+                };
                 return;
             }
             if (pending.name === "AgentStorageUsageReq") {
@@ -1369,6 +1466,68 @@ export function reduceAgent(
                         target,
                     );
                 }
+                break;
+            }
+            case "skills.load": {
+                const prev = state.customSkills ?? emptyCustomSkills();
+                if (state.connection.status !== "online") {
+                    state.customSkills = {
+                        ...prev,
+                        status: "idle",
+                        saving: false,
+                        error: "",
+                    };
+                    break;
+                }
+                const inFlight = Object.values(state.connection.pending).some(
+                    (request) => request.name === "AgentCustomSkillsListReq",
+                );
+                state.customSkills = {
+                    ...prev,
+                    status: "loading",
+                    error: "",
+                    notice: "",
+                };
+                if (!inFlight) {
+                    turn.request("AgentCustomSkillsListReq", {});
+                }
+                break;
+            }
+            case "skills.save": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const name = String(body.name ?? "").trim();
+                const description = String(body.description ?? "").trim();
+                const content = String(body.content ?? "");
+                const originalName = String(body.original_name ?? "").trim();
+                const prev = state.customSkills ?? emptyCustomSkills();
+                state.customSkills = {
+                    ...prev,
+                    saving: true,
+                    error: "",
+                    notice: "",
+                };
+                turn.request("AgentCustomSkillSaveReq", {
+                    name,
+                    description,
+                    content,
+                    original_name: originalName,
+                });
+                break;
+            }
+            case "skills.delete": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const name = String(body.name ?? "").trim();
+                if (!name) throw Error("缺少要删除的技能名称");
+                const prev = state.customSkills ?? emptyCustomSkills();
+                state.customSkills = {
+                    ...prev,
+                    saving: true,
+                    error: "",
+                    notice: "",
+                };
+                turn.request("AgentCustomSkillDeleteReq", { name });
                 break;
             }
             case "storage.limit.set": {

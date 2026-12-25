@@ -8,6 +8,7 @@ import {
 } from "../builtins/agent/src/ModelControl";
 import { QuestionCard } from "../builtins/agent/src/QuestionCard";
 import { WelcomeView } from "../builtins/agent/src/WelcomeView";
+import { validateCustomSkillDraft } from "../builtins/agent/src/CustomSkillsSettings";
 import {
     composeModelId,
     initialModelRows,
@@ -2577,5 +2578,70 @@ describe("agent UI presentation helpers", () => {
         });
         expect(isCompressibleSuccessTool(plainRead)).toBe(true);
         expect(isCompressibleSuccessTool(imageRead)).toBe(false);
+    });
+
+    it("validates custom pure-text skill drafts and blocks builtin name collisions", () => {
+        const builtins = new Set([
+            "skynet-app-client",
+            "skynet-app-delivery",
+            "skynet-app-server",
+        ]);
+        const existing = new Set(["my-style"]);
+
+        expect(
+            validateCustomSkillDraft(
+                {
+                    name: "skynet-app-delivery",
+                    description: "尝试覆盖内置",
+                    content: "body",
+                },
+                builtins,
+                existing,
+                "",
+            ).nameError,
+        ).toContain("内置保留技能");
+
+        expect(
+            validateCustomSkillDraft(
+                {
+                    name: "my-style",
+                    description: "重复个人名",
+                    content: "body",
+                },
+                builtins,
+                existing,
+                "",
+            ).nameError,
+        ).toContain("已存在同名");
+
+        expect(
+            validateCustomSkillDraft(
+                {
+                    name: "my-style",
+                    description: "编辑自身允许同名",
+                    content: "body",
+                },
+                builtins,
+                existing,
+                "my-style",
+            ),
+        ).toEqual({});
+
+        expect(
+            validateCustomSkillDraft(
+                {
+                    name: "Bad_Name",
+                    description: "",
+                    content: "   ",
+                },
+                builtins,
+                existing,
+                "",
+            ),
+        ).toMatchObject({
+            nameError: expect.stringContaining("小写字母"),
+            descriptionError: expect.stringContaining("单行纯文本"),
+            contentError: expect.stringContaining("不能为空"),
+        });
     });
 });

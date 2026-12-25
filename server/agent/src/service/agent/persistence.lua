@@ -644,6 +644,11 @@ function Store.restore(app)
                 if type(doc.reasoning_effort) == "string" then
                     app.default_reasoning_effort = doc.reasoning_effort
                 end
+            elseif key == "custom_skills" and type(doc.skills) == "string" then
+                local ok_decode, decoded = pcall(json.decode, doc.skills)
+                if ok_decode and type(decoded) == "table" then
+                    app.custom_skills = require("agent.skills").normalize_user_list(decoded, app.skill_registry)
+                end
             end
         end
     end

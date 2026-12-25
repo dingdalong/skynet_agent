@@ -78,6 +78,24 @@ export interface PlanStep {
     title: string;
     status: "pending" | "in_progress" | "done" | "skipped" | string;
 }
+export interface CustomSkill {
+    name: string;
+    description: string;
+    content: string;
+    updated_at: number;
+}
+export interface BuiltinSkillSummary {
+    name: string;
+    description: string;
+}
+export interface CustomSkillsState {
+    status: "idle" | "loading" | "ready" | "error";
+    saving: boolean;
+    skills: CustomSkill[];
+    builtin_skills: BuiltinSkillSummary[];
+    error: string;
+    notice: string;
+}
 export interface ChatAttachment {
     name: string;
     mime_type: string;
@@ -323,6 +341,7 @@ export interface AgentState {
     projectPreferences: Record<string, string>;
     sessionSearch?: SessionSearchState;
     usageStats?: UsageStatsState;
+    customSkills?: CustomSkillsState;
     cloudStorage: CloudStorage;
     modelProvider: {
         settings: AgentModelProvider | null;

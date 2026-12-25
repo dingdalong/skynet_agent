@@ -45,6 +45,56 @@
                     "project": { "id": 2, "type": "AgentProject" }
                   }
                 },
+                "AgentCustomSkillDeleteReq": {
+                  "fields": { "name": { "id": 1, "type": "string" } }
+                },
+                "AgentCustomSkillDeleteRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "skills": {
+                      "id": 3,
+                      "rule": "repeated",
+                      "type": "CustomSkill"
+                    }
+                  }
+                },
+                "AgentCustomSkillSaveReq": {
+                  "fields": {
+                    "content": { "id": 3, "type": "string" },
+                    "description": { "id": 2, "type": "string" },
+                    "name": { "id": 1, "type": "string" },
+                    "original_name": { "id": 4, "type": "string" }
+                  }
+                },
+                "AgentCustomSkillSaveRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "skills": {
+                      "id": 3,
+                      "rule": "repeated",
+                      "type": "CustomSkill"
+                    }
+                  }
+                },
+                "AgentCustomSkillsListReq": { "fields": {} },
+                "AgentCustomSkillsListRes": {
+                  "fields": {
+                    "builtin_skills": {
+                      "id": 4,
+                      "rule": "repeated",
+                      "type": "BuiltinSkillSummary"
+                    },
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "skills": {
+                      "id": 3,
+                      "rule": "repeated",
+                      "type": "CustomSkill"
+                    }
+                  }
+                },
                 "AgentMessageCancelReq": {
                   "fields": {
                     "run_id": { "id": 3, "type": "string" },
@@ -419,6 +469,12 @@
                     "url_hint": { "id": 4, "type": "string" }
                   }
                 },
+                "BuiltinSkillSummary": {
+                  "fields": {
+                    "description": { "id": 2, "type": "string" },
+                    "name": { "id": 1, "type": "string" }
+                  }
+                },
                 "ChatAttachment": {
                   "fields": {
                     "kind": { "id": 4, "type": "string" },
@@ -492,6 +548,14 @@
                     "before_tokens": { "id": 3, "type": "uint32" },
                     "position": { "id": 1, "type": "uint32" },
                     "status": { "id": 2, "type": "string" }
+                  }
+                },
+                "CustomSkill": {
+                  "fields": {
+                    "content": { "id": 3, "type": "string" },
+                    "description": { "id": 2, "type": "string" },
+                    "name": { "id": 1, "type": "string" },
+                    "updated_at": { "id": 4, "type": "uint64" }
                   }
                 },
                 "ErrorInfo": {

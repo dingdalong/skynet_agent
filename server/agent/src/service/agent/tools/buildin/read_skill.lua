@@ -6,8 +6,8 @@ ReadSkill.spec = {
     type = "function",
     name = "read_skill",
     description =
-        "按名称读取 Agent 内置只读开发规范（SKILL.md）正文，免权限审查且支持并发调用。"
-        .. "技能名称必须来自系统上下文中的内置技能清单。",
+        "按名称读取当前会话可用的纯文本技能（平台内置只读规范、个人自定义技能或项目级 .agents/skills/*/SKILL.md）正文，免权限审查且支持并发调用。"
+        .. "技能名称必须来自系统上下文中的技能清单。",
     parameters = {
         type = "object",
         properties = {
@@ -41,7 +41,7 @@ function ReadSkill.execute(action, runtime, run, record)
                 available[#available + 1] = item.name
             end
         end
-        local message = "未找到内置技能: " .. name
+        local message = "未找到技能: " .. name
         record.status = "failed"
         record.error = message
         return {
@@ -57,6 +57,7 @@ function ReadSkill.execute(action, runtime, run, record)
     return {
         ok = true,
         name = entry.name,
+        source = entry.source or "builtin",
         description = entry.description,
         content = entry.content,
     }

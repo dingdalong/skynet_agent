@@ -25,13 +25,14 @@ import type { AgentState } from "@skynet/agent-client/types";
 import { AgentSectionGroup, focusAfterModalClose } from "./AgentSurface";
 import type { Send } from "./Composer";
 import { formatStorageBytes } from "./format";
+import { CustomSkillsSettings } from "./CustomSkillsSettings";
 import { ModelProviderSettings } from "./ModelProviderSettings";
 import { StorageLimitSettings } from "./StorageLimitSettings";
 import { UsageStatsSettings } from "./UsageStatsSettings";
 
 const PROJECT_PAGE_SIZE = 24;
 
-type SettingsTab = "models" | "usage" | "storage";
+type SettingsTab = "models" | "skills" | "usage" | "storage";
 
 export function AgentSettings({
     state,
@@ -149,6 +150,10 @@ export function AgentSettings({
                                     />
                                 )}
                                 <SegmentedControlItem
+                                    value="skills"
+                                    label="技能管理"
+                                />
+                                <SegmentedControlItem
                                     value="usage"
                                     label="用量统计"
                                 />
@@ -207,6 +212,10 @@ export function AgentSettings({
                                     )}
                                 </VStack>
                             )}
+
+                        {activeTab === "skills" && (
+                            <CustomSkillsSettings state={state} send={send} />
+                        )}
 
                         {activeTab === "usage" && (
                             <UsageStatsSettings

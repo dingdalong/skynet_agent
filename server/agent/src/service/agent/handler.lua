@@ -176,4 +176,115 @@ function REQUEST:AgentSessionUpdateReq(args)
     return self:update_session(args)
 end
 
+local function clone_user_skills_for_proto(list)
+    local out = {}
+    for _, item in ipairs(list or {}) do
+        out[#out + 1] = {
+            name = item.name,
+            description = item.description,
+            content = item.content,
+            updated_at = item.updated_at or 0,
+        }
+    end
+    return out
+end
+
+function REQUEST:AgentCustomSkillsListReq()
+    local Skills = require("agent.skills")
+    return {
+        ret = error_code.succ,
+        skills = clone_user_skills_for_proto(self.custom_skills),
+        builtin_skills = Skills.builtin_summaries(self.skill_registry),
+    }
+end
+
+function REQUEST:AgentCustomSkillSaveReq(args)
+    local Skills = require("agent.skills")
+    local entry, err = Skills.validate_entry(args and args.name, args and args.description, args and args.content)
+    if not entry then
+        return { ret = error_code.invalid_param, error = { message = err } }
+    end
+    local builtin_map = type(self.skill_registry) == "table" and self.skill_registry.by_name or {}
+    if builtin_map[entry.name] then
+        return {
+            ret = error_code.invalid_param,
+            error = { message = "技能名称与平台内置保留技能冲突，请更换名称" },
+        }
+    end
+    local original_name = type(args and args.original_name) == "string" and args.original_name or ""
+    local next_list = {}
+    local replaced = false
+    local renamed_conflict = false
+    for _, existing in ipairs(self.custom_skills or {}) do
+        if original_name ~= "" and original_name ~= entry.name and existing.name == entry.name then
+            renamed_conflict = true
+            break
+        end
+        if existing.name == entry.name or (original_name ~= "" and existing.name == original_name) then
+            replaced = true
+        else
+            next_list[#next_list + 1] = existing
+        end
+    end
+    if renamed_conflict then
+        return { ret = error_code.invalid_param, error = { message = "已存在同名个人技能，请先删除或更换名称" } }
+    end
+    if not replaced and #next_list >= Skills.MAX_USER_SKILLS then
+        return {
+            ret = error_code.invalid_param,
+            error = { message = string.format("个人自定义技能数量已达上限（最多 %d 条）", Skills.MAX_USER_SKILLS) },
+        }
+    end
+    next_list[#next_list + 1] = {
+        name = entry.name,
+        description = entry.description,
+        content = entry.content,
+        source = "user",
+        updated_at = os.time() * 1000,
+    }
+    table.sort(next_list, function(a, b) return a.name < b.name end)
+    local ok_save, save_err = pcall(require("agent.persistence").settings, self, "custom_skills", {
+        skills = require("cjson").encode(clone_user_skills_for_proto(next_list)),
+    })
+    if not ok_save then
+        log.failure("agent.skills", "save user=" .. tostring(self.identity.user_id), save_err)
+        return { ret = error_code.call_fail, error = { message = "保存技能未确认，请重试", retryable = true } }
+    end
+    self.custom_skills = next_list
+    return {
+        ret = error_code.succ,
+        skills = clone_user_skills_for_proto(next_list),
+    }
+end
+
+function REQUEST:AgentCustomSkillDeleteReq(args)
+    local name = type(args and args.name) == "string" and args.name or ""
+    if name == "" then
+        return { ret = error_code.invalid_param, error = { message = "请指定要删除的技能名称" } }
+    end
+    local next_list, removed = {}, false
+    for _, existing in ipairs(self.custom_skills or {}) do
+        if existing.name == name then
+            removed = true
+        else
+            next_list[#next_list + 1] = existing
+        end
+    end
+    if not removed then
+        return { ret = error_code.fail, error = { message = "目标个人技能不存在" } }
+    end
+    local ok_save, save_err = pcall(require("agent.persistence").settings, self, "custom_skills", {
+        skills = require("cjson").encode(clone_user_skills_for_proto(next_list)),
+    })
+    if not ok_save then
+        log.failure("agent.skills", "delete user=" .. tostring(self.identity.user_id), save_err)
+        return { ret = error_code.call_fail, error = { message = "删除技能未确认，请重试", retryable = true } }
+    end
+    self.custom_skills = next_list
+    return {
+        ret = error_code.succ,
+        skills = clone_user_skills_for_proto(next_list),
+    }
+end
+
 return { REQUEST = REQUEST }

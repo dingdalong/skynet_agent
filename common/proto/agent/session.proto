@@ -247,3 +247,35 @@ message AgentUsageSummaryRes {
   repeated UsageDimensionEntry by_purpose = 5;
   repeated UsageUserEntry by_user = 6;
 }
+
+message AgentCustomSkillsListReq {}
+
+message AgentCustomSkillsListRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  repeated CustomSkill skills = 3;
+  repeated BuiltinSkillSummary builtin_skills = 4;
+}
+
+message AgentCustomSkillSaveReq {
+  string name = 1;
+  string description = 2;
+  string content = 3;
+  string original_name = 4;
+}
+
+message AgentCustomSkillSaveRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  repeated CustomSkill skills = 3;
+}
+
+message AgentCustomSkillDeleteReq {
+  string name = 1;
+}
+
+message AgentCustomSkillDeleteRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  repeated CustomSkill skills = 3;
+}
