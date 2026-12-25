@@ -272,6 +272,59 @@ export async function verifyWorkspace(page) {
     await settingsFrame.waitForFunction(
         () => document.documentElement.dataset.theme === "dark",
     );
+    // Verify switching appearance between 深色 and 跟随系统 causes 0px vertical shift
+    // on BOTH the 外观模式 heading AND the section below it, and InfoPopover opens/closes cleanly.
+    const measureAppearanceLayout = () =>
+        settingsFrame.evaluate(() => {
+            const heading = Array.from(document.querySelectorAll("h2")).find(
+                (el) => el.textContent?.trim() === "外观模式",
+            );
+            const glass = document.querySelector(
+                "[data-glass-intensity-section]",
+            );
+            return {
+                headingTop: heading?.getBoundingClientRect().top ?? -1,
+                glassTop: glass?.getBoundingClientRect().top ?? -1,
+            };
+        });
+    const layoutBeforeSystem = await measureAppearanceLayout();
+    assert(
+        layoutBeforeSystem.headingTop > 0 && layoutBeforeSystem.glassTop > 0,
+    );
+    await settings.getByText("跟随系统", { exact: true }).first().click();
+    await settingsFrame.waitForFunction(
+        () => document.querySelector("[data-appearance-effective]") !== null,
+    );
+    const layoutOnSystem = await measureAppearanceLayout();
+    assert(
+        Math.abs(layoutOnSystem.headingTop - layoutBeforeSystem.headingTop) <=
+            0.5,
+        `外观模式 heading shifted vertically on 跟随系统: ${layoutBeforeSystem.headingTop} -> ${layoutOnSystem.headingTop}`,
+    );
+    assert(
+        Math.abs(layoutOnSystem.glassTop - layoutBeforeSystem.glassTop) <= 0.5,
+        `液态玻璃 section shifted vertically on 跟随系统: ${layoutBeforeSystem.glassTop} -> ${layoutOnSystem.glassTop}`,
+    );
+    await settings
+        .getByRole("button", { name: "液态玻璃说明", exact: true })
+        .click();
+    await settingsFrame.waitForFunction(
+        () =>
+            document.querySelector(
+                '[role="dialog"][aria-label="液态玻璃说明"] [data-info-popover-content="true"]',
+            ) !== null,
+    );
+    await page.keyboard.press("Escape");
+    await settingsFrame.waitForFunction(
+        () =>
+            document.querySelector(
+                '[role="dialog"][aria-label="液态玻璃说明"]',
+            ) === null,
+    );
+    await settings.getByText("深色", { exact: true }).first().click();
+    await settingsFrame.waitForFunction(
+        () => document.documentElement.dataset.theme === "dark",
+    );
     // Toggle in-app reduced motion and verify real computed CSS tokens & animations.
     const reduceSwitch = settings.getByRole("switch", {
         name: "减少动态效果",

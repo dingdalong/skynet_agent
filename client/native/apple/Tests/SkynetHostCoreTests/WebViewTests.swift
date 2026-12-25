@@ -1751,8 +1751,10 @@ final class WebViewTests: XCTestCase {
             """)
         let positions =
             "Array.from(document.querySelectorAll('[data-discover-app]'), item => item.getBoundingClientRect())"
-        // Explore uses a clean single-column list at both wide and narrow widths.
-        try await harness.until("\(positions)[1].top >= \(positions)[0].bottom")
+        // Explore uses a two-column grouped grid at wide widths and collapses to a single column at narrow widths.
+        try await harness.until(
+            "(() => { const p = \(positions); return Math.abs(p[1].top - p[0].top) <= 2 && p[1].left > p[0].left; })()"
+        )
         harness.web.setFrameSize(NSSize(width: 320, height: 640))
         try await harness.until(
             """
@@ -4439,7 +4441,7 @@ final class WebViewTests: XCTestCase {
                 })()
                 """) as? [String: Any]
         XCTAssertEqual(settingsAlign?["h1Count"] as? Int, 1)
-        XCTAssertEqual(settingsAlign?["count"] as? Int, 3)
+        XCTAssertEqual(settingsAlign?["count"] as? Int, 2)
         XCTAssertLessThanOrEqual(settingsAlign?["leftSpread"] as? Double ?? 999, 1.5)
         XCTAssertLessThanOrEqual(settingsAlign?["rightSpread"] as? Double ?? 999, 1.5)
 

@@ -30,6 +30,8 @@ const names = [
     "AgentStorageUsageReq",
     "AgentStoragePolicyGetReq",
     "AgentStoragePolicySetReq",
+    "AgentUsageSummaryReq",
+    "AgentCustomSkillsListReq",
     "AgentSessionHistoryReq",
     "AgentCloudProjectCreateReq",
     "AgentChatReq",
@@ -1640,6 +1642,29 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                     };
                 }
                 send(socket, "AgentStoragePolicySetRes", requestId, { ret: 1 });
+                return;
+            }
+            if (name === "AgentUsageSummaryReq") {
+                send(socket, "AgentUsageSummaryRes", requestId, {
+                    ret: 1,
+                    total: {
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cached_tokens: 0,
+                        requests: 0,
+                    },
+                    by_model: [],
+                    by_purpose: [],
+                    by_user: [],
+                });
+                return;
+            }
+            if (name === "AgentCustomSkillsListReq") {
+                send(socket, "AgentCustomSkillsListRes", requestId, {
+                    ret: 1,
+                    skills: [],
+                    builtin_skills: [],
+                });
                 return;
             }
             if (name === "AgentSnapshotReq") {
