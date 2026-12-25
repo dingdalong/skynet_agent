@@ -659,6 +659,7 @@ function AgentSession:_maybe_generate_title(user_text, assistant_text)
         ---@cast title_run agent.Run
         title_run.id = make_id("title")
         title_run.session_id = self.id
+        title_run.identity = self.owner.identity
         self._title_run = title_run
         local ok, err = pcall(function()
             if self.owner.closed or self.owner.sessions[self.id] ~= self or self.title_locked then return end
@@ -1200,6 +1201,7 @@ function AgentSession:_run_request(run, text, attachments)
     run.pending_question = nil
     run.pending_steers = {}
     run.status_notice = ""
+    assistant.usage = type(run.usage) == "table" and table.copy(run.usage) or nil
     self.updated_at = now_ms()
     local final_context_tokens = self:current_context_tokens()
     self.context_tokens = final_context_tokens
@@ -1212,6 +1214,7 @@ function AgentSession:_run_request(run, text, attachments)
         reasoning = assistant.reasoning,
         replies = assistant.replies,
         context_tokens = final_context_tokens,
+        usage = assistant.usage,
     })
     self.run = nil
     self.pending_runs[run] = nil

@@ -21,7 +21,13 @@ import type {
     RemoteModelInfo,
     SessionSearchHit,
     SessionSearchState,
+    TokenUsage,
     ToolCall,
+    UsageDimensionEntry,
+    UsageRange,
+    UsageScope,
+    UsageStatsState,
+    UsageUserEntry,
 } from "./types";
 export type * from "./types";
 import {
@@ -69,6 +75,19 @@ function emptySessionSearch(): SessionSearchState {
     };
 }
 
+function emptyUsageStats(): UsageStatsState {
+    return {
+        scope: "me",
+        range: "7d",
+        status: "idle",
+        total: null,
+        by_model: [],
+        by_purpose: [],
+        by_user: [],
+        error: "",
+    };
+}
+
 export function initialAgentState(): AgentState {
     return {
         version: 1,
@@ -103,6 +122,7 @@ export function initialAgentState(): AgentState {
         projects: [],
         projectPreferences: {},
         sessionSearch: emptySessionSearch(),
+        usageStats: emptyUsageStats(),
         cloudStorage: emptyStorage(),
         modelProvider: emptyModelProvider(),
     };
@@ -134,6 +154,7 @@ class Turn {
         this.state.syncing = false;
         this.state.error = "";
         this.state.sessionSearch = emptySessionSearch();
+        this.state.usageStats = emptyUsageStats();
         this.state.cloudStorage = emptyStorage();
         this.state.modelProvider = emptyModelProvider();
         if (!configuration.enabled || !configuration.userId) {
@@ -163,6 +184,7 @@ class Turn {
         this.state.snapshotBuffer = null;
         this.state.error = message;
         this.state.sessionSearch = emptySessionSearch();
+        this.state.usageStats = emptyUsageStats();
         this.state.cloudStorage = emptyStorage();
         this.state.modelProvider = emptyModelProvider();
         if (retry && this.state.configuration.enabled) {
@@ -399,6 +421,7 @@ class Turn {
         this.state.syncing = false;
         this.state.error = "";
         this.state.sessionSearch = emptySessionSearch();
+        this.state.usageStats = emptyUsageStats();
         this.state.cloudStorage = emptyStorage();
         this.state.modelProvider = emptyModelProvider();
     }
@@ -658,6 +681,17 @@ class Turn {
                 }
                 return;
             }
+            if (pending.name === "AgentUsageSummaryReq") {
+                const current = this.state.usageStats ?? emptyUsageStats();
+                if (`${current.scope}:${current.range}` === pending.target) {
+                    this.state.usageStats = {
+                        ...current,
+                        status: "error",
+                        error: message,
+                    };
+                }
+                return;
+            }
             if (pending.name === "AgentStorageUsageReq") {
                 this.state.cloudStorage.usageError = message;
                 return;
@@ -891,6 +925,34 @@ class Turn {
                 }
                 break;
             }
+            case "AgentUsageSummaryReq": {
+                const current = this.state.usageStats ?? emptyUsageStats();
+                if (`${current.scope}:${current.range}` === pending.target) {
+                    const total = (packet.body.total as
+                        TokenUsage | undefined) ?? {
+                        input_tokens: 0,
+                        cached_tokens: 0,
+                        output_tokens: 0,
+                        requests: 0,
+                    };
+                    this.state.usageStats = {
+                        ...current,
+                        status: "ready",
+                        total,
+                        by_model:
+                            (packet.body.by_model as
+                                UsageDimensionEntry[] | undefined) ?? [],
+                        by_purpose:
+                            (packet.body.by_purpose as
+                                UsageDimensionEntry[] | undefined) ?? [],
+                        by_user:
+                            (packet.body.by_user as
+                                UsageUserEntry[] | undefined) ?? [],
+                        error: "",
+                    };
+                }
+                break;
+            }
             case "AgentPreferenceSetReq": {
                 this.state.defaultModelId = String(
                     packet.body.model_id || this.state.defaultModelId,
@@ -956,6 +1018,17 @@ class Turn {
                         query: pending.text,
                         status: "error",
                         hits: [],
+                        error: message,
+                    };
+                }
+                return;
+            }
+            if (pending.name === "AgentUsageSummaryReq") {
+                const current = this.state.usageStats ?? emptyUsageStats();
+                if (`${current.scope}:${current.range}` === pending.target) {
+                    this.state.usageStats = {
+                        ...current,
+                        status: "error",
                         error: message,
                     };
                 }
@@ -1032,6 +1105,7 @@ export function startAgent(previous: AgentState): Transition<AgentState> {
     turn.state.syncing = false;
     connection.status = "offline";
     turn.state.sessionSearch = emptySessionSearch();
+    turn.state.usageStats = emptyUsageStats();
     turn.state.cloudStorage = emptyStorage();
     turn.state.modelProvider = emptyModelProvider();
     return turn.finish();
@@ -1109,6 +1183,7 @@ export function reduceAgent(
                     state.draftVersion++;
                     state.notice = "";
                     state.sessionSearch = emptySessionSearch();
+                    state.usageStats = emptyUsageStats();
                 }
                 if (state.connection.gatewayOnline) turn.restoreSnapshot();
                 break;
@@ -1251,6 +1326,51 @@ export function reduceAgent(
                 turn.onlineRequest("AgentStorageUsageReq");
                 turn.onlineRequest("AgentStoragePolicyGetReq");
                 break;
+            case "usage.load": {
+                const prev = state.usageStats ?? emptyUsageStats();
+                const rawScope = String(body.scope ?? prev.scope);
+                const scope: UsageScope = rawScope === "all" ? "all" : "me";
+                const rawRange = String(body.range ?? prev.range);
+                const range: UsageRange =
+                    rawRange === "today" ||
+                    rawRange === "7d" ||
+                    rawRange === "30d" ||
+                    rawRange === "all"
+                        ? rawRange
+                        : "7d";
+                const target = `${scope}:${range}`;
+                const keepData = `${prev.scope}:${prev.range}` === target;
+                if (state.connection.status !== "online") {
+                    state.usageStats = {
+                        ...(keepData ? prev : emptyUsageStats()),
+                        scope,
+                        range,
+                        status: "idle",
+                        error: "",
+                    };
+                    break;
+                }
+                const inFlight = Object.values(state.connection.pending).some(
+                    (request) =>
+                        request.name === "AgentUsageSummaryReq" &&
+                        request.target === target,
+                );
+                state.usageStats = {
+                    ...(keepData ? prev : emptyUsageStats()),
+                    scope,
+                    range,
+                    status: "loading",
+                    error: "",
+                };
+                if (!inFlight) {
+                    turn.request(
+                        "AgentUsageSummaryReq",
+                        { scope, range },
+                        target,
+                    );
+                }
+                break;
+            }
             case "storage.limit.set": {
                 if (!state.cloudStorage.policy)
                     throw Error("需要 Agent 管理员权限");

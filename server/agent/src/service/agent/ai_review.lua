@@ -308,12 +308,15 @@ end
 
 ---在独立无状态上下文中执行一次应用上架前 AI 辅助审查。
 ---@param prepared table
----@param opts { run?: agent.Run, templates?: agent.PromptTemplates, provider?: agent.ModelProvider, llm_factory?: fun(cfg: llm.Config): table, boundary?: string }?
+---@param opts { run?: agent.Run, identity?: table, templates?: agent.PromptTemplates, provider?: agent.ModelProvider, llm_factory?: fun(cfg: llm.Config): table, boundary?: string }?
 ---@return table? report
 ---@return string? cancel_err
 function AiReview.run(prepared, opts)
     opts = opts or {}
     local run = opts.run or {}
+    if opts.identity and run.identity == nil then
+        run.identity = opts.identity
+    end
     if run.cancelled then return nil, "任务已停止" end
 
     local provider = opts.provider

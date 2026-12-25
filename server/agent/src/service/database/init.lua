@@ -13,6 +13,8 @@ Database.commands = setmetatable({
     append_once = true,
     delete_session = true,
     search_history = true,
+    inc_usage = true,
+    query_usage = true,
 }, { __index = Base.commands })
 
 local CURSOR_GUARD_MT = {
@@ -79,6 +81,12 @@ function Database:init()
         { key = { user_id = 1 }, name = "user_id" },
     }, "writeConcern", { w = 1, j = true })
     assert(settings.ok == 1 and not settings.writeConcernError, "无法创建用户设置索引")
+    self:ensure_collection(self.db, "usage_daily")
+    local usage_daily = self.db:runCommand("createIndexes", "usage_daily", "indexes", {
+        { key = bson.encode_order("date", 1, "user_id", 1),  name = "date_user_id" },
+        { key = bson.encode_order("user_id", 1, "date", -1), name = "user_date_desc" },
+    }, "writeConcern", { w = 1, j = true })
+    assert(usage_daily.ok == 1 and not usage_daily.writeConcernError, "无法创建用量统计索引")
 end
 
 ---同一条记录可以重试，内容冲突由唯一主键拒绝。
@@ -161,6 +169,199 @@ function Database:search_history(_, user_id, query, limit)
         end
     end
     return hits
+end
+
+local VALID_PURPOSES = {
+    main = true,
+    permission = true,
+    compaction = true,
+    title = true,
+    ai_review = true,
+}
+
+---@param value any
+---@return integer
+local function non_negative_int(value)
+    local n = tonumber(value)
+    if not n or n ~= n or n < 0 then return 0 end
+    return math.floor(n)
+end
+
+---@param acc table
+---@param row table
+local function add_usage_bucket(acc, row)
+    acc.input_tokens = acc.input_tokens + non_negative_int(row.input_tokens)
+    acc.cached_tokens = acc.cached_tokens + non_negative_int(row.cached_tokens)
+    acc.output_tokens = acc.output_tokens + non_negative_int(row.output_tokens)
+    acc.requests = acc.requests + non_negative_int(row.requests)
+end
+
+local function new_usage_bucket()
+    return { input_tokens = 0, cached_tokens = 0, output_tokens = 0, requests = 0 }
+end
+
+---按日累加 Token 用量，并同步 $set username 供管理员排行展示（调用方须保证不重试防重复累加）。
+---@param _ base.CommandContext
+---@param entry table
+---@return integer
+function Database:inc_usage(_, entry)
+    assert(type(entry) == "table", "用量记录必须是 table")
+    local date = entry.date
+    local user_id = entry.user_id
+    local username = type(entry.username) == "string" and entry.username or ""
+    local model = entry.model
+    local purpose = entry.purpose
+    assert(type(date) == "string" and date:match("^%d%d%d%d%-%d%d%-%d%d$"), "用量日期格式无效")
+    assert(type(user_id) == "string" and user_id ~= "", "用户标识无效")
+    assert(type(model) == "string" and model ~= "", "模型标识无效")
+    assert(type(purpose) == "string" and VALID_PURPOSES[purpose], "用量用途无效")
+
+    local input_tokens = non_negative_int(entry.input_tokens)
+    local cached_tokens = non_negative_int(entry.cached_tokens)
+    local output_tokens = non_negative_int(entry.output_tokens)
+    local requests = math.max(1, non_negative_int(entry.requests))
+    local id = date .. "/" .. user_id .. "/" .. model .. "/" .. purpose
+    return self:write("update", "usage_daily", "updates", {
+        q = { _id = id },
+        u = {
+            ["$inc"] = {
+                input_tokens = input_tokens,
+                cached_tokens = cached_tokens,
+                output_tokens = output_tokens,
+                requests = requests,
+            },
+            ["$set"] = {
+                username = username,
+                updated_at = non_negative_int(entry.updated_at),
+            },
+            ["$setOnInsert"] = {
+                schema_version = 1,
+                date = date,
+                user_id = user_id,
+                model = model,
+                purpose = purpose,
+            },
+        },
+        upsert = true,
+    })
+end
+
+---按时间范围与视角聚合 usage_daily，在数据库服务侧完成聚合以减少跨服务数据量。
+---@param _ base.CommandContext
+---@param opts table?
+---@return table
+function Database:query_usage(_, opts)
+    opts = type(opts) == "table" and opts or {}
+    local filter = {}
+    if type(opts.user_id) == "string" and opts.user_id ~= "" then
+        filter.user_id = opts.user_id
+    end
+    if type(opts.since_date) == "string" and opts.since_date:match("^%d%d%d%d%-%d%d%-%d%d$") then
+        filter.date = { ["$gte"] = opts.since_date }
+    end
+    local include_users = opts.include_users == true
+    local projection = {
+        user_id = 1,
+        username = 1,
+        model = 1,
+        purpose = 1,
+        input_tokens = 1,
+        cached_tokens = 1,
+        output_tokens = 1,
+        requests = 1,
+        updated_at = 1,
+        _id = 0,
+    }
+    local cursor = self.get_collection(self.db, "usage_daily"):find(filter, projection)
+    local _guard <close> = setmetatable({ cursor = cursor }, CURSOR_GUARD_MT)
+    local _ = _guard
+
+    local total = new_usage_bucket()
+    local by_model_map, by_purpose_map, by_user_map = {}, {}, {}
+    while cursor:hasNext() do
+        local row = cursor:next()
+        add_usage_bucket(total, row)
+        local model = type(row.model) == "string" and row.model ~= "" and row.model or "unknown"
+        local m_bucket = by_model_map[model]
+        if not m_bucket then
+            m_bucket = new_usage_bucket()
+            by_model_map[model] = m_bucket
+        end
+        add_usage_bucket(m_bucket, row)
+
+        local purpose = type(row.purpose) == "string" and row.purpose ~= "" and row.purpose or "main"
+        local p_bucket = by_purpose_map[purpose]
+        if not p_bucket then
+            p_bucket = new_usage_bucket()
+            by_purpose_map[purpose] = p_bucket
+        end
+        add_usage_bucket(p_bucket, row)
+
+        if include_users and type(row.user_id) == "string" and row.user_id ~= "" then
+            local u_entry = by_user_map[row.user_id]
+            if not u_entry then
+                u_entry = {
+                    user_id = row.user_id,
+                    username = type(row.username) == "string" and row.username or "",
+                    updated_at = non_negative_int(row.updated_at),
+                    usage = new_usage_bucket(),
+                }
+                by_user_map[row.user_id] = u_entry
+            else
+                local row_updated = non_negative_int(row.updated_at)
+                if type(row.username) == "string" and row.username ~= ""
+                    and (u_entry.username == "" or row_updated >= u_entry.updated_at) then
+                    u_entry.username = row.username
+                    u_entry.updated_at = row_updated
+                end
+            end
+            add_usage_bucket(u_entry.usage, row)
+        end
+    end
+
+    local function usage_weight(u)
+        return (u.input_tokens or 0) + (u.output_tokens or 0)
+    end
+
+    local by_model = {}
+    for key, usage in pairs(by_model_map) do
+        by_model[#by_model + 1] = { key = key, label = key, usage = usage }
+    end
+    table.sort(by_model, function(a, b)
+        local wa, wb = usage_weight(a.usage), usage_weight(b.usage)
+        return wa > wb or (wa == wb and a.key < b.key)
+    end)
+
+    local by_purpose = {}
+    for key, usage in pairs(by_purpose_map) do
+        by_purpose[#by_purpose + 1] = { key = key, label = key, usage = usage }
+    end
+    table.sort(by_purpose, function(a, b)
+        local wa, wb = usage_weight(a.usage), usage_weight(b.usage)
+        return wa > wb or (wa == wb and a.key < b.key)
+    end)
+
+    local by_user = {}
+    if include_users then
+        for _, item in pairs(by_user_map) do
+            by_user[#by_user + 1] = {
+                user_id = item.user_id,
+                username = item.username ~= "" and item.username or item.user_id,
+                usage = item.usage,
+            }
+        end
+        table.sort(by_user, function(a, b)
+            local wa, wb = usage_weight(a.usage), usage_weight(b.usage)
+            return wa > wb or (wa == wb and a.user_id < b.user_id)
+        end)
+    end
+
+    return {
+        total = total,
+        by_model = by_model,
+        by_purpose = by_purpose,
+        by_user = by_user,
+    }
 end
 
 return Database

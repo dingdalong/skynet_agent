@@ -111,7 +111,21 @@ function AgentService:handle_request(context, identity, name, args)
     if name == "AgentSessionSearchReq" then
         return self:_handle_search(identity, args)
     end
+    if name == "AgentUsageSummaryReq" then
+        return self:_handle_usage_summary(identity, args)
+    end
     return self:_run_locked(identity.user_id, self._handle, self, context, identity, name, args)
+end
+
+---在用户串行锁外查询 Token 用量汇总，不阻塞同一用户的聊天或停止任务请求。
+---@param identity table
+---@param args table?
+---@return table
+function AgentService:_handle_usage_summary(identity, args)
+    if not self.available then
+        return { ret = error_code.server_busy, error = { message = "应用服务已下线", retryable = true } }
+    end
+    return require("agent.usage").query(identity, args)
 end
 
 ---在用户串行锁外直接查询 MongoDB 检索历史正文，避免数据库慢查询阻塞同一用户的停止任务请求。

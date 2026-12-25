@@ -2345,4 +2345,105 @@ describe("Agent actor", () => {
         client.resource("AgentSessionUpdatedNtf", { chat_session: cleared });
         expect(client.state.sessions.s1.session.plan ?? []).toEqual([]);
     });
+
+    it("loads Token usage summary with scope/range staleness protection and preserves per-message usage", () => {
+        const client = new Client();
+        const chat = session(1, 2);
+        chat.session.messages[0].usage = {
+            input_tokens: 2400,
+            cached_tokens: 1800,
+            output_tokens: 320,
+            requests: 2,
+        };
+        client.login([chat]);
+        client.open(chat);
+        expect(client.state.sessions.s1.session.messages[0].usage).toEqual({
+            input_tokens: 2400,
+            cached_tokens: 1800,
+            output_tokens: 320,
+            requests: 2,
+        });
+
+        // 先查 me/7d，未返回前切换为 all/30d，迟到的 me/7d 响应不得覆盖 all/30d
+        client.command("usage.load", { scope: "me", range: "7d" });
+        const firstReq = client.pending("AgentUsageSummaryReq")!;
+        client.command("usage.load", { scope: "all", range: "30d" });
+        const secondReq = Object.entries(client.state.connection.pending).find(
+            ([id, req]) =>
+                req.name === "AgentUsageSummaryReq" && id !== firstReq,
+        )?.[0]!;
+        expect(secondReq).toBeTruthy();
+
+        client.resource(
+            "AgentUsageSummaryRes",
+            {
+                ret: 1,
+                total: {
+                    input_tokens: 9000,
+                    cached_tokens: 4500,
+                    output_tokens: 1000,
+                    requests: 5,
+                },
+                by_model: [
+                    {
+                        key: "p1/m1",
+                        label: "p1/m1",
+                        usage: {
+                            input_tokens: 9000,
+                            cached_tokens: 4500,
+                            output_tokens: 1000,
+                            requests: 5,
+                        },
+                    },
+                ],
+                by_purpose: [
+                    {
+                        key: "ai_review",
+                        label: "AI 审查",
+                        usage: {
+                            input_tokens: 3000,
+                            cached_tokens: 1000,
+                            output_tokens: 300,
+                            requests: 1,
+                        },
+                    },
+                ],
+                by_user: [
+                    {
+                        user_id: "u1",
+                        username: "alice",
+                        usage: {
+                            input_tokens: 9000,
+                            cached_tokens: 4500,
+                            output_tokens: 1000,
+                            requests: 5,
+                        },
+                    },
+                ],
+            },
+            secondReq,
+        );
+        expect(client.state.usageStats?.status).toBe("ready");
+        expect(client.state.usageStats?.total?.input_tokens).toBe(9000);
+        expect(client.state.usageStats?.by_user[0]?.username).toBe("alice");
+
+        // 迟到的旧视角响应被忽略
+        client.resource(
+            "AgentUsageSummaryRes",
+            {
+                ret: 1,
+                total: {
+                    input_tokens: 100,
+                    cached_tokens: 0,
+                    output_tokens: 10,
+                    requests: 1,
+                },
+                by_model: [],
+                by_purpose: [],
+                by_user: [],
+            },
+            firstReq,
+        );
+        expect(client.state.usageStats?.total?.input_tokens).toBe(9000);
+    });
 });

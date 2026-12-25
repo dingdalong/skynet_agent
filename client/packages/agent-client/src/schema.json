@@ -379,6 +379,34 @@
                     "tool": { "id": 3, "type": "ToolCall" }
                   }
                 },
+                "AgentUsageSummaryReq": {
+                  "fields": {
+                    "range": { "id": 2, "type": "string" },
+                    "scope": { "id": 1, "type": "string" }
+                  }
+                },
+                "AgentUsageSummaryRes": {
+                  "fields": {
+                    "by_model": {
+                      "id": 4,
+                      "rule": "repeated",
+                      "type": "UsageDimensionEntry"
+                    },
+                    "by_purpose": {
+                      "id": 5,
+                      "rule": "repeated",
+                      "type": "UsageDimensionEntry"
+                    },
+                    "by_user": {
+                      "id": 6,
+                      "rule": "repeated",
+                      "type": "UsageUserEntry"
+                    },
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "total": { "id": 3, "type": "TokenUsage" }
+                  }
+                },
                 "ApiModeOption": {
                   "fields": {
                     "default_reasoning_efforts": {
@@ -439,7 +467,8 @@
                       "id": 9,
                       "rule": "repeated",
                       "type": "ToolCall"
-                    }
+                    },
+                    "usage": { "id": 15, "type": "TokenUsage" }
                   }
                 },
                 "ChatSession": {
@@ -664,6 +693,14 @@
                     "text": { "id": 2, "type": "string" }
                   }
                 },
+                "TokenUsage": {
+                  "fields": {
+                    "cached_tokens": { "id": 2, "type": "uint64" },
+                    "input_tokens": { "id": 1, "type": "uint64" },
+                    "output_tokens": { "id": 3, "type": "uint64" },
+                    "requests": { "id": 4, "type": "uint64" }
+                  }
+                },
                 "ToolCall": {
                   "fields": {
                     "arguments": { "id": 3, "type": "string" },
@@ -705,6 +742,20 @@
                     "_permission_allowed": { "oneof": ["permission_allowed"] }
                   },
                   "reserved": [[6, 6], [15, 15], "permission_mode", "reasoning"]
+                },
+                "UsageDimensionEntry": {
+                  "fields": {
+                    "key": { "id": 1, "type": "string" },
+                    "label": { "id": 2, "type": "string" },
+                    "usage": { "id": 3, "type": "TokenUsage" }
+                  }
+                },
+                "UsageUserEntry": {
+                  "fields": {
+                    "usage": { "id": 3, "type": "TokenUsage" },
+                    "user_id": { "id": 1, "type": "string" },
+                    "username": { "id": 2, "type": "string" }
+                  }
                 },
                 "UserQuestion": {
                   "fields": {

@@ -15,6 +15,7 @@ import type {
     PlanStep,
     ReasoningEffort,
     SteerMessage,
+    TokenUsage,
     ToolCall,
 } from "@skynet/agent-client/types";
 import {
@@ -794,6 +795,30 @@ export function formatCompactTokens(tokens: number): string {
     if (safe >= 10000) return `${Math.round(safe / 1000)}k`;
     if (safe >= 1000) return `${Number((safe / 1000).toFixed(1))}k`;
     return String(safe);
+}
+
+export function formatCacheHitRate(
+    usage: Pick<TokenUsage, "input_tokens" | "cached_tokens">,
+): string {
+    if (!usage.input_tokens || usage.input_tokens <= 0) return "0%";
+    const ratio = Math.min(
+        100,
+        Math.round((usage.cached_tokens / usage.input_tokens) * 100),
+    );
+    return `${ratio}%`;
+}
+
+export function formatTokenUsageBrief(usage: TokenUsage): string {
+    const total = (usage.input_tokens || 0) + (usage.output_tokens || 0);
+    return `${formatCompactTokens(total)} tokens`;
+}
+
+export function formatTokenUsageDetail(usage: TokenUsage): string {
+    const cachePart =
+        usage.cached_tokens > 0
+            ? `（缓存命中 ${formatCompactTokens(usage.cached_tokens)} · ${formatCacheHitRate(usage)}）`
+            : "";
+    return `输入 ${formatCompactTokens(usage.input_tokens)}${cachePart} · 输出 ${formatCompactTokens(usage.output_tokens)} · 请求 ${usage.requests.toLocaleString("zh-CN")} 次`;
 }
 
 export const REASONING_EFFORT_LABELS: Record<ReasoningEffort, string> = {

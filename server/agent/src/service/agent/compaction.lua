@@ -545,6 +545,7 @@ function Compaction.run(agent, messages, opts)
             effective_options.omit_images = true
         end
         local callbacks = {
+            purpose = "compaction",
             on_text = function() end,
             on_reasoning = function() end,
             on_rollback_partial = function() end,

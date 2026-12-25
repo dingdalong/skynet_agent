@@ -56,6 +56,8 @@ local MAX_OTHER_TEXT_BYTES = 4096
 ---@field question_answers agent.QuestionAnswer[]?
 ---@field retry_waiter thread?
 ---@field status_notice string
+---@field usage table?
+---@field identity table?
 ---@field pending_steers agent.SteerMessage[]
 ---@field finalizing boolean 任务是否已进入收尾阶段（拒绝新插话避免丢失）
 local Run = class()
@@ -158,6 +160,8 @@ function Run:ctor()
     self.question_answers = nil
     self.retry_waiter = nil
     self.status_notice = ""
+    self.usage = nil
+    self.identity = nil
     self.pending_steers = {}
     self.finalizing = false
 end

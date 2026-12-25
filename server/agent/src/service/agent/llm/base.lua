@@ -10,6 +10,7 @@ local log = require("log")
 ---@class llm.StreamCallbacks
 ---@field on_text llm.OnTextDelta?
 ---@field on_reasoning llm.OnReasoningDelta?
+---@field purpose string? 可选覆盖本次调用的统计/日志用途（如复用主客户端执行 compaction）
 ---@field no_retry boolean? 显式禁用退避重试（如无取消入口的后台静默请求）
 ---@field refresh_attempt (fun(): llm.Config?, table?, agent.Error?)? 每次重试前刷新最新模型配置与请求选项
 ---@field on_rollback_partial (fun())? 第 2 类已吐字断线重试前撤回本步未落库半截输出
@@ -115,6 +116,7 @@ end
 function Base:stream(input, callbacks, run, options)
     if run.cancelled then return nil, Run.error("llm_cancelled", "用户已取消生成") end
     local on_text, on_reasoning
+    local call_purpose = self.purpose
     local no_retry, refresh_attempt, on_rollback_partial, on_retry_notice, rand_fn
     local has_external_stream_output = false
     if type(callbacks) == "function" then
@@ -123,6 +125,9 @@ function Base:stream(input, callbacks, run, options)
     elseif type(callbacks) == "table" then
         on_text = callbacks.on_text or function() end
         on_reasoning = callbacks.on_reasoning
+        if type(callbacks.purpose) == "string" and callbacks.purpose ~= "" then
+            call_purpose = callbacks.purpose
+        end
         no_retry = callbacks.no_retry == true
         refresh_attempt = callbacks.refresh_attempt
         on_rollback_partial = callbacks.on_rollback_partial
@@ -225,8 +230,20 @@ function Base:stream(input, callbacks, run, options)
             local cached = usage.input_tokens_details and usage.input_tokens_details.cached_tokens
             log.info("agent.llm", "usage",
                 "purpose=%s run=%s model=%s input_tokens=%s cached_tokens=%s output_tokens=%s",
-                self.purpose, run.id or "", response.model or config.model,
+                call_purpose, run.id or "", response.model or config.model,
                 tostring(usage.input_tokens), tostring(cached), tostring(usage.output_tokens))
+            local Usage = require("agent.usage")
+            local extracted = Usage.extract(usage)
+            if extracted then
+                if call_purpose ~= "title" and type(run) == "table" then
+                    run.usage = Usage.add(run.usage, extracted)
+                end
+                local identity = type(run) == "table" and (run.identity
+                    or (run.owner and run.owner.owner and run.owner.owner.identity)) or nil
+                local model_label = (type(config.id) == "string" and config.id ~= "")
+                    and config.id or (response.model or config.model)
+                Usage.record(identity, call_purpose, model_label, extracted)
+            end
         end
         if run.cancelled or request.cancelled then
             set_notice("")
@@ -290,7 +307,7 @@ function Base:stream(input, callbacks, run, options)
         if Retry.should_log(retry_attempt) then
             log.info("agent.llm", "retry",
                 "purpose=%s run=%s model=%s tier=%s attempt=%d delay_ms=%d reason=%s",
-                self.purpose, run.id or "", config.model or "", tier, retry_attempt, delay_ms, Run.reason(call_err))
+                call_purpose, run.id or "", config.model or "", tier, retry_attempt, delay_ms, Run.reason(call_err))
         end
         set_notice(Retry.format_notice(retry_attempt, delay_ms, reason_label))
 

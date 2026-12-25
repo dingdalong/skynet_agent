@@ -540,6 +540,14 @@ local function apply(s, state, kind, d)
             state.finished = true
             msg.content, msg.status = d.content or msg.content, d.status
             msg.error = d.error and { message = tostring(d.error.message or "请求失败"), retryable = false } or nil
+            if type(d.usage) == "table" then
+                msg.usage = {
+                    input_tokens = math.max(0, math.floor(tonumber(d.usage.input_tokens) or 0)),
+                    cached_tokens = math.max(0, math.floor(tonumber(d.usage.cached_tokens) or 0)),
+                    output_tokens = math.max(0, math.floor(tonumber(d.usage.output_tokens) or 0)),
+                    requests = math.max(0, math.floor(tonumber(d.usage.requests) or 0)),
+                }
+            end
             if type(d.context_tokens) == "number" then
                 s.context_tokens = math.max(0, math.floor(d.context_tokens))
             end

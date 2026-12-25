@@ -27,10 +27,11 @@ import type { Send } from "./Composer";
 import { formatStorageBytes } from "./format";
 import { ModelProviderSettings } from "./ModelProviderSettings";
 import { StorageLimitSettings } from "./StorageLimitSettings";
+import { UsageStatsSettings } from "./UsageStatsSettings";
 
 const PROJECT_PAGE_SIZE = 24;
 
-type SettingsTab = "models" | "storage";
+type SettingsTab = "models" | "usage" | "storage";
 
 export function AgentSettings({
     state,
@@ -48,7 +49,7 @@ export function AgentSettings({
     const online = state.connection.status === "online";
     const hasModelConfig = Boolean(online && state.modelProvider.settings);
     const [tab, setTab] = useState<SettingsTab>(
-        hasModelConfig ? "models" : "storage",
+        hasModelConfig ? "models" : "usage",
     );
     const [tabTouched, setTabTouched] = useState(false);
 
@@ -56,7 +57,7 @@ export function AgentSettings({
         if (!tabTouched && hasModelConfig) {
             setTab("models");
         } else if (!hasModelConfig && tab === "models") {
-            setTab("storage");
+            setTab("usage");
         }
     }, [hasModelConfig, tab, tabTouched]);
 
@@ -98,7 +99,8 @@ export function AgentSettings({
     );
 
     const limit = (usage?.limit_mib ?? 0) * 1024 * 1024;
-    const activeTab: SettingsTab = hasModelConfig ? tab : "storage";
+    const activeTab: SettingsTab =
+        !hasModelConfig && tab === "models" ? "usage" : tab;
     const backButtonRef = useRef<HTMLButtonElement>(null);
 
     useEffect(() => focusAfterModalClose(() => backButtonRef.current), []);
@@ -132,25 +134,29 @@ export function AgentSettings({
                             width="100%"
                         >
                             <Heading level={1}>Agent 设置</Heading>
-                            {hasModelConfig && (
-                                <SegmentedControl
-                                    label="Agent 设置分类"
-                                    value={activeTab}
-                                    onChange={(value) => {
-                                        setTabTouched(true);
-                                        setTab(value as SettingsTab);
-                                    }}
-                                >
+                            <SegmentedControl
+                                label="Agent 设置分类"
+                                value={activeTab}
+                                onChange={(value) => {
+                                    setTabTouched(true);
+                                    setTab(value as SettingsTab);
+                                }}
+                            >
+                                {hasModelConfig && (
                                     <SegmentedControlItem
                                         value="models"
                                         label="模型服务"
                                     />
-                                    <SegmentedControlItem
-                                        value="storage"
-                                        label="云端存储"
-                                    />
-                                </SegmentedControl>
-                            )}
+                                )}
+                                <SegmentedControlItem
+                                    value="usage"
+                                    label="用量统计"
+                                />
+                                <SegmentedControlItem
+                                    value="storage"
+                                    label="云端存储"
+                                />
+                            </SegmentedControl>
                         </HStack>
                     </VStack>
                 </LayoutHeader>
@@ -201,6 +207,14 @@ export function AgentSettings({
                                     )}
                                 </VStack>
                             )}
+
+                        {activeTab === "usage" && (
+                            <UsageStatsSettings
+                                state={state}
+                                send={send}
+                                isAdmin={hasModelConfig}
+                            />
+                        )}
 
                         {activeTab === "storage" && (
                             <VStack gap={5} width="100%">

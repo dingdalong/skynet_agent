@@ -84,6 +84,34 @@ export interface ChatAttachment {
     kind: string;
     path: string;
 }
+export interface TokenUsage {
+    input_tokens: number;
+    cached_tokens: number;
+    output_tokens: number;
+    requests: number;
+}
+export interface UsageDimensionEntry {
+    key: string;
+    label: string;
+    usage: TokenUsage;
+}
+export interface UsageUserEntry {
+    user_id: string;
+    username: string;
+    usage: TokenUsage;
+}
+export type UsageScope = "me" | "all";
+export type UsageRange = "today" | "7d" | "30d" | "all";
+export interface UsageStatsState {
+    scope: UsageScope;
+    range: UsageRange;
+    status: "idle" | "loading" | "ready" | "error";
+    total: TokenUsage | null;
+    by_model: UsageDimensionEntry[];
+    by_purpose: UsageDimensionEntry[];
+    by_user: UsageUserEntry[];
+    error: string;
+}
 export interface ChatMessage {
     id: string;
     role: number;
@@ -99,6 +127,7 @@ export interface ChatMessage {
     compactions?: CompactionBlock[];
     steers?: SteerMessage[];
     attachments?: ChatAttachment[];
+    usage?: TokenUsage | null;
 }
 export interface ChatSession {
     cloud_project?: string;
@@ -292,6 +321,7 @@ export interface AgentState {
     projects: AgentProject[];
     projectPreferences: Record<string, string>;
     sessionSearch?: SessionSearchState;
+    usageStats?: UsageStatsState;
     cloudStorage: CloudStorage;
     modelProvider: {
         settings: AgentModelProvider | null;

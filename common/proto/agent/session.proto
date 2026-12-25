@@ -219,3 +219,31 @@ message AgentStorageUsageRes {
   uint32 limit_mib = 4;
   repeated AgentProjectStorageUsage projects = 5;
 }
+
+message UsageDimensionEntry {
+  string key = 1;
+  string label = 2;
+  TokenUsage usage = 3;
+}
+
+message UsageUserEntry {
+  string user_id = 1;
+  string username = 2;
+  TokenUsage usage = 3;
+}
+
+message AgentUsageSummaryReq {
+  // "me" | "all"（all 仅管理员可用）
+  string scope = 1;
+  // "today" | "7d" | "30d" | "all"
+  string range = 2;
+}
+
+message AgentUsageSummaryRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  TokenUsage total = 3;
+  repeated UsageDimensionEntry by_model = 4;
+  repeated UsageDimensionEntry by_purpose = 5;
+  repeated UsageUserEntry by_user = 6;
+}

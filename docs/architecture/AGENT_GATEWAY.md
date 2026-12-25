@@ -223,6 +223,7 @@ WebSocket 传输上限以 [common/proto/wire.json](../../common/proto/wire.json)
 | `AgentSessionModelSetReq(session_id, model_id)`             | 更新后的 `ChatSession`             |
 | `AgentSessionUpdateReq(session_id, title\|pinned)`          | 更新 `sessions` 权威元数据并返回更新后的 `ChatSession` |
 | `AgentSessionSearchReq(query, limit?)`                      | 在用户锁外按 `created_at` 倒序检索历史正文并返回去重命中片段 |
+| `AgentUsageSummaryReq(scope, range)`                        | 在用户锁外按视角与时间窗聚合 `usage_daily` 用量（`scope="all"` 仅管理员） |
 
 登录、注册、续期、退出、测试票据兑换和注册状态查询统一走 Gateway 的同源 HTTP 端点 `POST /auth/status`、`POST /auth/login`、`POST /auth/register`、`POST /auth/resume`、`POST /auth/test-ticket`、`POST /auth/logout`（要求 `X-Skynet-Auth: 1` 请求头，校验 `Sec-Fetch-Site` 及 `Origin` 与 `Host` 一致，并限制正文 ≤ 8 KiB）：
 主域（`skynet-<port>.localhost`）禁用 `/auth/test-ticket`；独立测试子域（`skynet-test-<12-hex-app-hash>-<port>.localhost`）仅放行 `/auth/{test-ticket,status,resume,logout}` 与 `/agent` 并禁用 `/auth/{login,register}`。一次性 `test_ticket`（15 分钟有效）经 `POST /auth/test-ticket` 兑换为绑定 `test_scope = { app_id, as_admin }` 的 2 小时临时 HttpOnly Cookie 会话，Gateway 路由仅放行目标测试槽 `app-test-<hash>`、目标应用的测试目录 `AppCenterListReq` 与测试包 `AppCenterClientPackageFileReq`，不顶掉主站登录态与正式版 IndexedDB 数据。
@@ -338,7 +339,7 @@ Web 与原生核心均检查版本连续性，出现缺口重新获取当前会�
 根项目规则在会话开始时读取一次，后续修改在新开会话生效。
 模型支持可选配置 `context_window`（未配或为 `0` 时采用服务端默认窗口）。当会话上下文估算达到触发阈值或主请求撞上 `context_length_exceeded` 时，服务端在轮开始（追加新问题前）或轮中（工具结果写完后）自动执行缓存友好型上下文压缩：复用冻结前缀、上一次主请求的输入历史与原有 `tools` 发起摘要请求，原样保留最后一步与近期真实用户原话，用防注入交接外壳（`source = "compaction"`）注入摘要，先写 `compaction` 历史记录再替换内存上下文并重置 `run.context_count`。单轮连续压缩受次数上限保护，压缩中途取消会移除未落盘的进行中标记，已落盘的压缩结果不随后续失败回滚且在重启后逐字节还原。
 应用、项目规则、压缩摘要和直接用户输入的来源保存在内部历史中，发送供应商请求前去除内部来源字段。
-直连客户端使用 `cjson` 编码一次请求体并直接流式解析 SSE 响应；模型用量按主模型与权限模型分别记录，命中以供应商实际返回的 cached tokens 为准。
+直连客户端使用 `cjson` 编码一次请求体并直接流式解析 SSE 响应；模型用量按主模型、权限判断、上下文压缩、自动标题与 AI 审查全 5 类用途统一在 `Base:stream` 经 `usage.lua` 单次无重发 `$inc` 写入专属库 `usage_daily`（同时 `$set username`，超时失败仅记日志不阻断对话、防重复计数），并随终态写入单轮 `ChatMessage.usage`，命中以供应商实际返回的 cached tokens 为准。`AgentUsageSummaryReq` 在用户串行锁外直接查询 `.database` 聚合返回，`scope = "all"` 按 fail-closed 严格校验管理员权限。
 
 ## 项目资料与删除
 

@@ -1,4 +1,4 @@
-import { memo, useId, useState } from "react";
+import { memo, useId, useRef, useState } from "react";
 import {
     Avatar,
     Badge,
@@ -24,6 +24,7 @@ import {
     Text,
     Thumbnail,
     Timestamp,
+    Tooltip,
     VStack,
     useClipboard,
     useToast,
@@ -54,6 +55,8 @@ import {
     compressAssistantParts,
     formatAttachmentMeta,
     formatCompactionLabel,
+    formatTokenUsageBrief,
+    formatTokenUsageDetail,
     isValidTimestampMs,
     presentToolCall,
     type AssistantPart,
@@ -798,13 +801,36 @@ export const MessageRow = memo(function MessageRow({
           ? "已取消"
           : undefined;
     const canCopy = !!message.content && !streaming;
+    const messageUsage =
+        !user && !streaming && message.usage && message.usage.requests > 0
+            ? message.usage
+            : null;
+    const usageRef = useRef<HTMLSpanElement>(null);
     const footer =
-        status || canCopy ? (
-            <HStack gap={1} vAlign="center">
+        status || messageUsage || canCopy ? (
+            <HStack gap={1.5} vAlign="center">
                 {status && (
                     <Text type="supporting" color="secondary">
                         {status}
                     </Text>
+                )}
+                {messageUsage && (
+                    <>
+                        <Text
+                            ref={usageRef}
+                            type="supporting"
+                            color="secondary"
+                            hasTabularNumbers
+                            data-agent-message-usage="true"
+                        >
+                            {formatTokenUsageBrief(messageUsage)}
+                        </Text>
+                        <Tooltip
+                            anchorRef={usageRef}
+                            content={formatTokenUsageDetail(messageUsage)}
+                            placement="above"
+                        />
+                    </>
                 )}
                 {canCopy && (
                     <IconButton
