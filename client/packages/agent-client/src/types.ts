@@ -370,6 +370,7 @@ export interface AgentState {
     sessions: Record<string, ChatSession>;
     models: ModelOption[];
     defaultModelId: string;
+    subagentModelId?: string;
     defaultReasoningEffort: string;
     defaultContextWindow: number;
     maxMessageLength: number;
@@ -377,6 +378,7 @@ export interface AgentState {
     drafts: Record<string, string>;
     draftVersion: number;
     chatAcceptedSeq?: number;
+    cancellingTasks?: Record<string, string[]>;
     lastRollback?: {
         seq: number;
         sessionId: string;

@@ -565,7 +565,7 @@ local function open_content(service, context, identity, stream_id, query)
             end
             if size > FilesHttp.MAX_PREVIEW_TEXT_BYTES then
                 pcall(reader.close, reader)
-                return json_error(415, "该文件不支持在线预览，请下载查看")
+                return json_error(415, "文件超过 256 KiB 在线预览上限，请下载完整文件查看。")
             end
             local chunks = { head }
             local remaining = size - #head

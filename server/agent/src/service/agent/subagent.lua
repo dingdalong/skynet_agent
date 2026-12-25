@@ -58,7 +58,6 @@ local function resolve_subagent_llm(parent_session)
     end
     local effort = Provider.resolve_reasoning_effort(provider, model_id, parent_session.reasoning_effort)
     local cfg = Provider.resolve(provider, model_id, effort)
-    cfg.id = model_id
     return cfg, nil
 end
 
@@ -182,14 +181,19 @@ function Subagent.dispatch(mode, params, runtime, parent_run)
         for _, item in ipairs(raw_history) do
             initial_history[#initial_history + 1] = MediaImage.hydrate_context_item(project_root, item)
         end
-        title = (type(params.title) == "string" and params.title:match("%S"))
-            and require_utf8_text(params.title, MAX_TITLE_BYTES, "title")
-            or prior.title
-            or task_id
+        if type(params.title) == "string" and params.title:match("%S") then
+            local ok_title, clean_title = pcall(require_utf8_text, params.title, MAX_TITLE_BYTES, "title")
+            if not ok_title then
+                return { ok = false, error = tostring(clean_title) }
+            end
+            title = clean_title
+        else
+            title = prior.title or task_id
+        end
         next_turn = prev_turn + 1
     end
 
-    local output_path = TaskFiles.report_rel_path(session_id, task_id, next_turn)
+    local planned_output_path = TaskFiles.report_rel_path(session_id, task_id, next_turn)
     local templates = (runtime and runtime.prompt_templates)
         or (parent_session.owner and parent_session.owner.prompt_templates)
     if not templates then
@@ -198,12 +202,13 @@ function Subagent.dispatch(mode, params, runtime, parent_run)
     local readonly_registry = build_readonly_registry(runtime)
     local max_steps = resolve_max_steps()
 
+    -- 子智能体报告仅在完成后原子落盘，运行期卡片 output_path 置空避免未完成前 404 或中断提醒误导。
     local task, launch_err = scheduler:launch({
         id = task_id,
         kind = enum.task_kind.subagent,
         title = title,
         turn_count = next_turn,
-        output_path = output_path,
+        output_path = "",
         resumable = false,
     }, function(_scheduled_task, child_run)
         local sub_options = {
@@ -251,14 +256,14 @@ function Subagent.dispatch(mode, params, runtime, parent_run)
         if child_run.cancelled then
             return {
                 status = parent_run.cancelled and enum.task_status.interrupted or enum.task_status.cancelled,
-                output_path = output_path,
+                output_path = "",
                 resumable = false,
             }
         end
         if reply == nil then
             return {
                 status = enum.task_status.failed,
-                output_path = output_path,
+                output_path = "",
                 error = Run.reason(chat_err),
                 resumable = false,
             }
@@ -289,7 +294,7 @@ function Subagent.dispatch(mode, params, runtime, parent_run)
         kind = enum.task_kind.subagent,
         status = enum.task_status.running,
         turn_count = next_turn,
-        output_path = output_path,
+        output_path = planned_output_path,
     }
 end
 

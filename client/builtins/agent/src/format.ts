@@ -961,7 +961,7 @@ export const USAGE_PURPOSE_LABELS: Record<string, string> = {
     permission: "权限判断",
     compaction: "上下文压缩",
     title: "自动标题",
-    ai_review: "发布审查",
+    ai_review: "AI 审查",
     subagent: "子智能体",
 };
 

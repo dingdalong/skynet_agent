@@ -627,7 +627,8 @@ function Agent() {
     const online = state.connection.status === "online";
     const restoringProject = creatingProject(state);
     const currentQuestion = pendingQuestion(session);
-    const activeWaitingSummary = waitingSummary(session);
+    const activeWaitingSummary =
+        online && !loading ? waitingSummary(session) : "";
     const answeringQuestion = isAnsweringQuestion(state, state.selectedId);
     const cancellingRun = isCancellingRun(state, state.selectedId);
     const currentProjectId = activeProjectId(state, session);
@@ -810,44 +811,45 @@ function Agent() {
                                                                 }
                                                             </Text>
                                                         </HStack>
-                                                        {(currentQuestion ||
-                                                            session?.session
-                                                                .run_id) && (
-                                                            <HStack
-                                                                gap={1}
-                                                                vAlign="center"
-                                                                style={{
-                                                                    flexShrink: 0,
-                                                                }}
-                                                                data-agent-session-live-status="true"
-                                                            >
-                                                                <StatusDot
-                                                                    variant="accent"
-                                                                    isPulsing
-                                                                    label={
-                                                                        currentQuestion
+                                                        {online &&
+                                                            (currentQuestion ||
+                                                                session?.session
+                                                                    .run_id) && (
+                                                                <HStack
+                                                                    gap={1}
+                                                                    vAlign="center"
+                                                                    style={{
+                                                                        flexShrink: 0,
+                                                                    }}
+                                                                    data-agent-session-live-status="true"
+                                                                >
+                                                                    <StatusDot
+                                                                        variant="accent"
+                                                                        isPulsing
+                                                                        label={
+                                                                            currentQuestion
+                                                                                ? "等待确认"
+                                                                                : activeWaitingSummary
+                                                                                  ? "等待任务"
+                                                                                  : "执行中"
+                                                                        }
+                                                                    />
+                                                                    <Text
+                                                                        type="supporting"
+                                                                        color="secondary"
+                                                                        style={{
+                                                                            whiteSpace:
+                                                                                "nowrap",
+                                                                        }}
+                                                                    >
+                                                                        {currentQuestion
                                                                             ? "等待确认"
                                                                             : activeWaitingSummary
                                                                               ? "等待任务"
-                                                                              : "执行中"
-                                                                    }
-                                                                />
-                                                                <Text
-                                                                    type="supporting"
-                                                                    color="secondary"
-                                                                    style={{
-                                                                        whiteSpace:
-                                                                            "nowrap",
-                                                                    }}
-                                                                >
-                                                                    {currentQuestion
-                                                                        ? "等待确认"
-                                                                        : activeWaitingSummary
-                                                                          ? "等待任务"
-                                                                          : "执行中"}
-                                                                </Text>
-                                                            </HStack>
-                                                        )}
+                                                                              : "执行中"}
+                                                                    </Text>
+                                                                </HStack>
+                                                            )}
                                                     </HStack>
                                                     <Button
                                                         data-agent-project-files-full="true"
@@ -1145,93 +1147,87 @@ function Agent() {
                                         shortViewport ? null : undefined
                                     }
                                     composer={
-                                        currentQuestion ||
-                                        Boolean(activeWaitingSummary) ||
-                                        (session?.session.plan?.length ?? 0) >
-                                            0 ? (
-                                            <VStack
-                                                className="agent-question-dock"
-                                                gap={2}
-                                                width="100%"
-                                            >
-                                                {currentQuestion && (
-                                                    <QuestionCard
-                                                        key={`${state.selectedId}:${currentQuestion.run_id}:${currentQuestion.call_id}`}
-                                                        question={
-                                                            currentQuestion
-                                                        }
-                                                        disabled={
-                                                            !online ||
-                                                            state.syncing ||
-                                                            cancellingRun
-                                                        }
-                                                        submitting={
-                                                            answeringQuestion
-                                                        }
-                                                        onSubmit={(answers) =>
-                                                            void send(
-                                                                "question.answer",
-                                                                {
-                                                                    target: state.selectedId,
-                                                                    runId: currentQuestion.run_id,
-                                                                    callId: currentQuestion.call_id,
-                                                                    answers:
-                                                                        answers.map(
-                                                                            ({
-                                                                                question_id,
-                                                                                selected,
-                                                                                other_text,
-                                                                            }) => ({
-                                                                                question_id,
-                                                                                selected,
-                                                                                other_text,
-                                                                            }),
-                                                                        ),
-                                                                },
-                                                            )
-                                                        }
-                                                    />
-                                                )}
-                                                {activeWaitingSummary && (
-                                                    <HStack
-                                                        data-agent-waiting-bar="true"
-                                                        gap={1.5}
-                                                        vAlign="center"
-                                                        width="100%"
-                                                        paddingInline={3}
-                                                        paddingBlock={1.5}
-                                                        role="status"
-                                                        aria-live="polite"
-                                                    >
-                                                        <StatusDot
-                                                            variant="accent"
-                                                            isPulsing
-                                                            label="等待任务"
-                                                        />
-                                                        <Text
-                                                            type="supporting"
-                                                            color="secondary"
-                                                            maxLines={1}
-                                                            style={{
-                                                                minWidth: 0,
-                                                            }}
-                                                        >
+                                        <VStack
+                                            className="agent-question-dock"
+                                            gap={2}
+                                            width="100%"
+                                        >
+                                            {currentQuestion && (
+                                                <QuestionCard
+                                                    key={`${state.selectedId}:${currentQuestion.run_id}:${currentQuestion.call_id}`}
+                                                    question={currentQuestion}
+                                                    disabled={
+                                                        !online ||
+                                                        state.syncing ||
+                                                        cancellingRun
+                                                    }
+                                                    submitting={
+                                                        answeringQuestion
+                                                    }
+                                                    onSubmit={(answers) =>
+                                                        void send(
+                                                            "question.answer",
                                                             {
-                                                                activeWaitingSummary
-                                                            }
-                                                        </Text>
-                                                    </HStack>
-                                                )}
+                                                                target: state.selectedId,
+                                                                runId: currentQuestion.run_id,
+                                                                callId: currentQuestion.call_id,
+                                                                answers:
+                                                                    answers.map(
+                                                                        ({
+                                                                            question_id,
+                                                                            selected,
+                                                                            other_text,
+                                                                        }) => ({
+                                                                            question_id,
+                                                                            selected,
+                                                                            other_text,
+                                                                        }),
+                                                                    ),
+                                                            },
+                                                        )
+                                                    }
+                                                />
+                                            )}
+                                            {(session?.session.plan?.length ??
+                                                0) > 0 ? (
                                                 <PlanBar
                                                     steps={
                                                         session?.session.plan
                                                     }
+                                                    waitingSummary={
+                                                        activeWaitingSummary
+                                                    }
                                                 />
-                                                {composerElement}
-                                            </VStack>
-                                        ) : (
-                                            composerElement
-                                        )
+                                            ) : activeWaitingSummary ? (
+                                                <HStack
+                                                    data-agent-waiting-bar="true"
+                                                    gap={1.5}
+                                                    vAlign="center"
+                                                    width="100%"
+                                                    paddingInline={3}
+                                                    paddingBlock={1.5}
+                                                    role="status"
+                                                    aria-live="polite"
+                                                >
+                                                    <StatusDot
+                                                        variant="accent"
+                                                        isPulsing
+                                                        label="等待任务"
+                                                    />
+                                                    <Text
+                                                        type="supporting"
+                                                        color="secondary"
+                                                        maxLines={1}
+                                                        style={{
+                                                            minWidth: 0,
+                                                        }}
+                                                    >
+                                                        {activeWaitingSummary}
+                                                    </Text>
+                                                </HStack>
+                                            ) : null}
+                                            {composerElement}
+                                        </VStack>
                                     }
                                 >
                                     {!messages.length ? (

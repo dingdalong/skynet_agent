@@ -291,6 +291,7 @@ local function settle_tasks(s, state)
         end
     end
     state.tasks = {}
+    state.task_cards = {}
     state.task_order = {}
     state.notified_tasks = {}
     state.settled_tasks = {}
@@ -570,6 +571,13 @@ local function apply(s, state, kind, d)
             if tool.status == "interrupted" then tool.status = d.result.ok == false and "failed" or "completed" end
             if tool.status == "running" then tool.status, tool.error = "interrupted", interrupted() end
             state.results[d.id], state.resolved[d.id] = true, true
+            if tool.name == "wait_tasks" and type(d.result.events) == "table" then
+                for _, ev in ipairs(d.result.events) do
+                    if type(ev) == "table" and type(ev.task_id) == "string" and ev.task_id ~= "" then
+                        state.notified_tasks[ev.task_id] = true
+                    end
+                end
+            end
             table.insert(s.saved_context,
                 require("agent.media_image").build_tool_output_item(nil, d.id, d.result, { skip_hydrate = true })
             )
@@ -648,6 +656,8 @@ local function apply(s, state, kind, d)
                 "无效的任务状态记录")
             local raw = d.task
             local tid = raw.id
+            local turn_count = math.tointeger(raw.turn_count) or 1
+            local card_key = tid .. ":" .. tostring(turn_count)
             local normalized_path = normalize_task_output_path(s.id, raw.output_path)
             if raw.status == enum.task_status.running then
                 -- 同轮内追问同一 task_id 启动新轮次时重置已通知/已结算标记，防崩溃回放漏标 interrupted。
@@ -655,14 +665,15 @@ local function apply(s, state, kind, d)
                 state.settled_tasks[tid] = nil
             end
             msg.tasks = msg.tasks or {}
-            local tracked = state.tasks[tid]
-            if not tracked then
-                local card = {
+            state.task_cards = state.task_cards or {}
+            local card = state.task_cards[card_key]
+            if not card then
+                card = {
                     id = tid,
                     kind = type(raw.kind) == "string" and raw.kind or "",
                     title = type(raw.title) == "string" and raw.title or tid,
                     status = type(raw.status) == "string" and raw.status or enum.task_status.running,
-                    turn_count = math.tointeger(raw.turn_count) or 1,
+                    turn_count = turn_count,
                     output_path = normalized_path,
                     summary = type(raw.summary) == "string" and raw.summary or "",
                     exit_code = raw.exit_code,
@@ -674,6 +685,36 @@ local function apply(s, state, kind, d)
                     run_id = type(raw.run_id) == "string" and raw.run_id or d.run,
                 }
                 msg.tasks[#msg.tasks + 1] = card
+                state.task_cards[card_key] = card
+            else
+                if type(raw.status) == "string" and raw.status ~= "" then
+                    card.status = raw.status
+                end
+                if type(raw.output_path) == "string" then
+                    card.output_path = normalized_path
+                end
+                if type(raw.title) == "string" and raw.title ~= "" then
+                    card.title = raw.title
+                end
+                if type(raw.summary) == "string" then
+                    card.summary = raw.summary
+                end
+                if raw.status == enum.task_status.running then
+                    card.exit_code = nil
+                    card.error = nil
+                    card.finished_at = 0
+                else
+                    if raw.exit_code ~= nil then card.exit_code = raw.exit_code end
+                    if raw.error ~= nil then card.error = raw.error end
+                    if math.tointeger(raw.finished_at) then
+                        card.finished_at = math.tointeger(raw.finished_at)
+                    end
+                end
+                if raw.resumable ~= nil then card.resumable = raw.resumable == true end
+            end
+
+            local tracked = state.tasks[tid]
+            if not tracked then
                 tracked = {
                     id = tid,
                     kind = card.kind,
@@ -685,36 +726,11 @@ local function apply(s, state, kind, d)
                 state.tasks[tid] = tracked
                 state.task_order[#state.task_order + 1] = tid
             else
-                if type(raw.status) == "string" and raw.status ~= "" then
-                    tracked.status = raw.status
-                    tracked.card.status = raw.status
-                end
-                if normalized_path ~= "" then
-                    tracked.output_path = normalized_path
-                    tracked.card.output_path = normalized_path
-                end
-                if math.tointeger(raw.turn_count) then
-                    tracked.turn_count = math.tointeger(raw.turn_count)
-                    tracked.card.turn_count = tracked.turn_count
-                end
-                if type(raw.title) == "string" and raw.title ~= "" then
-                    tracked.card.title = raw.title
-                end
-                if type(raw.summary) == "string" then
-                    tracked.card.summary = raw.summary
-                end
-                if raw.status == enum.task_status.running then
-                    tracked.card.exit_code = nil
-                    tracked.card.error = nil
-                    tracked.card.finished_at = 0
-                else
-                    if raw.exit_code ~= nil then tracked.card.exit_code = raw.exit_code end
-                    if raw.error ~= nil then tracked.card.error = raw.error end
-                    if math.tointeger(raw.finished_at) then
-                        tracked.card.finished_at = math.tointeger(raw.finished_at)
-                    end
-                end
-                if raw.resumable ~= nil then tracked.card.resumable = raw.resumable == true end
+                tracked.kind = card.kind
+                tracked.status = card.status
+                tracked.output_path = card.output_path
+                tracked.turn_count = card.turn_count
+                tracked.card = card
             end
             s.updated_at = math.tointeger(d.time) or s.updated_at
         elseif kind == "checkpoint" then
@@ -804,6 +820,7 @@ local function restore_session(app, id, rows)
         resolved = {},
         seen = {},
         tasks = {},
+        task_cards = {},
         task_order = {},
         notified_tasks = {},
         settled_tasks = {},

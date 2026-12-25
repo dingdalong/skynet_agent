@@ -365,11 +365,24 @@ function Scheduler:launch(spec, worker_fn)
 
     self.in_flight_coroutines = self.in_flight_coroutines + 1
     skynet.fork(function()
+        local _flight_guard <close> = setmetatable({ scheduler = self }, {
+            __close = function(guard)
+                local sched = guard.scheduler
+                if not sched then return end
+                guard.scheduler = nil
+                sched.in_flight_coroutines = math.max(0, sched.in_flight_coroutines - 1)
+                sched:_wake_stop_waiters()
+            end,
+        })
+        local _ = _flight_guard
+
         local ok, result = xpcall(worker_fn, debug.traceback, task, child_run)
+        -- 在同一无让出临界区内同步写入终态与收件箱事件，严格先于 _publish_task 的写盘让出点，
+        -- 防止主循环误判“无在途且无事件”提前结束或 wait_tasks 漏/重事件。
         if child_run.cancelled then
             task.status = self.run.cancelled and enum.task_status.interrupted or enum.task_status.cancelled
             if type(result) == "table" then
-                if type(result.output_path) == "string" and result.output_path ~= "" then
+                if type(result.output_path) == "string" then
                     task.output_path = result.output_path
                 end
                 if result.exit_code ~= nil then task.exit_code = result.exit_code end
@@ -381,7 +394,7 @@ function Scheduler:launch(spec, worker_fn)
             task.error = "任务执行异常"
         elseif type(result) == "table" then
             task.status = result.status or (result.ok == false and enum.task_status.failed or enum.task_status.completed)
-            if type(result.output_path) == "string" and result.output_path ~= "" then
+            if type(result.output_path) == "string" then
                 task.output_path = result.output_path
             end
             if type(result.summary) == "string" then
@@ -395,8 +408,6 @@ function Scheduler:launch(spec, worker_fn)
         end
         task.finished_at = now_ms()
         task.settled = true
-        self.in_flight_coroutines = math.max(0, self.in_flight_coroutines - 1)
-        self:_publish_task(task)
 
         if not self.run.cancelled then
             self.event_seq = self.event_seq + 1
@@ -417,8 +428,8 @@ function Scheduler:launch(spec, worker_fn)
             self.inbox[#self.inbox + 1] = event
         end
 
+        self:_publish_task(task)
         self:_wake_waiter()
-        self:_wake_stop_waiters()
     end)
 
     return task, nil

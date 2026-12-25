@@ -6,15 +6,15 @@
 ## 文本与运行时事实
 
 `agent.prompts` 负责加载文本和组装消息。Markdown 模板位于
-`server/agent/src/service/agent/prompts/templates/`，按基础行为、工具使用、权限说明、独立权限判断、上下文压缩与上架前 AI 辅助审查（`ai_review.md`，`R1`–`R7` 单一真源）拆分。
-基础行为适用于通用助手；工具与权限说明只在实际提供工具时加入。
+`server/agent/src/service/agent/prompts/templates/`，按基础行为、工具使用、权限说明、独立权限判断、上下文压缩、标题总结、上架前 AI 辅助审查（`ai_review.md`，`R1`–`R7` 单一真源）与只读子智能体（`subagent.md`）拆分。
+基础行为适用于通用助手；工具与权限说明只在实际提供工具时加入；只读子智能体通过 `prompt_mode = "subagent"` 装配精简角色与白名单只读环境说明。
 基础行为作为首条 system 消息发送，不使用 Responses API 顶层的 `instructions` 参数。
 
 每个常驻 `agent` 实例在初始化时调用 `Prompts.load_templates()` 与 `Skills.load()`，模块首次读盘后缓存静态模板与内置只读技能索引，该实例内所有用户的会话共享同一份模板与内置技能目录。
 模块加载本身不读取文件，模板与内置技能变更通过重启服务生效。模板或技能目录缺失、空白、frontmatter 非法或不是有效 UTF-8 文本时，
 初始化失败。开会话创建 `Agent` 时，服务端按 **`平台内置只读 > 个人全局 > 项目级`** 优先级一次性合并平台内置技能、用户在设置页维护的个人纯文本技能（MongoDB `settings`）以及主进程经 `O_NOFOLLOW` 直读的项目 `.agents/skills/*/SKILL.md` 纯文本技能（严格禁止脚本执行，内置命名空间受保护不可被覆盖，单文件 ≤ `64 KiB`、单会话合并上限 `32` 个）；静态系统前缀仅注入极简的 `<builtin_skills>` 与 `<custom_skills>` 名称简介列表保护前缀缓存，完整技能正文由模型按需通过免审批并发只读工具 `read_skill` 读取，修改技能后在新开会话生效。
 
-工作目录、操作系统、可用工具和执行限制来自服务端项目容器环境，单独组装为会话环境消息。工具使用模板明确要求 `exec_command` 非交互执行、用 `setsid nohup` 启动本地预览服务并经 `browser` 工具验收，不在 `bash` 中直接 `curl` 非白名单端口。
+工作目录、操作系统、可用工具和执行限制来自服务端项目容器环境，单独组装为会话环境消息。工具使用模板明确要求 `exec_command` 非交互执行、区分有限耗时命令（可用 `wait_ms` 异步移交转后台，默认 5 分钟超时、后台上限 30 分钟）与常驻预览服务（严禁转后台，沿用 `setsid nohup` 脱离进程组并经 `browser` 工具验收，不在 `bash` 中直接 `curl` 非白名单端口），并固化异步只读子智能体（`spawn_subagent`/`message_subagent`）、原地等待（`wait_tasks`/`cancel_task`）以及 `.skynet-tasks/` 目录查阅与严禁强制提交的协作边界。
 根项目规则由服务端主进程在每轮对话前直接经 `agent_filesystem`（`O_NOFOLLOW`）安全读取（不触碰或冷启动沙盒），并与上下文末条 `source = "project"` 消息正文精确比对：未变化时零开销跳过，发生变化或被移除时不动旧前缀，仅向上下文尾部追加一条新的 `source = "project"` 更新/移除消息以保护 Prompt Cache；触发上下文压缩时自动合并去重，只保留最新一条有效版本归位冻结前缀（最新为已移除声明则一并丢弃）。
 工具参数以实际请求中的工具定义为准，模板不维护另一套参数 schema。
 
@@ -54,13 +54,13 @@ Agent 在每轮对话前由服务端主进程直接检查会话项目根目录�
 会话根规则首轮正常加载，后续轮次若根目录 `AGENTS.md` / `AGENTS.override.md` 发生新增、修改或删除，在不改写旧历史前缀的前提下于本轮用户消息前追加一条新的 `source = "project"` 消息，维持模型缓存命中；上下文压缩重建冻结前缀时自动去重仅保留最新版。自定义技能清单在开会话时组装一次，修改后在新开会话生效。
 既有消息和工具结果保持只追加，让连续请求共享稳定前缀以维持模型缓存命中。
 
-内部消息的 `source` 区分应用、环境提醒、自动项目规则、真实用户、模型、工具和压缩摘要（`compaction`）。自动项目规则、压缩摘要与真实用户消息
-虽然都使用 user 角色，权限审查时仍可严格辨别来源——仅提取 `source = "user"` 的真实用户原话，从源头隔离摘要中的网页与命令输出。供应商请求发送前移除该内部字段，不改变历史中的记录。
+内部消息的 `source` 区分应用（`app`）、环境提醒（`environment`）、自动项目规则（`project`）、真实用户（`user`）、模型（`model`）、工具（`tool`）、压缩摘要（`compaction`）与异步任务通知（`task_event`）。自动项目规则、压缩摘要、异步任务通知与真实用户消息
+虽然都使用 user 角色，权限审查时仍可严格辨别来源——仅提取 `source = "user"` 的真实用户原话，从源头隔离摘要、子智能体报告或后台命令输出中的提示词注入。供应商请求发送前移除该内部字段，不改变历史中的记录。
 
 ## 独立权限判断
 
 权限检查按风险分级执行，不维护额外正则规则层：
-- **直接免检放行**：`/workspace` 与只读平台参考目录（`/opt/skynet`、`/usr/local/share/skynet-testkit`）内的专用只读工具（`read_file`、`inspect_video`、`find_files`、`grep_search`）、内置/自定义纯文本技能读取工具（`read_skill`）、测试槽日志读取工具（`get_test_logs`）、上架前 AI 辅助审查工具（`ai_review_release`）、任务计划清单工具（`update_plan`）、结构化提问工具（`ask_user`）、不含删除且不触碰 `.git` 元数据的 `apply_patch`，以及 `browser` 中除 `navigate`、`evaluate` 以外的页面交互（含同源 `reload` 与批量 `click`）与截图动作；非法浏览器协议（非 `http`/`https`）在工具参数校验阶段直接拒绝。
+- **直接免检放行**：`/workspace` 与只读平台参考目录（`/opt/skynet`、`/usr/local/share/skynet-testkit`）内的专用只读工具（`read_file`、`inspect_video`、`find_files`、`grep_search`）、内置/自定义纯文本技能读取工具（`read_skill`）、测试槽日志读取工具（`get_test_logs`）、上架前 AI 辅助审查工具（`ai_review_release`）、任务计划清单工具（`update_plan`）、结构化提问工具（`ask_user`）、异步只读协作与任务调度工具（`spawn_subagent`、`message_subagent`、`wait_tasks`、`cancel_task`）、不含删除且不触碰 `.git` 元数据的 `apply_patch`，以及 `browser` 中除 `navigate`、`evaluate` 以外的页面交互（含同源 `reload` 与批量 `click`）与截图动作；非法浏览器协议（非 `http`/`https`）在工具参数校验阶段直接拒绝。
 - **送独立权限模型判断**：`exec_command`、`web_fetch`（串行过审）、`browser.navigate`、`browser.evaluate`、`deploy_test_app`、`submit_release`，以及含删除操作、越界路径或触碰 `.git` 元数据的 `apply_patch`。
 
 权限模型使用独立的判断模板与 Responses API 结构化输出（`json_schema`，`strict: true`），约束返回 `{ "allowed": boolean, "reason": string }`；供应商不支持或响应格式不合规范时直接拒绝，不回退自由文本解析。送检证据固定为极简安检单：仅包含最近 1–3 条真实用户原文、主模型通过可选 `reason` 参数提供的执行意图、最近 3–5 步工具调用的名称与参数摘要，以及本次完整动作与原始参数，**绝不传入工具返回正文、截图、思考块、助手回复或项目规则**，从源头隔绝工具输出中的提示词注入。

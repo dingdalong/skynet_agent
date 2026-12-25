@@ -974,9 +974,10 @@ function AgentSession:on_task_update(run, task_record)
     if self.run ~= run or type(task_record) ~= "table" then return end
     run.assistant.tasks = run.assistant.tasks or {}
     local copy = table.deep_copy(task_record)
+    local copy_turn = math.tointeger(copy.turn_count) or 1
     local replaced = false
     for index, existing in ipairs(run.assistant.tasks) do
-        if existing.id == copy.id then
+        if existing.id == copy.id and (math.tointeger(existing.turn_count) or 1) == copy_turn then
             run.assistant.tasks[index] = copy
             replaced = true
             break
@@ -990,6 +991,7 @@ function AgentSession:on_task_update(run, task_record)
         task = copy,
         time = now_ms(),
     })
+    if self.run ~= run then return end
     self:_flush_delta()
     self.revision = self.revision + 1
     self.owner:publish("AgentTaskUpdatedNtf", {
@@ -1774,7 +1776,10 @@ function AgentSession:cancel_task(args)
     if not run or not run.scheduler then
         return failure(error_code.fail, "当前会话没有运行中的协作任务")
     end
-    if type(args.run_id) == "string" and args.run_id ~= "" and run.id ~= args.run_id then
+    if type(args.run_id) ~= "string" or args.run_id == "" then
+        return failure(error_code.invalid_param, "生成任务 ID 无效")
+    end
+    if run.id ~= args.run_id then
         return failure(error_code.fail, "目标任务所属轮次已结束")
     end
     local ok, err = run.scheduler:cancel_task(args.task_id)

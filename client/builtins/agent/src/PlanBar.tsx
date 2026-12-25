@@ -36,17 +36,22 @@ function stepStatusLabel(status: PlanStep["status"]): string {
 
 export function PlanBar({
     steps,
+    waitingSummary,
 }: {
     steps: ReadonlyArray<PlanStep> | undefined;
+    waitingSummary?: string;
 }) {
     const [open, setOpen] = useState(false);
+    const trimmedWaiting = (waitingSummary ?? "").trim();
     if (!steps || steps.length === 0) return null;
     const summary = summarizePlanSteps(steps);
-    const headline = summary.allFinished
-        ? "任务计划已全部完成"
-        : summary.activeStep
-          ? summary.activeStep.title
-          : "任务计划";
+    const headline = trimmedWaiting
+        ? trimmedWaiting
+        : summary.allFinished
+          ? "任务计划已全部完成"
+          : summary.activeStep
+            ? summary.activeStep.title
+            : "任务计划";
 
     return (
         <Card
@@ -54,6 +59,7 @@ export function PlanBar({
             padding={2}
             width="100%"
             data-agent-plan-bar="true"
+            data-agent-waiting-bar={trimmedWaiting ? "true" : undefined}
         >
             <Collapsible
                 isOpen={open}
@@ -74,18 +80,25 @@ export function PlanBar({
                         >
                             <StatusDot
                                 variant={
-                                    summary.allFinished
-                                        ? "success"
-                                        : summary.inProgress > 0
-                                          ? "accent"
-                                          : "neutral"
+                                    trimmedWaiting
+                                        ? "accent"
+                                        : summary.allFinished
+                                          ? "success"
+                                          : summary.inProgress > 0
+                                            ? "accent"
+                                            : "neutral"
                                 }
                                 isPulsing={
-                                    !summary.allFinished &&
-                                    summary.inProgress > 0
+                                    Boolean(trimmedWaiting) ||
+                                    (!summary.allFinished &&
+                                        summary.inProgress > 0)
                                 }
                                 label={
-                                    summary.allFinished ? "已完成" : "计划进度"
+                                    trimmedWaiting
+                                        ? "等待任务"
+                                        : summary.allFinished
+                                          ? "已完成"
+                                          : "计划进度"
                                 }
                             />
                             <Text

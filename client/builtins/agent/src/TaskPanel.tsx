@@ -99,7 +99,13 @@ export function TaskPanel({
                 <VStack gap={2} width="100%">
                     {tasks.map((task, index) => {
                         const isRunning = task.status === "running";
-                        const statusLabel = formatTaskStatus(task.status);
+                        const isCancelling = Boolean(
+                            cancellingTaskIds?.has(task.id),
+                        );
+                        const statusLabel =
+                            isRunning && isCancelling
+                                ? "取消中"
+                                : formatTaskStatus(task.status);
                         const kindLabel = formatTaskKind(task.kind);
                         const duration = formatTaskDuration(
                             task.created_at,
@@ -110,9 +116,6 @@ export function TaskPanel({
                         );
                         const showCancel = Boolean(
                             isRunning && canCancel && onCancelTask,
-                        );
-                        const isCancelling = Boolean(
-                            cancellingTaskIds?.has(task.id),
                         );
                         const summaryText = task.error
                             ? truncateLine(task.error, 120)
@@ -134,7 +137,11 @@ export function TaskPanel({
                                     hAlign="between"
                                     width="100%"
                                     data-agent-task-row={task.id}
-                                    data-agent-task-status={task.status}
+                                    data-agent-task-status={
+                                        isRunning && isCancelling
+                                            ? "cancelling"
+                                            : task.status
+                                    }
                                 >
                                     <VStack
                                         gap={1}
@@ -151,9 +158,14 @@ export function TaskPanel({
                                                 data-agent-task-status-slot="true"
                                             >
                                                 <StatusDot
-                                                    variant={taskDotVariant(
-                                                        task.status,
-                                                    )}
+                                                    variant={
+                                                        isRunning &&
+                                                        isCancelling
+                                                            ? "warning"
+                                                            : taskDotVariant(
+                                                                  task.status,
+                                                              )
+                                                    }
                                                     isPulsing={isRunning}
                                                     label={statusLabel}
                                                 />

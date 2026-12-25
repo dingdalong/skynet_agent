@@ -10,13 +10,16 @@ local Limiter = {
     SERVICE_ADDRESS = SERVICE_ADDRESS,
 }
 
-local ticket_seq = 0
+local fallback_seq = 0
 
 ---@return string
 local function next_ticket_id()
-    ticket_seq = ticket_seq + 1
     local owner = type(skynet.self) == "function" and skynet.self() or 0
-    return string.format("%x:%d", owner, ticket_seq)
+    if type(skynet.genid) == "function" then
+        return string.format("%x:%d", owner, skynet.genid())
+    end
+    fallback_seq = fallback_seq + 1
+    return string.format("%x:%d", owner, fallback_seq)
 end
 
 ---@param purpose string?

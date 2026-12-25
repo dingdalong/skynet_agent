@@ -389,10 +389,10 @@ describe("阶段 4：复用 Agent 类的无状态只读子智能体与按轮不�
         -- 共享 Runtime 绝不被子智能体关闭
         luassert.is_false(h.is_runtime_closed())
 
-        -- 2 个成功子智能体均以 purpose="subagent" 上报 usage_daily，并汇总进主 parent_run.usage
+        -- 2 个成功子智能体均以 purpose="subagent" 上报 usage_daily（沿用远端模型 ID 不分裂 by_model），并汇总进主 parent_run.usage
         luassert.are.equal(2, #h.usage_records)
         luassert.are.equal("subagent", h.usage_records[1].purpose)
-        luassert.are.equal("p1/sub-m", h.usage_records[1].model)
+        luassert.are.equal("sub-m", h.usage_records[1].model)
         luassert.are.equal(2, h.parent_run.usage.requests)
         luassert.are.equal(800, h.parent_run.usage.input_tokens)
         luassert.are.equal(200, h.parent_run.usage.cached_tokens)
@@ -656,5 +656,27 @@ describe("阶段 4：复用 Agent 类的无状态只读子智能体与按轮不�
             .runtime, h_big.parent_run)
         luassert.is_false(denied_follow.ok)
         luassert.matches("新派", denied_follow.error)
+
+        -- 3. 子智能体失败或取消时，任务卡片 output_path 保持为空（不指向未落盘文件），且不设置复合 cfg.id 分裂 by_model
+        scope:restore()
+        scope = nil
+        local seen_cfg_id = "unset"
+        local h_fail = setup_harness({
+            llm_handler = function(entry)
+                seen_cfg_id = entry.config and entry.config.id or nil
+                return nil, { code = "llm_request_failed", message = "上游错误" }, nil
+            end,
+        })
+        local rf = h_fail.Subagent.dispatch("spawn", { title = "失败子智能体", prompt = "触发失败" }, h_fail.runtime,
+            h_fail.parent_run)
+        luassert.is_true(rf.ok)
+        -- 刚派发未落盘前任务卡片 output_path 应为空
+        luassert.are.equal("", h_fail.parent_run.scheduler.tasks[rf.task_id].output_path)
+        h_fail.pump()
+
+        local failed_task = h_fail.parent_run.scheduler.tasks[rf.task_id]
+        luassert.are.equal("failed", failed_task.status)
+        luassert.are.equal("", failed_task.output_path)
+        luassert.is_nil(seen_cfg_id)
     end)
 end)

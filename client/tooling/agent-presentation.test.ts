@@ -3,6 +3,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MessageRow, PatchFileDiff } from "../builtins/agent/src/Messages";
 import { FilePreviewDialog } from "../builtins/agent/src/FilePreviewDialog";
+import { PlanBar } from "../builtins/agent/src/PlanBar";
 import { TaskPanel } from "../builtins/agent/src/TaskPanel";
 import { UsageStatsSettings } from "../builtins/agent/src/UsageStatsSettings";
 import {
@@ -3201,6 +3202,67 @@ describe("agent UI presentation helpers", () => {
         expect(taskHtml).toContain("查看日志");
         expect(taskHtml).toContain('data-agent-task-cancel="sub-1-aaaa"');
         expect(taskHtml).not.toContain('data-agent-task-cancel="cmd-2-bbbb"');
+
+        // 取消中任务展示“取消中”固定槽位文案，防止重复点击且不抖动
+        const cancellingTaskHtml = renderToStaticMarkup(
+            createElement(TaskPanel, {
+                tasks: [
+                    {
+                        id: "sub-1-aaaa",
+                        kind: "subagent",
+                        title: "调研并发限流",
+                        status: "running",
+                        turn_count: 1,
+                        output_path: "",
+                        summary: "",
+                        resumable: false,
+                        created_at: 1700000001000,
+                        finished_at: 0,
+                        position: 2,
+                        run_id: "r1",
+                    },
+                ],
+                projectId: "proj-1",
+                online: true,
+                canCancel: true,
+                cancellingTaskIds: new Set(["sub-1-aaaa"]),
+                onCancelTask: () => {},
+            }),
+        );
+        expect(cancellingTaskHtml).toContain("取消中");
+        expect(cancellingTaskHtml).toContain(
+            'data-agent-task-status="cancelling"',
+        );
+
+        // PlanBar 与 waitingSummary 共享单行头部槽位，不叠高跳动
+        const planWaitHtml = renderToStaticMarkup(
+            createElement(PlanBar, {
+                steps: [{ title: "分析模块", status: "in_progress" }],
+                waitingSummary: "等待 2 个任务 · 可随时插话",
+            }),
+        );
+        expect(planWaitHtml).toContain('data-agent-plan-bar="true"');
+        expect(planWaitHtml).toContain('data-agent-waiting-bar="true"');
+        expect(planWaitHtml).toContain("等待 2 个任务 · 可随时插话");
+        expect(planWaitHtml).toContain("0/1");
+
+        // 从 TaskPanel 打开未知大小的报告/日志时，首帧呈现加载态而非闪现空白 CodeBlock
+        const pendingPreviewHtml = renderToStaticMarkup(
+            createElement(FilePreviewDialog, {
+                projectId: "proj-1",
+                online: true,
+                file: {
+                    name: "sub-1-aaaa-t1.md",
+                    path: ".skynet-tasks/s1/sub-1-aaaa-t1.md",
+                    kind: "file",
+                    size_bytes: 0,
+                    mtime: 0,
+                },
+                onClose: () => {},
+            }),
+        );
+        expect(pendingPreviewHtml).toContain("正在加载文件内容");
+        expect(pendingPreviewHtml).not.toContain("project-file-preview-code");
 
         // 工具调用文案覆盖新增 4 个协作工具
         expect(

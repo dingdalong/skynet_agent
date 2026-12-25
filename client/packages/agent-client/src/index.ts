@@ -45,6 +45,7 @@ import {
     draftProject,
     isAnsweringQuestion,
     isCancellingRun,
+    isCancellingTask,
     isForkingSession,
     isReasoningEffort,
     isRewindingSession,
@@ -125,6 +126,7 @@ export function initialAgentState(): AgentState {
         sessions: {},
         models: [],
         defaultModelId: "",
+        subagentModelId: "",
         defaultReasoningEffort: "",
         defaultContextWindow: DEFAULT_CONTEXT_WINDOW,
         maxMessageLength: DEFAULT_MAX_MESSAGE_BYTES,
@@ -132,6 +134,7 @@ export function initialAgentState(): AgentState {
         drafts: { "": "" },
         draftVersion: 0,
         chatAcceptedSeq: 0,
+        cancellingTasks: {},
         buffered: [],
         snapshotBuffer: null,
         syncing: false,
@@ -168,6 +171,7 @@ class Turn {
                 "发送结果尚未确认，请先查看服务器恢复的会话，避免重复发送。";
         connection.epoch++;
         connection.pending = {};
+        this.state.cancellingTasks = {};
         this.state.buffered = [];
         this.state.snapshotBuffer = null;
         this.state.syncing = false;
@@ -199,6 +203,7 @@ class Turn {
                 "发送结果尚未确认。重连后请先查看会话；为避免重复执行，客户端不会自动重发。";
         connection.epoch++;
         connection.pending = {};
+        this.state.cancellingTasks = {};
         this.state.syncing = false;
         this.state.buffered = [];
         this.state.snapshotBuffer = null;
@@ -312,7 +317,11 @@ class Turn {
         if (id !== this.state.selectedId) {
             this.discardHistoryRequests();
             const previous = this.state.sessions[this.state.selectedId];
-            if (previous) previous.session.messages = [];
+            if (previous) {
+                previous.session.messages = [];
+                previous.session.active_tasks = [];
+                previous.session.waiting_summary = "";
+            }
             this.state.selectedId = id;
         }
         this.state.error = "";
@@ -322,6 +331,13 @@ class Turn {
             !this.state.sessions[id].session.messages.length
         )
             this.history();
+    }
+    clearCancellingTask(sessionId: string, taskId: string) {
+        const list = this.state.cancellingTasks?.[sessionId];
+        if (!list?.length) return;
+        const next = list.filter((id) => id !== taskId);
+        if (next.length > 0) this.state.cancellingTasks![sessionId] = next;
+        else delete this.state.cancellingTasks![sessionId];
     }
     updateSession(
         chat: ChatSession,
@@ -347,6 +363,23 @@ class Turn {
                 next.message_start = previous;
             }
         }
+        if (this.state.cancellingTasks?.[next.id]?.length) {
+            if (!next.run_id || (old?.run_id && old.run_id !== next.run_id)) {
+                delete this.state.cancellingTasks[next.id];
+            } else if (Array.isArray(next.active_tasks)) {
+                const runningIds = new Set(
+                    next.active_tasks
+                        .filter((task) => task.status === "running")
+                        .map((task) => task.id),
+                );
+                const remaining = this.state.cancellingTasks[next.id].filter(
+                    (tid) => runningIds.has(tid),
+                );
+                if (remaining.length > 0)
+                    this.state.cancellingTasks[next.id] = remaining;
+                else delete this.state.cancellingTasks[next.id];
+            }
+        }
         this.state.sessions[next.id] = chat;
         if (
             keepMessages &&
@@ -369,6 +402,7 @@ class Turn {
             throw Error("服务器快照身份不匹配");
         this.discardHistoryRequests();
         this.state.sessions = {};
+        this.state.cancellingTasks = {};
         for (const chat of snapshot.chat_sessions)
             this.updateSession(chat, false);
         const previousProjects = this.state.projects;
@@ -396,6 +430,7 @@ class Turn {
         }
         this.state.models = snapshot.models;
         this.state.defaultModelId = snapshot.default_model_id;
+        this.state.subagentModelId = snapshot.subagent_model_id ?? "";
         this.state.defaultReasoningEffort =
             snapshot.default_reasoning_effort ?? "";
         if (
@@ -434,8 +469,10 @@ class Turn {
     unavailable() {
         this.state.connection.status = "unavailable";
         this.state.connection.pending = {};
+        this.state.cancellingTasks = {};
         this.state.sessions = {};
         this.state.selectedId = "";
+        this.state.subagentModelId = "";
         this.state.projects = [];
         this.state.buffered = [];
         this.state.snapshotBuffer = null;
@@ -621,13 +658,23 @@ class Turn {
             }
             case "AgentTaskUpdatedNtf": {
                 const task = body.task as AgentTask | undefined;
-                if (!task || !task.id) {
+                if (
+                    !task ||
+                    !task.id ||
+                    message.status !== 1 ||
+                    !session.session.run_id ||
+                    session.session.run_id !== message.run_id ||
+                    (task.run_id && task.run_id !== message.run_id)
+                ) {
                     this.resync(packet);
                     return;
                 }
+                const taskTurn = task.turn_count || 1;
                 const tasks = (message.tasks ??= []);
                 const existingIndex = tasks.findIndex(
-                    (existing) => existing.id === task.id,
+                    (existing) =>
+                        existing.id === task.id &&
+                        (existing.turn_count || 1) === taskTurn,
                 );
                 if (existingIndex < 0) tasks.push(task);
                 else tasks[existingIndex] = task;
@@ -639,8 +686,9 @@ class Turn {
                 if (task.status === "running") {
                     if (activeIndex < 0) currentActive.push(task);
                     else currentActive[activeIndex] = task;
-                } else if (activeIndex >= 0) {
-                    currentActive.splice(activeIndex, 1);
+                } else {
+                    if (activeIndex >= 0) currentActive.splice(activeIndex, 1);
+                    this.clearCancellingTask(session.session.id, task.id);
                 }
                 if (typeof body.waiting_summary === "string") {
                     session.session.waiting_summary = body.waiting_summary;
@@ -1039,6 +1087,14 @@ class Turn {
                 this.state.error = "";
                 break;
             }
+            case "AgentTaskCancelReq": {
+                if (pending.target && pending.text) {
+                    const map = (this.state.cancellingTasks ??= {});
+                    const list = (map[pending.target] ??= []);
+                    if (!list.includes(pending.text)) list.push(pending.text);
+                }
+                break;
+            }
             case "AgentSessionModelSetReq":
             case "AgentQuestionAnswerReq":
             case "AgentSessionUpdateReq":
@@ -1296,6 +1352,7 @@ export function startAgent(previous: AgentState): Transition<AgentState> {
         turn.state.notice = "上次发送的结果未确认，请先查看服务器恢复的会话。";
     connection.pending = {};
     connection.gatewayOnline = false;
+    turn.state.cancellingTasks = {};
     turn.state.buffered = [];
     turn.state.snapshotBuffer = null;
     turn.state.syncing = false;
@@ -1370,10 +1427,12 @@ export function reduceAgent(
                     state.sessions = {};
                     state.models = [];
                     state.defaultModelId = "";
+                    state.subagentModelId = "";
                     state.defaultReasoningEffort = "";
                     state.defaultContextWindow = DEFAULT_CONTEXT_WINDOW;
                     state.selectedId = "";
                     state.drafts = { "": "" };
+                    state.cancellingTasks = {};
                     state.projects = [];
                     state.maxMessageLength = DEFAULT_MAX_MESSAGE_BYTES;
                     state.draftVersion++;
@@ -2468,12 +2527,7 @@ export function reduceAgent(
                 if (!activeRunId || (runId && activeRunId !== runId)) break;
                 if (
                     session?.session.cancelling ||
-                    Object.values(state.connection.pending).some(
-                        (request) =>
-                            request.name === "AgentTaskCancelReq" &&
-                            request.target === sessionId &&
-                            request.text === taskId,
-                    )
+                    isCancellingTask(state, sessionId, taskId)
                 )
                     break;
                 state.error = "";

@@ -132,12 +132,16 @@ flowchart LR
 | `agent.storage_limit_mib`              | 1–4294967295 的整数；所有账号统一适用的默认云端存储上限（MiB），由 `AGENT_STORAGE_LIMIT_MIB` 提供，管理员覆盖值保存在 Agent 专属库 `app_settings` |
 | `agent.llm.request_timeout_ticks`      | 正整数；覆盖发送到流结束的请求总时长                            |
 | `agent.llm.retry_base_delay_ms`        | 100–60000 的整数；LLM 自动退避重试初始等待毫秒，默认 `1000`     |
-| `agent.llm.retry_max_delay_ms`         | 1000–300000 的整数；LLM 自动退避重试最大等待毫秒，默认 `60000`  |
+| `agent.llm.retry_max_delay_ms`         | 1000–600000 的整数；LLM 自动退避重试最大等待毫秒（`≥ retry_base_delay_ms`），默认 `60000` |
 | `agent.llm.retry_after_max_ms`         | 1000–3600000 的整数；`Retry-After` 响应头等待上限毫秒，默认 `900000` |
-| `agent.llm.paid_failure_threshold_ms`  | 1000–300000 的整数；请求发出后超过该时长失败归入「可能已花钱」类，默认 `30000` |
-| `agent.llm.paid_max_retries`           | 0–5 的整数；「可能已花钱」失败的最大自动重试次数，默认 `1`      |
-| `agent.llm.retry_max_elapsed_ms`       | 非负整数；第 3 类重试总时长上限毫秒，`0` 表示不设上限（默认 `0`） |
+| `agent.llm.paid_failure_threshold_ms`  | 1000–600000 的整数；请求发出后超过该时长失败归入「可能已花钱」类，默认 `30000` |
+| `agent.llm.paid_max_retries`           | 0–2 的整数；「可能已花钱」失败的最大自动重试次数，默认 `1`      |
+| `agent.llm.retry_max_elapsed_ms`       | 0–86400000 的整数；第 3 类重试总时长上限毫秒，`0` 表示不设上限（默认 `0`） |
 | `agent.llm.default_context_window`     | 1–4000000 的整数；模型未配置上下文窗口时的默认窗口大小（tokens） |
+| `agent.llm.max_concurrent_requests`    | 1–100 的整数；全局 LLM 并发请求数上限默认值（默认 `10`），管理员覆盖值保存于 `app_settings` |
+| `agent.tasks.max_active_tasks`         | 1–20 的整数；单会话同一轮最多同时运行的异步协作任务数（默认 `5`） |
+| `agent.tasks.max_background_commands`  | 1–10 的整数；单会话最多同时运行的后台命令数（默认 `3`），不大于 `max_active_tasks` |
+| `agent.tasks.subagent_max_steps`       | 1–100 的整数；单个只读子智能体单轮最大工具步数上限（默认 `20`），超步触发禁工具总结收尾 |
 | `agent.max_message_length`             | 1–4294967295 的整数；客户端单条消息输入上限（UTF-8 字节），由服务端通过快照下发给客户端 |
 | `agent.session_title_length`           | 正整数；会话标题长度上限                                        |
 | `agent.project_instructions_max_bytes` | 非负整数；根项目规则的字节上限，`0` 关闭自动加载                |
@@ -147,7 +151,7 @@ flowchart LR
 Agent 管理员在「Agent 设置 → 模型服务」按供应商分类管理模型服务（1–16 个供应商，单供应商可启用 1–64 个模型，全局启用的模型总数上限为 128 个）。
 每个供应商配置名称（最多 64 字节）、API 模式（服务端注册表预留 `openai_responses`、`openai_chat`、`anthropic`、`gemini`，当前已实现并可选 `openai_responses`）、HTTP 或 HTTPS 基础地址（可含路径前缀，OpenAI Responses 模式下请求时分别追加 `/responses` 与 `/models`）、API Key 以及供应商级 5 档思考深度（`low`、`medium`、`high`、`xhigh`、`max`，新建默认全选，全不选表示该供应商不支持思考）。HTTPS 连接严格校验服务端证书与主机名/IP，默认使用容器系统根证书；若对接自建私有 CA 网关，须将私有根证书装入镜像或通过 `SSL_CERT_FILE` / `SSL_CERT_DIR` 指定。新增供应商和变更服务地址时须填写 API Key，地址不变时留空沿用已存密钥。
 管理员可在供应商内点击「获取模型列表」由服务端只读代理拉取远端模型（10 秒超时、2 MiB 上限、最多返回 500 个去重模型）并勾选启用，也可通过「手动添加模型」兜底补充；同一供应商下模型 ID 唯一（最多 256 字节，跨供应商允许同名模型，系统内部以 `<provider_id>/<model_id>` 隔离），显示名称最多 128 字节，并可配置「支持图片输入」（`image_input`，可用值 `true`、`false`，缺省为 `false`）、「支持官方联网搜索」（`web_search`，可用值 `true`、`false`，缺省为 `false`；开启后在 OpenAI Responses 请求中注入官方 `web_search` 工具，由模型供应商云端发起搜索，独立于工作区沙盒出网策略）和可选的「上下文窗口」（`context_window`，可用值 `0` 或 `1–4000000` 的整数，留空或 `0` 时采用 `agent.llm.default_context_window`）。工具截图的原图保留在会话历史中。关闭图片输入的模型收到本次请求的纯文本说明，切回开启图片输入的模型后，同一张历史截图会随请求提供。
-全局默认模型必须在已启用的模型清单中，权限判断模型可从清单选择或跟随会话模型。
+全局默认模型必须在已启用的模型清单中，权限判断模型与子智能体模型均可从清单选择或留空跟随会话模型；「全局最大并发请求数」（1–100，默认 `10`）由节点级叫号机 `.llm_limiter` 全局排队生效（不拒绝、主对话优先于子智能体），管理员保存后立即生效且跨重启持久保留。
 
 设置以 `schema_version = 2` 保存在 Agent 专属库，管理界面只显示密钥配置状态。两人同时编辑时，后保存的一方重新加载后再提交。
 新会话优先使用仍可用的个人偏好。已有会话在下一轮读取新配置，原模型移除后需重新选择。
@@ -164,8 +168,9 @@ Agent 管理员在「Agent 设置 → 模型服务」按供应商分类管理模
 | `agent.tools.sandbox_token`      | 可选非空字符串；应用沙盒鉴权令牌，由 App Center 通过 `APP_SANDBOX_TOKEN` 注入 |
 | `agent.tools.sandbox_template`   | 非空字符串；使用的沙盒模板名，默认 `workspace` |
 | `agent.tools.workspace_root`     | 非空路径；云端工作目录根路径，可由 `AGENT_WORKSPACE_ROOT` 提供 |
-| `agent.tools.timeout_ms`         | 1–3600000 的整数；工具进程执行期限，单位毫秒                   |
-| `agent.tools.max_processes`      | 1–64 的整数；会话进程数量上限                                  |
+| `agent.tools.timeout_ms`         | 1–3600000 的整数；前景工具进程默认执行期限与上限，单位毫秒（默认 5 分钟） |
+| `agent.tools.background_timeout_ms` | 1–3600000 的整数（且 `≥ agent.tools.timeout_ms`）；`exec_command` 传入 `wait_ms` 转后台时的显式 `timeout_ms` 上限，单位毫秒（默认 30 分钟，未传 `timeout_ms` 仍默认 5 分钟） |
+| `agent.tools.max_processes`      | 1–64 的整数；会话进程数量上限（默认 `8`，非后台短操作满槽主 Agent 优先排队） |
 | `agent.tools.max_output_bytes`   | 4096–4194304 的整数；输出字节上限                              |
 | `agent.permission.timeout_ticks` | 1–12000 的整数；独立权限判断超时                               |
 

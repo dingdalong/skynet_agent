@@ -254,6 +254,7 @@ export function FilePreviewDialog({
 }: FilePreviewDialogProps) {
     const showToast = useToast();
     const [loading, setLoading] = useState(false);
+    const [loadedKey, setLoadedKey] = useState("");
     const [textContent, setTextContent] = useState<string | null>(null);
     const [unsupportedMessage, setUnsupportedMessage] = useState<string | null>(
         null,
@@ -265,10 +266,12 @@ export function FilePreviewDialog({
     const isOversizedText = Boolean(
         file && !isImage && file.size_bytes > MAX_PREVIEW_TEXT_BYTES,
     );
+    const currentKey = projectId && file ? `${projectId}:${file.path}` : "";
 
     useEffect(() => {
         if (!projectId || !file || isImage) {
             setLoading(false);
+            setLoadedKey("");
             setTextContent(null);
             setUnsupportedMessage(null);
             setErrorMessage(null);
@@ -276,6 +279,7 @@ export function FilePreviewDialog({
         }
         if (isOversizedText) {
             setLoading(false);
+            setLoadedKey(currentKey);
             setTextContent(null);
             setErrorMessage(null);
             setUnsupportedMessage(null);
@@ -301,6 +305,7 @@ export function FilePreviewDialog({
                 } else {
                     setTextContent(text);
                 }
+                setLoadedKey(currentKey);
             })
             .catch((err: unknown) => {
                 if (cancelled) return;
@@ -308,19 +313,15 @@ export function FilePreviewDialog({
                     err instanceof AppHttpError &&
                     (err.status === 415 || err.status === 413)
                 ) {
-                    const isLikelyTextLog = /\.(?:log|md|txt|json)$/i.test(
-                        file.name,
-                    );
                     setUnsupportedMessage(
-                        isLikelyTextLog
-                            ? "文件超过 256 KiB 在线预览上限，请下载完整文件查看。"
-                            : err.message || "该文件不支持在线预览，请下载查看",
+                        err.message || "该文件不支持在线预览，请下载查看",
                     );
                 } else {
                     setErrorMessage(
                         err instanceof Error ? err.message : "加载文件预览失败",
                     );
                 }
+                setLoadedKey(currentKey);
             })
             .finally(() => {
                 if (!cancelled) setLoading(false);
@@ -328,7 +329,7 @@ export function FilePreviewDialog({
         return () => {
             cancelled = true;
         };
-    }, [file, isImage, isOversizedText, projectId]);
+    }, [currentKey, file, isImage, isOversizedText, projectId]);
 
     if (!projectId || !file) return null;
 
@@ -361,6 +362,8 @@ export function FilePreviewDialog({
     const effectiveUnsupported = isOversizedText
         ? "文件超过 256 KiB 在线预览上限，请点击下方按钮下载完整文件查看。"
         : unsupportedMessage;
+    const isPendingLoad =
+        !isOversizedText && (loading || loadedKey !== currentKey);
 
     return (
         <Dialog
@@ -388,7 +391,7 @@ export function FilePreviewDialog({
                 content={
                     <LayoutContent isScrollable>
                         <VStack gap={3} width="100%">
-                            {loading ? (
+                            {isPendingLoad ? (
                                 <Center axis="both" padding={6}>
                                     <Spinner label="正在加载文件内容…" />
                                 </Center>

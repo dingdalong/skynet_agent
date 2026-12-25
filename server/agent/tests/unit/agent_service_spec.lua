@@ -1403,13 +1403,19 @@ describe("Agent 应用服务、会话与持久化", function()
         assert.are.equal("sub-1-aaaa1111", decoded.session.active_tasks[1].id)
         assert.are.equal("等待 1 个任务 · 可随时插话", decoded.session.waiting_summary)
 
-        -- 非法 task_id 与错配 run_id 均被拒绝
+        -- 非法 task_id、空 run_id 与错配 run_id 均被拒绝
         local bad_id = request("AgentTaskCancelReq", {
             session_id = session.id,
             run_id = session.run.id,
             task_id = "../escape",
         })
         assert.are.equal(error_code.invalid_param, bad_id.ret)
+        local empty_run = request("AgentTaskCancelReq", {
+            session_id = session.id,
+            run_id = "",
+            task_id = "sub-1-aaaa1111",
+        })
+        assert.are.equal(error_code.invalid_param, empty_run.ret)
         local bad_run = request("AgentTaskCancelReq", {
             session_id = session.id,
             run_id = "other-run",

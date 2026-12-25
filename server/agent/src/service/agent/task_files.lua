@@ -1,6 +1,7 @@
 local lfs = require("lfs")
 local filesystem = require("agent_filesystem")
 local Workspace = require("agent.workspace")
+local crypto = require("helper.crypto")
 local cjson_mod = require("cjson")
 
 -- 使用独立实例开启空数组元表保真，防止 reasoning.summary=[] 往返落盘后退化为 {}。
@@ -17,8 +18,6 @@ local MAX_CONTEXT_BYTES = 1024 * 1024
 local MAX_CLEANUP_DEPTH = 16
 local MAX_CLEANUP_PAGES = 100
 local REPORT_TRUNCATION_SUFFIX = "\n\n[报告已达 256 KiB 上限，后续内容已截断]\n"
-
-local temp_seq = 0
 
 ---@class agent.TaskCloneItem
 ---@field task_id string
@@ -177,9 +176,8 @@ end
 ---@param create_only boolean?
 local function commit_bytes_in_root(project_root, rel_dir, filename, bytes, workspace_root, create_only)
     local tmp_dir = resolve_tmp_dir(project_root, workspace_root)
-    temp_seq = temp_seq + 1
-    local tmp_path = string.format("%s/.skynet-task-%d-%d.tmp", tmp_dir, os.time(), temp_seq)
-    local cleanup <close> = setmetatable({ path = tmp_path }, {
+    local tmp_path = string.format("%s/.skynet-task-%s.tmp", tmp_dir, crypto.random_hex(16))
+    local cleanup <close> = setmetatable({ path = nil }, {
         __close = function(self)
             if self.path then
                 pcall(os.remove, self.path)
@@ -187,6 +185,7 @@ local function commit_bytes_in_root(project_root, rel_dir, filename, bytes, work
         end,
     })
     filesystem.atomic_write(tmp_path, bytes, true)
+    cleanup.path = tmp_path
     local ok_commit, commit_err, commit_code = filesystem.commit_file(
         tmp_path,
         project_root,

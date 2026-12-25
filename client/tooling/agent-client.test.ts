@@ -2887,12 +2887,19 @@ describe("Agent actor", () => {
         expect(isCancellingTask(client.state, "s1", "sub-1-aaaa1111")).toBe(
             true,
         );
+        // 服务端受理取消返回后仍维持取消中状态，防止重复点击，直至收到终态推送
         client.resource("AgentTaskCancelRes", { ret: 1 }, cancelReq);
         expect(isCancellingTask(client.state, "s1", "sub-1-aaaa1111")).toBe(
-            false,
+            true,
         );
+        client.command("task.cancel", {
+            session_id: "s1",
+            run_id: "r1",
+            task_id: "sub-1-aaaa1111",
+        });
+        expect(client.pending("AgentTaskCancelReq")).toBeUndefined();
 
-        // 3. 任务终态推送：卡片更新且移出 active_tasks，清空 waiting_summary
+        // 3. 任务终态推送：卡片更新且移出 active_tasks，清除取消中状态，清空 waiting_summary
         client.resource("AgentTaskUpdatedNtf", {
             session_id: "s1",
             message_id: "m1",
@@ -2916,8 +2923,66 @@ describe("Agent actor", () => {
         expect(
             client.state.sessions.s1.session.messages[0].tasks?.[0].status,
         ).toBe("completed");
+        expect(isCancellingTask(client.state, "s1", "sub-1-aaaa1111")).toBe(
+            false,
+        );
         expect(activeTasks(client.state.sessions.s1)).toHaveLength(0);
         expect(waitingSummary(client.state.sessions.s1)).toBe("");
+
+        // 3b. 同轮追问（turn_count=2）保留两张独立卡片，不覆盖第 1 轮报告入口
+        client.resource("AgentTaskUpdatedNtf", {
+            session_id: "s1",
+            message_id: "m1",
+            revision: 4,
+            waiting_summary: "等待 1 个任务 · 可随时插话",
+            task: {
+                id: "sub-1-aaaa1111",
+                kind: "subagent",
+                title: "分析调度器（追问）",
+                status: "running",
+                turn_count: 2,
+                output_path: "",
+                summary: "",
+                resumable: false,
+                created_at: 1700000005000,
+                finished_at: 0,
+                position: 4,
+                run_id: "r1",
+            },
+        });
+        expect(client.state.sessions.s1.session.messages[0].tasks).toHaveLength(
+            2,
+        );
+        expect(
+            client.state.sessions.s1.session.messages[0].tasks?.[0].turn_count,
+        ).toBe(1);
+        expect(
+            client.state.sessions.s1.session.messages[0].tasks?.[1].turn_count,
+        ).toBe(2);
+
+        // 3c. run_id 错配的任务推送触发 resync，不静默污染卡片
+        client.resource("AgentTaskUpdatedNtf", {
+            session_id: "s1",
+            message_id: "m1",
+            revision: 5,
+            waiting_summary: "",
+            task: {
+                id: "sub-1-aaaa1111",
+                kind: "subagent",
+                title: "过期轮次任务",
+                status: "failed",
+                turn_count: 2,
+                output_path: "",
+                summary: "",
+                resumable: false,
+                created_at: 1700000006000,
+                finished_at: 1700000007000,
+                position: 4,
+                run_id: "r-stale",
+            },
+        });
+        expect(client.state.syncing).toBe(true);
+        expect(client.pending("AgentSnapshotReq")).toBeTruthy();
 
         // 4. 管理员模型配置透传 subagent_model_id 与 max_concurrent_requests
         client.command("model_provider.load");

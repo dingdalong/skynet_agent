@@ -869,4 +869,226 @@ describe("阶段 3：异步调度器、原地挂起 wait_tasks、独立子 Run�
         luassert.are.equal(1, #evs)
         luassert.are.equal("w2", evs[1].task_id)
     end)
+
+    it("任务终态 _publish_task 写盘让出期间 inbox 已同步入队且 await_all_stopped 严格等待写盘完成", function()
+        local env = create_env()
+        local publish_gate = nil
+        local publish_finished = false
+        local seen_inbox_during_publish = nil
+        local seen_inflight_during_publish = nil
+
+        local run = env.Run:new()
+        run.id = "run-publish-yield"
+        run.owner = {
+            on_task_update = function(_self, _r, task)
+                if task.status == "completed" then
+                    seen_inbox_during_publish = run.scheduler:has_pending_inbox()
+                    seen_inflight_during_publish = run.scheduler.in_flight_coroutines
+                    publish_gate = coroutine.running()
+                    env.wait_co()
+                    publish_finished = true
+                end
+            end,
+        }
+        local sched = env.Scheduler:new(run)
+        run.scheduler = sched
+
+        local worker_gate = nil
+        assert(sched:launch({ id = "sub-yield", kind = "subagent", title = "写盘让出任务" }, function()
+            worker_gate = coroutine.running()
+            env.wait_co()
+            return { status = "completed", summary = "完成结论" }
+        end))
+        env.pump()
+        luassert.is_not_nil(worker_gate)
+
+        -- 释放 worker，使其停在终态 _publish_task 写盘让出点
+        env.release_co(worker_gate)
+        env.pump()
+        luassert.is_not_nil(publish_gate)
+        luassert.is_true(seen_inbox_during_publish)
+        luassert.are.equal(1, seen_inflight_during_publish)
+        luassert.is_false(publish_finished)
+
+        -- 此时 await_all_stopped 不得提前放行，必须等到 _publish_task 返回
+        local stopped_done = false
+        env.spawn(function()
+            sched:await_all_stopped()
+            stopped_done = true
+        end)
+        luassert.is_false(stopped_done)
+
+        -- 放行写盘，await_all_stopped 才完成，且事件完整保留不重复
+        env.release_co(publish_gate)
+        env.pump()
+        luassert.is_true(publish_finished)
+        luassert.is_true(stopped_done)
+        luassert.are.equal(0, sched.in_flight_coroutines)
+        local evs = sched:drain_inbox()
+        luassert.are.equal(1, #evs)
+        luassert.are.equal("sub-yield", evs[1].task_id)
+    end)
+
+    it("经 wait_tasks 消费的已完成任务在历史回放中不会误补中断提醒，同轮追问保留多轮卡片", function()
+        local _ = create_env()
+        local rows = {}
+        local persist_scope = Scope.new({
+            ["agent.persistence"] = false,
+            ["agent.session"] = {
+                new = function(_, app, model_id, sid)
+                    return {
+                        owner = app,
+                        id = sid,
+                        model_id = model_id,
+                        sequence = 0,
+                        messages = {},
+                        saved_context = {},
+                        plan = {},
+                        read_only = false,
+                        storage_failed = false,
+                    }
+                end,
+            },
+            ["agent.workspace"] = { valid_name = function() return true end },
+            ["agent.projects"] = { cloud = function() return "/tmp/p", { id = "p1" } end },
+            rpc = {
+                call_timeout = function(_, _, cmd, coll, arg1)
+                    if cmd == "append_once" and coll == "history" then
+                        rows[#rows + 1] = table.deep_copy(arg1)
+                        return error_code.succ, 1
+                    elseif cmd == "store_fields" then
+                        return error_code.succ, 1
+                    elseif cmd == "find_page" and coll == "history" then
+                        return error_code.succ, { rows = table.deep_copy(rows), after = nil }
+                    end
+                    return error_code.succ, {}
+                end,
+            },
+        })
+        local Store = require("agent.persistence")
+        local app = { identity = { user_id = "u1", username = "alice" }, sessions = {} }
+        local writer_session = {
+            owner = app,
+            id = "sess-wait-replay",
+            sequence = 0,
+            title = "wait_tasks 回放测试",
+            cloud_project = "demo",
+            project_id = "p1",
+            model_id = "p1/m1",
+            reasoning_effort = "",
+            updated_at = 1000,
+            context_tokens = 0,
+            pinned = false,
+            title_locked = false,
+            title_auto_generated = false,
+        }
+
+        Store.append(writer_session, "ask", {
+            run = "run-w1",
+            message = "m-a1",
+            user_message = "m-u1",
+            text = "派子智能体并用 wait_tasks 等待",
+            model_id = "p1/m1",
+            cloud_project = "demo",
+            project_id = "p1",
+            time = 1001,
+        })
+        Store.append(writer_session, "response", {
+            run = "run-w1",
+            text = "等待任务完成",
+            calls = {
+                { call_id = "call-wt", name = "wait_tasks", arguments = '{"mode":"all"}' },
+            },
+            tool_position = 2,
+            items = {
+                { role = "user", source = "user", content = "派子智能体并用 wait_tasks 等待" },
+                { type = "function_call", call_id = "call-wt", name = "wait_tasks", arguments = '{"mode":"all"}' },
+            },
+        })
+        Store.append(writer_session, "task_event", {
+            run = "run-w1",
+            time = 1003,
+            task = {
+                id = "sub-wt",
+                kind = "subagent",
+                title = "调研 A",
+                status = "completed",
+                turn_count = 1,
+                output_path = ".skynet-tasks/sess-wait-replay/sub-wt-t1.md",
+                summary = "第 1 轮结论",
+                resumable = true,
+                created_at = 1001,
+                finished_at = 1003,
+                position = 1,
+                run_id = "run-w1",
+            },
+        })
+        Store.append(writer_session, "task_event", {
+            run = "run-w1",
+            time = 1005,
+            task = {
+                id = "sub-wt",
+                kind = "subagent",
+                title = "调研 A 追问",
+                status = "completed",
+                turn_count = 2,
+                output_path = ".skynet-tasks/sess-wait-replay/sub-wt-t2.md",
+                summary = "第 2 轮结论",
+                resumable = true,
+                created_at = 1004,
+                finished_at = 1005,
+                position = 3,
+                run_id = "run-w1",
+            },
+        })
+        Store.append(writer_session, "result", {
+            run = "run-w1",
+            id = "call-wt",
+            result = {
+                ok = true,
+                reason = "all_completed",
+                events = {
+                    { task_id = "sub-wt", status = "completed", turn = 2 },
+                },
+                still_running = {},
+            },
+        })
+        Store.append(writer_session, "finish", {
+            run = "run-w1",
+            status = 2,
+            time = 1007,
+        })
+
+        local target = {
+            id = "sess-wait-replay",
+            owner = app,
+            sequence = 0,
+            revision = 0,
+            title = "wait_tasks 回放测试",
+            has_session_meta = true,
+            cloud_project = "demo",
+            project_id = "p1",
+            model_id = "p1/m1",
+            reasoning_effort = "",
+            close = function() end,
+        }
+        app.sessions["sess-wait-replay"] = target
+        app.session_order = { "sess-wait-replay" }
+        Store.reload(app, target)
+        local reloaded = assert(app.sessions["sess-wait-replay"])
+        luassert.is_false(reloaded.read_only)
+        -- 经 wait_tasks 消费的任务不得被误补中断提醒
+        for _, item in ipairs(reloaded.saved_context) do
+            luassert.is_not_equal("environment", item.source)
+        end
+        -- 同轮追问按 (id, turn_count) 保留两张独立卡片及各自位置
+        local cards = reloaded.messages[2].tasks
+        luassert.are.equal(2, #cards)
+        luassert.are.equal(1, cards[1].turn_count)
+        luassert.are.equal(1, cards[1].position)
+        luassert.are.equal(2, cards[2].turn_count)
+        luassert.are.equal(3, cards[2].position)
+
+        persist_scope:restore()
+    end)
 end)

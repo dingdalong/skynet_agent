@@ -521,6 +521,9 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
     }
     local step_count = 0
     while true do
+        if run.cancelled then
+            return nil, Run.error("llm_cancelled", "用户已取消生成")
+        end
         -- 检查点 2（轮中）：工具结果写完后、下一次主模型请求之前检查阈值。
         if turn_has_response then
             step_compaction, cancel_err = check_proactive_compaction(nil)

@@ -1754,6 +1754,13 @@ export const MessageRow = memo(function MessageRow({
                                                 type="supporting"
                                                 color="secondary"
                                             >
+                                                • .skynet-tasks/
+                                                异步任务报告与日志目录
+                                            </Text>
+                                            <Text
+                                                type="supporting"
+                                                color="secondary"
+                                            >
                                                 • 嵌套子 Git 仓库内部的改动
                                             </Text>
                                         </VStack>

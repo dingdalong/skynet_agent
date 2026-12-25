@@ -269,6 +269,12 @@ export function isCancellingTask(
     sessionId: string,
     taskId: string,
 ): boolean {
+    if (
+        Array.isArray(state.cancellingTasks?.[sessionId]) &&
+        state.cancellingTasks[sessionId].includes(taskId)
+    ) {
+        return true;
+    }
     return Object.values(state.connection.pending).some(
         (request) =>
             request.name === "AgentTaskCancelReq" &&
@@ -281,7 +287,7 @@ export function cancellingTaskIds(
     state: AgentState,
     sessionId: string,
 ): Set<string> {
-    const ids = new Set<string>();
+    const ids = new Set<string>(state.cancellingTasks?.[sessionId] ?? []);
     for (const request of Object.values(state.connection.pending)) {
         if (
             request.name === "AgentTaskCancelReq" &&

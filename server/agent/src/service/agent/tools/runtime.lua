@@ -869,11 +869,6 @@ function Runtime:run_shell_background(action, run, record)
     local function handoff_to_scheduler(process, bg_record, notice_text)
         local child_run = scheduler:create_child_run(task_id, enum.task_kind.command)
         self:transfer_process(process, child_run, bg_record)
-        record.status = "completed"
-        record.error = nil
-        record.exit_code = nil
-        record.process_id = nil
-        record.output = notice_text
         local launched, launch_err = scheduler:launch({
             id = task_id,
             kind = enum.task_kind.command,
@@ -922,8 +917,15 @@ function Runtime:run_shell_background(action, run, record)
             pcall(child_run.cancel, child_run)
             record.status = "failed"
             record.error = launch_err or "后台任务登记失败"
+            record.truncated = nil
             return { ok = false, error = record.error }
         end
+        record.status = "completed"
+        record.error = nil
+        record.exit_code = nil
+        record.process_id = nil
+        record.truncated = nil
+        record.output = notice_text
         return {
             ok = true,
             background = true,
