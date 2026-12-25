@@ -232,6 +232,13 @@
     max-inline-size: 100%;
 }
 
+[data-agent-fork-banner="true"] {
+    max-width: 48rem;
+    margin-inline: auto;
+    border-block-end: var(--border-width, 1px) solid
+        color-mix(in oklab, var(--color-border) 60%, transparent);
+}
+
 /* Lightweight reading-column project strip with calm macOS surface & solid a11y fallback */
 [data-agent-project-bar="true"] {
     container: agent-project-bar / inline-size;
