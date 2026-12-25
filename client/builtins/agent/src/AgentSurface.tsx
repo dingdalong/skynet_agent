@@ -54,6 +54,7 @@ export function focusAfterModalClose(
 export function AgentSectionGroup({
     title,
     badge,
+    info,
     endContent,
     padding = 4,
     gap = 3,
@@ -61,12 +62,13 @@ export function AgentSectionGroup({
 }: {
     title?: string;
     badge?: ReactNode;
+    info?: ReactNode;
     endContent?: ReactNode;
     padding?: 0 | 2 | 3 | 4;
     gap?: 0 | 1 | 2 | 3 | 4;
     children: ReactNode;
 }) {
-    const hasHeader = Boolean(title || badge || endContent);
+    const hasHeader = Boolean(title || badge || info || endContent);
     return (
         <VStack gap={2} width="100%">
             {hasHeader && (
@@ -78,7 +80,7 @@ export function AgentSectionGroup({
                     width="100%"
                     data-macos-section-label="true"
                 >
-                    <HStack gap={2} vAlign="center" wrap="wrap">
+                    <HStack gap={1.5} vAlign="center" wrap="wrap">
                         {title && (
                             <Text
                                 as="h2"
@@ -90,6 +92,7 @@ export function AgentSectionGroup({
                             </Text>
                         )}
                         {badge}
+                        {info}
                     </HStack>
                     {endContent}
                 </HStack>

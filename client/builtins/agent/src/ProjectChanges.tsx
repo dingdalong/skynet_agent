@@ -20,6 +20,7 @@ import {
     DocumentTextIcon,
 } from "@heroicons/react/24/outline";
 import { AppHttpError, http } from "@skynet/app-sdk";
+import { InfoPopover } from "@skynet/ui";
 import { AppliedPatchDiff } from "./PatchDiff";
 import {
     buildProjectChangeDiffUrl,
@@ -199,6 +200,12 @@ export function ProjectChanges({
                     <Text type="supporting" color="secondary" weight="semibold">
                         改动汇总
                     </Text>
+                    <InfoPopover label="改动汇总说明">
+                        Agent
+                        在本项目执行写入或命令前会自动记录基线快照；.gitignore
+                        忽略项、node_modules/、超 10 MiB
+                        大文件、附件与嵌套子仓库不计入快照。
+                    </InfoPopover>
                     {summary?.has_baseline && (
                         <>
                             <Badge
@@ -274,7 +281,7 @@ export function ProjectChanges({
                     isCompact
                     icon={<Icon icon={DocumentTextIcon} size="lg" />}
                     title="暂无受控代码改动"
-                    description="Agent 在本项目执行写入或命令操作前会自动记录基线快照；.gitignore 忽略项、node_modules/、超 10 MiB 大文件、附件与嵌套子仓库不计入快照。"
+                    description="Agent 修改项目文件后会在此展示改动"
                 />
             ) : (
                 <VStack gap={2} width="100%">

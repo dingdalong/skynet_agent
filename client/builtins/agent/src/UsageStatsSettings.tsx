@@ -12,6 +12,7 @@ import {
     SegmentedControl,
     SegmentedControlItem,
     Text,
+    Tooltip,
     VStack,
 } from "@astryxdesign/core";
 import { ArrowPathIcon } from "@heroicons/react/24/outline";
@@ -21,6 +22,7 @@ import type {
     UsageRange,
     UsageScope,
 } from "@skynet/agent-client/types";
+import { InfoPopover } from "@skynet/ui";
 import { AgentSectionGroup } from "./AgentSurface";
 import type { Send } from "./Composer";
 import { formatCacheHitRate, formatCompactTokens } from "./format";
@@ -60,12 +62,19 @@ function UsageRowSummary({ usage }: { usage: TokenUsage }) {
 function MetricCard({
     label,
     value,
-    hint,
+    meta,
+    exactTooltip,
 }: {
     label: string;
     value: string;
-    hint?: string;
+    meta?: string;
+    exactTooltip?: string;
 }) {
+    const valueNode = (
+        <Text size="lg" weight="semibold" hasTabularNumbers>
+            {value}
+        </Text>
+    );
     return (
         <Card
             variant="muted"
@@ -73,16 +82,26 @@ function MetricCard({
             style={{ flex: "1 1 132px", minWidth: 0 }}
         >
             <VStack gap={1}>
-                <Text type="supporting" color="secondary">
-                    {label}
-                </Text>
-                <Text size="lg" weight="semibold" hasTabularNumbers>
-                    {value}
-                </Text>
-                {hint && (
-                    <Text type="supporting" color="secondary" hasTabularNumbers>
-                        {hint}
+                <HStack hAlign="between" vAlign="center" gap={1.5} width="100%">
+                    <Text type="supporting" color="secondary">
+                        {label}
                     </Text>
+                    {meta && (
+                        <Text
+                            type="supporting"
+                            color="secondary"
+                            hasTabularNumbers
+                        >
+                            {meta}
+                        </Text>
+                    )}
+                </HStack>
+                {exactTooltip ? (
+                    <Tooltip content={exactTooltip} placement="above">
+                        {valueNode}
+                    </Tooltip>
+                ) : (
+                    valueNode
                 )}
             </VStack>
         </Card>
@@ -133,6 +152,12 @@ export function UsageStatsSettings({
                         variant="neutral"
                         label={scope === "all" ? "全站视角" : "个人视角"}
                     />
+                }
+                info={
+                    <InfoPopover label="Token 用量说明">
+                        请求数含主对话与辅助调用；数值超过 1
+                        万时简写展示，悬停数值可查看精确数字。
+                    </InfoPopover>
                 }
                 endContent={
                     <IconButton
@@ -205,22 +230,34 @@ export function UsageStatsSettings({
                             <MetricCard
                                 label="输入 Tokens"
                                 value={formatMetric(total.input_tokens)}
-                                hint={`原始 ${total.input_tokens.toLocaleString("zh-CN")}`}
+                                exactTooltip={
+                                    total.input_tokens >= 10000
+                                        ? `精确值：${total.input_tokens.toLocaleString("zh-CN")}`
+                                        : undefined
+                                }
                             />
                             <MetricCard
                                 label="缓存命中"
                                 value={formatMetric(total.cached_tokens)}
-                                hint={`命中率 ${formatCacheHitRate(total)}`}
+                                meta={formatCacheHitRate(total)}
+                                exactTooltip={
+                                    total.cached_tokens >= 10000
+                                        ? `精确值：${total.cached_tokens.toLocaleString("zh-CN")}`
+                                        : undefined
+                                }
                             />
                             <MetricCard
                                 label="输出 Tokens"
                                 value={formatMetric(total.output_tokens)}
-                                hint={`原始 ${total.output_tokens.toLocaleString("zh-CN")}`}
+                                exactTooltip={
+                                    total.output_tokens >= 10000
+                                        ? `精确值：${total.output_tokens.toLocaleString("zh-CN")}`
+                                        : undefined
+                                }
                             />
                             <MetricCard
                                 label="模型请求数"
                                 value={total.requests.toLocaleString("zh-CN")}
-                                hint="含主对话与辅助调用"
                             />
                         </HStack>
 

@@ -1612,5 +1612,25 @@ describe("app-center presentation helpers", () => {
         expect(appDetailHtml).toContain('data-app-overview-strip="true"');
         expect(appDetailHtml).toContain('data-macos-group="true"');
         expect(appDetailHtml).toContain('data-macos-section-label="true"');
+
+        const serviceSettingsFormSource = readFileSync(
+            new URL(
+                "../builtins/app-center/src/ServiceSettingsForm.tsx",
+                import.meta.url,
+            ),
+            "utf8",
+        );
+        expect(serviceSettingsFormSource).not.toContain("保存后将恢复默认值。");
+        expect(serviceSettingsFormSource).not.toContain("保存后将清除已填值。");
+        const servicesPageSource = readFileSync(
+            new URL(
+                "../builtins/app-center/src/ServicesPage.tsx",
+                import.meta.url,
+            ),
+            "utf8",
+        );
+        expect(servicesPageSource).not.toContain(
+            "包含新建应用立项、测试资源额度或正式发布审批，请审核后批准。",
+        );
     });
 });

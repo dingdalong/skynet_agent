@@ -22,6 +22,7 @@ import {
 } from "@astryxdesign/core";
 import { ArrowPathIcon, ChevronLeftIcon } from "@heroicons/react/24/outline";
 import type { AgentState } from "@skynet/agent-client/types";
+import { InfoPopover } from "@skynet/ui";
 import { AgentSectionGroup, focusAfterModalClose } from "./AgentSurface";
 import type { Send } from "./Composer";
 import { formatStorageBytes } from "./format";
@@ -235,6 +236,11 @@ export function AgentSettings({
                                             label="只读用量"
                                         />
                                     }
+                                    info={
+                                        <InfoPopover label="个人云端用量说明">
+                                            仅统计云端项目文件，不含本机文件与对话历史。
+                                        </InfoPopover>
+                                    }
                                     endContent={
                                         <IconButton
                                             label="刷新用量"
@@ -281,31 +287,16 @@ export function AgentSettings({
                                     )}
                                     {online && usage && (
                                         <>
-                                            <HStack
-                                                hAlign="between"
-                                                vAlign="center"
-                                                gap={2}
-                                                wrap="wrap"
-                                                width="100%"
+                                            <Text
+                                                weight="medium"
+                                                hasTabularNumbers
                                             >
-                                                <Text
-                                                    weight="medium"
-                                                    hasTabularNumbers
-                                                >
-                                                    已用{" "}
-                                                    {formatStorageBytes(
-                                                        usage.used_bytes,
-                                                    )}{" "}
-                                                    /{" "}
-                                                    {formatStorageBytes(limit)}
-                                                </Text>
-                                                <Text
-                                                    type="supporting"
-                                                    color="secondary"
-                                                >
-                                                    仅统计云端项目文件，不含本机文件与对话历史
-                                                </Text>
-                                            </HStack>
+                                                已用{" "}
+                                                {formatStorageBytes(
+                                                    usage.used_bytes,
+                                                )}{" "}
+                                                / {formatStorageBytes(limit)}
+                                            </Text>
                                             {limit > 0 &&
                                                 usage.used_bytes >= limit && (
                                                     <Banner
@@ -455,14 +446,6 @@ export function AgentSettings({
                                                 </HStack>
                                             )}
                                         </>
-                                    )}
-                                    {(!online || !usage) && (
-                                        <Text
-                                            type="supporting"
-                                            color="secondary"
-                                        >
-                                            仅统计云端项目文件，不含本机文件与对话历史。
-                                        </Text>
                                     )}
                                 </AgentSectionGroup>
 

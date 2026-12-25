@@ -9,6 +9,7 @@ import {
     VStack,
 } from "@astryxdesign/core";
 import type { CloudStorageLimit } from "@skynet/agent-client/types";
+import { InfoPopover } from "@skynet/ui";
 import { AgentSectionGroup } from "./AgentSurface";
 import type { Send } from "./Composer";
 
@@ -50,11 +51,13 @@ export function StorageLimitSettings({
         <AgentSectionGroup
             title="管理员上限"
             badge={<Badge variant="info" label="管理员配置" />}
+            info={
+                <InfoPopover label="管理员上限说明">
+                    每个账号分别使用此上限，达到后只禁止新建云端项目。
+                </InfoPopover>
+            }
         >
             <VStack as="form" onSubmit={submit} gap={3} width="100%">
-                <Text type="supporting" color="secondary">
-                    每个账号分别使用此上限，达到后只禁止新建云端项目。
-                </Text>
                 <TextInput
                     ref={input}
                     label="个人存储上限（MiB）"

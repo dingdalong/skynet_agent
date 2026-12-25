@@ -83,7 +83,6 @@ export function ServicesPage({
                 <Banner
                     status="warning"
                     title={`${summary.pending.toLocaleString("zh-CN")} 项待审申请`}
-                    description="包含新建应用立项、测试资源额度或正式发布审批，请审核后批准。"
                     endContent={
                         <Button
                             label="查看待审"

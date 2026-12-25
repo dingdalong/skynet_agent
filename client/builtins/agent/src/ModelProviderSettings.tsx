@@ -32,6 +32,7 @@ import type {
     RemoteModelInfo,
     RemoteModelsState,
 } from "@skynet/agent-client/types";
+import { InfoPopover } from "@skynet/ui";
 import { AgentSectionGroup } from "./AgentSurface";
 import type { Send } from "./Composer";
 import { REASONING_EFFORT_LABELS } from "./format";
@@ -705,6 +706,11 @@ export function ModelProviderSettings({
                         />
                     </HStack>
                 }
+                info={
+                    <InfoPopover label="供应商清单说明">
+                        按供应商管理连接地址、密钥、思考深度与已启用模型；修改配置不影响当前运行中的任务与工具权限。
+                    </InfoPopover>
+                }
                 endContent={
                     <Button
                         type="button"
@@ -717,9 +723,6 @@ export function ModelProviderSettings({
                     />
                 }
             >
-                <Text type="supporting" color="secondary">
-                    按供应商管理连接地址、密钥、思考深度与已启用模型；修改配置不影响当前运行中的任务与工具权限。
-                </Text>
                 {providers.length === 0 ? (
                     <VStack
                         gap={2}
@@ -864,7 +867,8 @@ export function ModelProviderSettings({
                                         autoCapitalize="none"
                                         hasAutoCorrect={false}
                                         hasSpellCheck={false}
-                                        description={
+                                        description="HTTP(S) 基础地址"
+                                        labelTooltip={
                                             mode?.url_hint ??
                                             "支持 Responses API 的基础地址，请求时追加 /responses 与 /models。"
                                         }
@@ -880,14 +884,6 @@ export function ModelProviderSettings({
                                                 variant="neutral"
                                                 label="机密字段"
                                             />
-                                            <Text
-                                                type="supporting"
-                                                color="secondary"
-                                            >
-                                                {provider.api_key_configured
-                                                    ? "已保存密钥，保存后不会回显明文"
-                                                    : "仅写入服务端，保存后不会回显明文"}
-                                            </Text>
                                         </HStack>
                                         <TextInput
                                             label="API Key"
@@ -910,20 +906,25 @@ export function ModelProviderSettings({
                                             description={
                                                 needsKey
                                                     ? provider.api_key_configured
-                                                        ? "服务地址已变更，请重新输入 API Key"
-                                                        : "新增供应商需要 API Key"
-                                                    : "留空保持不变"
+                                                        ? "已更换地址，请重填密钥"
+                                                        : "保存后不再回显明文"
+                                                    : "已保存，留空保持不变"
                                             }
                                         />
                                     </VStack>
 
                                     <VStack gap={1.5} width="100%">
-                                        <Text
-                                            type="supporting"
-                                            color="secondary"
-                                        >
-                                            思考深度档位（该供应商下所有启用模型共用，全不选表示不支持思考）
-                                        </Text>
+                                        <HStack gap={1} vAlign="center">
+                                            <Text
+                                                type="supporting"
+                                                color="secondary"
+                                            >
+                                                思考深度
+                                            </Text>
+                                            <InfoPopover label="思考深度说明">
+                                                该供应商下所有启用模型共用，全不选表示不支持思考。
+                                            </InfoPopover>
+                                        </HStack>
                                         <HStack
                                             gap={3}
                                             vAlign="center"
@@ -981,6 +982,12 @@ export function ModelProviderSettings({
                                                         "tabular-nums",
                                                 }}
                                             />
+                                            <InfoPopover label="官方联网搜索说明">
+                                                开启「官方联网搜索」后，主对话将向
+                                                OpenAI Responses API 注入
+                                                web_search
+                                                工具，搜索出口经由上游模型供应商，不经过本地沙盒代理；纯内网或不支持原生搜索的中转模型请保持关闭。
+                                            </InfoPopover>
                                         </HStack>
                                         <HStack
                                             gap={1.5}
@@ -1321,11 +1328,6 @@ export function ModelProviderSettings({
                                             ))}
                                         </VStack>
                                     )}
-                                    <Text type="supporting" color="secondary">
-                                        说明：开启「官方联网搜索」后，主对话将向
-                                        OpenAI Responses API 注入 web_search
-                                        工具，搜索出口经由上游模型供应商，不经过本地沙盒代理；纯内网或不支持原生搜索的中转模型请保持关闭。
-                                    </Text>
                                 </VStack>
                             </VStack>
                         );

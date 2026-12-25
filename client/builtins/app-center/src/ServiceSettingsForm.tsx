@@ -63,15 +63,11 @@ function SettingFieldRow({
 
     const description = isSecret
         ? cleared
-            ? "保存后将清除已存储的机密值。"
+            ? "保存后将清除密钥"
             : hasSaved
-              ? "已保存机密值，不会回显明文。"
-              : "机密参数，保存后不再回显明文。"
-        : cleared
-          ? hasDefault
-              ? "保存后将恢复默认值。"
-              : "保存后将清除已填值。"
-          : undefined;
+              ? "已保存，留空不变"
+              : "保存后不再回显明文"
+        : undefined;
 
     const canClear =
         allowClear &&

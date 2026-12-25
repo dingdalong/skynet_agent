@@ -27,6 +27,7 @@ import {
     TrashIcon,
 } from "@heroicons/react/24/outline";
 import type { AgentState, CustomSkill } from "@skynet/agent-client/types";
+import { InfoPopover } from "@skynet/ui";
 import { AgentSectionGroup } from "./AgentSurface";
 import type { Send } from "./Composer";
 
@@ -93,6 +94,7 @@ export function CustomSkillsSettings({
     const [name, setName] = useState("");
     const [description, setDescription] = useState("");
     const [content, setContent] = useState("");
+    const [nameBlurred, setNameBlurred] = useState(false);
     const [submitted, setSubmitted] = useState(false);
     const [deleteTarget, setDeleteTarget] = useState<CustomSkill | null>(null);
 
@@ -140,6 +142,7 @@ export function CustomSkillsSettings({
         setName("");
         setDescription("");
         setContent("");
+        setNameBlurred(false);
         setSubmitted(false);
         setEditorOpen(true);
     };
@@ -149,6 +152,7 @@ export function CustomSkillsSettings({
         setName(skill.name);
         setDescription(skill.description);
         setContent(skill.content);
+        setNameBlurred(false);
         setSubmitted(false);
         setEditorOpen(true);
     };
@@ -176,6 +180,14 @@ export function CustomSkillsSettings({
                         style={{ fontVariantNumeric: "tabular-nums" }}
                     />
                 }
+                info={
+                    <InfoPopover label="个人纯文本技能说明">
+                        仅支持纯 Markdown
+                        规范文本，不支持执行脚本。也可在项目目录放入
+                        .agents/skills/&lt;name&gt;/SKILL.md；优先级固定为「平台内置
+                        &gt; 个人全局 &gt; 项目级」，修改后在新开会话生效。
+                    </InfoPopover>
+                }
                 endContent={
                     <HStack gap={1.5} vAlign="center">
                         <IconButton
@@ -187,7 +199,9 @@ export function CustomSkillsSettings({
                                 <Icon
                                     icon={ArrowPathIcon}
                                     size="sm"
-                                    className={loading ? "spin" : undefined}
+                                    className={
+                                        loading ? "skynet-spin" : undefined
+                                    }
                                 />
                             }
                             isDisabled={!online || loading || saving}
@@ -209,16 +223,6 @@ export function CustomSkillsSettings({
                 }
             >
                 <VStack gap={3} width="100%">
-                    <Text type="supporting" color="secondary">
-                        仅支持纯 Markdown
-                        规范文本，不支持执行脚本。同时支持在项目目录放入{" "}
-                        <Text type="code">
-                            .agents/skills/&lt;name&gt;/SKILL.md
-                        </Text>
-                        ；优先级固定为「平台内置 &gt; 个人全局 &gt;
-                        项目级」，修改后在新开会话生效。
-                    </Text>
-
                     {data?.error && (
                         <Banner
                             status="error"
@@ -312,10 +316,11 @@ export function CustomSkillsSettings({
                         <>
                             <Divider />
                             <VStack gap={2} width="100%">
-                                <HStack gap={2} vAlign="center">
+                                <HStack gap={1.5} vAlign="center">
                                     <Text type="supporting" weight="semibold">
-                                        平台内置保留技能（只读，不可被同名覆盖）
+                                        平台内置技能
                                     </Text>
+                                    <Badge variant="neutral" label="只读" />
                                     <Badge
                                         variant="neutral"
                                         label={`${builtinSkills.length} 项`}
@@ -376,26 +381,36 @@ export function CustomSkillsSettings({
                     content={
                         <LayoutContent isScrollable>
                             <VStack gap={3} width="100%">
-                                <TextInput
-                                    label="技能名称"
-                                    description="仅限小写字母、数字和连字符（例如 code-review-checklist）"
-                                    placeholder="例如 my-coding-style"
-                                    value={name}
-                                    hasAutoFocus
-                                    onChange={setName}
-                                    status={
-                                        (submitted || name.trim().length > 0) &&
-                                        validation.nameError
-                                            ? {
-                                                  type: "error",
-                                                  message: validation.nameError,
-                                              }
-                                            : undefined
-                                    }
-                                />
+                                <VStack
+                                    width="100%"
+                                    onBlurCapture={() => setNameBlurred(true)}
+                                >
+                                    <TextInput
+                                        label="技能名称"
+                                        description="小写字母、数字和连字符（如 code-review）"
+                                        placeholder="例如 my-coding-style"
+                                        value={name}
+                                        hasAutoFocus
+                                        onChange={(next) => {
+                                            setName(next);
+                                            if (nameBlurred)
+                                                setNameBlurred(false);
+                                        }}
+                                        status={
+                                            (submitted || nameBlurred) &&
+                                            validation.nameError
+                                                ? {
+                                                      type: "error",
+                                                      message:
+                                                          validation.nameError,
+                                                  }
+                                                : undefined
+                                        }
+                                    />
+                                </VStack>
                                 <TextInput
                                     label="一句话简介"
-                                    description="注入会话技能清单，帮助模型决定何时调用 read_skill"
+                                    description="简述适用场景，帮助 Agent 决定何时启用"
                                     placeholder="说明此技能适用的任务与规范要点"
                                     value={description}
                                     onChange={setDescription}

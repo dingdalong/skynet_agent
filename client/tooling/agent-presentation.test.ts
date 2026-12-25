@@ -1371,9 +1371,9 @@ describe("agent UI presentation helpers", () => {
         expect(html).toContain("获取模型列表");
         expect(html).toContain("手动添加模型");
         expect(html).toContain("支持图片输入");
-        expect(html).toContain(
-            "思考深度档位（该供应商下所有启用模型共用，全不选表示不支持思考）",
-        );
+        expect(html).toContain("思考深度");
+        expect(html).toContain('aria-label="思考深度说明"');
+        expect(html).toContain('aria-label="供应商清单说明"');
         expect(html).toContain("已获取 2 个远端模型，勾选即启用");
         expect(html).toContain("deepseek-reasoner");
         expect(html).toContain("上下文窗口（tokens）");
@@ -2790,7 +2790,43 @@ describe("agent UI presentation helpers", () => {
             }),
         );
         expect(settingsHtml).toContain("官方联网搜索");
-        expect(settingsHtml).toContain("不经过本地沙盒代理");
+        expect(settingsHtml).toContain('aria-label="官方联网搜索说明"');
+        const providerSettingsSource = readFileSync(
+            new URL(
+                "../builtins/agent/src/ModelProviderSettings.tsx",
+                import.meta.url,
+            ),
+            "utf8",
+        );
+        expect(providerSettingsSource).toContain("不经过本地沙盒代理");
+        const skillsSource = readFileSync(
+            new URL(
+                "../builtins/agent/src/CustomSkillsSettings.tsx",
+                import.meta.url,
+            ),
+            "utf8",
+        );
+        expect(skillsSource).toContain('label="个人纯文本技能说明"');
+        expect(skillsSource).toContain("skynet-spin");
+        expect(skillsSource).not.toContain('loading ? "spin"');
+        expect(skillsSource).toContain("onBlurCapture");
+        const usageSource = readFileSync(
+            new URL(
+                "../builtins/agent/src/UsageStatsSettings.tsx",
+                import.meta.url,
+            ),
+            "utf8",
+        );
+        expect(usageSource).toContain('label="Token 用量说明"');
+        expect(usageSource).not.toContain("原始 ${total.");
+        const changesSource = readFileSync(
+            new URL(
+                "../builtins/agent/src/ProjectChanges.tsx",
+                import.meta.url,
+            ),
+            "utf8",
+        );
+        expect(changesSource).toContain('label="改动汇总说明"');
 
         const wfPresentation = presentToolCall({
             position: 1,
