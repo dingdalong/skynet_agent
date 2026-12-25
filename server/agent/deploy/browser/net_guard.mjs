@@ -146,6 +146,7 @@ export async function resolvePublicTarget(hostname, port, options = {}) {
             throw new Error(`域名解析到受限地址: ${cleanHost}`);
         }
     }
-    const chosen = records[0].address;
+    // 全部记录校验通过后优先选 IPv4，避免仅配 IPv4 出网的容器误连不可达 IPv6 地址。
+    const chosen = (records.find((record) => isIP(record.address) === 4) ?? records[0]).address;
     return { host: chosen, port, family: isIP(chosen), servername: cleanHost };
 }

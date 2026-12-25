@@ -256,4 +256,58 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
         luassert.are.equal(2048, #read_text(proj .. "/big.bin"))
         luassert.are.equal("nested-change\n", read_text(proj .. "/nested/inside.lua"))
     end)
+
+    it("FilesHttp GET /files/changes 与 /files/change-diff 正常读取配置并返回改动列表与单文件 Diff", function()
+        local key = string.rep("c", 32)
+        local proj = Workspace.create(tmp_root, "u1", key)
+        local repo = Workspace.checkpoint_repo(tmp_root, "u1", key)
+        write_text(proj .. "/alpha.js", "export const v = 1;\n")
+        GitCheckpoint.create(proj, repo, "cp-1700000000001-aaaa1111", { skynet = false })
+        write_text(proj .. "/alpha.js", "export const v = 2;\n")
+
+        local cjson = require("cjson")
+        local http_scope = Scope.new({
+            skynet = { now = function() return 100 end },
+            log = { info = function() end, failure = function() end },
+            ["etc.cfg"] = { agent = { tools = { workspace_root = tmp_root } } },
+            ["agent.files_http"] = false,
+            ["agent.projects"] = {
+                by_id = function(_, pid)
+                    luassert.are.equal("proj-1", pid)
+                    return proj, { id = "proj-1", storage_key = key }
+                end,
+            },
+        })
+        local ok_test, err = pcall(function()
+            local FilesHttp = require("agent.files_http")
+            local fake_service = {
+                available = true,
+                _run_locked = function(_, _, fn) return fn() end,
+                _ensure_app = function() return { closed = false } end,
+            }
+            local identity = { user_id = "u1", username = "alice" }
+            local res_list = FilesHttp.open(fake_service, {}, identity, "s1", {
+                method = "GET",
+                path = "/files/changes",
+                query = "project_id=proj-1",
+            })
+            luassert.are.equal(200, res_list.status)
+            local body_list = cjson.decode(res_list.body)
+            luassert.is_true(body_list.has_baseline)
+            luassert.are.equal(1, #body_list.files)
+            luassert.are.equal("alpha.js", body_list.files[1].path)
+
+            local res_diff = FilesHttp.open(fake_service, {}, identity, "s2", {
+                method = "GET",
+                path = "/files/change-diff",
+                query = "project_id=proj-1&path=alpha.js",
+            })
+            luassert.are.equal(200, res_diff.status)
+            local body_diff = cjson.decode(res_diff.body)
+            luassert.are.equal("alpha.js", body_diff.path)
+            luassert.is_truthy(body_diff.unified_diff:find("+export const v = 2;", 1, true))
+        end)
+        http_scope:restore()
+        assert(ok_test, err)
+    end)
 end)

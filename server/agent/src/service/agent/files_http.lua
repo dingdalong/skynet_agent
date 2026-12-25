@@ -1028,6 +1028,7 @@ end
 ---@param query table<string, string>
 ---@return table
 local function handle_changes(service, context, identity, query)
+    local config = require("etc.cfg").agent
     local Projects = require("agent.projects")
     local Workspace = require("agent.workspace")
     local GitCheckpoint = require("agent.git_checkpoint")
@@ -1086,6 +1087,7 @@ end
 ---@param query table<string, string>
 ---@return table
 local function handle_change_diff(service, context, identity, query)
+    local config = require("etc.cfg").agent
     local Projects = require("agent.projects")
     local Workspace = require("agent.workspace")
     local GitCheckpoint = require("agent.git_checkpoint")
