@@ -49,6 +49,12 @@ describe("Agent 提示词装配", function()
             "会话进程数量上限: 3", "进程输出字节上限: 4096" }) do
             assert.is_not_nil(environment:find(field, 1, true), field)
         end
+        for _, rule in ipairs({
+            "spawn_subagent", "message_subagent", "wait_tasks", "cancel_task",
+            "wait_ms", "setsid nohup", ".skynet-tasks/", "<task_notification>",
+        }) do
+            assert.is_not_nil(templates.tools:find(rule, 1, true), rule)
+        end
     end)
 
     it("没有工具时不注入执行能力，基础对话不依赖环境", function()

@@ -3,7 +3,9 @@ local json = require("cjson")
 local skynet = require("skynet")
 local socket = require("skynet.socket")
 local dns = require("helper.dns")
+local enum = require("enum")
 local Run = require("agent.run")
+local TaskFiles = require("agent.task_files")
 local log = require("log")
 
 local DEFAULT_SANDBOX_ADDR = "127.0.0.1:18091"
@@ -258,7 +260,7 @@ function Runtime:transfer_process(process, new_run, new_record)
 end
 
 function Runtime:publish(process)
-    if self.owner and not process.record.internal then
+    if self.owner and not process.record.internal and not process.record.silent then
         self.owner:_on_tool_update(process.message_id, process.record)
     end
 end
@@ -358,6 +360,13 @@ function Runtime:_read(process)
     pcall(socket.close, sid)
     if process.exit_code == nil then process.exit_code = 125 end
     process.done = true
+    if process.done_waiters and #process.done_waiters > 0 then
+        local waiters = process.done_waiters
+        process.done_waiters = {}
+        for _, co in ipairs(waiters) do
+            skynet.wakeup(co)
+        end
+    end
     if process.run and process.run.executions and process.run.executions[process.id] == self then
         process.run.executions[process.id] = nil
     end
@@ -489,6 +498,7 @@ function Runtime:start(task, timeout, run, record, opts)
         slot_released = false,
         exit_code = nil,
         sandbox_error = nil,
+        done_waiters = {},
     }
     self.processes[id] = process
     slot_guard.handed_off = true
@@ -510,7 +520,7 @@ end
 function Runtime:project_result(task, run)
     local record = { output = "", internal = true }
     local process = self:start(task, self.config.timeout_ms or 300000, run, record)
-    while not process.done do skynet.sleep(1) end
+    self:wait_process(process)
     local raw = process.pending
     process.pending, process.record.output = "", ""
     if run.cancelled then error(Run.error("llm_cancelled", "任务已取消"), 0) end
@@ -689,14 +699,102 @@ function Runtime:run_argv(argv, cwd, timeout, run)
     }
 end
 
-function Runtime:run_shell(action, run, record)
-    local task = {
-        kind = "shell",
-        argv = { "/bin/bash", "--noprofile", "--norc", "-c", action.args.cmd },
-        cwd = action.cwd,
-    }
-    local process = self:start(task, action.timeout, run, record)
-    while not process.done do skynet.sleep(1) end
+---@param action table
+---@return string
+local function build_command_title(action)
+    local raw = (type(action.reason) == "string" and action.reason:match("%S"))
+        and action.reason or (action.args and action.args.cmd or "")
+    local first_line = tostring(raw):match("^%s*([^\r\n]+)") or "后台命令"
+    first_line = first_line:match("^%s*(.-)%s*$") or "后台命令"
+    local tools_mod = require("agent.tools")
+    local clipped = tools_mod.truncate_utf8(first_line, 128, "…")
+    return clipped ~= "" and clipped or "后台命令"
+end
+
+---@param text string
+---@return string
+local function tail_summary(text)
+    if type(text) ~= "string" then return "" end
+    local trimmed = text:match("^%s*(.-)%s*$") or ""
+    if trimmed == "" then return "" end
+    local max_bytes = 1536
+    if #trimmed <= max_bytes then return trimmed end
+    local prefix = "…（前文已省略，完整输出见日志文件）\n"
+    local budget = max_bytes - #prefix
+    local tail = trimmed:sub(-budget)
+    local offset = 1
+    while offset <= #tail do
+        local byte = tail:byte(offset)
+        if byte < 0x80 or byte >= 0xC0 then break end
+        offset = offset + 1
+    end
+    return prefix .. text_bytes(tail:sub(offset), true)
+end
+
+---等待进程退出（可选最长等待毫秒数；返回进程是否已退出）。
+---@param process table
+---@param max_wait_ms integer?
+---@return boolean
+function Runtime:wait_process(process, max_wait_ms)
+    if not process or process.done then return true end
+    if max_wait_ms == 0 then return false end
+    local can_wait = type(skynet.wait) == "function"
+        and type(skynet.wakeup) == "function"
+        and type(process.done_waiters) == "table"
+    if not can_wait then
+        if max_wait_ms == nil then
+            while not process.done do skynet.sleep(1) end
+            return true
+        end
+        local ticks = math.max(1, math.ceil(max_wait_ms / 10))
+        local deadline = skynet.now() + ticks
+        while not process.done and skynet.now() < deadline do
+            skynet.sleep(1)
+        end
+        return process.done == true
+    end
+
+    local co = coroutine.running()
+    local timed_out = false
+    local timer_active = false
+    if max_wait_ms ~= nil then
+        timer_active = true
+        skynet.timeout(math.max(1, math.ceil(max_wait_ms / 10)), function()
+            if timer_active then
+                timer_active = false
+                timed_out = true
+                skynet.wakeup(co)
+            end
+        end)
+    end
+    while not process.done and not timed_out do
+        local waiters = process.done_waiters
+        local exists = false
+        for i = 1, #waiters do
+            if waiters[i] == co then
+                exists = true
+                break
+            end
+        end
+        if not exists then waiters[#waiters + 1] = co end
+        skynet.wait(co)
+    end
+    timer_active = false
+    if type(process.done_waiters) == "table" then
+        for i = #process.done_waiters, 1, -1 do
+            if process.done_waiters[i] == co then
+                table.remove(process.done_waiters, i)
+            end
+        end
+    end
+    return process.done == true
+end
+
+---@param action table
+---@param process table
+---@param record table
+---@return table
+function Runtime:_finish_sync_shell(action, process, record)
     local output = process.pending
     process.pending = ""
     local cap = math.min(65536, (action.max_tokens or 4000) * 4)
@@ -716,6 +814,150 @@ function Runtime:run_shell(action, run, record)
         truncated = truncated,
         error = process.record.error,
     }
+end
+
+function Runtime:run_shell(action, run, record)
+    local task = {
+        kind = "shell",
+        argv = { "/bin/bash", "--noprofile", "--norc", "-c", action.args.cmd },
+        cwd = action.cwd,
+    }
+    local process = self:start(task, action.timeout, run, record)
+    self:wait_process(process)
+    return self:_finish_sync_shell(action, process, record)
+end
+
+---以 wait_ms 方式启动异步/可移交后台 shell 命令：
+---`wait_ms == 0` 立即转入独立子 Run 后台执行；`wait_ms > 0` 先同步等待，超时自动平滑移交子 Run 与独立后台日志。
+---@param action table
+---@param run agent.Run
+---@param record agent.ToolCall
+---@return table
+function Runtime:run_shell_background(action, run, record)
+    local scheduler = run and run.scheduler
+    if not scheduler then
+        record.status = "failed"
+        record.error = "当前会话未启用异步任务调度器"
+        return { ok = false, error = record.error }
+    end
+    local ok_cap, cap_err = scheduler:can_launch(enum.task_kind.command)
+    if not ok_cap then
+        record.status = "failed"
+        record.error = cap_err or "后台命令并发已达上限"
+        return { ok = false, error = record.error }
+    end
+    local session_id = (run.owner and run.owner.id) or self.session_id or run.session_id
+    if not TaskFiles.valid_session_id(session_id) then
+        record.status = "failed"
+        record.error = "会话标识无效，无法启动后台命令"
+        return { ok = false, error = record.error }
+    end
+
+    local wait_ms = action.args.wait_ms
+    local task_id = scheduler:next_task_id("cmd")
+    local log_path = TaskFiles.log_rel_path(session_id, task_id)
+    local title = build_command_title(action)
+    local task = {
+        kind = "shell",
+        argv = { "/bin/bash", "--noprofile", "--norc", "-c", action.args.cmd },
+        cwd = action.cwd,
+        background = true,
+        log_path = log_path,
+        max_log_bytes = TaskFiles.MAX_LOG_BYTES,
+    }
+
+    local function handoff_to_scheduler(process, bg_record, notice_text)
+        local child_run = scheduler:create_child_run(task_id, enum.task_kind.command)
+        self:transfer_process(process, child_run, bg_record)
+        record.status = "completed"
+        record.error = nil
+        record.exit_code = nil
+        record.process_id = nil
+        record.output = notice_text
+        local launched, launch_err = scheduler:launch({
+            id = task_id,
+            kind = enum.task_kind.command,
+            title = title,
+            turn_count = 1,
+            output_path = log_path,
+            resumable = false,
+            child_run = child_run,
+        }, function(_scheduled_task, _child_run)
+            self:wait_process(process)
+            local raw = process.pending or ""
+            process.pending = ""
+            local summary = tail_summary(raw)
+            if _child_run.cancelled then
+                return {
+                    status = scheduler.run.cancelled and enum.task_status.interrupted or enum.task_status.cancelled,
+                    exit_code = process.exit_code,
+                    output_path = log_path,
+                    summary = summary,
+                    error = scheduler.run.cancelled and "主任务已中断" or "任务已取消",
+                }
+            end
+            if process.timed_out then
+                return {
+                    status = enum.task_status.failed,
+                    exit_code = process.exit_code,
+                    output_path = log_path,
+                    summary = summary,
+                    error = bg_record.error or "命令执行超时",
+                }
+            end
+            local status = process.exit_code == 0 and enum.task_status.completed or enum.task_status.failed
+            local err_msg = bg_record.error
+            if status == enum.task_status.failed and (not err_msg or err_msg == "") then
+                err_msg = string.format("命令退出码 %d", tonumber(process.exit_code) or 125)
+            end
+            return {
+                status = status,
+                exit_code = process.exit_code,
+                output_path = log_path,
+                summary = summary,
+                error = err_msg,
+            }
+        end)
+        if not launched then
+            pcall(child_run.cancel, child_run)
+            record.status = "failed"
+            record.error = launch_err or "后台任务登记失败"
+            return { ok = false, error = record.error }
+        end
+        return {
+            ok = true,
+            background = true,
+            task_id = task_id,
+            kind = enum.task_kind.command,
+            status = enum.task_status.running,
+            output_path = log_path,
+        }
+    end
+
+    if wait_ms == 0 then
+        local bg_record = { output = "", silent = true }
+        local process = self:start(task, action.timeout, run, bg_record)
+        return handoff_to_scheduler(process, bg_record,
+            string.format("命令已转入后台执行（任务 %s，日志：%s）", task_id, log_path))
+    end
+
+    local process = self:start(task, action.timeout, run, record)
+    local finished = self:wait_process(process, wait_ms)
+    if finished or run.cancelled then
+        if not process.done then
+            self:wait_process(process)
+        end
+        if type(self.project_root) == "string" and self.project_root ~= "" then
+            local filesystem = require("agent_filesystem")
+            pcall(filesystem.remove_in_root, self.project_root, log_path)
+        end
+        return self:_finish_sync_shell(action, process, record)
+    end
+
+    local bg_record = { output = "", silent = true }
+    return handoff_to_scheduler(process, bg_record,
+        string.format("命令运行超过 %d ms，已转入后台继续执行（任务 %s，日志：%s）",
+            wait_ms, task_id, log_path))
 end
 
 function Runtime:browser(task, run, record)
