@@ -108,6 +108,8 @@ function App:snapshot(cursor)
         default_model_id = default_model_id,
         permission_model_id = is_first_page
             and (self.model_provider and self.model_provider.permission_model_id or "") or "",
+        subagent_model_id = is_first_page
+            and (self.model_provider and self.model_provider.subagent_model_id or "") or "",
         next_cursor = "",
         max_message_length = is_first_page and config.max_message_length or 0,
         default_reasoning_effort = is_first_page and self:default_reasoning_effort_for(default_model_id) or "",

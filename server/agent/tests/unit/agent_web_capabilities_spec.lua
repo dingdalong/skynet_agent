@@ -40,6 +40,14 @@ describe("任务 3.1：web_fetch 串行过审与官方 web_search / url_citation
             ["agent.tools.buildin.web_fetch"] = false,
             ["agent.permission.llm_judge"] = false,
             ["agent.llm.base"] = false,
+            ["agent.llm.limiter"] = {
+                acquire = function()
+                    return setmetatable({}, {
+                        __index = { release = function() end },
+                        __close = function() end,
+                    }), nil
+                end,
+            },
             ["agent.llm.openai.client"] = false,
             ["agent.llm.adapters.openai_responses"] = false,
         })

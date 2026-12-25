@@ -91,8 +91,10 @@ function REQUEST:AgentModelProviderSetReq(args, administrator)
         return conflict
     end
     self.model_provider = doc
-    log.info("agent.model_provider", "set", "已更新 user=%s revision=%s providers=%d models=%d",
-        user, doc.revision, #doc.providers, Provider.total_models(doc))
+    require("agent.llm.limiter").set_limit(Provider.effective_max_concurrent_requests(doc))
+    log.info("agent.model_provider", "set", "已更新 user=%s revision=%s providers=%d models=%d max_concurrent=%d",
+        user, doc.revision, #doc.providers, Provider.total_models(doc),
+        Provider.effective_max_concurrent_requests(doc))
     return { ret = error_code.succ }
 end
 

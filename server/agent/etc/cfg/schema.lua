@@ -58,6 +58,7 @@ function Schema.validate(config, loader)
     local llm = loader.table_field(agent.llm, "agent.llm")
     loader.integer_field(llm.request_timeout_ticks, "agent.llm.request_timeout_ticks", 1)
     loader.integer_field(llm.default_context_window, "agent.llm.default_context_window", 1, 4000000)
+    loader.integer_field(llm.max_concurrent_requests, "agent.llm.max_concurrent_requests", 1, 100)
     loader.integer_field(llm.retry_base_delay_ms, "agent.llm.retry_base_delay_ms", 100, 60000)
     loader.integer_field(llm.retry_max_delay_ms, "agent.llm.retry_max_delay_ms", 1000, 600000)
     assert(llm.retry_max_delay_ms >= llm.retry_base_delay_ms,

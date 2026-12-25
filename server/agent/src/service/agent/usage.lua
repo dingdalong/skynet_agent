@@ -14,6 +14,7 @@ local PURPOSE_LABELS = {
     compaction = "上下文压缩",
     title = "自动标题",
     ai_review = "AI 审查",
+    subagent = "子智能体",
 }
 
 local VALID_PURPOSES = {
@@ -22,6 +23,7 @@ local VALID_PURPOSES = {
     compaction = true,
     title = true,
     ai_review = true,
+    subagent = true,
 }
 
 ---@param value any

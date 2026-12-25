@@ -719,6 +719,14 @@ describe("Agent 聊天多模态、16 MiB 压缩触发、缓存稳定与重启一
             ["agent.llm.base"] = false,
             ["agent.llm.openai.client"] = false,
             ["agent.llm.openai.transport"] = transport_proxy,
+            ["agent.llm.limiter"] = {
+                acquire = function()
+                    return setmetatable({}, {
+                        __index = { release = function() end },
+                        __close = function() end,
+                    }), nil
+                end,
+            },
             skynet = { now = function() return 0 end, timeout = function() end },
             log = { info = function() end, failure = function() end },
         })

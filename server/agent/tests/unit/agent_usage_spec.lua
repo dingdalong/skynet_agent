@@ -106,7 +106,7 @@ describe("任务 1.3 Token 用量统计（单次无重发写入、5 类用途、
             },
         }
 
-        local purposes = { "main", "permission", "compaction", "title", "ai_review" }
+        local purposes = { "main", "permission", "compaction", "title", "ai_review", "subagent" }
         for i, p in ipairs(purposes) do
             db_obj:inc_usage(nil, {
                 date = "2026-12-25",
@@ -136,16 +136,16 @@ describe("任务 1.3 Token 用量统计（单次无重发写入、5 类用途、
 
         -- 普通用户仅查本人，不返回 by_user
         local me = db_obj:query_usage(nil, { user_id = "u1", since_date = "2026-12-19", include_users = false })
-        luassert.are.equal(1500, me.total.input_tokens)
-        luassert.are.equal(750, me.total.cached_tokens)
-        luassert.are.equal(300, me.total.output_tokens)
-        luassert.are.equal(5, me.total.requests)
-        luassert.are.equal(5, #me.by_purpose)
+        luassert.are.equal(2100, me.total.input_tokens)
+        luassert.are.equal(1050, me.total.cached_tokens)
+        luassert.are.equal(420, me.total.output_tokens)
+        luassert.are.equal(6, me.total.requests)
+        luassert.are.equal(6, #me.by_purpose)
         luassert.are.same({}, me.by_user)
 
         -- 全站视角含全部用户排行及用户名（bob 用量最高排第 1）
         local all = db_obj:query_usage(nil, { since_date = "2026-12-19", include_users = true })
-        luassert.are.equal(6500, all.total.input_tokens)
+        luassert.are.equal(7100, all.total.input_tokens)
         luassert.are.equal(2, #all.by_user)
         luassert.are.equal("u2", all.by_user[1].user_id)
         luassert.are.equal("bob", all.by_user[1].username)
@@ -298,6 +298,11 @@ describe("任务 1.3 Token 用量统计（单次无重发写入、5 类用途、
                                     label = "ai_review",
                                     usage = { input_tokens = 300, cached_tokens = 100, output_tokens = 50, requests = 2 },
                                 },
+                                {
+                                    key = "subagent",
+                                    label = "subagent",
+                                    usage = { input_tokens = 120, cached_tokens = 40, output_tokens = 30, requests = 1 },
+                                },
                             },
                             by_user = a1.include_users and {
                                 {
@@ -359,6 +364,7 @@ describe("任务 1.3 Token 用量统计（单次无重发写入、5 类用途、
         luassert.are.equal("u-alice", last_query_opts.user_id)
         luassert.is_false(last_query_opts.include_users)
         luassert.are.equal("AI 审查", usage_res.by_purpose[1].label)
+        luassert.are.equal("子智能体", usage_res.by_purpose[2].label)
         assert(protobuf.encode("skynet.agent.v1.AgentUsageSummaryRes", usage_res))
 
         -- 3. 管理员查询 scope="all" 时不得传入 user_id 过滤，且返回全站用户排行
@@ -375,7 +381,7 @@ describe("任务 1.3 Token 用量统计（单次无重发写入、5 类用途、
         assert(protobuf.encode("skynet.agent.v1.AgentUsageSummaryRes", all_res))
     end)
 
-    it("Base:stream 对 5 类用途均上报 usage_daily 并向主任务 run.usage 累加（title 不计入 run.usage）", function()
+    it("Base:stream 对 6 类用途（含 subagent）均上报 usage_daily 并向主任务 run.usage 累加（title 不计入 run.usage）", function()
         local recorded = {}
         local FakeAdapter = {
             new_client = function(cfg) return { config = cfg } end,
@@ -395,6 +401,14 @@ describe("任务 1.3 Token 用量统计（单次无重发写入、5 类用途、
         scope = Scope.new({
             ["agent.llm.base"] = false,
             ["agent.usage"] = false,
+            ["agent.llm.limiter"] = {
+                acquire = function()
+                    return setmetatable({}, {
+                        __index = { release = function() end },
+                        __close = function() end,
+                    }), nil
+                end,
+            },
             ["agent.llm.registry"] = {
                 DEFAULT_API_MODE = "openai_responses",
                 get_adapter = function() return FakeAdapter end,
@@ -420,7 +434,7 @@ describe("任务 1.3 Token 用量统计（单次无重发写入、5 类用途、
         run.id = "r1"
         run.identity = { user_id = "u1", username = "alice" }
 
-        for _, purpose in ipairs({ "main", "permission", "compaction", "ai_review", "title" }) do
+        for _, purpose in ipairs({ "main", "permission", "compaction", "ai_review", "title", "subagent" }) do
             local base_purpose = purpose == "compaction" and "main" or purpose
             local cb = {
                 on_text = function() end,
@@ -434,14 +448,15 @@ describe("任务 1.3 Token 用量统计（单次无重发写入、5 类用途、
             )
             luassert.are.equal("ok", out)
         end
-        luassert.are.equal(5, #recorded)
+        luassert.are.equal(6, #recorded)
         luassert.are.equal("compaction", recorded[3].purpose)
         luassert.are.equal("ai_review", recorded[4].purpose)
         luassert.are.equal("title", recorded[5].purpose)
-        -- title 不计入单轮对话 run.usage，其余 4 类计入
-        luassert.are.equal(4, run.usage.requests)
-        luassert.are.equal(4000, run.usage.input_tokens)
-        luassert.are.equal(2400, run.usage.cached_tokens)
-        luassert.are.equal(800, run.usage.output_tokens)
+        luassert.are.equal("subagent", recorded[6].purpose)
+        -- title 不计入单轮对话 run.usage，其余 5 类计入
+        luassert.are.equal(5, run.usage.requests)
+        luassert.are.equal(5000, run.usage.input_tokens)
+        luassert.are.equal(3000, run.usage.cached_tokens)
+        luassert.are.equal(1000, run.usage.output_tokens)
     end)
 end)

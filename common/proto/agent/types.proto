@@ -205,6 +205,7 @@ message ChatSession {
   uint32 context_tokens = 10;
   uint32 context_compaction_tokens = 11;
   uint32 context_window = 12;
+  string subagent_model_id = 13;
 }
 
 message AgentProject {
@@ -228,4 +229,6 @@ message AgentSnapshot {
   uint32 max_message_length = 11;
   string default_reasoning_effort = 12;
   uint32 default_context_window = 13;
+  // Empty means subagent requests follow each session's selected model.
+  string subagent_model_id = 14;
 }

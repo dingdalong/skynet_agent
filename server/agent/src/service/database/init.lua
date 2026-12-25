@@ -257,6 +257,7 @@ local VALID_PURPOSES = {
     compaction = true,
     title = true,
     ai_review = true,
+    subagent = true,
 }
 
 ---@param value any

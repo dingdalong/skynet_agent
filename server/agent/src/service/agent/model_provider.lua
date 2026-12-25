@@ -5,6 +5,9 @@ local MAX_CONTEXT_WINDOW = 4000000
 local MAX_PROVIDERS = 16
 local MAX_MODELS_PER_PROVIDER = 64
 local MAX_TOTAL_MODELS = 128
+local MIN_MAX_CONCURRENT_REQUESTS = 1
+local MAX_MAX_CONCURRENT_REQUESTS = 100
+local DEFAULT_MAX_CONCURRENT_REQUESTS = 10
 local FETCH_MODELS_TIMEOUT_TICKS = 1000
 local REASONING_EFFORTS = { "low", "medium", "high", "xhigh", "max" }
 local DEFAULT_REASONING_EFFORT = "medium"
@@ -33,12 +36,44 @@ end
 ---@field providers agent.ModelProviderEntry[]
 ---@field default_model_id string 全局默认模型键（<provider_id>/<remote_model_id>）
 ---@field permission_model_id string 全局权限判断模型键（空串表示跟随会话模型）
+---@field subagent_model_id string 全局子智能体模型键（空串表示跟随会话模型）
+---@field max_concurrent_requests integer 全 Agent 应用级 LLM 最大并发请求数（1–100）
 ---@field revision string
 local Provider = {
     REASONING_EFFORTS = REASONING_EFFORTS,
     DEFAULT_REASONING_EFFORT = DEFAULT_REASONING_EFFORT,
+    DEFAULT_MAX_CONCURRENT_REQUESTS = DEFAULT_MAX_CONCURRENT_REQUESTS,
+    MIN_MAX_CONCURRENT_REQUESTS = MIN_MAX_CONCURRENT_REQUESTS,
+    MAX_MAX_CONCURRENT_REQUESTS = MAX_MAX_CONCURRENT_REQUESTS,
     FETCH_MODELS_TIMEOUT_TICKS = FETCH_MODELS_TIMEOUT_TICKS,
 }
+
+---@return integer
+local function default_max_concurrent_requests()
+    local ok, cfg = pcall(require, "etc.cfg")
+    local configured = ok and type(cfg) == "table"
+        and type(cfg.agent) == "table"
+        and type(cfg.agent.llm) == "table"
+        and cfg.agent.llm.max_concurrent_requests or nil
+    if math.type(configured) == "integer"
+        and configured >= MIN_MAX_CONCURRENT_REQUESTS
+        and configured <= MAX_MAX_CONCURRENT_REQUESTS then
+        return configured
+    end
+    return DEFAULT_MAX_CONCURRENT_REQUESTS
+end
+
+---@param config agent.ModelProvider?
+---@return integer
+function Provider.effective_max_concurrent_requests(config)
+    local raw = type(config) == "table" and config.max_concurrent_requests or nil
+    if math.type(raw) == "integer"
+        and raw >= MIN_MAX_CONCURRENT_REQUESTS
+        and raw <= MAX_MAX_CONCURRENT_REQUESTS then
+        return raw
+    end
+    return default_max_concurrent_requests()
+end
 
 local function copy_list(list)
     local out = {}
@@ -330,11 +365,26 @@ function Provider.validate(args, existing)
     if permission ~= "" and not composite_ids[permission] then
         return nil, "权限判断模型必须在已启用的模型清单中"
     end
+    local subagent = args.subagent_model_id or ""
+    if subagent ~= "" and not composite_ids[subagent] then
+        return nil, "子智能体模型必须在已启用的模型清单中"
+    end
+    local max_concurrent = args.max_concurrent_requests
+    if max_concurrent == nil or max_concurrent == 0 then
+        max_concurrent = default_max_concurrent_requests()
+    elseif math.type(max_concurrent) ~= "integer"
+        or max_concurrent < MIN_MAX_CONCURRENT_REQUESTS
+        or max_concurrent > MAX_MAX_CONCURRENT_REQUESTS then
+        return nil, string.format("全局最大并发请求数必须为 %d–%d 的整数",
+            MIN_MAX_CONCURRENT_REQUESTS, MAX_MAX_CONCURRENT_REQUESTS)
+    end
 
     return {
         providers = providers,
         default_model_id = args.default_model_id,
         permission_model_id = permission,
+        subagent_model_id = subagent,
+        max_concurrent_requests = max_concurrent,
     }
 end
 
@@ -433,6 +483,8 @@ function Provider.admin_view(config)
             providers = {},
             default_model_id = "",
             permission_model_id = "",
+            subagent_model_id = "",
+            max_concurrent_requests = default_max_concurrent_requests(),
             supported_api_modes = supported_api_modes,
         }
     end
@@ -464,6 +516,8 @@ function Provider.admin_view(config)
         providers = providers,
         default_model_id = config.default_model_id,
         permission_model_id = config.permission_model_id,
+        subagent_model_id = config.subagent_model_id or "",
+        max_concurrent_requests = Provider.effective_max_concurrent_requests(config),
         supported_api_modes = supported_api_modes,
     }
 end

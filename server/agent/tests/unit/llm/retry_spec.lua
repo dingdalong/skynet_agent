@@ -47,6 +47,7 @@ end
 
 describe("agent.llm.retry 三类分级退避重试", function()
     local scope, Base, Retry, Run, now_ticks, logged_retries, waited_delays, transport_handler
+    local limiter_active, limiter_acquires, limiter_active_at_sleep
 
     local function setup_env()
         if scope then scope:restore() end
@@ -54,12 +55,31 @@ describe("agent.llm.retry 三类分级退避重试", function()
         logged_retries = {}
         waited_delays = {}
         transport_handler = nil
+        limiter_active = 0
+        limiter_acquires = 0
+        limiter_active_at_sleep = {}
         scope = Scope.new({
             ["agent.llm.retry"] = false,
             ["agent.llm.base"] = false,
             ["agent.llm.registry"] = false,
             ["agent.llm.adapters.openai_responses"] = false,
             ["agent.llm.openai.client"] = false,
+            ["agent.llm.limiter"] = {
+                acquire = function()
+                    limiter_acquires = limiter_acquires + 1
+                    limiter_active = limiter_active + 1
+                    return setmetatable({ released = false }, {
+                        __index = {
+                            release = function(self)
+                                if self.released then return end
+                                self.released = true
+                                limiter_active = limiter_active - 1
+                            end,
+                        },
+                        __close = function(self) self:release() end,
+                    }), nil
+                end,
+            },
             ["agent.llm.openai.transport"] = {
                 request_stream = function(...)
                     return assert(transport_handler)(...)
@@ -83,6 +103,7 @@ describe("agent.llm.retry 三类分级退避重试", function()
                 now = function() return now_ticks end,
                 timeout = function() end,
                 sleep = function(ticks)
+                    limiter_active_at_sleep[#limiter_active_at_sleep + 1] = limiter_active
                     waited_delays[#waited_delays + 1] = ticks * 10
                     now_ticks = now_ticks + ticks
                 end,
@@ -204,6 +225,12 @@ describe("agent.llm.retry 三类分级退避重试", function()
         luassert.are.equal(11, calls)
         -- 10 次重试：第 3 次使用 Retry-After=3000ms，第 7 次及以后封顶 60000ms
         luassert.are.same({ 1000, 2000, 3000, 8000, 16000, 32000, 60000, 60000, 60000, 60000 }, waited_delays)
+        -- 每次退避等待期间均已释放并发槽位，绝不占号休眠
+        luassert.are.equal(11, limiter_acquires)
+        luassert.are.equal(0, limiter_active)
+        for _, held in ipairs(limiter_active_at_sleep) do
+            luassert.are.equal(0, held)
+        end
         -- 10 次重试仅采样记录 5 条日志（1, 2, 3, 5, 10）
         luassert.are.equal(5, #logged_retries)
         luassert.are.equal("", notices[#notices])
@@ -751,6 +778,29 @@ describe("agent.llm.retry 三类分级退避重试", function()
             luassert.are.equal("review-v2", report.reviewer_model)
             luassert.is_nil(review_bodies[1].reasoning)
             luassert.is_nil(review_bodies[2].reasoning)
+
+            -- 4) subagent 重试：配置了 subagent_model_id 时按最新值切换，留空时跟随会话模型，并按模型能力对齐思考深度
+            latest_provider = table.deep_copy(latest_provider)
+            latest_provider.revision = "rev-p5"
+            latest_provider.subagent_model_id = "p2/judge-v1"
+            app.model_provider = latest_provider
+            local sub_agent = {
+                llm = Base:new(Provider.resolve(latest_provider, "p2/judge-v1", "high"), "subagent"),
+                set_llm = function(self, next_cfg) self.llm:set_config(next_cfg) end,
+            }
+            local sub_cfg_1, sub_err_1 = session:refresh_llm_for_retry(sub_agent, "subagent")
+            luassert.is_nil(sub_err_1)
+            luassert.are.equal("judge-v1", sub_cfg_1.model)
+            luassert.are.equal("high", sub_cfg_1.reasoning_effort)
+
+            latest_provider = table.deep_copy(latest_provider)
+            latest_provider.revision = "rev-p6"
+            latest_provider.subagent_model_id = ""
+            session.model_id = "p2/chat-v2"
+            local sub_cfg_2, sub_err_2 = session:refresh_llm_for_retry(sub_agent, "subagent")
+            luassert.is_nil(sub_err_2)
+            luassert.are.equal("chat-v2", sub_cfg_2.model)
+            luassert.are.equal("high", sub_cfg_2.reasoning_effort)
 
             purpose_scope:restore()
         end)

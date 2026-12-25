@@ -341,4 +341,82 @@ describe("Agent 多供应商模型服务", function()
         assert.is_false(store.save_model_provider("old", {}))
         assert.has_error(function() store.save_model_provider("other", {}) end)
     end)
+
+    it("校验子智能体专用模型与全局最大并发请求数（1–100），保存成功后同步叫号机上限", function()
+        local args = form()
+        args.subagent_model_id = "deepseek/review"
+        args.max_concurrent_requests = 16
+        local validated = assert(Provider.validate(args))
+        assert.equal("deepseek/review", validated.subagent_model_id)
+        assert.equal(16, validated.max_concurrent_requests)
+        assert.equal(16, Provider.effective_max_concurrent_requests(validated))
+
+        local view = Provider.admin_view(validated)
+        assert.equal("deepseek/review", view.subagent_model_id)
+        assert.equal(16, view.max_concurrent_requests)
+
+        -- 留空 subagent_model_id 与 0/nil 并发上限均按默认值处理
+        local default_args = form()
+        default_args.subagent_model_id = ""
+        default_args.max_concurrent_requests = 0
+        local with_default = assert(Provider.validate(default_args))
+        assert.equal("", with_default.subagent_model_id)
+        assert.equal(10, with_default.max_concurrent_requests)
+        assert.equal(10, Provider.admin_view(nil).max_concurrent_requests)
+        assert.equal("", Provider.admin_view(nil).subagent_model_id)
+
+        -- 越界与无效模型键直接拒绝
+        local bad_subagent = form()
+        bad_subagent.subagent_model_id = "deepseek/missing"
+        assert.is_nil(Provider.validate(bad_subagent))
+        for _, bad_limit in ipairs({ -1, 101, 2.5, "10" }) do
+            local bad = form()
+            bad.max_concurrent_requests = bad_limit
+            assert.is_nil(Provider.validate(bad))
+        end
+
+        -- 管理员保存成功后向 .llm_limiter 同步并发上限；冲突或校验失败不调用
+        local synced_limits = {}
+        local save_ok = true
+        scope = Scope.new({
+            ["agent.handler"] = false,
+            ["agent.persistence"] = {
+                save_model_provider = function(_, doc)
+                    if not save_ok then return false end
+                    doc.revision = "rev-2"
+                    return true
+                end,
+            },
+            ["agent.llm.limiter"] = {
+                set_limit = function(limit)
+                    synced_limits[#synced_limits + 1] = limit
+                    return true
+                end,
+            },
+            log = { info = function() end, failure = function() end },
+        })
+        local Handler = require("agent.handler")
+        local fake_app = {
+            identity = { user_id = "admin-1" },
+            model_provider = { revision = "rev-1", providers = validated.providers },
+        }
+
+        local req = form()
+        req.revision = "rev-1"
+        req.subagent_model_id = "deepseek/review"
+        req.max_concurrent_requests = 4
+        local res = Handler.REQUEST.AgentModelProviderSetReq(fake_app, req, true)
+        assert.equal(error_code.succ, res.ret)
+        assert.same({ 4 }, synced_limits)
+        assert.equal("deepseek/review", fake_app.model_provider.subagent_model_id)
+        assert.equal(4, fake_app.model_provider.max_concurrent_requests)
+
+        -- 版本冲突时不更新叫号机
+        save_ok = false
+        req.revision = "rev-2"
+        req.max_concurrent_requests = 8
+        local conflict_res = Handler.REQUEST.AgentModelProviderSetReq(fake_app, req, true)
+        assert.equal(error_code.fail, conflict_res.ret)
+        assert.same({ 4 }, synced_limits)
+    end)
 end)

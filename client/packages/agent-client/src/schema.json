@@ -120,6 +120,7 @@
                 "AgentModelProvider": {
                   "fields": {
                     "default_model_id": { "id": 3, "type": "string" },
+                    "max_concurrent_requests": { "id": 7, "type": "uint32" },
                     "permission_model_id": { "id": 4, "type": "string" },
                     "providers": {
                       "id": 2,
@@ -127,6 +128,7 @@
                       "type": "ModelProviderEntry"
                     },
                     "revision": { "id": 1, "type": "string" },
+                    "subagent_model_id": { "id": 6, "type": "string" },
                     "supported_api_modes": {
                       "id": 5,
                       "rule": "repeated",
@@ -164,13 +166,15 @@
                 "AgentModelProviderSetReq": {
                   "fields": {
                     "default_model_id": { "id": 3, "type": "string" },
+                    "max_concurrent_requests": { "id": 6, "type": "uint32" },
                     "permission_model_id": { "id": 4, "type": "string" },
                     "providers": {
                       "id": 2,
                       "rule": "repeated",
                       "type": "ModelProviderEntryInput"
                     },
-                    "revision": { "id": 1, "type": "string" }
+                    "revision": { "id": 1, "type": "string" },
+                    "subagent_model_id": { "id": 5, "type": "string" }
                   }
                 },
                 "AgentModelProviderSetRes": {
@@ -391,6 +395,7 @@
                       "rule": "repeated",
                       "type": "AgentProject"
                     },
+                    "subagent_model_id": { "id": 14, "type": "string" },
                     "user_id": { "id": 1, "type": "string" },
                     "username": { "id": 2, "type": "string" }
                   }
@@ -619,7 +624,8 @@
                     "read_only": { "id": 6, "type": "bool" },
                     "reasoning_effort": { "id": 9, "type": "string" },
                     "recovery_notice": { "id": 5, "type": "string" },
-                    "session": { "id": 1, "type": "SessionState" }
+                    "session": { "id": 1, "type": "SessionState" },
+                    "subagent_model_id": { "id": 13, "type": "string" }
                   }
                 },
                 "CompactionBlock": {

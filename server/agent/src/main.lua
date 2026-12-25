@@ -1,4 +1,4 @@
-require("platform.app_host").start(function()
+require("platform.app_host").start(function(node)
     local config = require("etc.cfg").agent
     local Workspace = require("agent.workspace")
     local log = require("log")
@@ -8,4 +8,5 @@ require("platform.app_host").start(function()
             log.failure("agent", "clean_tmp", err)
         end
     end
+    node:launch("llm_limiter", 1, nil, ".llm_limiter")
 end)

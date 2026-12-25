@@ -5,11 +5,13 @@ local Scope = require("testkit.modules")
 ---@diagnostic disable-next-line: assign-type-mismatch
 local luassert = assert
 
-local current_httpc
+local current_httpc, limiter_events, limiter_acquire_hook
 local scope, llm
 
 local function setup_env()
     if scope then scope:restore() end
+    limiter_events = {}
+    limiter_acquire_hook = nil
     local transport_proxy = {}
     transport_proxy.request_stream = function(...)
         assert(current_httpc, "测试未配置 Skynet HTTP 客户端")
@@ -21,6 +23,25 @@ local function setup_env()
         ["agent.llm.adapters.openai_responses"] = false,
         ["agent.llm.openai.client"] = false,
         ["agent.llm.openai.transport"] = transport_proxy,
+        ["agent.llm.limiter"] = {
+            acquire = function(purpose, request, run)
+                if limiter_acquire_hook then
+                    return limiter_acquire_hook(purpose, request, run)
+                end
+                local entry = { purpose = purpose, released = false }
+                limiter_events[#limiter_events + 1] = entry
+                return setmetatable({ released = false }, {
+                    __index = {
+                        release = function(self)
+                            if self.released then return end
+                            self.released = true
+                            entry.released = true
+                        end,
+                    },
+                    __close = function(self) self:release() end,
+                }), nil
+            end,
+        },
         skynet = { now = function() return 0 end, timeout = function() end },
         log = { info = function() end, failure = function() end },
     })
@@ -684,5 +705,68 @@ describe("agent.llm.base", function()
             luassert.is_nil(bad_text)
             luassert.are.equal("llm_unsupported_api_mode", bad_err.code)
         end
+    end)
+
+    it("流式请求通过并发叫号机按用途领号并在正常返回或回调异常时通过 <close> 释放槽位", function()
+        local fake = FakeHttp.new({
+            chunks = {
+                event({ type = "response.output_text.delta", delta = "子任务结果" }),
+                completed_event(),
+            },
+        })
+        current_httpc = fake:as_transport()
+        local sub_model = llm:new({
+            api_key = "secret",
+            base_url = "https://api.deepseek.com/",
+            model = "deepseek-flash",
+        }, "subagent")
+        local text, err = stream(sub_model, { { role = "user", content = "hi" } }, function() end)
+        luassert.is_nil(err)
+        luassert.are.equal("子任务结果", text)
+        luassert.are.equal(1, #limiter_events)
+        luassert.are.equal("subagent", limiter_events[1].purpose)
+        luassert.is_true(limiter_events[1].released)
+
+        -- 回调异常同样触发 <close> 释放槽位
+        local fail_fake = FakeHttp.new({
+            chunks = {
+                event({ type = "response.output_text.delta", delta = "boom" }),
+            },
+        })
+        current_httpc = fail_fake:as_transport()
+        local fail_text, fail_err = stream(sub_model, { { role = "user", content = "hi" } }, function()
+            error("consumer crash")
+        end)
+        luassert.is_nil(fail_text)
+        luassert.are.equal("llm_http_read_failed", fail_err.code)
+        luassert.are.equal(2, #limiter_events)
+        luassert.is_true(limiter_events[2].released)
+    end)
+
+    it("排队等待并发槽位期间取消会触发 request.limiter_cancel 并立刻返回 llm_cancelled", function()
+        local fake = FakeHttp.new({})
+        local model = new_model(fake)
+        local run = require("agent.run"):new()
+        local cancel_invoked = false
+        limiter_acquire_hook = function(_, request)
+            request.limiter_cancel = function()
+                cancel_invoked = true
+            end
+            coroutine.yield("queued")
+            return nil, require("agent.run").error("llm_cancelled", "用户已取消生成")
+        end
+        local result_pack
+        local co = coroutine.create(function()
+            result_pack = table.pack(stream(model, { { role = "user", content = "hi" } }, function() end, run))
+        end)
+        luassert.are.same({ true, "queued" }, { coroutine.resume(co) })
+        luassert.is_not_nil(run.llm_request)
+        run:cancel()
+        luassert.is_true(cancel_invoked)
+        luassert.is_true(coroutine.resume(co))
+        luassert.is_nil(result_pack[1])
+        luassert.are.equal("llm_cancelled", result_pack[2].code)
+        luassert.is_nil(run.llm_request)
+        luassert.are.equal(0, #fake.requests)
     end)
 end)

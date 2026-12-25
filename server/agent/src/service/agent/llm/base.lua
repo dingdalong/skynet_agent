@@ -26,7 +26,7 @@ local log = require("log")
 ---@field name string?
 ---@field arguments string?
 ---@field output string|table?
----@field source 'app'|'environment'|'project'|'user'|'model'|'tool'|'compaction'|nil 内部宿主来源，不发送给供应商
+---@field source 'app'|'environment'|'project'|'user'|'model'|'tool'|'compaction'|'task_event'|nil 内部宿主来源，不发送给供应商
 
 ---@class llm.Response
 ---@field output llm.Message[]
@@ -88,18 +88,25 @@ end
 ---@field new fun(self: llm.Request): llm.Request
 ---@field cancelled boolean
 ---@field stream agent.llm.openai.ResponseStream?
+---@field limiter_cancel (fun())?
 ---@field close_error string?
 Base.Request = class()
 
 function Base.Request:ctor()
     self.cancelled = false
     self.stream = nil
+    self.limiter_cancel = nil
     self.close_error = nil
 end
 
 ---@return boolean
 function Base.Request:cancel()
     self.cancelled = true
+    local cancel_limiter = self.limiter_cancel
+    self.limiter_cancel = nil
+    if cancel_limiter then
+        pcall(cancel_limiter)
+    end
     if self.stream then
         local ok, err = pcall(self.stream.close, self.stream)
         if not ok then
@@ -231,8 +238,20 @@ function Base:stream(input, callbacks, run, options)
             on_status(type(notice) == "string" and notice or "")
         end or nil
 
-        local ok, text, err, response = pcall(adapter.stream, client, input, text_cb, request, current_options,
-            reasoning_cb, config.image_input == true, status_cb)
+        local lease, limit_err = require("agent.llm.limiter").acquire(call_purpose, request, run)
+        if not lease then
+            if run[field] == request then run[field] = nil end
+            set_notice("")
+            return nil, limit_err
+        end
+
+        local ok, text, err, response
+        do
+            local _slot <close> = lease
+            local _ = _slot
+            ok, text, err, response = pcall(adapter.stream, client, input, text_cb, request, current_options,
+                reasoning_cb, config.image_input == true, status_cb)
+        end
         if status_cb then status_cb("") end
         if run[field] == request then run[field] = nil end
         if response and response.usage then

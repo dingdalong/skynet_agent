@@ -10,6 +10,21 @@ function FakeLlm.new(overrides)
     overrides["agent.llm.base"] = false
     overrides["agent.llm.registry"] = false
     overrides["agent.llm.adapters.openai_responses"] = false
+    if overrides["agent.llm.limiter"] == nil then
+        overrides["agent.llm.limiter"] = {
+            acquire = function()
+                return setmetatable({ released = false }, {
+                    __index = {
+                        release = function(self) self.released = true end,
+                    },
+                    __close = function(self) self:release() end,
+                }), nil
+            end,
+            release = function() end,
+            cancel = function() end,
+            set_limit = function() return true end,
+        }
+    end
     overrides.log = { info = function() end, failure = function() end }
     if overrides.skynet == nil then
         overrides.skynet = {

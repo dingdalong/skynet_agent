@@ -333,6 +333,13 @@ function AgentSession:permission_model_id(model_id)
     return model_id
 end
 
+function AgentSession:subagent_model_id(model_id)
+    local provider = self.owner.model_provider
+    local id = provider and provider.subagent_model_id
+    if id and id ~= "" then return id end
+    return model_id
+end
+
 function AgentSession:open_agent()
     local owner, model_id = self.owner, self.model_id
     local project_root, item = require("agent.projects").cloud(owner, self.cloud_project, self.project_id)
@@ -477,6 +484,7 @@ function AgentSession:_build_snapshot(start, messages)
         cloud_project = self.cloud_project,
         model_id = self.model_id,
         permission_model_id = self:permission_model_id(self.model_id),
+        subagent_model_id = self:subagent_model_id(self.model_id),
         reasoning_effort = self:effective_reasoning_effort(),
         context_tokens = context_tokens,
         context_compaction_tokens = context_compaction_tokens,
@@ -1180,7 +1188,7 @@ end
 
 ---在 LLM 重试前重读最新供应商配置与当前会话模型选择（绕过运行中 provider_revision 变化跳过同步的问题）。
 ---@param target_agent agent?
----@param purpose "main"|"permission"|"compaction"
+---@param purpose "main"|"permission"|"compaction"|"subagent"
 ---@return llm.Config?, agent.Error?
 function AgentSession:refresh_llm_for_retry(target_agent, purpose)
     local ok_doc, latest_doc = pcall(require("agent.persistence").model_provider)
@@ -1191,6 +1199,21 @@ function AgentSession:refresh_llm_for_retry(target_agent, purpose)
     local provider = self.owner.model_provider
     if not provider then
         return nil, Run.error("llm_invalid_config", "Agent 管理员尚未配置模型服务")
+    end
+    if purpose == "subagent" then
+        local sub_model_id = self:subagent_model_id(self.model_id)
+        if not Provider.contains(provider, sub_model_id) then
+            return nil, Run.error("llm_invalid_config", "子智能体模型不可用，请重新配置")
+        end
+        local sub_effort = Provider.resolve_reasoning_effort(provider, sub_model_id, self.reasoning_effort)
+        local sub_cfg = Provider.resolve(provider, sub_model_id, sub_effort)
+        local perm_model_id = self:permission_model_id(self.model_id)
+        local perm_cfg = Provider.contains(provider, perm_model_id)
+            and Provider.resolve(provider, perm_model_id, false) or nil
+        if target_agent then
+            target_agent:set_llm(sub_cfg, perm_cfg)
+        end
+        return sub_cfg, nil
     end
     local target_model_id = purpose == "permission" and self:permission_model_id(self.model_id) or self.model_id
     if not Provider.contains(provider, target_model_id) then
