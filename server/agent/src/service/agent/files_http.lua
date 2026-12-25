@@ -878,6 +878,144 @@ local function open_archive(service, context, identity, stream_id, query)
     end)
 end
 
+local function format_export_time(ms)
+    local sec = math.floor((tonumber(ms) or 0) / 1000)
+    if sec <= 0 then return "" end
+    return os.date("%Y-%m-%d %H:%M:%S", sec)
+end
+
+local EXPORT_TOOL_OUTPUT_MAX_BYTES = 2048
+
+---@param stream table
+---@param row table
+---@param out string[]
+local function append_export_row(stream, row, out)
+    local ok_dec, d = pcall(cjson.decode, row.payload)
+    if not ok_dec or type(d) ~= "table" then return end
+    local enum = require("enum")
+    local kind = row.kind
+    if kind == "ask" then
+        stream.assistant_opened = false
+        local ts = format_export_time(d.time or row.created_at)
+        out[#out + 1] = ts ~= "" and ("## 用户（" .. ts .. "）\n\n") or "## 用户\n\n"
+        if type(d.text) == "string" and d.text ~= "" then
+            out[#out + 1] = d.text .. "\n\n"
+        end
+        if type(d.attachments) == "table" and #d.attachments > 0 then
+            for _, att in ipairs(d.attachments) do
+                if type(att) == "table" then
+                    local label = att.kind == "image" and "图片附件" or "文件附件"
+                    out[#out + 1] = string.format("- %s：`%s`\n", label, tostring(att.name or att.path or "attachment"))
+                end
+            end
+            out[#out + 1] = "\n"
+        end
+    elseif kind == "steer" then
+        if type(d.text) == "string" and d.text ~= "" then
+            out[#out + 1] = "> **中途补充**：" .. d.text:gsub("\r?\n", "\n> ") .. "\n\n"
+        end
+    elseif kind == "response" then
+        if not stream.assistant_opened then
+            stream.assistant_opened = true
+            out[#out + 1] = "## 助手\n\n"
+        end
+        if type(d.text) == "string" and d.text ~= "" then
+            out[#out + 1] = d.text .. "\n\n"
+        end
+        if type(d.calls) == "table" and #d.calls > 0 then
+            for _, call in ipairs(d.calls) do
+                if type(call) == "table" and type(call.name) == "string" then
+                    out[#out + 1] = string.format("- 调用工具：`%s`\n", call.name)
+                end
+            end
+            out[#out + 1] = "\n"
+        end
+    elseif kind == "result" then
+        local tool = type(d.tool) == "table" and d.tool or nil
+        local result = type(d.result) == "table" and d.result or nil
+        local name = tool and tostring(tool.name or "") or ""
+        local status = tool and tostring(tool.status or "") or
+            (result and result.ok == false and "failed" or "completed")
+        if name ~= "" then
+            out[#out + 1] = string.format("- 工具结果（`%s`）：%s\n", name, status)
+        end
+        local detail = result and (result.error or result.output) or nil
+        if type(detail) == "string" and detail:match("%S") then
+            local truncated = detail
+            if #truncated > EXPORT_TOOL_OUTPUT_MAX_BYTES then
+                truncated = require("agent.tools").truncate_utf8(truncated, EXPORT_TOOL_OUTPUT_MAX_BYTES) .. "\n…（已截断）"
+            end
+            out[#out + 1] = "\n```text\n" .. truncated:gsub("```", "'''") .. "\n```\n\n"
+        end
+    elseif kind == "compaction" then
+        if d.status == "completed" then
+            out[#out + 1] = "> *已自动压缩上下文*\n\n"
+        end
+    elseif kind == "finish" then
+        if not stream.assistant_opened and type(d.content) == "string" and d.content ~= "" then
+            stream.assistant_opened = true
+            out[#out + 1] = "## 助手\n\n" .. d.content .. "\n\n"
+        end
+        if d.status == enum.message_status.cancelled then
+            out[#out + 1] = "*（本轮任务已停止）*\n\n"
+        elseif d.status == enum.message_status.failed then
+            local msg = type(d.error) == "table" and tostring(d.error.message or "请求失败") or "请求失败"
+            out[#out + 1] = "*（本轮任务失败：" .. msg .. "）*\n\n"
+        end
+        out[#out + 1] = "---\n\n"
+        stream.assistant_opened = false
+    end
+end
+
+---@param service agent.Service
+---@param context base.CommandContext
+---@param identity table
+---@param stream_id string
+---@param query table<string, string>
+---@return table
+local function open_session_export(service, context, identity, stream_id, query)
+    local session_id = query.session_id
+    if type(session_id) ~= "string" or session_id == "" or #session_id > 128 or not session_id:match("^[%w_-]+$") then
+        return json_error(400, "会话标识无效")
+    end
+    return service:_run_locked(identity.user_id, function()
+        local app, err_status, err_msg = service:_ensure_app(context, identity)
+        if not app then
+            return json_error(err_status or 503, err_msg or "应用服务暂不可用")
+        end
+        local session = app.sessions[session_id]
+        if not session then
+            return json_error(404, "会话不存在")
+        end
+        local title = type(session.title) == "string" and session.title ~= "" and session.title or "会话"
+        local cloud_project = type(session.cloud_project) == "string" and session.cloud_project or ""
+        local filename = sanitize_attachment_name(title) .. ".md"
+        register_stream(service, app, {
+            id = stream_id,
+            kind = "session_export",
+            user_id = identity.user_id,
+            username = identity.username,
+            session_id = session_id,
+            title = title,
+            cloud_project = cloud_project,
+            after_seq = 0,
+            header_sent = false,
+            assistant_opened = false,
+        })
+        return {
+            mode = "download",
+            status = 200,
+            headers = {
+                ["content-type"] = "text/markdown; charset=utf-8",
+                ["content-disposition"] = build_content_disposition(filename),
+                ["x-content-type-options"] = "nosniff",
+                ["cache-control"] = "private, no-store",
+                ["content-security-policy"] = "sandbox",
+            },
+        }
+    end)
+end
+
 ---处理 Gateway 转发的统一文件 HTTP 开启请求。
 ---@param service agent.Service
 ---@param context base.CommandContext
@@ -908,6 +1046,9 @@ function FilesHttp.open(service, context, identity, stream_id, meta)
     end
     if method == "GET" and path == "/files/archive" then
         return open_archive(service, context, identity, stream_id, query)
+    end
+    if method == "GET" and path == "/sessions/export" then
+        return open_session_export(service, context, identity, stream_id, query)
     end
     if method == "DELETE" and path == "/files" then
         return handle_delete(service, context, identity, query)
@@ -1079,9 +1220,52 @@ end
 ---@return table
 function FilesHttp.read(service, stream_id)
     local stream = service.http_streams[stream_id]
-    if not stream or (stream.kind ~= "download" and stream.kind ~= "archive") or stream.aborted or not service.available then
+    if not stream
+        or (stream.kind ~= "download" and stream.kind ~= "archive" and stream.kind ~= "session_export")
+        or stream.aborted or not service.available then
         if stream then abort_stream(service, stream) end
         return { error = "下载任务已中止或不存在" }
+    end
+    if stream.kind == "session_export" then
+        local Store = require("agent.persistence")
+        local out = {}
+        if not stream.header_sent then
+            stream.header_sent = true
+            out[#out + 1] = "# " .. stream.title .. "\n\n"
+            if stream.cloud_project ~= "" then
+                out[#out + 1] = "- 项目：" .. stream.cloud_project .. "\n"
+            end
+            out[#out + 1] = "- 会话 ID：" .. stream.session_id .. "\n\n---\n\n"
+        end
+        while true do
+            if stream.aborted or not service.available then
+                abort_stream(service, stream)
+                return { error = "导出任务已中止" }
+            end
+            stream.last_active = skynet.now()
+            local ok_rows, rows = pcall(Store.find_history_seq_page, stream.user_id, stream.session_id,
+                stream.after_seq, 64)
+            if not ok_rows or type(rows) ~= "table" then
+                abort_stream(service, stream)
+                return { error = "读取会话历史失败" }
+            end
+            for _, row in ipairs(rows) do
+                if math.type(row.seq) == "integer" and row.seq > stream.after_seq then
+                    stream.after_seq = row.seq
+                end
+                append_export_row(stream, row, out)
+            end
+            local eof = #rows < 64
+            if eof then
+                abort_stream(service, stream)
+                return { chunk = table.concat(out), eof = true }
+            end
+            local chunk = table.concat(out)
+            if #chunk > 0 then
+                return { chunk = chunk, eof = false }
+            end
+            skynet.yield()
+        end
     end
     if stream.kind == "archive" then
         while true do

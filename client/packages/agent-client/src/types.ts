@@ -113,6 +113,8 @@ export interface ChatSession {
         pending_question?: PendingQuestion | null;
         pending_steers?: SteerMessage[];
         status_notice?: string;
+        pinned?: boolean;
+        title_locked?: boolean;
     };
     model_id: string;
     permission_model_id: string;
@@ -225,6 +227,19 @@ export interface CloudStorageLimit {
     default_limit_mib: number;
     overridden: boolean;
 }
+export interface SessionSearchHit {
+    session_id: string;
+    title: string;
+    cloud_project: string;
+    snippet: string;
+    matched_at: number;
+}
+export interface SessionSearchState {
+    query: string;
+    status: "idle" | "loading" | "ready" | "error";
+    hits: SessionSearchHit[];
+    error: string;
+}
 export interface CloudStorage {
     usage: CloudStorageUsage | null;
     policy: CloudStorageLimit | null;
@@ -271,6 +286,7 @@ export interface AgentState {
     notice: string;
     projects: AgentProject[];
     projectPreferences: Record<string, string>;
+    sessionSearch?: SessionSearchState;
     cloudStorage: CloudStorage;
     modelProvider: {
         settings: AgentModelProvider | null;

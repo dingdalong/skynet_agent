@@ -7,6 +7,7 @@ local Prompts = {}
 ---@field permission_judge string
 ---@field compaction string?
 ---@field ai_review string?
+---@field title_summary string?
 
 ---@class agent.PromptFacts
 ---@field workspace string
@@ -28,7 +29,9 @@ end
 ---@return agent.PromptTemplates
 function Prompts.load_templates()
     local templates = {}
-    for _, name in ipairs({ "base", "tools", "permissions", "permission_judge", "compaction", "ai_review" }) do
+    for _, name in ipairs({
+        "base", "tools", "permissions", "permission_judge", "compaction", "ai_review", "title_summary",
+    }) do
         local path = "src/service/agent/prompts/templates/" .. name .. ".md"
         local file, open_error = io.open(path, "rb")
         assert(file, "无法读取提示词模板 " .. path .. ": " .. tostring(open_error))
@@ -110,6 +113,28 @@ function Prompts.ai_review_messages(templates, evidence)
     return {
         { role = "system", source = "app", content = template(templates, "ai_review") },
         { role = "user",   source = "app", content = evidence },
+    }
+end
+
+---@param templates agent.PromptTemplates
+---@param user_text string
+---@param assistant_text string
+---@return llm.Message[]
+function Prompts.title_summary_messages(templates, user_text, assistant_text)
+    assert(type(user_text) == "string", "标题总结的用户提问必须是字符串")
+    assert(type(assistant_text) == "string", "标题总结的助手回复必须是字符串")
+    local content = table.concat({
+        "<conversation_excerpt>",
+        "【用户提问】",
+        user_text,
+        "",
+        "【助手首轮回复摘要】",
+        assistant_text,
+        "</conversation_excerpt>",
+    }, "\n")
+    return {
+        { role = "system", source = "app", content = template(templates, "title_summary") },
+        { role = "user",   source = "app", content = content },
     }
 end
 

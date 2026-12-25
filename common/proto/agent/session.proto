@@ -171,6 +171,39 @@ message AgentSessionDeleteRes {
   int32 ret = 1;
   ErrorInfo error = 2;
 }
+
+message AgentSessionUpdateReq {
+  string session_id = 1;
+  oneof change {
+    string title = 2;
+    bool pinned = 3;
+  }
+}
+
+message AgentSessionUpdateRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  ChatSession chat_session = 3;
+}
+
+message SessionSearchHit {
+  string session_id = 1;
+  string title = 2;
+  string cloud_project = 3;
+  string snippet = 4;
+  uint64 matched_at = 5;
+}
+
+message AgentSessionSearchReq {
+  string query = 1;
+  uint32 limit = 2;
+}
+
+message AgentSessionSearchRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  repeated SessionSearchHit hits = 3;
+}
 message AgentProjectsChangedNtf {}
 
 message AgentStorageUsageReq {}

@@ -172,4 +172,8 @@ function REQUEST:AgentSessionDeleteReq(args)
     return attempt(require("agent.projects").delete_session, self, args)
 end
 
+function REQUEST:AgentSessionUpdateReq(args)
+    return self:update_session(args)
+end
+
 return { REQUEST = REQUEST }

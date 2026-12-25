@@ -146,6 +146,8 @@ message SessionState {
   PendingQuestion pending_question = 9;
   repeated SteerMessage pending_steers = 10;
   string status_notice = 12;
+  bool pinned = 13;
+  bool title_locked = 14;
 }
 
 message ChatSession {

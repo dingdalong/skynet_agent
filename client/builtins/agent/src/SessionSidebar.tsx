@@ -29,11 +29,14 @@ import {
 } from "@astryxdesign/core";
 import {
     ArrowPathIcon,
+    BookmarkIcon,
     CloudIcon,
     Cog6ToothIcon,
     EllipsisHorizontalIcon,
+    MagnifyingGlassIcon,
     SignalIcon,
 } from "@heroicons/react/24/outline";
+import { app } from "@skynet/app-sdk";
 import { draftProject } from "@skynet/agent-client/selectors";
 import type { AgentState, ChatSession } from "@skynet/agent-client/types";
 import {
@@ -188,6 +191,46 @@ function SessionGroups({
     );
     const [showAllProjects, setShowAllProjects] = useState(false);
 
+    const trimmedQuery = query.trim();
+    const online = state.connection.status === "online";
+    const remoteSearchQuery = state.sessionSearch?.query ?? "";
+    useEffect(() => {
+        if (isCollapsed || !online || runningOnly || !trimmedQuery) {
+            if (!trimmedQuery && remoteSearchQuery) {
+                void app.command("session.search", { query: "" });
+            }
+            return;
+        }
+        const timer = window.setTimeout(() => {
+            void app.command("session.search", {
+                query: trimmedQuery,
+                limit: 20,
+            });
+        }, 300);
+        return () => window.clearTimeout(timer);
+    }, [isCollapsed, online, runningOnly, remoteSearchQuery, trimmedQuery]);
+
+    const activeSearch =
+        !isCollapsed &&
+        !runningOnly &&
+        trimmedQuery.length > 0 &&
+        state.sessionSearch?.query === trimmedQuery
+            ? state.sessionSearch
+            : null;
+    const contentHits = useMemo(
+        () =>
+            (activeSearch?.hits ?? []).filter((hit) =>
+                Boolean(state.sessions[hit.session_id]),
+            ),
+        [activeSearch?.hits, state.sessions],
+    );
+    const hasContentSearchSection = Boolean(
+        activeSearch &&
+        (activeSearch.status === "loading" ||
+            contentHits.length > 0 ||
+            activeSearch.error),
+    );
+
     useEffect(() => {
         setSearchCollapsed({});
     }, [query, runningOnly]);
@@ -243,7 +286,7 @@ function SessionGroups({
         firstNonEmptyKey,
     ]);
 
-    if (!groups.length) {
+    if (!groups.length && !hasContentSearchSection) {
         if (isCollapsed) return null;
         return (
             <EmptyState
@@ -286,227 +329,342 @@ function SessionGroups({
     const hiddenProjectCount = groups.length - visibleGroups.length;
 
     return (
-        <SideNavSection title="项目">
-            {visibleGroups.map((group) => {
-                const hasSessions = group.sessions.length > 0;
-                const isGroupExpanded = searching
-                    ? !searchCollapsed[group.key]
-                    : !!expanded[group.key];
-                const visibleSessions = selectVisibleGroupSessions(
-                    group.sessions,
-                    {
-                        isCollapsed,
-                        searching,
-                        expandedList: !!expandedLists[group.key],
-                        selectedId,
-                        visibleLimit: VISIBLE_SESSIONS_LIMIT,
-                        collapsedLimit: COLLAPSED_SESSIONS_LIMIT,
-                    },
-                );
-                const hiddenCount =
-                    group.sessions.length - visibleSessions.length;
-                const canToggleLimit =
-                    !searching &&
-                    !isCollapsed &&
-                    group.sessions.length > VISIBLE_SESSIONS_LIMIT;
-                const isDraftSelected =
-                    !selectedId && group.key === activeDraftKey;
-                const isCollapsedActive =
-                    group.key === activeGroupKey &&
-                    (!isGroupExpanded || isCollapsed);
-                const groupProject = group.project;
-                return (
-                    <TitledSideNavItem
-                        key={group.key}
-                        label={group.name}
-                        showTooltip={!isCollapsed}
-                        isSelected={isDraftSelected || isCollapsedActive}
-                        icon={CloudIcon}
-                        endContent={
-                            hasSessions && !isGroupExpanded
-                                ? projectGroupEndIndicator(group.sessions)
-                                : undefined
-                        }
-                        actions={
-                            !isCollapsed ? (
-                                <ProjectActions
-                                    group={group}
-                                    online={
-                                        state.connection.status === "online" &&
-                                        !state.syncing
-                                    }
-                                    onCreate={onCreateSessionInProject}
-                                    onOpenFiles={onOpenProjectFiles}
-                                />
-                            ) : undefined
-                        }
-                        onClick={
-                            !hasSessions && groupProject
-                                ? () => onCreateSessionInProject(groupProject)
-                                : undefined
-                        }
-                        collapsible={
-                            hasSessions
-                                ? {
-                                      isCollapsed: !isGroupExpanded,
-                                      onCollapsedChange: (collapsed) => {
-                                          if (searching) {
-                                              setSearchCollapsed(
-                                                  (previous) => ({
-                                                      ...previous,
-                                                      [group.key]: collapsed,
-                                                  }),
-                                              );
-                                          } else {
-                                              setExpanded((previous) => ({
-                                                  ...previous,
-                                                  [group.key]: !collapsed,
-                                              }));
+        <>
+            {visibleGroups.length > 0 && (
+                <SideNavSection title="项目">
+                    {visibleGroups.map((group) => {
+                        const hasSessions = group.sessions.length > 0;
+                        const isGroupExpanded = searching
+                            ? !searchCollapsed[group.key]
+                            : !!expanded[group.key];
+                        const visibleSessions = selectVisibleGroupSessions(
+                            group.sessions,
+                            {
+                                isCollapsed,
+                                searching,
+                                expandedList: !!expandedLists[group.key],
+                                selectedId,
+                                visibleLimit: VISIBLE_SESSIONS_LIMIT,
+                                collapsedLimit: COLLAPSED_SESSIONS_LIMIT,
+                            },
+                        );
+                        const hiddenCount =
+                            group.sessions.length - visibleSessions.length;
+                        const canToggleLimit =
+                            !searching &&
+                            !isCollapsed &&
+                            group.sessions.length > VISIBLE_SESSIONS_LIMIT;
+                        const isDraftSelected =
+                            !selectedId && group.key === activeDraftKey;
+                        const isCollapsedActive =
+                            group.key === activeGroupKey &&
+                            (!isGroupExpanded || isCollapsed);
+                        const groupProject = group.project;
+                        return (
+                            <TitledSideNavItem
+                                key={group.key}
+                                label={group.name}
+                                showTooltip={!isCollapsed}
+                                isSelected={
+                                    isDraftSelected || isCollapsedActive
+                                }
+                                icon={CloudIcon}
+                                endContent={
+                                    hasSessions && !isGroupExpanded
+                                        ? projectGroupEndIndicator(
+                                              group.sessions,
+                                          )
+                                        : undefined
+                                }
+                                actions={
+                                    !isCollapsed ? (
+                                        <ProjectActions
+                                            group={group}
+                                            online={
+                                                state.connection.status ===
+                                                    "online" && !state.syncing
+                                            }
+                                            onCreate={onCreateSessionInProject}
+                                            onOpenFiles={onOpenProjectFiles}
+                                        />
+                                    ) : undefined
+                                }
+                                onClick={
+                                    !hasSessions && groupProject
+                                        ? () =>
+                                              onCreateSessionInProject(
+                                                  groupProject,
+                                              )
+                                        : undefined
+                                }
+                                collapsible={
+                                    hasSessions
+                                        ? {
+                                              isCollapsed: !isGroupExpanded,
+                                              onCollapsedChange: (
+                                                  collapsed,
+                                              ) => {
+                                                  if (searching) {
+                                                      setSearchCollapsed(
+                                                          (previous) => ({
+                                                              ...previous,
+                                                              [group.key]:
+                                                                  collapsed,
+                                                          }),
+                                                      );
+                                                  } else {
+                                                      setExpanded(
+                                                          (previous) => ({
+                                                              ...previous,
+                                                              [group.key]:
+                                                                  !collapsed,
+                                                          }),
+                                                      );
+                                                  }
+                                              },
                                           }
-                                      },
-                                  }
-                                : false
-                        }
-                    >
-                        {hasSessions
-                            ? [
-                                  ...visibleSessions.map((chat) => {
-                                      const sessionTitle =
-                                          chat.session.title || "新会话";
-                                      return (
-                                          <TitledSideNavItem
-                                              key={chat.session.id}
-                                              label={sessionTitle}
-                                              showTooltip={!isCollapsed}
-                                              isSelected={
-                                                  chat.session.id === selectedId
-                                              }
-                                              actions={
-                                                  !isCollapsed ? (
-                                                      <SessionActions
-                                                          chat={chat}
-                                                          online={
-                                                              state.connection
-                                                                  .status ===
-                                                                  "online" &&
-                                                              !state.syncing
-                                                          }
-                                                      />
-                                                  ) : undefined
-                                              }
-                                              endContent={sessionEndIndicator(
-                                                  chat,
-                                              )}
-                                              onClick={() =>
-                                                  onSelectSession(
-                                                      chat.session.id,
-                                                  )
-                                              }
-                                          />
-                                      );
-                                  }),
-                                  ...(isCollapsed && hiddenCount > 0
-                                      ? [
-                                            <SideNavItem
-                                                key={`${group.key}:expand-sidebar`}
-                                                label="展开侧栏查看全部"
-                                                endContent={
-                                                    <Text
-                                                        type="supporting"
-                                                        color="secondary"
-                                                        hasTabularNumbers
-                                                    >
-                                                        +
-                                                        {hiddenCount.toLocaleString(
-                                                            "zh-CN",
-                                                        )}
-                                                    </Text>
-                                                }
-                                                onClick={(event) => {
-                                                    event.stopPropagation();
-                                                    onExpandSidebar?.();
-                                                }}
-                                            />,
-                                        ]
-                                      : []),
-                                  ...(canToggleLimit
-                                      ? [
-                                            <SideNavItem
-                                                key={`${group.key}:toggle`}
-                                                label={
-                                                    hiddenCount > 0
-                                                        ? "展开显示"
-                                                        : "收起"
-                                                }
-                                                endContent={
-                                                    hiddenCount > 0 ? (
-                                                        <Text
-                                                            type="supporting"
-                                                            color="secondary"
-                                                            hasTabularNumbers
-                                                        >
-                                                            +
-                                                            {hiddenCount.toLocaleString(
-                                                                "zh-CN",
-                                                            )}
-                                                        </Text>
-                                                    ) : undefined
-                                                }
-                                                onClick={(event) => {
-                                                    event.stopPropagation();
-                                                    setExpandedLists(
-                                                        (previous) => ({
-                                                            ...previous,
-                                                            [group.key]:
-                                                                hiddenCount > 0,
-                                                        }),
-                                                    );
-                                                }}
-                                            />,
-                                        ]
-                                      : []),
-                              ]
-                            : undefined}
-                    </TitledSideNavItem>
-                );
-            })}
-            {hiddenProjectCount > 0 && (
-                <SideNavItem
-                    key="projects:more"
-                    icon={isCollapsed ? EllipsisHorizontalIcon : undefined}
-                    label={
-                        isCollapsed
-                            ? `展开侧栏查看其余 ${hiddenProjectCount.toLocaleString("zh-CN")} 个项目`
-                            : "展开更多项目"
-                    }
-                    endContent={
-                        !isCollapsed ? (
-                            <Text
-                                type="supporting"
-                                color="secondary"
-                                hasTabularNumbers
+                                        : false
+                                }
                             >
-                                +{hiddenProjectCount.toLocaleString("zh-CN")}
-                            </Text>
-                        ) : undefined
-                    }
-                    onClick={() => {
-                        if (isCollapsed) onExpandSidebar?.();
-                        else setShowAllProjects(true);
-                    }}
-                />
+                                {hasSessions
+                                    ? [
+                                          ...visibleSessions.map((chat) => {
+                                              const sessionTitle =
+                                                  chat.session.title ||
+                                                  "新会话";
+                                              return (
+                                                  <TitledSideNavItem
+                                                      key={chat.session.id}
+                                                      label={sessionTitle}
+                                                      icon={
+                                                          chat.session.pinned
+                                                              ? BookmarkIcon
+                                                              : undefined
+                                                      }
+                                                      showTooltip={!isCollapsed}
+                                                      isSelected={
+                                                          chat.session.id ===
+                                                          selectedId
+                                                      }
+                                                      actions={
+                                                          !isCollapsed ? (
+                                                              <SessionActions
+                                                                  chat={chat}
+                                                                  online={
+                                                                      state
+                                                                          .connection
+                                                                          .status ===
+                                                                          "online" &&
+                                                                      !state.syncing
+                                                                  }
+                                                              />
+                                                          ) : undefined
+                                                      }
+                                                      endContent={sessionEndIndicator(
+                                                          chat,
+                                                      )}
+                                                      onClick={() =>
+                                                          onSelectSession(
+                                                              chat.session.id,
+                                                          )
+                                                      }
+                                                  />
+                                              );
+                                          }),
+                                          ...(isCollapsed && hiddenCount > 0
+                                              ? [
+                                                    <SideNavItem
+                                                        key={`${group.key}:expand-sidebar`}
+                                                        label="展开侧栏查看全部"
+                                                        endContent={
+                                                            <Text
+                                                                type="supporting"
+                                                                color="secondary"
+                                                                hasTabularNumbers
+                                                            >
+                                                                +
+                                                                {hiddenCount.toLocaleString(
+                                                                    "zh-CN",
+                                                                )}
+                                                            </Text>
+                                                        }
+                                                        onClick={(event) => {
+                                                            event.stopPropagation();
+                                                            onExpandSidebar?.();
+                                                        }}
+                                                    />,
+                                                ]
+                                              : []),
+                                          ...(canToggleLimit
+                                              ? [
+                                                    <SideNavItem
+                                                        key={`${group.key}:toggle`}
+                                                        label={
+                                                            hiddenCount > 0
+                                                                ? "展开显示"
+                                                                : "收起"
+                                                        }
+                                                        endContent={
+                                                            hiddenCount > 0 ? (
+                                                                <Text
+                                                                    type="supporting"
+                                                                    color="secondary"
+                                                                    hasTabularNumbers
+                                                                >
+                                                                    +
+                                                                    {hiddenCount.toLocaleString(
+                                                                        "zh-CN",
+                                                                    )}
+                                                                </Text>
+                                                            ) : undefined
+                                                        }
+                                                        onClick={(event) => {
+                                                            event.stopPropagation();
+                                                            setExpandedLists(
+                                                                (previous) => ({
+                                                                    ...previous,
+                                                                    [group.key]:
+                                                                        hiddenCount >
+                                                                        0,
+                                                                }),
+                                                            );
+                                                        }}
+                                                    />,
+                                                ]
+                                              : []),
+                                      ]
+                                    : undefined}
+                            </TitledSideNavItem>
+                        );
+                    })}
+                    {hiddenProjectCount > 0 && (
+                        <SideNavItem
+                            key="projects:more"
+                            icon={
+                                isCollapsed ? EllipsisHorizontalIcon : undefined
+                            }
+                            label={
+                                isCollapsed
+                                    ? `展开侧栏查看其余 ${hiddenProjectCount.toLocaleString("zh-CN")} 个项目`
+                                    : "展开更多项目"
+                            }
+                            endContent={
+                                !isCollapsed ? (
+                                    <Text
+                                        type="supporting"
+                                        color="secondary"
+                                        hasTabularNumbers
+                                    >
+                                        +
+                                        {hiddenProjectCount.toLocaleString(
+                                            "zh-CN",
+                                        )}
+                                    </Text>
+                                ) : undefined
+                            }
+                            onClick={() => {
+                                if (isCollapsed) onExpandSidebar?.();
+                                else setShowAllProjects(true);
+                            }}
+                        />
+                    )}
+                    {showAllProjects &&
+                        !searching &&
+                        !isCollapsed &&
+                        groups.length > VISIBLE_PROJECTS_LIMIT && (
+                            <SideNavItem
+                                key="projects:less"
+                                label="收起多余项目"
+                                onClick={() => setShowAllProjects(false)}
+                            />
+                        )}
+                </SideNavSection>
             )}
-            {showAllProjects &&
-                !searching &&
-                !isCollapsed &&
-                groups.length > VISIBLE_PROJECTS_LIMIT && (
-                    <SideNavItem
-                        key="projects:less"
-                        label="收起多余项目"
-                        onClick={() => setShowAllProjects(false)}
-                    />
-                )}
-        </SideNavSection>
+            {hasContentSearchSection && activeSearch && (
+                <SideNavSection title="消息内容匹配">
+                    {activeSearch.status === "loading" &&
+                        contentHits.length === 0 && (
+                            <SideNavItem label="正在搜索消息内容…" isDisabled />
+                        )}
+                    {activeSearch.error && (
+                        <SideNavItem label={activeSearch.error} isDisabled />
+                    )}
+                    {contentHits.map((hit) => (
+                        <Button
+                            key={`search-hit:${hit.session_id}`}
+                            label={hit.title || "新会话"}
+                            variant={
+                                hit.session_id === selectedId
+                                    ? "secondary"
+                                    : "ghost"
+                            }
+                            size="sm"
+                            style={{
+                                width: "100%",
+                                height: "auto",
+                                justifyContent: "flex-start",
+                                textAlign: "left",
+                            }}
+                            onClick={() => onSelectSession(hit.session_id)}
+                        >
+                            <VStack
+                                gap={0.5}
+                                width="100%"
+                                paddingBlock={1}
+                                style={{ minWidth: 0 }}
+                            >
+                                <HStack
+                                    gap={1.5}
+                                    vAlign="center"
+                                    hAlign="between"
+                                    width="100%"
+                                    style={{ minWidth: 0 }}
+                                >
+                                    <HStack
+                                        gap={1}
+                                        vAlign="center"
+                                        style={{ minWidth: 0, flex: 1 }}
+                                    >
+                                        <Icon
+                                            icon={MagnifyingGlassIcon}
+                                            size="sm"
+                                            color="secondary"
+                                            style={{ flexShrink: 0 }}
+                                        />
+                                        <Text
+                                            size="sm"
+                                            weight="medium"
+                                            maxLines={1}
+                                        >
+                                            {hit.title || "新会话"}
+                                        </Text>
+                                    </HStack>
+                                    {hit.cloud_project && (
+                                        <Text
+                                            type="supporting"
+                                            color="secondary"
+                                            maxLines={1}
+                                            style={{ flexShrink: 0 }}
+                                        >
+                                            {hit.cloud_project}
+                                        </Text>
+                                    )}
+                                </HStack>
+                                {hit.snippet && (
+                                    <Text
+                                        type="supporting"
+                                        color="secondary"
+                                        maxLines={2}
+                                    >
+                                        {hit.snippet}
+                                    </Text>
+                                )}
+                            </VStack>
+                        </Button>
+                    ))}
+                </SideNavSection>
+            )}
+        </>
     );
 }
 

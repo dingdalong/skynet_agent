@@ -108,7 +108,33 @@ end
 
 function AgentService:handle_request(context, identity, name, args)
     self:_user(identity, context.source)
+    if name == "AgentSessionSearchReq" then
+        return self:_handle_search(identity, args)
+    end
     return self:_run_locked(identity.user_id, self._handle, self, context, identity, name, args)
+end
+
+---在用户串行锁外直接查询 MongoDB 检索历史正文，避免数据库慢查询阻塞同一用户的停止任务请求。
+---@param identity table
+---@param args table?
+---@return table
+function AgentService:_handle_search(identity, args)
+    if not self.available then
+        return { ret = error_code.server_busy, error = { message = "应用服务已下线", retryable = true } }
+    end
+    local query = type(args) == "table" and type(args.query) == "string" and args.query:match("^%s*(.-)%s*$") or ""
+    if query == "" then
+        return { ret = error_code.succ, hits = {} }
+    end
+    if #query > 256 or not utf8.len(query) then
+        return { ret = error_code.invalid_param, error = { message = "搜索关键词无效或过长" } }
+    end
+    local limit = type(args) == "table" and math.tointeger(args.limit) or 20
+    local hits, err = Store.search_history(identity.user_id, query, limit)
+    if not hits then
+        return { ret = error_code.call_fail, error = { message = err or "搜索失败，请重试", retryable = true } }
+    end
+    return { ret = error_code.succ, hits = hits }
 end
 
 function AgentService:_handle(context, identity, name, args)
@@ -116,7 +142,8 @@ function AgentService:_handle(context, identity, name, args)
     if not app then
         return { ret = rpc_ret or error_code.call_fail, error = { message = err_msg or "应用服务暂不可用", retryable = true } }
     end
-    local session = name ~= "AgentSessionDeleteReq" and app.sessions[args.session_id] or nil
+    local skip_reload = name == "AgentSessionDeleteReq" or name == "AgentSessionUpdateReq"
+    local session = (not skip_reload) and app.sessions[args.session_id] or nil
     if session and (session.unloaded or session.storage_failed and not session.run) then
         if not pcall(Store.reload, app, session) then
             return { ret = error_code.call_fail, error = { message = "会话读取失败，请重试", retryable = true } }

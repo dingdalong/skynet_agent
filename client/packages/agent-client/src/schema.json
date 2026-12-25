@@ -252,6 +252,38 @@
                     "ret": { "id": 2, "type": "int32" }
                   }
                 },
+                "AgentSessionSearchReq": {
+                  "fields": {
+                    "limit": { "id": 2, "type": "uint32" },
+                    "query": { "id": 1, "type": "string" }
+                  }
+                },
+                "AgentSessionSearchRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "hits": {
+                      "id": 3,
+                      "rule": "repeated",
+                      "type": "SessionSearchHit"
+                    },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AgentSessionUpdateReq": {
+                  "fields": {
+                    "pinned": { "id": 3, "type": "bool" },
+                    "session_id": { "id": 1, "type": "string" },
+                    "title": { "id": 2, "type": "string" }
+                  },
+                  "oneofs": { "change": { "oneof": ["title", "pinned"] } }
+                },
+                "AgentSessionUpdateRes": {
+                  "fields": {
+                    "chat_session": { "id": 3, "type": "ChatSession" },
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
                 "AgentSessionUpdatedNtf": {
                   "fields": {
                     "chat_session": { "id": 1, "type": "ChatSession" }
@@ -579,6 +611,15 @@
                     "text": { "id": 2, "type": "string" }
                   }
                 },
+                "SessionSearchHit": {
+                  "fields": {
+                    "cloud_project": { "id": 3, "type": "string" },
+                    "matched_at": { "id": 5, "type": "uint64" },
+                    "session_id": { "id": 1, "type": "string" },
+                    "snippet": { "id": 4, "type": "string" },
+                    "title": { "id": 2, "type": "string" }
+                  }
+                },
                 "SessionState": {
                   "fields": {
                     "cancelling": { "id": 7, "type": "bool" },
@@ -595,10 +636,12 @@
                       "rule": "repeated",
                       "type": "SteerMessage"
                     },
+                    "pinned": { "id": 13, "type": "bool" },
                     "revision": { "id": 4, "type": "uint32" },
                     "run_id": { "id": 6, "type": "string" },
                     "status_notice": { "id": 12, "type": "string" },
                     "title": { "id": 2, "type": "string" },
+                    "title_locked": { "id": 14, "type": "bool" },
                     "updated_at": { "id": 3, "type": "uint64" }
                   }
                 },

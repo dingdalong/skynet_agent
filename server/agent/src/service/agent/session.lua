@@ -36,6 +36,12 @@ local MESSAGE_OVERHEAD = 6
 ---@field id string
 ---@field sequence integer
 ---@field title string
+---@field pinned boolean
+---@field title_locked boolean
+---@field title_auto_generated boolean
+---@field has_session_meta boolean
+---@field _title_generating boolean
+---@field _title_run agent.Run?
 ---@field updated_at integer
 ---@field revision integer
 ---@field messages agent.session.Message[]
@@ -249,6 +255,12 @@ function AgentSession:ctor(owner, model_id, existing_id, cloud_project, reasonin
     self.saved_context = {}
     self.storage_failed = false
     self.title = "新的会话"
+    self.pinned = false
+    self.title_locked = false
+    self.title_auto_generated = false
+    self.has_session_meta = false
+    self._title_generating = false
+    self._title_run = nil
     self.updated_at = now_ms()
     self.pending_delta = nil
     self.revision = 0
@@ -443,6 +455,8 @@ function AgentSession:_build_snapshot(start, messages)
             pending_steers = self.run and #self.run.pending_steers > 0
                 and table.deep_copy(self.run.pending_steers) or nil,
             status_notice = self.run and self.run.status_notice or "",
+            pinned = self.pinned == true,
+            title_locked = self.title_locked == true,
         },
         recovery_notice = notice,
         read_only = self.read_only or self.storage_failed,
@@ -508,6 +522,185 @@ function AgentSession:_publish()
     self:_flush_delta()
     self.revision = self.revision + 1
     self.owner:publish("AgentSessionUpdatedNtf", { chat_session = self:snapshot() })
+end
+
+local MAX_MANUAL_TITLE_CHARS = 64
+local MAX_MANUAL_TITLE_BYTES = 255
+local TITLE_SUMMARY_INPUT_BYTES = 1000
+local TITLE_SUMMARY_TIMEOUT_TICKS = 1000
+
+---清洗 LLM 返回的自动标题：单行纯文本、去引号与前缀、限定 2–config.session_title_length 字符。
+---@param raw any
+---@return string?
+function AgentSession.sanitize_generated_title(raw)
+    if type(raw) ~= "string" then return nil end
+    local line
+    for candidate in raw:gmatch("[^\r\n]+") do
+        local trimmed = candidate:match("^%s*(.-)%s*$")
+        if trimmed and trimmed ~= "" then
+            line = trimmed
+            break
+        end
+    end
+    if not line then return nil end
+    -- 去除常见前缀、Markdown 包裹与成对引号/书名号（使用按字节前缀精确匹配，避免 Lua 字符集误拆多字节 UTF-8）。
+    line = line:gsub("^#+%s*", "")
+    local prefixes = { "标题：", "标题:", "標題：", "標題:", "Title:", "title:", "TITLE:" }
+    local stripped = true
+    while stripped do
+        stripped = false
+        line = line:match("^%s*(.-)%s*$") or ""
+        for _, prefix in ipairs(prefixes) do
+            if line:sub(1, #prefix) == prefix then
+                line = line:sub(#prefix + 1)
+                stripped = true
+                break
+            end
+        end
+    end
+    local pairs_to_strip = {
+        { '"', '"' }, { "'", "'" }, { "“", "”" }, { "‘", "’" },
+        { "「", "」" }, { "『", "』" }, { "《", "》" }, { "【", "】" },
+    }
+    for _ = 1, 3 do
+        line = (line:match("^%s*(.-)%s*$") or ""):gsub("^[*`_]+", ""):gsub("[*`_]+$", "")
+        for _, pair in ipairs(pairs_to_strip) do
+            local left, right = pair[1], pair[2]
+            if #line >= #left + #right
+                and line:sub(1, #left) == left
+                and line:sub(- #right) == right then
+                line = line:sub(#left + 1, #line - #right)
+            end
+        end
+    end
+    line = (line:gsub("%c", " "):gsub("%s+", " "):match("^%s*(.-)%s*$") or "")
+    local char_len = utf8.len(line)
+    if not char_len or char_len < 2 then
+        return nil
+    end
+    local max_chars = math.max(config.session_title_length or 24, 2)
+    if char_len > max_chars then
+        local cut = utf8.offset(line, max_chars + 1)
+        line = cut and line:sub(1, cut - 1) or line
+        line = line:match("^%s*(.-)%s*$") or line
+        char_len = utf8.len(line)
+        if not char_len or char_len < 2 then return nil end
+    end
+    return line
+end
+
+---更新会话标题（重命名同时锁定自动标题）或置顶状态，直接落库 sessions 集合。
+---@param args table
+---@return table
+function AgentSession:update_meta(args)
+    if self.storage_failed then return failure(error_code.fail, "会话元数据状态异常，请先重新同步") end
+    local fields, new_title, new_pinned
+    if args.title ~= nil then
+        if type(args.title) ~= "string" then
+            return failure(error_code.invalid_param, "会话标题无效")
+        end
+        local trimmed = args.title:match("^%s*(.-)%s*$") or ""
+        local char_len = utf8.len(trimmed)
+        if trimmed == "" or not char_len or trimmed:find("%c")
+            or #trimmed > MAX_MANUAL_TITLE_BYTES or char_len > MAX_MANUAL_TITLE_CHARS then
+            return failure(error_code.invalid_param, "会话标题不能为空、不含控制字符且不超过 64 字")
+        end
+        new_title = trimmed
+        fields = { title = trimmed, title_locked = true }
+    elseif type(args.pinned) == "boolean" then
+        new_pinned = args.pinned
+        fields = { pinned = args.pinned }
+    else
+        return failure(error_code.invalid_param, "缺少有效的会话变更内容")
+    end
+    local ok_saved = self.write_lock(function()
+        return require("agent.persistence").update_session_meta(self, fields, { upsert = false })
+    end)
+    if not ok_saved then
+        return failure(error_code.call_fail, "保存会话设置未确认，请重试", true)
+    end
+    if new_title ~= nil then
+        self.title = new_title
+        self.title_locked = true
+    elseif new_pinned ~= nil then
+        self.pinned = new_pinned
+    end
+    self.has_session_meta = true
+    self:_publish()
+    return {
+        ret = error_code.succ,
+        chat_session = self.unloaded and self:snapshot(0, 0) or self:snapshot(),
+    }
+end
+
+---首轮完成后异步调用无状态轻量 LLM 总结会话标题（不重试、超时 10s、不覆盖手动锁定标题）。
+---@param user_text string
+---@param assistant_text string
+function AgentSession:_maybe_generate_title(user_text, assistant_text)
+    if self.title_locked or self.title_auto_generated or self._title_generating then return end
+    if self.read_only or self.storage_failed or self.owner.closed then return end
+    local templates = self.owner.prompt_templates
+    if type(templates) ~= "table" or type(templates.title_summary) ~= "string" then return end
+    local provider = self.owner.model_provider
+    if not provider then return end
+    local target_model_id = Provider.contains(provider, self.model_id) and self.model_id or provider.default_model_id
+    if not Provider.contains(provider, target_model_id) then return end
+
+    self._title_generating = true
+    local u_text = Tools.truncate_utf8(type(user_text) == "string" and user_text or "", TITLE_SUMMARY_INPUT_BYTES)
+    local a_text = Tools.truncate_utf8(type(assistant_text) == "string" and assistant_text or "",
+        TITLE_SUMMARY_INPUT_BYTES)
+    skynet.fork(function()
+        local title_run = Run:new()
+        ---@cast title_run agent.Run
+        title_run.id = make_id("title")
+        title_run.session_id = self.id
+        self._title_run = title_run
+        local ok, err = pcall(function()
+            if self.owner.closed or self.owner.sessions[self.id] ~= self or self.title_locked then return end
+            local latest_provider = self.owner.model_provider or provider
+            local model_id = Provider.contains(latest_provider, target_model_id)
+                and target_model_id or latest_provider.default_model_id
+            if not Provider.contains(latest_provider, model_id) then return end
+            local llm_cfg = Provider.resolve(latest_provider, model_id, false)
+            llm_cfg.request_timeout_ticks = TITLE_SUMMARY_TIMEOUT_TICKS
+            local Prompts = require("agent.prompts")
+            local LlmBase = require("agent.llm.base")
+            local messages = Prompts.title_summary_messages(templates, u_text, a_text)
+            local raw = LlmBase:new(llm_cfg, "title"):stream(
+                messages,
+                { on_text = function() end, no_retry = true },
+                title_run,
+                nil
+            )
+            if not raw or title_run.cancelled or self.owner.closed then return end
+            local generated = AgentSession.sanitize_generated_title(raw)
+            if not generated then return end
+            self.write_lock(function()
+                if self.owner.closed or self.owner.sessions[self.id] ~= self
+                    or self.title_locked or self.title_auto_generated
+                    or self.read_only or self.storage_failed then
+                    return
+                end
+                local updated = require("agent.persistence").update_session_meta(
+                    self,
+                    { title = generated, title_auto_generated = true },
+                    { upsert = false }
+                )
+                if updated then
+                    self.title = generated
+                    self.title_auto_generated = true
+                    self.has_session_meta = true
+                    self:_publish()
+                end
+            end)
+        end)
+        if self._title_run == title_run then self._title_run = nil end
+        self._title_generating = false
+        if not ok then
+            log.info("agent.session", "title_summary", "session=%s skipped reason=%s", self.id, tostring(err))
+        end
+    end)
 end
 
 ---@param model_id string?
@@ -726,7 +919,9 @@ function AgentSession:send_message(args)
     run.assistant.run_id = run.id
     run.assistant.error = nil
     run.assistant.ret = nil
-    self.title = session_title(text, attachments)
+    if self.sequence == 0 and not self.title_locked then
+        self.title = session_title(text, attachments)
+    end
     self.updated_at = now_ms()
     self.run = run
     self.pending_runs[run] = true
@@ -740,7 +935,6 @@ function AgentSession:send_message(args)
         reasoning_effort = self:effective_reasoning_effort(),
         cloud_project = self.cloud_project,
         project_id = self.project_id,
-        title = self.title,
         attachments = attachments,
     })
     if not saved then
@@ -995,6 +1189,13 @@ function AgentSession:_run_request(run, text, attachments)
         assistant.error = { message = "保存结果未确认，请重新同步", retryable = false }
     end
     self:_publish()
+    if saved and assistant.status == enum.message_status.completed then
+        local title_source = text
+        if title_source == "" and attachments then
+            title_source = require("agent.files_http").summarize_attachments_text(text, attachments)
+        end
+        self:_maybe_generate_title(title_source, assistant.content or "")
+    end
 end
 
 ---@param args table
@@ -1040,6 +1241,10 @@ function AgentSession:cancel_run(args)
 end
 
 function AgentSession:close()
+    if self._title_run then
+        pcall(self._title_run.cancel, self._title_run)
+        self._title_run = nil
+    end
     if not self.agent then return end
     self.agent:close()
 end

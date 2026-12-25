@@ -207,6 +207,10 @@ local function create_service_harness(opts)
 
     local call_index = 0
     fake_llm.response_handler = function(client, input, on_delta, _, _, request_obj)
+        if type(input) == "table" and type(input[2]) == "table" and type(input[2].content) == "string"
+            and input[2].content:find("<conversation_excerpt>", 1, true) ~= nil then
+            return "自动总结标题", nil, { output = { { role = "assistant", content = "自动总结标题" } }, calls = {} }
+        end
         call_index = call_index + 1
         return state.model_fn(call_index, client, input, on_delta, request_obj)
     end

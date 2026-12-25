@@ -15,6 +15,7 @@ import {
     type DropdownMenuOption,
 } from "@astryxdesign/core";
 import {
+    ArrowDownTrayIcon,
     EllipsisHorizontalIcon,
     FolderOpenIcon,
     PencilIcon,
@@ -22,9 +23,14 @@ import {
     TrashIcon,
     BookmarkIcon,
 } from "@heroicons/react/24/outline";
-import { app } from "@skynet/app-sdk";
+import { app, http } from "@skynet/app-sdk";
 import type { ChatSession } from "@skynet/agent-client/types";
-import { validateProjectDisplayName, type ProjectGroup } from "./format";
+import {
+    buildSessionExportUrl,
+    validateProjectDisplayName,
+    validateSessionTitle,
+    type ProjectGroup,
+} from "./format";
 
 function ActionsMenu({
     label,
@@ -59,32 +65,143 @@ export function SessionActions({
     chat: ChatSession;
     online: boolean;
 }) {
-    const [confirm, setConfirm] = useState(false);
+    const [dialog, setDialog] = useState<"rename" | "delete" | null>(null);
+    const [titleInput, setTitleInput] = useState("");
+    const [titleError, setTitleError] = useState("");
     const title = chat.session.title || "新会话";
+    const pinned = Boolean(chat.session.pinned);
+    const close = () => {
+        setDialog(null);
+        setTitleError("");
+    };
+    const saveRename = () => {
+        const checked = validateSessionTitle(titleInput);
+        if (checked.error) {
+            setTitleError(checked.error);
+            return;
+        }
+        close();
+        void app.command("session.update", {
+            session_id: chat.session.id,
+            title: checked.value,
+        });
+    };
+    const exportMarkdown = () => {
+        const safeName = title.replace(/[/\\:*?"<>|\r\n]+/g, "_").trim();
+        void http.download({
+            path: buildSessionExportUrl(chat.session.id),
+            filename: `${safeName || "session"}.md`,
+        });
+    };
     return (
         <>
             <ActionsMenu
                 label={`会话「${title}」的操作`}
                 items={[
                     {
+                        label: "重命名",
+                        icon: PencilIcon,
+                        isDisabled: !online,
+                        onClick: () => {
+                            setTitleInput(title);
+                            setTitleError("");
+                            setDialog("rename");
+                        },
+                    },
+                    {
+                        label: pinned ? "取消置顶" : "置顶",
+                        icon: BookmarkIcon,
+                        isDisabled: !online,
+                        onClick: () =>
+                            void app.command("session.update", {
+                                session_id: chat.session.id,
+                                pinned: !pinned,
+                            }),
+                    },
+                    {
+                        label: "导出 Markdown",
+                        icon: ArrowDownTrayIcon,
+                        isDisabled: !online,
+                        onClick: exportMarkdown,
+                    },
+                    { type: "divider" },
+                    {
                         label: "删除会话",
                         icon: TrashIcon,
                         variant: "destructive",
                         isDisabled: !online,
-                        onClick: () => setConfirm(true),
+                        onClick: () => setDialog("delete"),
                     },
                 ]}
             />
+            <Dialog
+                purpose="form"
+                isOpen={dialog === "rename"}
+                onOpenChange={(open) => {
+                    if (!open) close();
+                }}
+            >
+                <Layout
+                    header={
+                        <DialogHeader title="重命名会话" onOpenChange={close} />
+                    }
+                    content={
+                        <LayoutContent>
+                            <TextInput
+                                label="会话标题"
+                                enterKeyHint="done"
+                                hasAutoFocus
+                                value={titleInput}
+                                onChange={(value) => {
+                                    setTitleInput(value);
+                                    if (titleError) setTitleError("");
+                                }}
+                                status={
+                                    titleError
+                                        ? { type: "error", message: titleError }
+                                        : undefined
+                                }
+                                onKeyDown={(e) => {
+                                    if (
+                                        e.key === "Enter" &&
+                                        !e.nativeEvent.isComposing
+                                    )
+                                        saveRename();
+                                }}
+                            />
+                        </LayoutContent>
+                    }
+                    footer={
+                        <LayoutFooter>
+                            <HStack gap={2} hAlign="end">
+                                <Button
+                                    label="取消"
+                                    variant="secondary"
+                                    onClick={close}
+                                />
+                                <Button
+                                    label="保存"
+                                    variant="primary"
+                                    isDisabled={!titleInput.trim() || !online}
+                                    onClick={saveRename}
+                                />
+                            </HStack>
+                        </LayoutFooter>
+                    }
+                />
+            </Dialog>
             <AlertDialog
-                isOpen={confirm}
-                onOpenChange={setConfirm}
+                isOpen={dialog === "delete"}
+                onOpenChange={(open) => {
+                    if (!open) close();
+                }}
                 title={`删除会话「${title}」？`}
                 description="此会话的历史和草稿将永久删除。项目文件会保留。"
                 actionLabel="删除会话"
                 cancelLabel="取消"
                 actionVariant="destructive"
                 onAction={() => {
-                    setConfirm(false);
+                    close();
                     void app.command("session.delete", {
                         session_id: chat.session.id,
                     });

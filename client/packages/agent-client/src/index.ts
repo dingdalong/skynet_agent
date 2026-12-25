@@ -19,6 +19,8 @@ import type {
     QuestionAnswer,
     ReasoningBlock,
     RemoteModelInfo,
+    SessionSearchHit,
+    SessionSearchState,
     ToolCall,
 } from "./types";
 export type * from "./types";
@@ -58,6 +60,15 @@ function emptyStorage(): CloudStorage {
     };
 }
 
+function emptySessionSearch(): SessionSearchState {
+    return {
+        query: "",
+        status: "idle",
+        hits: [],
+        error: "",
+    };
+}
+
 export function initialAgentState(): AgentState {
     return {
         version: 1,
@@ -91,6 +102,7 @@ export function initialAgentState(): AgentState {
         notice: "",
         projects: [],
         projectPreferences: {},
+        sessionSearch: emptySessionSearch(),
         cloudStorage: emptyStorage(),
         modelProvider: emptyModelProvider(),
     };
@@ -121,6 +133,7 @@ class Turn {
         this.state.snapshotBuffer = null;
         this.state.syncing = false;
         this.state.error = "";
+        this.state.sessionSearch = emptySessionSearch();
         this.state.cloudStorage = emptyStorage();
         this.state.modelProvider = emptyModelProvider();
         if (!configuration.enabled || !configuration.userId) {
@@ -149,6 +162,7 @@ class Turn {
         this.state.buffered = [];
         this.state.snapshotBuffer = null;
         this.state.error = message;
+        this.state.sessionSearch = emptySessionSearch();
         this.state.cloudStorage = emptyStorage();
         this.state.modelProvider = emptyModelProvider();
         if (retry && this.state.configuration.enabled) {
@@ -384,6 +398,7 @@ class Turn {
         this.state.snapshotBuffer = null;
         this.state.syncing = false;
         this.state.error = "";
+        this.state.sessionSearch = emptySessionSearch();
         this.state.cloudStorage = emptyStorage();
         this.state.modelProvider = emptyModelProvider();
     }
@@ -632,6 +647,17 @@ class Turn {
                     this.state.modelProvider.settings = null;
                 return;
             }
+            if (pending.name === "AgentSessionSearchReq") {
+                if (this.state.sessionSearch?.query === pending.text) {
+                    this.state.sessionSearch = {
+                        query: pending.text,
+                        status: "error",
+                        hits: [],
+                        error: message,
+                    };
+                }
+                return;
+            }
             if (pending.name === "AgentStorageUsageReq") {
                 this.state.cloudStorage.usageError = message;
                 return;
@@ -849,8 +875,22 @@ class Turn {
             }
             case "AgentSessionModelSetReq":
             case "AgentQuestionAnswerReq":
+            case "AgentSessionUpdateReq":
                 this.updateSession(packet.body.chat_session as ChatSession);
                 break;
+            case "AgentSessionSearchReq": {
+                if (this.state.sessionSearch?.query === pending.text) {
+                    this.state.sessionSearch = {
+                        query: pending.text,
+                        status: "ready",
+                        hits:
+                            (packet.body.hits as
+                                SessionSearchHit[] | undefined) ?? [],
+                        error: "",
+                    };
+                }
+                break;
+            }
             case "AgentPreferenceSetReq": {
                 this.state.defaultModelId = String(
                     packet.body.model_id || this.state.defaultModelId,
@@ -908,6 +948,17 @@ class Turn {
                 this.state.modelProvider.notice = "";
                 if (pending.name === "AgentModelProviderGetReq")
                     this.state.modelProvider.settings = null;
+                return;
+            }
+            if (pending.name === "AgentSessionSearchReq") {
+                if (this.state.sessionSearch?.query === pending.text) {
+                    this.state.sessionSearch = {
+                        query: pending.text,
+                        status: "error",
+                        hits: [],
+                        error: message,
+                    };
+                }
                 return;
             }
             if (pending.name === "AgentStorageUsageReq") {
@@ -980,6 +1031,7 @@ export function startAgent(previous: AgentState): Transition<AgentState> {
     turn.state.snapshotBuffer = null;
     turn.state.syncing = false;
     connection.status = "offline";
+    turn.state.sessionSearch = emptySessionSearch();
     turn.state.cloudStorage = emptyStorage();
     turn.state.modelProvider = emptyModelProvider();
     return turn.finish();
@@ -1056,6 +1108,7 @@ export function reduceAgent(
                     state.maxMessageLength = DEFAULT_MAX_MESSAGE_BYTES;
                     state.draftVersion++;
                     state.notice = "";
+                    state.sessionSearch = emptySessionSearch();
                 }
                 if (state.connection.gatewayOnline) turn.restoreSnapshot();
                 break;
@@ -1072,6 +1125,76 @@ export function reduceAgent(
                           ? "AgentProjectDeleteReq"
                           : "AgentSessionDeleteReq";
                 turn.request(name, body);
+                break;
+            }
+            case "session.update": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const sessionId = String(body.session_id ?? "").trim();
+                if (!sessionId || !state.sessions[sessionId])
+                    throw Error("会话不存在");
+                const payload: Record<string, unknown> = {
+                    session_id: sessionId,
+                };
+                if (typeof body.title === "string") {
+                    const trimmed = body.title.trim();
+                    if (!trimmed) throw Error("会话标题不能为空");
+                    payload.title = trimmed;
+                } else if (typeof body.pinned === "boolean") {
+                    payload.pinned = body.pinned;
+                } else {
+                    throw Error("缺少有效的会话变更内容");
+                }
+                state.error = "";
+                turn.request("AgentSessionUpdateReq", payload, sessionId);
+                break;
+            }
+            case "session.search": {
+                const query = String(body.query ?? "").trim();
+                if (!query) {
+                    state.sessionSearch = emptySessionSearch();
+                    break;
+                }
+                if (state.connection.status !== "online") {
+                    state.sessionSearch = {
+                        query,
+                        status: "idle",
+                        hits: [],
+                        error: "",
+                    };
+                    break;
+                }
+                const limitRaw = Number(body.limit);
+                const limit =
+                    Number.isInteger(limitRaw) &&
+                    limitRaw >= 1 &&
+                    limitRaw <= 50
+                        ? limitRaw
+                        : 20;
+                const alreadyInFlight = Object.values(
+                    state.connection.pending,
+                ).some(
+                    (request) =>
+                        request.name === "AgentSessionSearchReq" &&
+                        request.text === query,
+                );
+                state.sessionSearch = {
+                    query,
+                    status: "loading",
+                    hits:
+                        state.sessionSearch?.query === query
+                            ? state.sessionSearch.hits
+                            : [],
+                    error: "",
+                };
+                if (!alreadyInFlight) {
+                    turn.request(
+                        "AgentSessionSearchReq",
+                        { query, limit },
+                        "",
+                        query,
+                    );
+                }
                 break;
             }
             case "models.refresh":

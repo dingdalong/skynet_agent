@@ -2218,4 +2218,106 @@ describe("Agent actor", () => {
             "完整新回答",
         );
     });
+
+    it("supports session rename, pinning, and out-of-order safe session content search", () => {
+        const client = new Client();
+        const chat = session(1, 2);
+        client.login([chat]);
+        client.open(chat);
+
+        // 1. 重命名会话 -> 发送 AgentSessionUpdateReq 并回写 title 与 title_locked
+        client.command("session.update", {
+            session_id: "s1",
+            title: "手工锁定标题",
+        });
+        const renameReq = client.pending("AgentSessionUpdateReq")!;
+        expect(renameReq).toBeTruthy();
+        const renamed = session(2, 2);
+        renamed.session.title = "手工锁定标题";
+        renamed.session.title_locked = true;
+        client.resource(
+            "AgentSessionUpdateRes",
+            { ret: 1, chat_session: renamed },
+            renameReq,
+        );
+        expect(client.state.sessions.s1.session.title).toBe("手工锁定标题");
+        expect(client.state.sessions.s1.session.title_locked).toBe(true);
+
+        // 2. 置顶会话 -> 更新 pinned 状态
+        client.command("session.update", {
+            session_id: "s1",
+            pinned: true,
+        });
+        const pinReq = client.pending("AgentSessionUpdateReq")!;
+        const pinned = {
+            ...renamed,
+            session: { ...renamed.session, revision: 3, pinned: true },
+        };
+        client.resource(
+            "AgentSessionUpdateRes",
+            { ret: 1, chat_session: pinned },
+            pinReq,
+        );
+        expect(client.state.sessions.s1.session.pinned).toBe(true);
+
+        // 3. 正文搜索支持乱序响应丢弃：先发旧查询再发新查询，旧响应迟到不覆盖新查询结果
+        client.command("session.search", { query: "旧关键词", limit: 10 });
+        const firstSearch = client.pending("AgentSessionSearchReq")!;
+        client.command("session.search", { query: "新关键词", limit: 10 });
+        const secondSearch = Object.entries(
+            client.state.connection.pending,
+        ).find(
+            ([id, req]) =>
+                req.name === "AgentSessionSearchReq" && id !== firstSearch,
+        )?.[0]!;
+        expect(secondSearch).toBeTruthy();
+
+        client.resource(
+            "AgentSessionSearchRes",
+            {
+                ret: 1,
+                hits: [
+                    {
+                        session_id: "s1",
+                        title: "手工锁定标题",
+                        cloud_project: "演示",
+                        snippet: "命中新关键词",
+                        matched_at: 2000,
+                    },
+                ],
+            },
+            secondSearch,
+        );
+        expect(client.state.sessionSearch?.status).toBe("ready");
+        expect(client.state.sessionSearch?.hits).toHaveLength(1);
+        expect(client.state.sessionSearch?.hits[0].snippet).toBe(
+            "命中新关键词",
+        );
+
+        // 迟到的旧搜索响应被丢弃
+        client.resource(
+            "AgentSessionSearchRes",
+            {
+                ret: 1,
+                hits: [
+                    {
+                        session_id: "s1",
+                        title: "旧结果",
+                        cloud_project: "演示",
+                        snippet: "不应覆盖",
+                        matched_at: 1000,
+                    },
+                ],
+            },
+            firstSearch,
+        );
+        expect(client.state.sessionSearch?.hits[0].snippet).toBe(
+            "命中新关键词",
+        );
+
+        // 清空查询直接重置为空闲态
+        client.command("session.search", { query: "" });
+        expect(client.state.sessionSearch?.status).toBe("idle");
+        expect(client.state.sessionSearch?.hits).toEqual([]);
+    });
 });

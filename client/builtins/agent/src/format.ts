@@ -130,6 +130,30 @@ export function buildFileArchiveUrl(projectId: string, path = ""): string {
     return `/files/archive?${params.toString()}`;
 }
 
+export function buildSessionExportUrl(sessionId: string): string {
+    const params = new URLSearchParams({
+        session_id: sessionId,
+    });
+    return `/sessions/export?${params.toString()}`;
+}
+
+export function validateSessionTitle(rawTitle: string): {
+    value: string;
+    error: string;
+} {
+    const value = rawTitle.trim();
+    if (!value) {
+        return { value, error: "请输入会话标题" };
+    }
+    if (/[\u0000-\u001f\u007f]/u.test(value)) {
+        return { value, error: "会话标题不能包含控制字符" };
+    }
+    if (splitGraphemes(value).length > 64 || utf8ByteLength(value) > 255) {
+        return { value, error: "会话标题不能超过 64 个字符" };
+    }
+    return { value, error: "" };
+}
+
 export function isPreviewableImageName(filename: string): boolean {
     return /\.(?:png|jpe?g|webp|gif)$/i.test(filename.trim());
 }
@@ -362,6 +386,8 @@ export function sortSessions(sessions: ChatSession[]): ChatSession[] {
         .slice()
         .sort(
             (left, right) =>
+                Number(Boolean(right.session.pinned)) -
+                    Number(Boolean(left.session.pinned)) ||
                 right.session.updated_at - left.session.updated_at ||
                 right.session.id.localeCompare(left.session.id),
         );

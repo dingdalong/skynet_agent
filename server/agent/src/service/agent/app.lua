@@ -237,6 +237,14 @@ function App:set_session_model(args)
     return session:set_model(args.model_id, args.reasoning_effort)
 end
 
+---@param args table
+---@return table
+function App:update_session(args)
+    local session = self.sessions[args.session_id]
+    if not session then return failure(error_code.fail, "会话不存在或已经失效") end
+    return session:update_meta(args)
+end
+
 function App:close()
     if next(self.active_streams) then
         require("agent.files_http").abort_all_streams(nil, self)

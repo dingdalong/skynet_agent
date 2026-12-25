@@ -221,6 +221,8 @@ WebSocket 传输上限以 [common/proto/wire.json](../../common/proto/wire.json)
 | `AgentQuestionAnswerReq(session_id, run_id, call_id, answers)` | 提交 `ask_user` 问答结果，唤醒当前任务并返回更新后的 `ChatSession` |
 | `AgentMessageCancelReq(session_id, run_id)`                 | 取消已确认，任务退出后再推送终态   |
 | `AgentSessionModelSetReq(session_id, model_id)`             | 更新后的 `ChatSession`             |
+| `AgentSessionUpdateReq(session_id, title\|pinned)`          | 更新 `sessions` 权威元数据并返回更新后的 `ChatSession` |
+| `AgentSessionSearchReq(query, limit?)`                      | 在用户锁外按 `created_at` 倒序检索历史正文并返回去重命中片段 |
 
 登录、注册、续期、退出、测试票据兑换和注册状态查询统一走 Gateway 的同源 HTTP 端点 `POST /auth/status`、`POST /auth/login`、`POST /auth/register`、`POST /auth/resume`、`POST /auth/test-ticket`、`POST /auth/logout`（要求 `X-Skynet-Auth: 1` 请求头，校验 `Sec-Fetch-Site` 及 `Origin` 与 `Host` 一致，并限制正文 ≤ 8 KiB）：
 主域（`skynet-<port>.localhost`）禁用 `/auth/test-ticket`；独立测试子域（`skynet-test-<12-hex-app-hash>-<port>.localhost`）仅放行 `/auth/{test-ticket,status,resume,logout}` 与 `/agent` 并禁用 `/auth/{login,register}`。一次性 `test_ticket`（15 分钟有效）经 `POST /auth/test-ticket` 兑换为绑定 `test_scope = { app_id, as_admin }` 的 2 小时临时 HttpOnly Cookie 会话，Gateway 路由仅放行目标测试槽 `app-test-<hash>`、目标应用的测试目录 `AppCenterListReq` 与测试包 `AppCenterClientPackageFileReq`，不顶掉主站登录态与正式版 IndexedDB 数据。
@@ -268,6 +270,7 @@ WebSocket 在 HTTP Upgrade 阶段直接验 Cookie 或 Bearer 令牌并绑定身�
 取消已结束任务幂等成功，不存在的会话返回失败；服务关闭时取消任务并等待上游资源释放。
 
 历史保留全部轮次，模型上下文保留已完成响应和已执行工具事实；流式中间片段不落盘，仅用于实时显示，终态（完成、取消或失败）一次落盘并保留已收到的思考与正文。
+会话标题（`title`）、置顶（`pinned`）、标题锁定（`title_locked`）与自动标题标记（`title_auto_generated`）仅以 `sessions` 集合为唯一真源，不写入 `history` 且重放历史时绝不覆写；首轮首次提问写入首句兜底标题，后续对话不覆写，首轮完成后异步发起独立无工具、不重试的 10 秒轻量 LLM 请求自动总结标题（若用户已手工改名锁定则放弃覆盖）。`history` 事件记录顶层写入 `created_at` 与截断至 `16 KiB` 的 `search_text`（覆盖 `ask`/`response`/`steer`），配合 `(user_id, created_at)` 与 `(user_id, session_id, seq)` 索引支持锁外按时间倒序正文搜索（`AgentSessionSearchReq`，绝不阻塞同一用户的 `AgentMessageCancelReq`）及流式 Markdown 导出（`GET /sessions/export?session_id=<id>`）。
 最新可重试失败轮次由客户端以原提问文本与原附件路径列表新起一轮 `AgentChatReq`，保留原失败轮次历史并分配新的消息 ID 与 `run_id`，不做原位替换。用户身份保存在平台库。Agent 通过本节点的 `.database` 在专属库中保存 `app_settings`（管理员模型与存储上限配置）、`settings`（用户偏好与项目资料）、`sessions` 和 `history`，
 登录恢复直接按 `user_id` 查询 `sessions` 元数据集合，展开会话时按需分页重放 `history`。首条提问包含会话格式版本，每条事件带独立版本。
 完整工具请求写入成功后才派发，结果写入成功后才继续调用模型。恢复时将缺少结果的请求标为执行中断，要求模型核查副作用。

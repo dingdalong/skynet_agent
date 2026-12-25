@@ -47,6 +47,8 @@ function Store.save_model_provider(base, doc)
     error("模型服务配置写入未确认", 0)
 end
 
+local MAX_SEARCH_TEXT_BYTES = 16 * 1024
+
 ---@param session agent.session.AgentSession
 ---@param overrides table?
 ---@return table
@@ -54,6 +56,9 @@ local function session_meta_fields(session, overrides)
     local fields = {
         schema_version = 1,
         title = session.title,
+        pinned = session.pinned == true,
+        title_locked = session.title_locked == true,
+        title_auto_generated = session.title_auto_generated == true,
         updated_at = session.updated_at,
         cloud_project = session.cloud_project,
         project_id = session.project_id,
@@ -67,6 +72,68 @@ local function session_meta_fields(session, overrides)
         end
     end
     return fields
+end
+
+---@param session agent.session.AgentSession
+---@param fields table
+---@param opts table?
+---@return boolean
+function Store.update_session_meta(session, fields, opts)
+    local user = session.owner.identity.user_id
+    local key = { _id = user .. "/" .. session.id, user_id = user, session_id = session.id }
+    local ok, count = pcall(database, "store_fields", "sessions", key, fields, opts)
+    return ok and count == 1
+end
+
+---在用户串行锁外直接按时间倒序搜索会话正文历史（单次限时 RPC，不阻塞取消）。
+---@param user_id string
+---@param query string
+---@param limit integer?
+---@return table[]? hits
+---@return string? err_message
+function Store.search_history(user_id, query, limit)
+    local code, result = rpc.call_timeout(attempt_ticks * 2, ".database", "search_history", user_id, query, limit)
+    if code ~= error_code.succ or type(result) ~= "table" then
+        return nil, "搜索会话内容超时或失败，请稍后重试"
+    end
+    return result, nil
+end
+
+---按严格递增 seq 分页读取指定会话的原始历史记录（供流式导出与分叉复用）。
+---@param user_id string
+---@param session_id string
+---@param after_seq integer?
+---@param limit integer?
+---@return table[]
+function Store.find_history_seq_page(user_id, session_id, after_seq, limit)
+    local filter = {
+        user_id = user_id,
+        session_id = session_id,
+        seq = { ["$gt"] = math.tointeger(after_seq) or 0 },
+    }
+    local opts = {
+        sort = { seq = 1 },
+        limit = math.min(math.max(math.tointeger(limit) or 64, 1), 128),
+    }
+    local rows = database("find", "history", filter, opts)
+    return type(rows) == "table" and rows or {}
+end
+
+---@param kind string
+---@param data table
+---@return string?
+local function extract_search_text(kind, data)
+    if kind ~= "ask" and kind ~= "response" and kind ~= "steer" then
+        return nil
+    end
+    local raw = type(data) == "table" and data.text or nil
+    if type(raw) ~= "string" or not raw:match("%S") then
+        return nil
+    end
+    if #raw <= MAX_SEARCH_TEXT_BYTES then
+        return raw
+    end
+    return require("agent.tools").truncate_utf8(raw, MAX_SEARCH_TEXT_BYTES)
 end
 
 ---@param session agent.session.AgentSession
@@ -88,6 +155,8 @@ function Store.append(session, kind, data)
     end
     local user = session.owner.identity.user_id
     local seq = session.sequence + 1
+    local created_at = (type(data) == "table" and type(data.time) == "number" and data.time > 0)
+        and math.floor(data.time) or (os.time() * 1000)
     local doc = {
         _id = user .. "/" .. session.id .. "/" .. seq,
         user_id = user,
@@ -95,8 +164,13 @@ function Store.append(session, kind, data)
         seq = seq,
         schema_version = 1,
         kind = kind,
+        created_at = created_at,
         payload = json.encode(data),
     }
+    local search_text = extract_search_text(kind, data)
+    if search_text then
+        doc.search_text = search_text
+    end
     session.sequence = seq
     if seq == 1 then doc.session_schema_version = 1 end
     local ok, n = pcall(database, "append_once", "history", doc)
@@ -107,13 +181,13 @@ function Store.append(session, kind, data)
     end
     if kind == "ask" then
         save_session_meta(session, session_meta_fields(session, {
-            title = data.title,
             updated_at = data.time,
             cloud_project = data.cloud_project,
             project_id = data.project_id,
             model_id = data.model_id,
             reasoning_effort = data.reasoning_effort or "",
         }))
+        session.has_session_meta = true
     elseif kind == "model" then
         save_session_meta(session, session_meta_fields(session, {
             model_id = data.model_id,
@@ -242,7 +316,13 @@ local function apply(s, state, kind, d)
         s.project_id = d.project_id or s.project_id
         s.updated_at = math.tointeger(d.time) or 0
         local attachments = validate_attachments(d.attachments)
-        s.title = type(d.title) == "string" and d.title or d.text:match("^[^\n]+") or "会话"
+        -- 仅记录首条 ask 作为 sessions 元数据缺失时的兜底标题；重放历史绝不覆盖 sessions 权威标题。
+        if not state.fallback_title then
+            local raw_title = type(d.title) == "string" and d.title ~= "" and d.title
+                or d.text:match("^[^\n]+")
+                or require("agent.files_http").summarize_attachments_text(d.text, attachments)
+            state.fallback_title = (type(raw_title) == "string" and raw_title ~= "") and raw_title or "会话"
+        end
         table.insert(s.messages, {
             id = d.user_message,
             role = 1,
@@ -496,6 +576,7 @@ local function restore_session(app, id, rows)
     end
     settle(s, state)
     close_question(s, state)
+    s.title = state.fallback_title or "会话"
     s.project_loaded = (state.had_response == true) or (state.had_compaction == true)
     if not state.message then warn(s, "当前版本无法完整读取", true) end
     if s.cloud_project then
@@ -545,7 +626,11 @@ function Store.restore(app)
             local reasoning_effort = type(row.reasoning_effort) == "string" and row.reasoning_effort or ""
             local session = Session:new(app, model_id, id, row.cloud_project, reasoning_effort)
             session.project_id = type(row.project_id) == "string" and row.project_id or nil
-            session.title = type(row.title) == "string" and row.title or "会话"
+            session.title = type(row.title) == "string" and row.title ~= "" and row.title or "会话"
+            session.pinned = row.pinned == true
+            session.title_locked = row.title_locked == true
+            session.title_auto_generated = row.title_auto_generated == true
+            session.has_session_meta = true
             session.updated_at = tonumber(row.updated_at) or 0
             session.context_tokens = math.max(0, math.floor(tonumber(row.context_tokens) or 0))
             session.unloaded = true
@@ -554,7 +639,11 @@ function Store.restore(app)
         end
     end
     table.sort(app.session_order, function(a, b)
-        local x, y = app.sessions[a].updated_at, app.sessions[b].updated_at
+        local sa, sb = app.sessions[a], app.sessions[b]
+        if (sa.pinned == true) ~= (sb.pinned == true) then
+            return sa.pinned == true
+        end
+        local x, y = sa.updated_at, sb.updated_at
         return x > y or x == y and a < b
     end)
 end
@@ -590,12 +679,25 @@ function Store.reload(app, old)
     end
     local restored = restore_session(app, old.id, valid)
     if damaged then warn(restored, "部分历史未能恢复", true) end
+    -- sessions 集合为标题、置顶、锁定、自动标题标记与最新时间的唯一真源，重放历史不得覆盖。
+    if old.has_session_meta or old.title_locked or old.title_auto_generated or old.pinned then
+        if type(old.title) == "string" and old.title ~= "" then
+            restored.title = old.title
+        end
+        restored.pinned = old.pinned == true
+        restored.title_locked = old.title_locked == true
+        restored.title_auto_generated = old.title_auto_generated == true
+        restored.has_session_meta = true
+        restored.updated_at = math.max(old.updated_at or 0, restored.updated_at or 0)
+    end
     restored.revision = math.max(restored.revision, old.revision + 1)
     -- 幂等回补完整 sessions 元数据，修复 history 已落库但元数据曾部分失败的会话。
     if restored.cloud_project then
         local key = { _id = user .. "/" .. restored.id, user_id = user, session_id = restored.id }
         local healed, err = pcall(database, "store_fields", "sessions", key, session_meta_fields(restored))
-        if not healed then
+        if healed then
+            restored.has_session_meta = true
+        else
             log.failure("agent.persistence", "heal_meta session=" .. restored.id, err)
         end
     end
