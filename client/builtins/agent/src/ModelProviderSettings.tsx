@@ -16,8 +16,6 @@ import {
 } from "@astryxdesign/core";
 import {
     ArrowPathIcon,
-    ChevronDownIcon,
-    ChevronUpIcon,
     PlusIcon,
     TrashIcon,
 } from "@heroicons/react/24/outline";
@@ -72,7 +70,6 @@ export interface ProviderDraft {
     api_key_configured: boolean;
     reasoning_efforts: ReasoningEffort[];
     models: ProviderModelRow[];
-    expanded: boolean;
     remoteOpen: boolean;
     remoteQuery: string;
 }
@@ -137,7 +134,6 @@ export function initialProviderDrafts(
         api_key_configured: Boolean(entry.api_key_configured),
         reasoning_efforts: normalizeReasoningEfforts(entry.reasoning_efforts),
         models: initialModelRows(entry.models ?? [], index * 1000),
-        expanded: providers.length <= 1 || index === 0,
         remoteOpen: true,
         remoteQuery: "",
     }));
@@ -234,6 +230,9 @@ export function ModelProviderSettings({
     const [providers, setProviders] = useState<ProviderDraft[]>(() =>
         initialProviderDrafts(settings.providers ?? [], supportedModes),
     );
+    const [selectedRow, setSelectedRow] = useState<number | null>(() =>
+        (settings.providers?.length ?? 0) > 0 ? 0 : null,
+    );
     const [defaultId, setDefault] = useState(settings.default_model_id ?? "");
     const [permission, setPermission] = useState(
         settings.permission_model_id ?? "",
@@ -320,17 +319,22 @@ export function ModelProviderSettings({
                 api_key_configured: false,
                 reasoning_efforts: defaultEfforts,
                 models: [],
-                expanded: true,
                 remoteOpen: true,
                 remoteQuery: "",
             },
         ]);
+        setSelectedRow(nextRow);
         setError("");
     }
 
     function removeProvider(providerRow: number) {
+        const index = providers.findIndex((item) => item.row === providerRow);
         const next = providers.filter((item) => item.row !== providerRow);
         setProviders(next);
+        if (selectedRow === providerRow) {
+            const fallback = next[Math.min(index, next.length - 1)] ?? null;
+            setSelectedRow(fallback ? fallback.row : null);
+        }
         syncFallbackPolicies(next);
     }
 
@@ -541,9 +545,7 @@ export function ModelProviderSettings({
         let totalModels = 0;
 
         function failProvider(providerRow: number, message: string) {
-            updateProvider(providerRow, (item) =>
-                item.expanded ? item : { ...item, expanded: true },
-            );
+            setSelectedRow(providerRow);
             setError(message);
         }
 
@@ -646,6 +648,21 @@ export function ModelProviderSettings({
         });
     }
 
+    const activeIndex = providers.findIndex((item) => item.row === selectedRow);
+    const activeProvider =
+        activeIndex >= 0 ? providers[activeIndex] : providers[0];
+    const activeProviderIndex = activeIndex >= 0 ? activeIndex : 0;
+
+    const providerOptions = providers.map((item, index) => {
+        const title = item.name.trim() || `供应商 ${index + 1}`;
+        const address = item.base_url.trim() || "尚未填写服务地址";
+        return {
+            value: String(item.row),
+            label: title,
+            description: `${address} · 已启用 ${item.models.length} 个模型`,
+        };
+    });
+
     return (
         <VStack
             as="form"
@@ -685,7 +702,7 @@ export function ModelProviderSettings({
                 <Text type="supporting" color="secondary">
                     按供应商管理连接地址、密钥、思考深度与已启用模型；修改配置不影响当前运行中的任务与工具权限。
                 </Text>
-                {providers.length === 0 && (
+                {providers.length === 0 ? (
                     <VStack
                         gap={2}
                         width="100%"
@@ -696,590 +713,581 @@ export function ModelProviderSettings({
                             尚未配置模型供应商，点击「添加供应商」开始配置。
                         </Text>
                     </VStack>
-                )}
-            </AgentSectionGroup>
+                ) : (
+                    activeProvider &&
+                    (() => {
+                        const provider = activeProvider;
+                        const mode =
+                            modeById.get(provider.api_mode) ??
+                            supportedModes[0];
+                        const normalized = normalizedAddress(provider.base_url);
+                        const needsKey =
+                            !provider.api_key_configured ||
+                            normalized !== provider.saved_base_url;
+                        const remoteState = remoteModelsState[provider.id];
+                        const isFetching = remoteState?.status === "loading";
+                        const remoteModels = remoteState?.models ?? [];
+                        const fetchError =
+                            localFetchErrors[provider.id] ||
+                            (remoteState?.status === "error"
+                                ? remoteState.error
+                                : "");
+                        const enabledModelIds = new Set(
+                            provider.models.map((item) => item.id),
+                        );
+                        const needle = provider.remoteQuery
+                            .trim()
+                            .toLowerCase();
+                        const visibleRemote = needle
+                            ? remoteModels.filter(
+                                  (item) =>
+                                      item.id.toLowerCase().includes(needle) ||
+                                      item.name.toLowerCase().includes(needle),
+                              )
+                            : remoteModels;
+                        const providerTitle =
+                            provider.name.trim() ||
+                            `供应商 ${activeProviderIndex + 1}`;
 
-            {providers.map((provider, providerIndex) => {
-                const mode =
-                    modeById.get(provider.api_mode) ?? supportedModes[0];
-                const normalized = normalizedAddress(provider.base_url);
-                const needsKey =
-                    !provider.api_key_configured ||
-                    normalized !== provider.saved_base_url;
-                const remoteState = remoteModelsState[provider.id];
-                const isFetching = remoteState?.status === "loading";
-                const remoteModels = remoteState?.models ?? [];
-                const fetchError =
-                    localFetchErrors[provider.id] ||
-                    (remoteState?.status === "error" ? remoteState.error : "");
-                const enabledModelIds = new Set(
-                    provider.models.map((item) => item.id),
-                );
-                const needle = provider.remoteQuery.trim().toLowerCase();
-                const visibleRemote = needle
-                    ? remoteModels.filter(
-                          (item) =>
-                              item.id.toLowerCase().includes(needle) ||
-                              item.name.toLowerCase().includes(needle),
-                      )
-                    : remoteModels;
-                const providerTitle =
-                    provider.name.trim() || `供应商 ${providerIndex + 1}`;
-
-                return (
-                    <AgentSectionGroup
-                        key={provider.row}
-                        title={providerTitle}
-                        badge={
-                            <HStack gap={1.5} vAlign="center" wrap="wrap">
-                                <Badge
-                                    variant="neutral"
-                                    label={mode?.label ?? provider.api_mode}
-                                />
-                                <Badge
-                                    variant="neutral"
-                                    label={`已启用 ${provider.models.length} 个模型`}
-                                    style={{
-                                        fontVariantNumeric: "tabular-nums",
-                                    }}
-                                />
-                            </HStack>
-                        }
-                        endContent={
-                            <HStack gap={1} vAlign="center">
-                                <IconButton
-                                    label={
-                                        provider.expanded
-                                            ? `收起 ${providerTitle}`
-                                            : `展开 ${providerTitle}`
-                                    }
-                                    tooltip={
-                                        provider.expanded ? "收起" : "展开"
-                                    }
-                                    icon={
-                                        <Icon
-                                            icon={
-                                                provider.expanded
-                                                    ? ChevronUpIcon
-                                                    : ChevronDownIcon
-                                            }
-                                            size="sm"
-                                        />
-                                    }
-                                    size="sm"
-                                    variant="ghost"
-                                    onClick={() =>
-                                        updateProvider(
-                                            provider.row,
-                                            (item) => ({
-                                                ...item,
-                                                expanded: !item.expanded,
-                                            }),
-                                        )
-                                    }
-                                />
-                                <IconButton
-                                    label={`移除供应商 ${providerTitle}`}
-                                    tooltip="移除供应商"
-                                    icon={<Icon icon={TrashIcon} size="sm" />}
-                                    size="sm"
-                                    variant="ghost"
-                                    onClick={() => removeProvider(provider.row)}
-                                />
-                            </HStack>
-                        }
-                    >
-                        {!provider.expanded ? (
-                            <Text
-                                type="supporting"
-                                color="secondary"
-                                maxLines={1}
-                            >
-                                {provider.base_url || "尚未填写服务地址"}
-                            </Text>
-                        ) : (
-                            <VStack
-                                gap={3}
-                                width="100%"
-                                data-agent-provider-card={provider.id}
-                            >
-                                <HStack
-                                    gap={2}
-                                    vAlign="end"
-                                    wrap="wrap"
-                                    width="100%"
-                                >
-                                    <TextInput
-                                        label="供应商名称"
-                                        placeholder="例如：DeepSeek / OpenAI"
-                                        isRequired
-                                        value={provider.name}
-                                        onChange={(value) =>
-                                            updateProvider(
-                                                provider.row,
-                                                (item) => ({
-                                                    ...item,
-                                                    name: value,
-                                                }),
-                                            )
-                                        }
-                                    />
+                        return (
+                            <VStack gap={3} width="100%">
+                                <HStack gap={2} vAlign="end" width="100%">
                                     <Selector
-                                        label="API 模式"
-                                        options={apiModeOptions}
-                                        value={provider.api_mode}
+                                        label="当前供应商"
+                                        options={providerOptions}
+                                        value={String(provider.row)}
+                                        width="100%"
+                                        containerStyle={{
+                                            flex: 1,
+                                            minWidth: 0,
+                                        }}
                                         onChange={(value) => {
-                                            if (!value) return;
-                                            updateProvider(
-                                                provider.row,
-                                                (item) => ({
-                                                    ...item,
-                                                    api_mode: value,
-                                                }),
-                                            );
+                                            if (value == null) return;
+                                            const row = Number(value);
+                                            if (Number.isInteger(row)) {
+                                                setSelectedRow(row);
+                                            }
                                         }}
                                     />
-                                </HStack>
-
-                                <TextInput
-                                    label="服务地址"
-                                    value={provider.base_url}
-                                    onChange={(value) =>
-                                        updateProvider(
-                                            provider.row,
-                                            (item) => ({
-                                                ...item,
-                                                base_url: value,
-                                            }),
-                                        )
-                                    }
-                                    type="url"
-                                    isRequired
-                                    autoCapitalize="none"
-                                    hasAutoCorrect={false}
-                                    hasSpellCheck={false}
-                                    description={
-                                        mode?.url_hint ??
-                                        "支持 Responses API 的基础地址，请求时追加 /responses 与 /models。"
-                                    }
-                                />
-
-                                <VStack gap={1.5} width="100%">
-                                    <HStack
-                                        gap={1.5}
-                                        vAlign="center"
-                                        wrap="wrap"
-                                    >
-                                        <Badge
-                                            variant="neutral"
-                                            label="机密字段"
-                                        />
-                                        <Text
-                                            type="supporting"
-                                            color="secondary"
-                                        >
-                                            {provider.api_key_configured
-                                                ? "已保存密钥，保存后不会回显明文"
-                                                : "仅写入服务端，保存后不会回显明文"}
-                                        </Text>
-                                    </HStack>
-                                    <TextInput
-                                        label="API Key"
-                                        type="password"
-                                        autoComplete="new-password"
-                                        autoCapitalize="none"
-                                        hasAutoCorrect={false}
-                                        hasSpellCheck={false}
-                                        value={provider.api_key}
-                                        onChange={(value) =>
-                                            updateProvider(
-                                                provider.row,
-                                                (item) => ({
-                                                    ...item,
-                                                    api_key: value,
-                                                }),
-                                            )
+                                    <IconButton
+                                        label={`移除供应商 ${providerTitle}`}
+                                        tooltip="移除供应商"
+                                        icon={
+                                            <Icon icon={TrashIcon} size="sm" />
                                         }
-                                        isRequired={needsKey}
-                                        description={
-                                            needsKey
-                                                ? provider.api_key_configured
-                                                    ? "服务地址已变更，请重新输入 API Key"
-                                                    : "新增供应商需要 API Key"
-                                                : "留空保持不变"
+                                        size="md"
+                                        variant="ghost"
+                                        onClick={() =>
+                                            removeProvider(provider.row)
                                         }
                                     />
-                                </VStack>
-
-                                <VStack gap={1.5} width="100%">
-                                    <Text type="supporting" color="secondary">
-                                        思考深度档位（该供应商下所有启用模型共用，全不选表示不支持思考）
-                                    </Text>
-                                    <HStack
-                                        gap={3}
-                                        vAlign="center"
-                                        wrap="wrap"
-                                        width="100%"
-                                    >
-                                        {REASONING_EFFORTS.map((effort) => (
-                                            <CheckboxInput
-                                                key={effort}
-                                                label={
-                                                    REASONING_EFFORT_LABELS[
-                                                        effort
-                                                    ]
-                                                }
-                                                value={provider.reasoning_efforts.includes(
-                                                    effort,
-                                                )}
-                                                onChange={(checked) =>
-                                                    toggleProviderEffort(
-                                                        provider.row,
-                                                        effort,
-                                                        checked,
-                                                    )
-                                                }
-                                            />
-                                        ))}
-                                    </HStack>
-                                </VStack>
+                                </HStack>
 
                                 <Divider variant="subtle" />
 
-                                <HStack
-                                    hAlign="between"
-                                    vAlign="center"
-                                    gap={2}
-                                    wrap="wrap"
+                                <VStack
+                                    key={provider.row}
+                                    gap={3}
                                     width="100%"
+                                    data-agent-provider-card={provider.id}
                                 >
-                                    <HStack gap={1.5} vAlign="center">
-                                        <Text
-                                            as="h3"
-                                            type="supporting"
-                                            weight="semibold"
-                                            color="secondary"
-                                        >
-                                            模型清单
-                                        </Text>
-                                        <Badge
-                                            variant="neutral"
-                                            label={provider.models.length.toLocaleString(
-                                                "zh-CN",
-                                            )}
-                                            style={{
-                                                fontVariantNumeric:
-                                                    "tabular-nums",
+                                    <HStack
+                                        gap={2}
+                                        vAlign="end"
+                                        wrap="wrap"
+                                        width="100%"
+                                    >
+                                        <TextInput
+                                            label="供应商名称"
+                                            placeholder="例如：DeepSeek / OpenAI"
+                                            isRequired
+                                            value={provider.name}
+                                            onChange={(value) =>
+                                                updateProvider(
+                                                    provider.row,
+                                                    (item) => ({
+                                                        ...item,
+                                                        name: value,
+                                                    }),
+                                                )
+                                            }
+                                        />
+                                        <Selector
+                                            label="API 模式"
+                                            options={apiModeOptions}
+                                            value={provider.api_mode}
+                                            onChange={(value) => {
+                                                if (!value) return;
+                                                updateProvider(
+                                                    provider.row,
+                                                    (item) => ({
+                                                        ...item,
+                                                        api_mode: value,
+                                                    }),
+                                                );
                                             }}
                                         />
                                     </HStack>
-                                    <HStack
-                                        gap={1.5}
-                                        vAlign="center"
-                                        wrap="wrap"
-                                    >
-                                        <Button
-                                            type="button"
-                                            label="获取模型列表"
-                                            size="sm"
-                                            variant="secondary"
-                                            isLoading={isFetching}
-                                            isDisabled={busy || isFetching}
-                                            icon={
-                                                <Icon
-                                                    icon={ArrowPathIcon}
-                                                    size="sm"
-                                                />
-                                            }
-                                            onClick={() =>
-                                                handleFetchModels(provider)
-                                            }
-                                        />
-                                        <Button
-                                            type="button"
-                                            label="手动添加模型"
-                                            size="sm"
-                                            variant="ghost"
-                                            isDisabled={
-                                                provider.models.length >=
-                                                MAX_MODELS_PER_PROVIDER
-                                            }
-                                            onClick={() =>
-                                                addManualModel(provider.row)
-                                            }
-                                        />
-                                    </HStack>
-                                </HStack>
 
-                                {fetchError && (
-                                    <Banner
-                                        status="error"
-                                        title="获取模型列表失败"
-                                        description={fetchError}
-                                        data-selectable="true"
+                                    <TextInput
+                                        label="服务地址"
+                                        value={provider.base_url}
+                                        onChange={(value) =>
+                                            updateProvider(
+                                                provider.row,
+                                                (item) => ({
+                                                    ...item,
+                                                    base_url: value,
+                                                }),
+                                            )
+                                        }
+                                        type="url"
+                                        isRequired
+                                        autoCapitalize="none"
+                                        hasAutoCorrect={false}
+                                        hasSpellCheck={false}
+                                        description={
+                                            mode?.url_hint ??
+                                            "支持 Responses API 的基础地址，请求时追加 /responses 与 /models。"
+                                        }
                                     />
-                                )}
 
-                                {remoteState?.status === "ready" && (
-                                    <VStack
-                                        gap={2}
-                                        width="100%"
-                                        padding={3}
-                                        data-agent-remote-models={provider.id}
-                                    >
+                                    <VStack gap={1.5} width="100%">
                                         <HStack
-                                            hAlign="between"
+                                            gap={1.5}
                                             vAlign="center"
-                                            gap={2}
                                             wrap="wrap"
-                                            width="100%"
                                         >
+                                            <Badge
+                                                variant="neutral"
+                                                label="机密字段"
+                                            />
                                             <Text
                                                 type="supporting"
                                                 color="secondary"
                                             >
-                                                已获取{" "}
-                                                {remoteModels.length.toLocaleString(
-                                                    "zh-CN",
-                                                )}{" "}
-                                                个远端模型，勾选即启用
+                                                {provider.api_key_configured
+                                                    ? "已保存密钥，保存后不会回显明文"
+                                                    : "仅写入服务端，保存后不会回显明文"}
                                             </Text>
-                                            <HStack gap={1.5} vAlign="center">
-                                                {remoteModels.length > 6 && (
-                                                    <TextInput
-                                                        type="search"
-                                                        label="搜索远端模型"
-                                                        isLabelHidden
-                                                        size="sm"
-                                                        placeholder="搜索远端模型…"
-                                                        startIcon="search"
-                                                        hasClear
-                                                        width="min(180px, 100%)"
-                                                        value={
-                                                            provider.remoteQuery
-                                                        }
-                                                        onChange={(value) =>
-                                                            updateProvider(
-                                                                provider.row,
-                                                                (item) => ({
-                                                                    ...item,
-                                                                    remoteQuery:
-                                                                        value,
-                                                                }),
-                                                            )
-                                                        }
-                                                    />
-                                                )}
-                                                <Button
-                                                    type="button"
-                                                    size="sm"
-                                                    variant="ghost"
+                                        </HStack>
+                                        <TextInput
+                                            label="API Key"
+                                            type="password"
+                                            autoComplete="new-password"
+                                            autoCapitalize="none"
+                                            hasAutoCorrect={false}
+                                            hasSpellCheck={false}
+                                            value={provider.api_key}
+                                            onChange={(value) =>
+                                                updateProvider(
+                                                    provider.row,
+                                                    (item) => ({
+                                                        ...item,
+                                                        api_key: value,
+                                                    }),
+                                                )
+                                            }
+                                            isRequired={needsKey}
+                                            description={
+                                                needsKey
+                                                    ? provider.api_key_configured
+                                                        ? "服务地址已变更，请重新输入 API Key"
+                                                        : "新增供应商需要 API Key"
+                                                    : "留空保持不变"
+                                            }
+                                        />
+                                    </VStack>
+
+                                    <VStack gap={1.5} width="100%">
+                                        <Text
+                                            type="supporting"
+                                            color="secondary"
+                                        >
+                                            思考深度档位（该供应商下所有启用模型共用，全不选表示不支持思考）
+                                        </Text>
+                                        <HStack
+                                            gap={3}
+                                            vAlign="center"
+                                            wrap="wrap"
+                                            width="100%"
+                                        >
+                                            {REASONING_EFFORTS.map((effort) => (
+                                                <CheckboxInput
+                                                    key={effort}
                                                     label={
-                                                        provider.remoteOpen
-                                                            ? "收起列表"
-                                                            : "展开列表"
+                                                        REASONING_EFFORT_LABELS[
+                                                            effort
+                                                        ]
                                                     }
-                                                    onClick={() =>
-                                                        updateProvider(
+                                                    value={provider.reasoning_efforts.includes(
+                                                        effort,
+                                                    )}
+                                                    onChange={(checked) =>
+                                                        toggleProviderEffort(
                                                             provider.row,
-                                                            (item) => ({
-                                                                ...item,
-                                                                remoteOpen:
-                                                                    !item.remoteOpen,
-                                                            }),
+                                                            effort,
+                                                            checked,
                                                         )
                                                     }
                                                 />
-                                            </HStack>
+                                            ))}
                                         </HStack>
-                                        {provider.remoteOpen &&
-                                            (visibleRemote.length > 0 ? (
-                                                <ScrollableArea
-                                                    axis="block"
-                                                    overscroll="contain"
-                                                    label={`${providerTitle} 远端模型列表`}
-                                                    width="100%"
-                                                    style={{ maxHeight: 220 }}
-                                                >
-                                                    <VStack
-                                                        gap={1.5}
-                                                        width="100%"
-                                                    >
-                                                        {visibleRemote.map(
-                                                            (remote) => {
-                                                                const label =
-                                                                    remote.name &&
-                                                                    remote.name !==
-                                                                        remote.id
-                                                                        ? `${remote.name} (${remote.id})`
-                                                                        : remote.id;
-                                                                return (
-                                                                    <CheckboxInput
-                                                                        key={
-                                                                            remote.id
-                                                                        }
-                                                                        label={
-                                                                            label
-                                                                        }
-                                                                        value={enabledModelIds.has(
-                                                                            remote.id,
-                                                                        )}
-                                                                        onChange={(
-                                                                            checked,
-                                                                        ) =>
-                                                                            toggleRemoteModel(
-                                                                                provider.row,
-                                                                                remote,
-                                                                                checked,
-                                                                            )
-                                                                        }
-                                                                    />
-                                                                );
-                                                            },
-                                                        )}
-                                                    </VStack>
-                                                </ScrollableArea>
-                                            ) : (
+                                    </VStack>
+
+                                    <Divider variant="subtle" />
+
+                                    <HStack
+                                        hAlign="between"
+                                        vAlign="center"
+                                        gap={2}
+                                        wrap="wrap"
+                                        width="100%"
+                                    >
+                                        <HStack gap={1.5} vAlign="center">
+                                            <Text
+                                                as="h3"
+                                                type="supporting"
+                                                weight="semibold"
+                                                color="secondary"
+                                            >
+                                                模型清单
+                                            </Text>
+                                            <Badge
+                                                variant="neutral"
+                                                label={provider.models.length.toLocaleString(
+                                                    "zh-CN",
+                                                )}
+                                                style={{
+                                                    fontVariantNumeric:
+                                                        "tabular-nums",
+                                                }}
+                                            />
+                                        </HStack>
+                                        <HStack
+                                            gap={1.5}
+                                            vAlign="center"
+                                            wrap="wrap"
+                                        >
+                                            <Button
+                                                type="button"
+                                                label="获取模型列表"
+                                                size="sm"
+                                                variant="secondary"
+                                                isLoading={isFetching}
+                                                isDisabled={busy || isFetching}
+                                                icon={
+                                                    <Icon
+                                                        icon={ArrowPathIcon}
+                                                        size="sm"
+                                                    />
+                                                }
+                                                onClick={() =>
+                                                    handleFetchModels(provider)
+                                                }
+                                            />
+                                            <Button
+                                                type="button"
+                                                label="手动添加模型"
+                                                size="sm"
+                                                variant="ghost"
+                                                isDisabled={
+                                                    provider.models.length >=
+                                                    MAX_MODELS_PER_PROVIDER
+                                                }
+                                                onClick={() =>
+                                                    addManualModel(provider.row)
+                                                }
+                                            />
+                                        </HStack>
+                                    </HStack>
+
+                                    {fetchError && (
+                                        <Banner
+                                            status="error"
+                                            title="获取模型列表失败"
+                                            description={fetchError}
+                                            data-selectable="true"
+                                        />
+                                    )}
+
+                                    {remoteState?.status === "ready" && (
+                                        <VStack
+                                            gap={2}
+                                            width="100%"
+                                            padding={3}
+                                            data-agent-remote-models={
+                                                provider.id
+                                            }
+                                        >
+                                            <HStack
+                                                hAlign="between"
+                                                vAlign="center"
+                                                gap={2}
+                                                wrap="wrap"
+                                                width="100%"
+                                            >
                                                 <Text
                                                     type="supporting"
                                                     color="secondary"
                                                 >
-                                                    {remoteModels.length > 0
-                                                        ? "没有匹配的远端模型。"
-                                                        : "远端未返回可用模型，可点击「手动添加模型」补充。"}
+                                                    已获取{" "}
+                                                    {remoteModels.length.toLocaleString(
+                                                        "zh-CN",
+                                                    )}{" "}
+                                                    个远端模型，勾选即启用
                                                 </Text>
-                                            ))}
-                                    </VStack>
-                                )}
-
-                                {provider.models.length === 0 ? (
-                                    <Text type="supporting" color="secondary">
-                                        尚未启用模型，请点击「获取模型列表」勾选启用，或「手动添加模型」。
-                                    </Text>
-                                ) : (
-                                    <VStack gap={3} width="100%">
-                                        {provider.models.map((item, i) => (
-                                            <Fragment key={item.row}>
-                                                {i > 0 && (
-                                                    <Divider variant="subtle" />
-                                                )}
-                                                <VStack gap={2} width="100%">
-                                                    <HStack
-                                                        gap={2}
-                                                        vAlign="end"
-                                                        wrap="wrap"
-                                                    >
+                                                <HStack
+                                                    gap={1.5}
+                                                    vAlign="center"
+                                                >
+                                                    {remoteModels.length >
+                                                        6 && (
                                                         <TextInput
-                                                            label={`模型 ID ${i + 1}`}
-                                                            isRequired
-                                                            value={item.id}
-                                                            onChange={(v) =>
-                                                                editModel(
-                                                                    provider.row,
-                                                                    item.row,
-                                                                    "id",
-                                                                    v,
-                                                                )
-                                                            }
-                                                            autoCapitalize="none"
-                                                            hasAutoCorrect={
-                                                                false
-                                                            }
-                                                            hasSpellCheck={
-                                                                false
-                                                            }
-                                                        />
-                                                        <TextInput
-                                                            label={`显示名称 ${i + 1}`}
-                                                            isRequired
-                                                            value={item.name}
-                                                            onChange={(v) =>
-                                                                editModel(
-                                                                    provider.row,
-                                                                    item.row,
-                                                                    "name",
-                                                                    v,
-                                                                )
-                                                            }
-                                                        />
-                                                        <TextInput
-                                                            label={`上下文窗口（tokens） ${i + 1}`}
-                                                            isOptional
-                                                            placeholder="留空使用默认值"
-                                                            inputMode="numeric"
-                                                            autoCapitalize="none"
-                                                            hasAutoCorrect={
-                                                                false
-                                                            }
-                                                            hasSpellCheck={
-                                                                false
-                                                            }
+                                                            type="search"
+                                                            label="搜索远端模型"
+                                                            isLabelHidden
+                                                            size="sm"
+                                                            placeholder="搜索远端模型…"
+                                                            startIcon="search"
+                                                            hasClear
+                                                            width="min(180px, 100%)"
                                                             value={
-                                                                item.context_window
+                                                                provider.remoteQuery
                                                             }
-                                                            onChange={(v) =>
-                                                                editModel(
+                                                            onChange={(value) =>
+                                                                updateProvider(
                                                                     provider.row,
-                                                                    item.row,
-                                                                    "context_window",
-                                                                    v,
+                                                                    (item) => ({
+                                                                        ...item,
+                                                                        remoteQuery:
+                                                                            value,
+                                                                    }),
                                                                 )
                                                             }
                                                         />
-                                                    </HStack>
-                                                    <HStack
+                                                    )}
+                                                    <Button
+                                                        type="button"
+                                                        size="sm"
+                                                        variant="ghost"
+                                                        label={
+                                                            provider.remoteOpen
+                                                                ? "收起列表"
+                                                                : "展开列表"
+                                                        }
+                                                        onClick={() =>
+                                                            updateProvider(
+                                                                provider.row,
+                                                                (item) => ({
+                                                                    ...item,
+                                                                    remoteOpen:
+                                                                        !item.remoteOpen,
+                                                                }),
+                                                            )
+                                                        }
+                                                    />
+                                                </HStack>
+                                            </HStack>
+                                            {provider.remoteOpen &&
+                                                (visibleRemote.length > 0 ? (
+                                                    <ScrollableArea
+                                                        axis="block"
+                                                        overscroll="contain"
+                                                        label={`${providerTitle} 远端模型列表`}
+                                                        width="100%"
+                                                        style={{
+                                                            maxHeight: 220,
+                                                        }}
+                                                    >
+                                                        <VStack
+                                                            gap={1.5}
+                                                            width="100%"
+                                                        >
+                                                            {visibleRemote.map(
+                                                                (remote) => {
+                                                                    const label =
+                                                                        remote.name &&
+                                                                        remote.name !==
+                                                                            remote.id
+                                                                            ? `${remote.name} (${remote.id})`
+                                                                            : remote.id;
+                                                                    return (
+                                                                        <CheckboxInput
+                                                                            key={
+                                                                                remote.id
+                                                                            }
+                                                                            label={
+                                                                                label
+                                                                            }
+                                                                            value={enabledModelIds.has(
+                                                                                remote.id,
+                                                                            )}
+                                                                            onChange={(
+                                                                                checked,
+                                                                            ) =>
+                                                                                toggleRemoteModel(
+                                                                                    provider.row,
+                                                                                    remote,
+                                                                                    checked,
+                                                                                )
+                                                                            }
+                                                                        />
+                                                                    );
+                                                                },
+                                                            )}
+                                                        </VStack>
+                                                    </ScrollableArea>
+                                                ) : (
+                                                    <Text
+                                                        type="supporting"
+                                                        color="secondary"
+                                                    >
+                                                        {remoteModels.length > 0
+                                                            ? "没有匹配的远端模型。"
+                                                            : "远端未返回可用模型，可点击「手动添加模型」补充。"}
+                                                    </Text>
+                                                ))}
+                                        </VStack>
+                                    )}
+
+                                    {provider.models.length === 0 ? (
+                                        <Text
+                                            type="supporting"
+                                            color="secondary"
+                                        >
+                                            尚未启用模型，请点击「获取模型列表」勾选启用，或「手动添加模型」。
+                                        </Text>
+                                    ) : (
+                                        <VStack gap={3} width="100%">
+                                            {provider.models.map((item, i) => (
+                                                <Fragment key={item.row}>
+                                                    {i > 0 && (
+                                                        <Divider variant="subtle" />
+                                                    )}
+                                                    <VStack
                                                         gap={2}
-                                                        hAlign="between"
-                                                        vAlign="center"
-                                                        wrap="wrap"
                                                         width="100%"
                                                     >
-                                                        <CheckboxInput
-                                                            label="支持图片输入"
-                                                            value={
-                                                                item.image_input
-                                                            }
-                                                            onChange={(
-                                                                checked,
-                                                            ) =>
-                                                                toggleModelImageInput(
-                                                                    provider.row,
-                                                                    item.row,
+                                                        <HStack
+                                                            gap={2}
+                                                            vAlign="end"
+                                                            wrap="wrap"
+                                                        >
+                                                            <TextInput
+                                                                label={`模型 ID ${i + 1}`}
+                                                                isRequired
+                                                                value={item.id}
+                                                                onChange={(v) =>
+                                                                    editModel(
+                                                                        provider.row,
+                                                                        item.row,
+                                                                        "id",
+                                                                        v,
+                                                                    )
+                                                                }
+                                                                autoCapitalize="none"
+                                                                hasAutoCorrect={
+                                                                    false
+                                                                }
+                                                                hasSpellCheck={
+                                                                    false
+                                                                }
+                                                            />
+                                                            <TextInput
+                                                                label={`显示名称 ${i + 1}`}
+                                                                isRequired
+                                                                value={
+                                                                    item.name
+                                                                }
+                                                                onChange={(v) =>
+                                                                    editModel(
+                                                                        provider.row,
+                                                                        item.row,
+                                                                        "name",
+                                                                        v,
+                                                                    )
+                                                                }
+                                                            />
+                                                            <TextInput
+                                                                label={`上下文窗口（tokens） ${i + 1}`}
+                                                                isOptional
+                                                                placeholder="留空使用默认值"
+                                                                inputMode="numeric"
+                                                                autoCapitalize="none"
+                                                                hasAutoCorrect={
+                                                                    false
+                                                                }
+                                                                hasSpellCheck={
+                                                                    false
+                                                                }
+                                                                value={
+                                                                    item.context_window
+                                                                }
+                                                                onChange={(v) =>
+                                                                    editModel(
+                                                                        provider.row,
+                                                                        item.row,
+                                                                        "context_window",
+                                                                        v,
+                                                                    )
+                                                                }
+                                                            />
+                                                        </HStack>
+                                                        <HStack
+                                                            gap={2}
+                                                            hAlign="between"
+                                                            vAlign="center"
+                                                            wrap="wrap"
+                                                            width="100%"
+                                                        >
+                                                            <CheckboxInput
+                                                                label="支持图片输入"
+                                                                value={
+                                                                    item.image_input
+                                                                }
+                                                                onChange={(
                                                                     checked,
-                                                                )
-                                                            }
-                                                        />
-                                                        <IconButton
-                                                            label={`移除模型 ${i + 1}`}
-                                                            icon={
-                                                                <Icon
-                                                                    icon={
-                                                                        TrashIcon
-                                                                    }
-                                                                    size="sm"
-                                                                />
-                                                            }
-                                                            tooltip="移除模型"
-                                                            onClick={() =>
-                                                                removeModel(
-                                                                    provider.row,
-                                                                    item.row,
-                                                                )
-                                                            }
-                                                            variant="ghost"
-                                                            size="sm"
-                                                        />
-                                                    </HStack>
-                                                </VStack>
-                                            </Fragment>
-                                        ))}
-                                    </VStack>
-                                )}
+                                                                ) =>
+                                                                    toggleModelImageInput(
+                                                                        provider.row,
+                                                                        item.row,
+                                                                        checked,
+                                                                    )
+                                                                }
+                                                            />
+                                                            <IconButton
+                                                                label={`移除模型 ${i + 1}`}
+                                                                icon={
+                                                                    <Icon
+                                                                        icon={
+                                                                            TrashIcon
+                                                                        }
+                                                                        size="sm"
+                                                                    />
+                                                                }
+                                                                tooltip="移除模型"
+                                                                onClick={() =>
+                                                                    removeModel(
+                                                                        provider.row,
+                                                                        item.row,
+                                                                    )
+                                                                }
+                                                                variant="ghost"
+                                                                size="sm"
+                                                            />
+                                                        </HStack>
+                                                    </VStack>
+                                                </Fragment>
+                                            ))}
+                                        </VStack>
+                                    )}
+                                </VStack>
                             </VStack>
-                        )}
-                    </AgentSectionGroup>
-                );
-            })}
+                        );
+                    })()
+                )}
+            </AgentSectionGroup>
 
             <AgentSectionGroup title="默认策略">
                 <Selector

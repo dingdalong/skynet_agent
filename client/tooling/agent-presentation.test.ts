@@ -1310,6 +1310,22 @@ describe("agent UI presentation helpers", () => {
                                 },
                             ],
                         },
+                        {
+                            id: "openai",
+                            name: "OpenAI 备用",
+                            api_mode: "openai_responses",
+                            base_url: "https://api.openai.example/v1",
+                            api_key_configured: true,
+                            reasoning_efforts: ["low", "medium", "high"],
+                            models: [
+                                {
+                                    id: "gpt-5",
+                                    name: "GPT-5",
+                                    image_input: true,
+                                    context_window: 400000,
+                                },
+                            ],
+                        },
                     ],
                     default_model_id: "deepseek/text-only",
                     permission_model_id: "",
@@ -1341,6 +1357,9 @@ describe("agent UI presentation helpers", () => {
         );
         expect(html).toContain("供应商清单");
         expect(html).toContain("添加供应商");
+        expect(html).toContain("当前供应商");
+        expect(html).toContain('data-agent-provider-card="deepseek"');
+        expect(html).not.toContain('data-agent-provider-card="openai"');
         expect(html).toContain("API 模式");
         expect(html).toContain("OpenAI Responses");
         expect(html).toContain("获取模型列表");
