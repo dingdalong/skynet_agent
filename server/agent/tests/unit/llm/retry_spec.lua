@@ -542,4 +542,216 @@ describe("agent.llm.retry 三类分级退避重试", function()
         luassert.are.equal(2, calls)
         review_scope:restore()
     end)
+
+    it("按调用用途区分重试重选模型：permission 走 permission_model_id、compaction 走会话模型、ai_review 走 default_model_id 且三者均不带思考深度",
+        function()
+            local latest_provider = {
+                revision = "rev-p1",
+                default_model_id = "p1/review-v1",
+                permission_model_id = "p2/judge-v1",
+                providers = {
+                    {
+                        id = "p1",
+                        name = "P1",
+                        api_mode = "openai_responses",
+                        base_url = "https://p1.example.com/v1",
+                        api_key = "k1",
+                        reasoning_efforts = { "low", "medium", "high" },
+                        models = {
+                            { id = "chat-model", name = "Chat",    image_input = false, context_window = 128000 },
+                            { id = "review-v1",  name = "Review1", image_input = false, context_window = 128000 },
+                        },
+                    },
+                    {
+                        id = "p2",
+                        name = "P2",
+                        api_mode = "openai_responses",
+                        base_url = "https://p2.example.com/v1",
+                        api_key = "k2",
+                        reasoning_efforts = { "low", "medium", "high" },
+                        models = {
+                            { id = "judge-v1",  name = "Judge1",  image_input = false, context_window = 128000 },
+                            { id = "judge-v2",  name = "Judge2",  image_input = false, context_window = 128000 },
+                            { id = "chat-v2",   name = "Chat2",   image_input = false, context_window = 128000 },
+                            { id = "review-v2", name = "Review2", image_input = false, context_window = 128000 },
+                        },
+                    },
+                },
+            }
+            local purpose_scope = Scope.new({
+                ["agent.agent"] = false,
+                ["agent.session"] = false,
+                ["agent.compaction"] = false,
+                ["agent.permission.llm_judge"] = false,
+                ["agent.ai_review"] = false,
+                ["skynet.crypt"] = {
+                    randomkey = function() return "12345678" end,
+                    hexencode = function() return "0123456789abcdef" end,
+                },
+                ["skynet.queue"] = function() return function(fn, ...) return fn(...) end end,
+                ["agent.persistence"] = {
+                    model_provider = function() return latest_provider end,
+                    append = function() return true end,
+                },
+                ["agent.projects"] = {
+                    cloud = function() return "/tmp/p", { id = "proj-1", cloud_project = "demo", storage_key = "k1" } end,
+                },
+                ["agent.workspace"] = {
+                    binding = function() return { directory = "u1", project_id = "proj-1", project_name = "demo" } end,
+                },
+            })
+            local Agent = require("agent.agent")
+            local AgentSession = require("agent.session")
+            local Compaction = require("agent.compaction")
+            local Judge = require("agent.permission.llm_judge")
+            local AiReview = require("agent.ai_review")
+            local Prompts = require("agent.prompts")
+            local Provider = require("agent.model_provider")
+            local templates = Prompts.load_templates()
+
+            local app = {
+                identity = { user_id = "u1", username = "alice" },
+                model_provider = latest_provider,
+                model_provider_loaded = true,
+                prompt_templates = templates,
+                tool_registry = { specs = {}, by_name = {} },
+                pending_runs = {},
+                publish = function() end,
+            }
+            local session = AgentSession:new(app, "p1/chat-model", "s-purpose", "demo", "high")
+            local main_cfg = Provider.resolve(latest_provider, "p1/chat-model", "high")
+            local perm_cfg = Provider.resolve(latest_provider, "p2/judge-v1", false)
+            session.agent = Agent:new(main_cfg, templates)
+            session.provider_revision = "rev-p1"
+
+            -- 1) permission 重试：管理员把 permission_model_id 从 p2/judge-v1 改成 p2/judge-v2，重试不得误用会话主模型且不带 reasoning
+            local judge = Judge:new(perm_cfg, { timeout_ticks = 300 }, templates)
+            local perm_run = Run:new()
+            perm_run.id = "run-perm"
+            perm_run.owner = session
+            session.run = perm_run
+            local perm_bodies = {}
+            transport_handler = function(_, _, _, _, body, _, _, meta)
+                perm_bodies[#perm_bodies + 1] = cjson.decode(body)
+                if #perm_bodies == 1 then
+                    latest_provider = table.deep_copy(latest_provider)
+                    latest_provider.revision = "rev-p2"
+                    latest_provider.permission_model_id = "p2/judge-v2"
+                    error(Run.error("llm_connect_failed", "judge down"), 0)
+                end
+                meta.request_sent, meta.sent_at = true, now_ticks
+                return make_stream(200, { completed_sse('{"allowed":true,"reason":"安全"}') })
+            end
+            local allowed, reason = judge:decide({ name = "exec_command", workspace = "/workspace", arguments = "{}" },
+                { user_input = "测试", history = {} }, perm_run)
+            luassert.is_true(allowed)
+            luassert.are.equal("安全", reason)
+            luassert.are.equal("judge-v1", perm_bodies[1].model)
+            luassert.are.equal("judge-v2", perm_bodies[2].model)
+            luassert.is_nil(perm_bodies[1].reasoning)
+            luassert.is_nil(perm_bodies[2].reasoning)
+
+            -- 1b) permission_model_id 为空时才跟随会话模型，且依然不带 reasoning
+            local perm_fallback_bodies = {}
+            transport_handler = function(_, _, _, _, body, _, _, meta)
+                perm_fallback_bodies[#perm_fallback_bodies + 1] = cjson.decode(body)
+                if #perm_fallback_bodies == 1 then
+                    latest_provider = table.deep_copy(latest_provider)
+                    latest_provider.revision = "rev-p3"
+                    latest_provider.permission_model_id = ""
+                    error(Run.error("llm_connect_failed", "judge down"), 0)
+                end
+                meta.request_sent, meta.sent_at = true, now_ticks
+                return make_stream(200, { completed_sse('{"allowed":true,"reason":"跟随会话模型"}') })
+            end
+            local allowed2 = judge:decide({ name = "exec_command", workspace = "/workspace", arguments = "{}" },
+                { user_input = "测试", history = {} }, perm_run)
+            luassert.is_true(allowed2)
+            luassert.are.equal("chat-model", perm_fallback_bodies[2].model)
+            luassert.is_nil(perm_fallback_bodies[2].reasoning)
+
+            -- 2) compaction 重试：跟随会话当前 model_id（等待中切到 p2/chat-v2），且绝不附带思考深度
+            local compact_bodies = {}
+            transport_handler = function(_, _, _, _, body, _, _, meta)
+                compact_bodies[#compact_bodies + 1] = cjson.decode(body)
+                if #compact_bodies == 1 then
+                    session.model_id = "p2/chat-v2"
+                    session.reasoning_effort = "high"
+                    error(Run.error("llm_connect_failed", "compact down"), 0)
+                end
+                meta.request_sent, meta.sent_at = true, now_ticks
+                return make_stream(200, {
+                    completed_sse(
+                        "## 目标\n完成测试\n## 进度\n已读取文件\n## 下一步\n继续实现"
+                    ),
+                })
+            end
+            local compact_run = Run:new()
+            compact_run.id = "run-compact"
+            compact_run.owner = session
+            session.run = compact_run
+            local compact_history = {
+                { role = "system", source = "app", content = "base" },
+                { role = "user", source = "user", content = "第一轮问题" },
+                { role = "assistant", source = "model", content = "第一轮回答" },
+                { role = "user", source = "user", content = "第二轮问题" },
+                { role = "assistant", source = "model", content = "第二轮回答" },
+            }
+            local outcome = Compaction.run(session.agent, compact_history, {
+                run = compact_run,
+                at_turn_start = true,
+                mode = "proactive",
+                tools_specs = {},
+                request_options = nil,
+                current_run_id = compact_run.id,
+            })
+            luassert.are.equal("completed", outcome.status)
+            luassert.are.equal("chat-model", compact_bodies[1].model)
+            luassert.are.equal("chat-v2", compact_bodies[2].model)
+            luassert.is_nil(compact_bodies[1].reasoning)
+            luassert.is_nil(compact_bodies[2].reasoning)
+
+            -- 3) ai_review 重试：重读 Persistence.model_provider() 并采用最新 default_model_id（p2/review-v2），不受会话模型影响且不带 reasoning
+            local review_bodies = {}
+            transport_handler = function(_, _, _, _, body, _, _, meta)
+                review_bodies[#review_bodies + 1] = cjson.decode(body)
+                if #review_bodies == 1 then
+                    latest_provider = table.deep_copy(latest_provider)
+                    latest_provider.revision = "rev-p4"
+                    latest_provider.default_model_id = "p2/review-v2"
+                    error(Run.error("llm_connect_failed", "review down"), 0)
+                end
+                meta.request_sent, meta.sent_at = true, now_ticks
+                return make_stream(200, {
+                    completed_sse(cjson.encode({
+                        verdict = "pass",
+                        summary = "通过",
+                        findings = setmetatable({}, cjson.array_mt),
+                    })),
+                })
+            end
+            local review_run = Run:new()
+            review_run.id = "run-review"
+            review_run.owner = session
+            local report, cancel_err = AiReview.run({
+                app_id = "demo",
+                image_id = "registry.local/demo@sha256:" .. string.rep("b", 64),
+                reviewed_name = "演示",
+                app_meta = { app_id = "demo", name = "演示" },
+                files = { { path = "deploy.json", line_count = 1, content = "L1: {}" } },
+                skipped_file_count = 0,
+            }, {
+                run = review_run,
+                templates = templates,
+            })
+            luassert.is_nil(cancel_err)
+            luassert.are.equal("completed", report.status)
+            luassert.are.equal("review-v1", review_bodies[1].model)
+            luassert.are.equal("review-v2", review_bodies[2].model)
+            luassert.are.equal("review-v2", report.reviewer_model)
+            luassert.is_nil(review_bodies[1].reasoning)
+            luassert.is_nil(review_bodies[2].reasoning)
+
+            purpose_scope:restore()
+        end)
 end)
