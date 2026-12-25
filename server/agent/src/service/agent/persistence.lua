@@ -933,4 +933,173 @@ function Store.fork_session(app, src_session_id, dst_session_id, cutoff_seq, met
     return result
 end
 
+---定位原地编辑重发或重新生成对应的目标轮次，校验前序边界完整并返回截断序号与原轮提问信息。
+---@param user_id string
+---@param session_id string
+---@param anchor_message_id string
+---@param mode "edit"|"regenerate"
+---@return { keep_seq: integer, text: string, attachments: table[]? }? target
+---@return string? err_message
+function Store.locate_rewind_target(user_id, session_id, anchor_message_id, mode)
+    local after_seq = 0
+    local expected_seq = 1
+    local turns = {}
+    local current_turn = nil
+    local target_index = nil
+
+    while true do
+        local rows = Store.find_history_seq_page(user_id, session_id, after_seq, 128)
+        if #rows == 0 then break end
+        for _, row in ipairs(rows) do
+            if math.tointeger(row.seq) ~= expected_seq then
+                return nil, "会话历史不完整，无法回退重发"
+            end
+            if row.schema_version ~= 1
+                or (row.session_schema_version ~= nil and row.session_schema_version ~= 1) then
+                return nil, "当前版本无法回退该历史记录"
+            end
+            local ok_decode, d = pcall(json.decode, row.payload)
+            if not ok_decode or type(d) ~= "table" then
+                return nil, "会话历史记录损坏，无法回退重发"
+            end
+            local kind = row.kind
+            if kind == "ask" then
+                current_turn = {
+                    index = #turns + 1,
+                    run_id = d.run,
+                    user_message = d.user_message,
+                    assistant_message = d.message,
+                    text = type(d.text) == "string" and d.text or "",
+                    attachments = type(d.attachments) == "table" and d.attachments or nil,
+                    ask_seq = expected_seq,
+                    finished = false,
+                    pending_calls = {},
+                    unsettled_tools = false,
+                }
+                turns[#turns + 1] = current_turn
+                if (mode == "edit" and d.user_message == anchor_message_id)
+                    or (mode == "regenerate" and d.message == anchor_message_id) then
+                    target_index = #turns
+                end
+            elseif kind == "response" then
+                if current_turn and d.run == current_turn.run_id then
+                    if next(current_turn.pending_calls) ~= nil then
+                        current_turn.unsettled_tools = true
+                    end
+                    current_turn.pending_calls = {}
+                    if type(d.calls) == "table" then
+                        for _, call in ipairs(d.calls) do
+                            if type(call) == "table" and type(call.call_id) == "string" then
+                                current_turn.pending_calls[call.call_id] = true
+                            end
+                        end
+                    end
+                end
+            elseif kind == "result" then
+                if current_turn and d.run == current_turn.run_id and type(d.id) == "string" then
+                    current_turn.pending_calls[d.id] = nil
+                end
+            elseif kind == "compaction" or kind == "steer" then
+                if current_turn and d.run == current_turn.run_id then
+                    if next(current_turn.pending_calls) ~= nil then
+                        current_turn.unsettled_tools = true
+                    end
+                    current_turn.pending_calls = {}
+                end
+            elseif kind == "finish" then
+                if current_turn and d.run == current_turn.run_id then
+                    if next(current_turn.pending_calls) ~= nil then
+                        current_turn.unsettled_tools = true
+                    end
+                    current_turn.finished = true
+                end
+            end
+            after_seq = expected_seq
+            expected_seq = expected_seq + 1
+        end
+    end
+
+    if not target_index then
+        return nil, mode == "edit" and "未找到要编辑的历史消息" or "未找到要重新生成的助手回复"
+    end
+    local target_turn = turns[target_index]
+    if target_index > 1 then
+        local prev_turn = turns[target_index - 1]
+        if not prev_turn or not prev_turn.finished or prev_turn.unsettled_tools then
+            return nil, "前序轮次未完整结束或工具结果未确认，无法回退到此位置"
+        end
+    end
+    local keep_seq = math.max(0, target_turn.ask_seq - 1)
+    return {
+        keep_seq = keep_seq,
+        text = target_turn.text,
+        attachments = target_turn.attachments,
+    }, nil
+end
+
+---原地截断会话 seq > keep_seq 的历史事件并重建内存状态（保留会话 ID、当前模型与 sessions 权威元数据）。
+---@param app agent.App
+---@param session agent.session.AgentSession
+---@param keep_seq integer
+function Store.rewind_session(app, session, keep_seq)
+    local user = app.identity.user_id
+    assert(math.type(keep_seq) == "integer" and keep_seq >= 0, "无效的截断序号")
+
+    session.write_lock(function()
+        database("truncate_history", user, session.id, keep_seq)
+    end)
+
+    -- 关闭旧 Agent 与工具运行时，避免残留旧上下文缓存或浏览器状态。
+    session:close()
+    session.agent = nil
+    session.pending_delta = nil
+    session.recovery_notice = nil
+    session.read_only = false
+    session.storage_failed = false
+
+    local prev_revision = session.revision or 0
+    local current_model_id = session.model_id
+    local current_effort = session.reasoning_effort or ""
+
+    if keep_seq == 0 then
+        session.sequence = 0
+        session.messages = {}
+        session.saved_context = {}
+        session.plan = {}
+        session.project_loaded = false
+        session.context_tokens = 0
+        if not session.title_locked then
+            session.title_auto_generated = false
+        end
+    else
+        local valid, after_seq = {}, 0
+        while true do
+            local rows = Store.find_history_seq_page(user, session.id, after_seq, 128)
+            if #rows == 0 then break end
+            for _, row in ipairs(rows) do
+                valid[#valid + 1] = row
+                after_seq = row.seq
+            end
+        end
+        assert(#valid == keep_seq, "截断后历史记录数量不完整")
+        local restored = restore_session(app, session.id, valid)
+        assert(not restored.read_only, "截断后的历史未能完整恢复")
+        session.sequence = restored.sequence
+        session.messages = restored.messages
+        session.saved_context = restored.saved_context
+        session.plan = restored.plan
+        session.project_loaded = restored.project_loaded
+        session.context_tokens = restored.context_tokens or 0
+        -- 保持用户在当前会话最新选择的模型与思考深度，不因回退而倒退为旧轮模型。
+        session.model_id = current_model_id
+        session.reasoning_effort = current_effort
+    end
+
+    session.revision = prev_revision + 1
+    session.write_lock(function()
+        save_session_meta(session, session_meta_fields(session))
+    end)
+    session.has_session_meta = true
+end
+
 return Store

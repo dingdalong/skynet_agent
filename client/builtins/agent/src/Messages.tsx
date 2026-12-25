@@ -1,5 +1,6 @@
 import { memo, useId, useRef, useState, type ReactNode } from "react";
 import {
+    AlertDialog,
     Avatar,
     Badge,
     Banner,
@@ -42,12 +43,12 @@ import {
     ArrowPathIcon,
     ArrowTopRightOnSquareIcon,
     CheckCircleIcon,
-    DocumentDuplicateIcon,
     DocumentTextIcon,
     PencilSquareIcon,
     PhotoIcon,
     XCircleIcon,
 } from "@heroicons/react/24/outline";
+import { ForkArrowIcon } from "./icons";
 import { http } from "@skynet/app-sdk";
 import {
     DEFAULT_MAX_MESSAGE_BYTES,
@@ -1051,6 +1052,7 @@ export const MessageRow = memo(function MessageRow({
     onEditResend,
     canRegenerate,
     onRegenerate,
+    hasFollowingMessages = false,
     canFork,
     onFork,
     maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES,
@@ -1066,6 +1068,7 @@ export const MessageRow = memo(function MessageRow({
     onEditResend?: (message: Message, text: string) => void;
     canRegenerate?: boolean;
     onRegenerate?: (message: Message) => void;
+    hasFollowingMessages?: boolean;
     canFork?: boolean;
     onFork?: (message: Message) => void;
     maxMessageBytes?: number;
@@ -1076,6 +1079,7 @@ export const MessageRow = memo(function MessageRow({
     const [editOpen, setEditOpen] = useState(false);
     const [editText, setEditText] = useState("");
     const [editError, setEditError] = useState("");
+    const [regenConfirmOpen, setRegenConfirmOpen] = useState(false);
     const user = message.role === 1;
     const streaming = message.status === 1;
     const attachments = message.attachments ?? [];
@@ -1188,7 +1192,7 @@ export const MessageRow = memo(function MessageRow({
                     <IconButton
                         data-message-action="edit-resend"
                         label="编辑并重发"
-                        tooltip="编辑并从此处分叉重发"
+                        tooltip="编辑并重发（将丢弃后续消息）"
                         variant="ghost"
                         size="sm"
                         icon={<Icon icon={PencilSquareIcon} size="sm" />}
@@ -1199,11 +1203,21 @@ export const MessageRow = memo(function MessageRow({
                     <IconButton
                         data-message-action="regenerate"
                         label="重新生成"
-                        tooltip="创建分支并重新生成此回复"
+                        tooltip={
+                            hasFollowingMessages
+                                ? "重新生成（将丢弃后续消息）"
+                                : "重新生成此回复"
+                        }
                         variant="ghost"
                         size="sm"
                         icon={<Icon icon={ArrowPathIcon} size="sm" />}
-                        onClick={() => onRegenerate?.(message)}
+                        onClick={() => {
+                            if (hasFollowingMessages) {
+                                setRegenConfirmOpen(true);
+                            } else {
+                                onRegenerate?.(message);
+                            }
+                        }}
                     />
                 )}
                 {showFork && (
@@ -1213,7 +1227,7 @@ export const MessageRow = memo(function MessageRow({
                         tooltip="从此创建独立分支会话（共享同一项目文件）"
                         variant="ghost"
                         size="sm"
-                        icon={<Icon icon={DocumentDuplicateIcon} size="sm" />}
+                        icon={<Icon icon={ForkArrowIcon} size="sm" />}
                         onClick={() => onFork?.(message)}
                     />
                 )}
@@ -1395,7 +1409,7 @@ export const MessageRow = memo(function MessageRow({
                             <LayoutContent>
                                 <VStack gap={3} width="100%">
                                     <Text type="supporting" color="secondary">
-                                        将基于此位置之前的内容创建新分支会话并发送修改后的消息，原会话历史保持不变（分支与原会话共享同一云端项目文件）。
+                                        修改后将在当前会话重新发送，并丢弃该消息之后的全部对话记录（已修改的项目文件不会自动撤回）。如需保留后续记录，请使用「从此分叉」。
                                     </Text>
                                     {attachments.length > 0 && (
                                         <Badge
@@ -1432,7 +1446,7 @@ export const MessageRow = memo(function MessageRow({
                                         onClick={() => setEditOpen(false)}
                                     />
                                     <Button
-                                        label="分叉并重发"
+                                        label="确认重发"
                                         variant="primary"
                                         isDisabled={
                                             !editText.trim() &&
@@ -1445,6 +1459,23 @@ export const MessageRow = memo(function MessageRow({
                         }
                     />
                 </Dialog>
+            )}
+            {regenConfirmOpen && (
+                <AlertDialog
+                    isOpen
+                    title="重新生成此回复？"
+                    description="将在当前会话丢弃这条回复及其之后的全部对话记录，并使用原提问重新生成（已修改的项目文件不会自动撤回）。如需保留后续记录，请改用「从此分叉」。"
+                    actionLabel="确认重新生成"
+                    cancelLabel="取消"
+                    actionVariant="destructive"
+                    onOpenChange={(open) => {
+                        if (!open) setRegenConfirmOpen(false);
+                    }}
+                    onAction={() => {
+                        setRegenConfirmOpen(false);
+                        onRegenerate?.(message);
+                    }}
+                />
             )}
         </ChatMessage>
     );

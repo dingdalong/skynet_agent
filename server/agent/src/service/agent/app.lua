@@ -357,6 +357,14 @@ function App:edit_steer(args)
     return session:edit_steer(args)
 end
 
+---@param args table
+---@return table
+function App:rewind_session(args)
+    local session = self.sessions[args.session_id]
+    if not session then return failure(error_code.fail, "会话不存在或已经失效") end
+    return session:rewind_and_resend(args)
+end
+
 function App:close()
     if next(self.active_streams) then
         require("agent.files_http").abort_all_streams(nil, self)
@@ -376,6 +384,7 @@ local needs_provider = {
     AgentSnapshotReq = true,
     AgentChatReq = true,
     AgentSessionForkReq = true,
+    AgentSessionRewindReq = true,
     AgentSessionModelSetReq = true,
     AgentPreferenceSetReq = true,
 }

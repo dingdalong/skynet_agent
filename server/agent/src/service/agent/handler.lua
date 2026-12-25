@@ -180,6 +180,10 @@ function REQUEST:AgentSessionForkReq(args)
     return self:fork_session(args)
 end
 
+function REQUEST:AgentSessionRewindReq(args)
+    return self:rewind_session(args)
+end
+
 function REQUEST:AgentSteerCancelReq(args)
     return self:cancel_steer(args)
 end

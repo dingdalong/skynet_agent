@@ -432,6 +432,18 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
                             db_sessions[user_id .. "/" .. sid] = nil
                             return error_code.succ, 1
                         end
+                        if cmd == "truncate_history" then
+                            local user_id, sid, keep_seq = a1, a2, a3
+                            local removed = 0
+                            for i = #db_history, 1, -1 do
+                                if db_history[i].user_id == user_id and db_history[i].session_id == sid
+                                    and db_history[i].seq > keep_seq then
+                                    table.remove(db_history, i)
+                                    removed = removed + 1
+                                end
+                            end
+                            return error_code.succ, removed
+                        end
                         if cmd == "store_fields" and a1 == "sessions" then
                             local existing = db_sessions[a2._id]
                             if not existing then
@@ -779,6 +791,119 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
             })
             luassert.are.equal(error_code.fail, late_cancel.ret)
             luassert.is_not_nil(late_cancel.error.message:find("已注入任务", 1, true))
+        end)
+
+        it("编辑重发与重新生成原地丢弃后续轮次并重发（支持压缩前回退、首轮清空与校验失败零破坏）", function()
+            local turn = 0
+            local env = setup_service({
+                start_time = 1700000100,
+                chat_handler = function(_, text, on_delta, run)
+                    turn = turn + 1
+                    local reply = "答复#" .. turn .. "：" .. text
+                    on_delta(reply, "1:0:0:text")
+                    if turn == 3 then
+                        local block = run.owner:begin_compaction(run, 90000)
+                        run.owner:finish_compaction(run, block, "completed", 12000, {
+                            { role = "user", source = "compaction", content = "<conversation_summary>已压缩第1-2轮</conversation_summary>" },
+                        })
+                    end
+                    run.owner:record("response", {
+                        run = run.id,
+                        text = reply,
+                        calls = {},
+                        items = {
+                            { role = "user",      content = text,  source = "user" },
+                            { role = "assistant", content = reply, source = "model" },
+                        },
+                    })
+                    return reply
+                end,
+            })
+
+            env.req("AgentSnapshotReq")
+            local r1 = env.req("AgentChatReq", { cloud_project = "分叉项目", text = "第一轮提问" })
+            local sid = r1.chat_session.session.id
+            luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+            env.req("AgentChatReq", { session_id = sid, text = "第二轮旧提问" })
+            luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+            env.req("AgentChatReq", { session_id = sid, text = "第三轮触发压缩" })
+            luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+
+            local s = env.service.users.alice.sessions[sid]
+            luassert.are.equal(6, #s.messages)
+            local u1_id = s.messages[1].id
+            local u2_id = s.messages[3].id
+            local rev_before = s.revision
+
+            -- 校验失败（编辑为空且无附件）时绝不删除任何历史
+            local history_before_invalid = #env.db_history
+            local bad_edit = env.req("AgentSessionRewindReq", {
+                session_id = sid,
+                anchor_message_id = u2_id,
+                mode = "edit",
+                text = "",
+            })
+            luassert.are.equal(error_code.invalid_param, bad_edit.ret)
+            luassert.are.equal(history_before_invalid, #env.db_history)
+            luassert.are.equal(6, #s.messages)
+
+            -- 原地编辑第 2 轮并重发：丢弃原第 2、3 轮，在同会话保留第 1 轮未压缩上下文并发送新第 2 轮
+            local edit_res = env.req("AgentSessionRewindReq", {
+                session_id = sid,
+                anchor_message_id = u2_id,
+                mode = "edit",
+                text = "第二轮修改后提问",
+            })
+            luassert.are.equal(error_code.succ, edit_res.ret)
+            luassert.are.equal(sid, edit_res.chat_session.session.id)
+            luassert.is_true(edit_res.chat_session.session.revision > rev_before)
+            luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+
+            luassert.are.equal(4, #s.messages)
+            luassert.are.equal("第一轮提问", s.messages[1].content)
+            luassert.are.equal("第二轮修改后提问", s.messages[3].content)
+            luassert.are.equal("答复#4：第二轮修改后提问", s.messages[4].content)
+            -- 确认没有残留第 3 轮的压缩上下文
+            for _, item in ipairs(s.saved_context) do
+                luassert.are_not.equal("compaction", item.source)
+            end
+
+            -- 原地重新生成第 2 轮助手回复：服务端沿用原提问「第二轮修改后提问」
+            local a2_new_id = s.messages[4].id
+            local regen_res = env.req("AgentSessionRewindReq", {
+                session_id = sid,
+                anchor_message_id = a2_new_id,
+                mode = "regenerate",
+                text = "",
+            })
+            luassert.are.equal(error_code.succ, regen_res.ret)
+            luassert.are.equal(sid, regen_res.chat_session.session.id)
+            luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+            luassert.are.equal(4, #s.messages)
+            luassert.are.equal("第二轮修改后提问", s.messages[3].content)
+            luassert.are.equal("答复#5：第二轮修改后提问", s.messages[4].content)
+
+            -- 重启后重放验证历史中只剩新第 1、2 轮（原第 2/3 轮彻底消失）
+            env.service.users.alice = nil
+            env.req("AgentSnapshotReq")
+            local hist = env.req("AgentSessionHistoryReq", { session_id = sid, before = 0 })
+            luassert.are.equal(4, #hist.chat_session.session.messages)
+            luassert.are.equal("答复#5：第二轮修改后提问", hist.chat_session.session.messages[4].content)
+
+            -- 首轮编辑重发：keep_seq = 0 清空全部旧 history 并在同一会话重新开始
+            local first_edit = env.req("AgentSessionRewindReq", {
+                session_id = sid,
+                anchor_message_id = u1_id,
+                mode = "edit",
+                text = "全新第一轮提问",
+            })
+            luassert.are.equal(error_code.succ, first_edit.ret)
+            luassert.are.equal(sid, first_edit.chat_session.session.id)
+            luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+            local s_after = env.service.users.alice.sessions[sid]
+            luassert.are.equal(2, #s_after.messages)
+            luassert.are.equal("全新第一轮提问", s_after.messages[1].content)
+            luassert.are.equal("答复#6：全新第一轮提问", s_after.messages[2].content)
         end)
     end)
 end)

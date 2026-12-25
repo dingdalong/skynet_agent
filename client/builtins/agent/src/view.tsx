@@ -53,6 +53,7 @@ import {
     isAnsweringQuestion,
     isCancellingRun,
     isForkingSession,
+    isRewindingSession,
     isSending,
     latestAssistant,
     pendingQuestion,
@@ -582,7 +583,8 @@ function Agent() {
         !state.syncing &&
         online &&
         !isSending(state, state.selectedId) &&
-        !isForkingSession(state, state.selectedId);
+        !isForkingSession(state, state.selectedId) &&
+        !isRewindingSession(state, state.selectedId);
     const maxMessageBytes = resolveMaxMessageBytes(state);
     const forkedFrom = session?.session.forked_from?.session_id
         ? session.session.forked_from
@@ -1156,16 +1158,12 @@ function Agent() {
                                                 canOperateMessages &&
                                                 message.role === 1 &&
                                                 message.status === 2;
-                                            const pairedUser =
-                                                message.role === 2 &&
-                                                previous?.role === 1
-                                                    ? previous
-                                                    : undefined;
                                             const canRegenerateThis =
                                                 canOperateMessages &&
                                                 message.role === 2 &&
-                                                message.status !== 1 &&
-                                                canRetryUserMessage(pairedUser);
+                                                message.status !== 1;
+                                            const hasFollowingMessages =
+                                                index < messages.length - 1;
                                             const canForkThis =
                                                 canOperateMessages &&
                                                 message.role === 2 &&
@@ -1211,6 +1209,9 @@ function Agent() {
                                                             canRegenerateThis
                                                                 ? regenerateMessage
                                                                 : undefined
+                                                        }
+                                                        hasFollowingMessages={
+                                                            hasFollowingMessages
                                                         }
                                                         canFork={canForkThis}
                                                         onFork={

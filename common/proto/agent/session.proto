@@ -293,6 +293,22 @@ message AgentSessionForkRes {
   ChatSession chat_session = 3;
 }
 
+message AgentSessionRewindReq {
+  string session_id = 1;
+  string anchor_message_id = 2;
+  // "edit" | "regenerate"
+  string mode = 3;
+  // mode == "edit" 时为编辑后的新文本；mode == "regenerate"
+  // 时由服务端沿用原提问。
+  string text = 4;
+}
+
+message AgentSessionRewindRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  ChatSession chat_session = 3;
+}
+
 message AgentSteerCancelReq {
   string session_id = 1;
   string run_id = 2;

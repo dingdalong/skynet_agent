@@ -1308,6 +1308,101 @@ function AgentSession:edit_steer(args)
     return { ret = error_code.succ, chat_session = self:snapshot() }
 end
 
+---原地回退到指定消息所在轮次之前（丢弃该轮及之后的所有消息），并在当前会话立即重发。
+---@param args table
+---@return table
+function AgentSession:rewind_and_resend(args)
+    if self.read_only or self.storage_failed then
+        return failure(error_code.fail, "历史不完整，请另开会话")
+    end
+    if self.needs_workspace then
+        return failure(error_code.fail, "原项目目录不可用，请先重建项目目录")
+    end
+    if self.run then
+        return failure(error_code.server_busy, "当前会话有任务正在执行，请等待完成或停止后再操作", true)
+    end
+    local anchor_message_id = type(args.anchor_message_id) == "string" and args.anchor_message_id or ""
+    if anchor_message_id == "" then
+        return failure(error_code.invalid_param, "缺少目标消息标识")
+    end
+    local mode = type(args.mode) == "string" and args.mode or ""
+    if mode ~= "edit" and mode ~= "regenerate" then
+        return failure(error_code.invalid_param, "无效的重发模式")
+    end
+
+    local provider = self.owner.model_provider
+    if not provider then
+        return failure(error_code.fail, "Agent 管理员尚未配置模型服务")
+    end
+    if not Provider.contains(provider, self.model_id) then
+        return failure(error_code.invalid_param, "原模型不可用，请重新选择")
+    end
+
+    local Store = require("agent.persistence")
+    local ok_loc, target, loc_err = pcall(
+        Store.locate_rewind_target,
+        self.owner.identity.user_id,
+        self.id,
+        anchor_message_id,
+        mode
+    )
+    if not ok_loc then
+        log.failure("agent.session", "rewind locate_target session=" .. self.id, target)
+        return failure(error_code.call_fail, "读取会话历史失败，请稍后重试", true)
+    end
+    if not target then
+        return failure(error_code.invalid_param, loc_err or "无法回退到此消息")
+    end
+
+    -- 全部校验在截断数据库之前完成，校验不通过时绝不丢失原历史。
+    local next_text = mode == "edit" and (args.text or "") or (target.text or "")
+    local attachment_paths = {}
+    if type(target.attachments) == "table" then
+        for _, item in ipairs(target.attachments) do
+            if type(item) == "table" and type(item.path) == "string" and item.path ~= "" then
+                attachment_paths[#attachment_paths + 1] = item.path
+            end
+        end
+    end
+    local has_attachments = #attachment_paths > 0
+    if not self.valid_text(next_text, has_attachments) then
+        return failure(error_code.invalid_param, "消息格式无效或内容过长")
+    end
+    if has_attachments then
+        local ok_proj, project_root = pcall(require("agent.projects").cloud, self.owner, self.cloud_project,
+            self.project_id)
+        if not ok_proj then
+            return failure(error_code.fail, "原项目目录不可用，请恢复原目录或新建会话")
+        end
+        local inspected, img_count_or_err = require("agent.files_http").inspect_chat_attachments(
+            project_root,
+            attachment_paths
+        )
+        if not inspected then
+            return failure(error_code.invalid_param, tostring(img_count_or_err or "原消息附件已不可用，无法重发"))
+        end
+        if img_count_or_err > 0 then
+            local resolved = Provider.resolve(provider, self.model_id)
+            if resolved.image_input ~= true then
+                return failure(error_code.invalid_param, "当前所选模型不支持图片输入，请切换支持识图的模型后再重发")
+            end
+        end
+    end
+
+    local ok_rewind, rewind_err = pcall(Store.rewind_session, self.owner, self, target.keep_seq)
+    if not ok_rewind then
+        log.failure("agent.session", "rewind_session session=" .. self.id, rewind_err)
+        pcall(Store.reload, self.owner, self)
+        return failure(error_code.call_fail, "回退会话历史未确认，请重新同步", true)
+    end
+    -- 先推送截断后的会话快照，令所有在线客户端彻底丢弃被截断的后续旧消息，再发起新轮次。
+    self:_publish()
+    return self:send_message({
+        text = next_text,
+        attachment_paths = has_attachments and attachment_paths or nil,
+    })
+end
+
 ---@param args table
 ---@return table
 function AgentSession:cancel_run(args)

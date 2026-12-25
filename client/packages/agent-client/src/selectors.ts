@@ -215,6 +215,14 @@ export function isForkingSession(state: AgentState, target: string): boolean {
     );
 }
 
+export function isRewindingSession(state: AgentState, target: string): boolean {
+    return Object.values(state.connection.pending).some(
+        (request) =>
+            request.name === "AgentSessionRewindReq" &&
+            request.target === target,
+    );
+}
+
 export function isMutatingSteer(state: AgentState, target: string): boolean {
     return Object.values(state.connection.pending).some(
         (request) =>

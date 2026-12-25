@@ -40,13 +40,13 @@ import {
     MAX_PENDING_STEERS,
     MAX_QUESTION_OTHER_TEXT_BYTES,
     activeCloudProjects,
-    canRetryUserMessage,
     creatingProject,
     draftProject,
     isAnsweringQuestion,
     isCancellingRun,
     isForkingSession,
     isReasoningEffort,
+    isRewindingSession,
     isSending,
     modelReasoningEfforts,
     pendingQuestion,
@@ -224,7 +224,6 @@ class Turn {
         page?: number,
         chain?: number,
         reasoningEffort?: string,
-        extra?: Pick<PendingRequest, "selectOnResponse" | "followUpChat">,
     ) {
         const { connection } = this.state;
         if (!connection.gatewayOnline) throw Error("请先连接服务器");
@@ -244,7 +243,6 @@ class Turn {
             page,
             chain: chain ?? (name === "AgentSnapshotReq" ? seq : undefined),
             draftVersion: this.state.draftVersion,
-            ...extra,
         };
         this.effects.push({
             id: effectId,
@@ -919,42 +917,29 @@ class Turn {
             }
             case "AgentChatReq": {
                 const session = packet.body.chat_session as ChatSession;
-                if (!pending.selectOnResponse) {
-                    const remaining =
-                        (this.state.drafts[pending.target] ?? "") ===
-                        pending.text
-                            ? ""
-                            : (this.state.drafts[pending.target] ?? "");
-                    if (pending.target)
-                        this.state.drafts[pending.target] = remaining;
-                    else if (pending.draftVersion === this.state.draftVersion) {
-                        this.state.drafts[session.session.id] = remaining;
-                        this.state.drafts[""] = "";
-                    }
+                const remaining =
+                    (this.state.drafts[pending.target] ?? "") === pending.text
+                        ? ""
+                        : (this.state.drafts[pending.target] ?? "");
+                if (pending.target)
+                    this.state.drafts[pending.target] = remaining;
+                else if (pending.draftVersion === this.state.draftVersion) {
+                    this.state.drafts[session.session.id] = remaining;
+                    this.state.drafts[""] = "";
                 }
                 if (
-                    pending.selectOnResponse ||
-                    (this.state.selectedId === pending.target &&
-                        (pending.target !== "" ||
-                            pending.draftVersion === this.state.draftVersion))
-                ) {
-                    if (
-                        this.state.selectedId &&
-                        this.state.selectedId !== session.session.id
-                    ) {
-                        const prev = this.state.sessions[this.state.selectedId];
-                        if (prev) prev.session.messages = [];
-                    }
+                    this.state.selectedId === pending.target &&
+                    (pending.target !== "" ||
+                        pending.draftVersion === this.state.draftVersion)
+                )
                     this.state.selectedId = session.session.id;
-                }
                 this.updateSession(session);
                 if (
-                    (!pending.target || pending.selectOnResponse) &&
+                    !pending.target &&
                     this.state.selectedId === session.session.id
                 )
                     this.history();
-                if (!pending.target && !pending.selectOnResponse)
-                    this.state.draftVersion++;
+                if (!pending.target) this.state.draftVersion++;
                 this.state.chatAcceptedSeq =
                     (this.state.chatAcceptedSeq ?? 0) + 1;
                 this.state.notice = "";
@@ -974,27 +959,33 @@ class Turn {
                 }
                 this.state.selectedId = forkedId;
                 this.state.error = "";
-                if (pending.followUpChat) {
-                    this.updateSession(forked, true);
-                    const { text, attachmentPaths } = pending.followUpChat;
-                    this.request(
-                        "AgentChatReq",
-                        {
-                            session_id: forkedId,
-                            text,
-                            model_id:
-                                forked.model_id || this.state.defaultModelId,
-                            ...(attachmentPaths.length > 0
-                                ? { attachment_paths: attachmentPaths }
-                                : {}),
-                        },
-                        forkedId,
-                        "",
-                    );
-                } else {
-                    this.updateSession(forked, false);
-                    this.history(0);
+                this.updateSession(forked, false);
+                this.history(0);
+                break;
+            }
+            case "AgentSessionRewindReq": {
+                const rewound = packet.body.chat_session as ChatSession;
+                const sid = rewound?.session?.id;
+                if (!sid) throw Error("服务器返回了无效会话");
+                const existing = this.state.sessions[sid];
+                const missedTruncateNtf =
+                    existing &&
+                    rewound.session.revision > existing.session.revision + 1;
+                if (missedTruncateNtf) {
+                    existing.session.messages = [];
                 }
+                this.updateSession(rewound);
+                if (
+                    missedTruncateNtf &&
+                    sid === this.state.selectedId &&
+                    (rewound.session.message_start ?? 0) > 0
+                ) {
+                    this.history(rewound.session.message_start);
+                }
+                this.state.chatAcceptedSeq =
+                    (this.state.chatAcceptedSeq ?? 0) + 1;
+                this.state.error = "";
+                this.state.notice = "";
                 break;
             }
             case "AgentSessionModelSetReq":
@@ -1435,25 +1426,20 @@ export function reduceAgent(
                     );
                 if (
                     isSending(state, sessionId) ||
-                    isForkingSession(state, sessionId)
+                    isForkingSession(state, sessionId) ||
+                    isRewindingSession(state, sessionId)
                 )
                     throw Error("正在处理请求，请稍候");
-                const messages = session.session.messages;
-                const msgIndex = messages.findIndex(
+                const targetMsg = session.session.messages.find(
                     (item) => item.id === messageId,
                 );
-                const targetMsg =
-                    msgIndex >= 0 ? messages[msgIndex] : undefined;
                 if (!targetMsg || targetMsg.role !== 1)
                     throw Error("未找到要编辑的历史消息");
                 const attachments = targetMsg.attachments ?? [];
-                const attachmentPaths = attachments
-                    .map((item) => item.path)
-                    .filter((path) => path.length > 0);
                 const limit = resolveMaxMessageBytes(state);
                 if (utf8ByteLength(text) > limit)
                     throw Error(`输入不能超过 ${limit} 字节`);
-                if (!text.trim() && attachmentPaths.length === 0)
+                if (!text.trim() && attachments.length === 0)
                     throw Error("请输入消息内容");
                 const modelId = session.model_id || state.defaultModelId;
                 const selectedModel = state.models.find(
@@ -1470,67 +1456,16 @@ export function reduceAgent(
                         "当前所选模型不支持图片输入，请切换支持识图的模型后再重发",
                     );
                 state.error = "";
-                const isFirstTurn =
-                    (session.session.message_start ?? 0) === 0 &&
-                    msgIndex === 0;
-                if (isFirstTurn) {
-                    const cloudProject = session.cloud_project;
-                    if (!cloudProject) throw Error("原项目不可用，请新建会话");
-                    const projectId = state.projects.find(
-                        (item) =>
-                            !item.removed &&
-                            item.cloud_project === cloudProject,
-                    )?.id;
-                    const effort = resolveReasoningEffort(
-                        selectedModel,
-                        session.reasoning_effort ||
-                            state.defaultReasoningEffort,
-                    );
-                    turn.request(
-                        "AgentChatReq",
-                        {
-                            session_id: "",
-                            text,
-                            model_id: modelId,
-                            cloud_project: cloudProject,
-                            ...(projectId ? { project_id: projectId } : {}),
-                            ...(effort ? { reasoning_effort: effort } : {}),
-                            ...(attachmentPaths.length > 0
-                                ? { attachment_paths: attachmentPaths }
-                                : {}),
-                        },
-                        "",
-                        "",
-                        undefined,
-                        undefined,
-                        undefined,
-                        undefined,
-                        undefined,
-                        { selectOnResponse: true },
-                    );
-                } else {
-                    turn.request(
-                        "AgentSessionForkReq",
-                        {
-                            session_id: sessionId,
-                            anchor_message_id: messageId,
-                            mode: "before",
-                        },
-                        sessionId,
-                        "",
-                        undefined,
-                        undefined,
-                        undefined,
-                        undefined,
-                        undefined,
-                        {
-                            followUpChat: {
-                                text,
-                                attachmentPaths,
-                            },
-                        },
-                    );
-                }
+                turn.request(
+                    "AgentSessionRewindReq",
+                    {
+                        session_id: sessionId,
+                        anchor_message_id: messageId,
+                        mode: "edit",
+                        text,
+                    },
+                    sessionId,
+                );
                 break;
             }
             case "message.regenerate": {
@@ -1551,7 +1486,8 @@ export function reduceAgent(
                     );
                 if (
                     isSending(state, sessionId) ||
-                    isForkingSession(state, sessionId)
+                    isForkingSession(state, sessionId) ||
+                    isRewindingSession(state, sessionId)
                 )
                     throw Error("正在处理请求，请稍候");
                 const messages = session.session.messages;
@@ -1570,12 +1506,6 @@ export function reduceAgent(
                     msgIndex > 0 && messages[msgIndex - 1]?.role === 1
                         ? messages[msgIndex - 1]
                         : undefined;
-                if (!pairedUser || !canRetryUserMessage(pairedUser))
-                    throw Error("无法找到对应的原提问内容，请先加载更早消息");
-                const attachments = pairedUser.attachments ?? [];
-                const attachmentPaths = attachments
-                    .map((item) => item.path)
-                    .filter((path) => path.length > 0);
                 const modelId = session.model_id || state.defaultModelId;
                 const selectedModel = state.models.find(
                     (item) => item.id === modelId,
@@ -1584,74 +1514,25 @@ export function reduceAgent(
                     throw Error("Agent 管理员尚未配置模型服务");
                 if (!selectedModel) throw Error("原模型不可用，请重新选择");
                 if (
-                    attachments.some((item) => item.kind === "image") &&
+                    (pairedUser?.attachments ?? []).some(
+                        (item) => item.kind === "image",
+                    ) &&
                     !selectedModel.image_input
                 )
                     throw Error(
                         "当前所选模型不支持图片输入，请切换支持识图的模型后再重新生成",
                     );
                 state.error = "";
-                const isFirstTurn =
-                    (session.session.message_start ?? 0) === 0 &&
-                    msgIndex - 1 === 0;
-                if (isFirstTurn) {
-                    const cloudProject = session.cloud_project;
-                    if (!cloudProject) throw Error("原项目不可用，请新建会话");
-                    const projectId = state.projects.find(
-                        (item) =>
-                            !item.removed &&
-                            item.cloud_project === cloudProject,
-                    )?.id;
-                    const effort = resolveReasoningEffort(
-                        selectedModel,
-                        session.reasoning_effort ||
-                            state.defaultReasoningEffort,
-                    );
-                    turn.request(
-                        "AgentChatReq",
-                        {
-                            session_id: "",
-                            text: pairedUser.content,
-                            model_id: modelId,
-                            cloud_project: cloudProject,
-                            ...(projectId ? { project_id: projectId } : {}),
-                            ...(effort ? { reasoning_effort: effort } : {}),
-                            ...(attachmentPaths.length > 0
-                                ? { attachment_paths: attachmentPaths }
-                                : {}),
-                        },
-                        "",
-                        "",
-                        undefined,
-                        undefined,
-                        undefined,
-                        undefined,
-                        undefined,
-                        { selectOnResponse: true },
-                    );
-                } else {
-                    turn.request(
-                        "AgentSessionForkReq",
-                        {
-                            session_id: sessionId,
-                            anchor_message_id: pairedUser.id,
-                            mode: "before",
-                        },
-                        sessionId,
-                        "",
-                        undefined,
-                        undefined,
-                        undefined,
-                        undefined,
-                        undefined,
-                        {
-                            followUpChat: {
-                                text: pairedUser.content,
-                                attachmentPaths,
-                            },
-                        },
-                    );
-                }
+                turn.request(
+                    "AgentSessionRewindReq",
+                    {
+                        session_id: sessionId,
+                        anchor_message_id: messageId,
+                        mode: "regenerate",
+                        text: "",
+                    },
+                    sessionId,
+                );
                 break;
             }
             case "steer.cancel": {

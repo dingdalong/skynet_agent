@@ -32,11 +32,11 @@ import {
     BookmarkIcon,
     CloudIcon,
     Cog6ToothIcon,
-    DocumentDuplicateIcon,
     EllipsisHorizontalIcon,
     MagnifyingGlassIcon,
     SignalIcon,
 } from "@heroicons/react/24/outline";
+import { ForkArrowIcon } from "./icons";
 import { app } from "@skynet/app-sdk";
 import { draftProject } from "@skynet/agent-client/selectors";
 import type { AgentState, ChatSession } from "@skynet/agent-client/types";
@@ -443,7 +443,7 @@ function SessionGroups({
                                                               : chat.session
                                                                       .forked_from
                                                                       ?.session_id
-                                                                ? DocumentDuplicateIcon
+                                                                ? ForkArrowIcon
                                                                 : undefined
                                                       }
                                                       showTooltip={!isCollapsed}

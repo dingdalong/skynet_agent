@@ -13,6 +13,7 @@ Database.commands = setmetatable({
     append_once = true,
     delete_session = true,
     clone_history = true,
+    truncate_history = true,
     search_history = true,
     inc_usage = true,
     query_usage = true,
@@ -159,6 +160,27 @@ function Database:clone_history(_, user_id, src_session_id, dst_session_id, from
     end
     assert(copied == (to_seq - from_seq + 1), "源会话历史记录数量不完整")
     return copied
+end
+
+---原地截断指定会话 seq > keep_seq 的历史事件（供编辑重发与重新生成丢弃后续记录使用）。
+---@param _ base.CommandContext
+---@param user_id string
+---@param session_id string
+---@param keep_seq integer 保留的最大序号（0 表示清空该会话全部 history）
+---@return integer
+function Database:truncate_history(_, user_id, session_id, keep_seq)
+    assert(type(user_id) == "string" and user_id ~= "", "用户标识无效")
+    assert(type(session_id) == "string" and session_id ~= "", "会话标识无效")
+    keep_seq = math.tointeger(keep_seq)
+    assert(keep_seq and keep_seq >= 0, "截断序号无效")
+    return self:write("delete", "history", "deletes", {
+        q = {
+            user_id = user_id,
+            session_id = session_id,
+            seq = { ["$gt"] = keep_seq },
+        },
+        limit = 0,
+    })
 end
 
 ---按 created_at 倒序检索当前用户的会话历史正文，并按 session_id 去重合并会话元数据。

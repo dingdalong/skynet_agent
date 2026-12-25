@@ -275,11 +275,6 @@ export interface PendingRequest {
     cursor?: string;
     page?: number;
     chain?: number;
-    selectOnResponse?: boolean;
-    followUpChat?: {
-        text: string;
-        attachmentPaths: string[];
-    };
 }
 export interface CloudStorageUsage {
     used_bytes: number;

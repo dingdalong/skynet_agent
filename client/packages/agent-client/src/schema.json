@@ -316,6 +316,21 @@
                     "ret": { "id": 2, "type": "int32" }
                   }
                 },
+                "AgentSessionRewindReq": {
+                  "fields": {
+                    "anchor_message_id": { "id": 2, "type": "string" },
+                    "mode": { "id": 3, "type": "string" },
+                    "session_id": { "id": 1, "type": "string" },
+                    "text": { "id": 4, "type": "string" }
+                  }
+                },
+                "AgentSessionRewindRes": {
+                  "fields": {
+                    "chat_session": { "id": 3, "type": "ChatSession" },
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
                 "AgentSessionSearchReq": {
                   "fields": {
                     "limit": { "id": 2, "type": "uint32" },

@@ -223,6 +223,7 @@ WebSocket 传输上限以 [common/proto/wire.json](../../common/proto/wire.json)
 | `AgentSessionModelSetReq(session_id, model_id)`             | 更新后的 `ChatSession`             |
 | `AgentSessionUpdateReq(session_id, title\|pinned)`          | 更新 `sessions` 权威元数据并返回更新后的 `ChatSession` |
 | `AgentSessionForkReq(session_id, anchor_message_id, mode)`  | 校验完整轮次边界后按 `1..cutoff_seq` 逐条复制 `history` 并最后写 `sessions`（附 `forked_from`）返回新分支 `ChatSession` |
+| `AgentSessionRewindReq(session_id, anchor_message_id, mode, text?)` | 校验前序边界与附件后，原地截断该轮及之后的 `history` 并用新文本或原提问在当前会话重新发起生成 |
 | `AgentSteerCancelReq(session_id, run_id, steer_id)`         | 撤回尚未被 `drain_steers()` 注入的排队插话（已注入时明确提示拒绝） |
 | `AgentSteerEditReq(session_id, run_id, steer_id, text)`     | 修改尚未被 `drain_steers()` 注入的排队插话正文（已注入时明确提示拒绝） |
 | `AgentSessionSearchReq(query, limit?)`                      | 在用户锁外按 `created_at` 倒序检索历史正文并返回去重命中片段 |
