@@ -380,14 +380,16 @@ local function apply(s, state, kind, d)
             end
             if all_finished then s.plan = {} end
         end
-        table.insert(s.messages, {
+        local user_msg = {
             id = d.user_message,
             role = 1,
             status = enum.message_status.completed,
             content = d.text,
             created_at = s.updated_at,
             attachments = attachments,
-        })
+        }
+        table.insert(s.messages, user_msg)
+        state.user_message = user_msg
         state.message = {
             id = d.message,
             role = 2,
@@ -412,6 +414,23 @@ local function apply(s, state, kind, d)
         if type(d.reasoning_effort) == "string" then
             s.reasoning_effort = d.reasoning_effort
         end
+    elseif kind == "rollback" then
+        assert(type(d.checkpoint_id) == "string" and d.checkpoint_id ~= "")
+        local restored_count = math.max(0, math.floor(tonumber(d.restored_count) or 0))
+        local deleted_count = math.max(0, math.floor(tonumber(d.deleted_count) or 0))
+        local backup_id = type(d.backup_checkpoint_id) == "string" and d.backup_checkpoint_id or ""
+        table.insert(s.saved_context, {
+            role = "developer",
+            source = "environment",
+            content = string.format(
+                "用户已将项目工作区代码回滚到检查点 %s（还原 %d 个文件、清理 %d 个新增文件；回滚前已自动保存备份检查点 %s）。继续操作前请重新核对当前工作区实际文件。",
+                d.checkpoint_id,
+                restored_count,
+                deleted_count,
+                backup_id
+            ),
+        })
+        s.updated_at = math.tointeger(d.time) or s.updated_at
     else
         local msg = assert(state.message)
         assert(d.run == msg.run_id)
@@ -537,6 +556,11 @@ local function apply(s, state, kind, d)
                 source = "user",
             })
             s.updated_at = math.tointeger(d.time) or s.updated_at
+        elseif kind == "checkpoint" then
+            assert(type(d.checkpoint_id) == "string" and d.checkpoint_id ~= "")
+            if state.user_message and (d.user_message == nil or state.user_message.id == d.user_message) then
+                state.user_message.checkpoint_id = d.checkpoint_id
+            end
         elseif kind == "plan" then
             assert(type(d.steps) == "table" and #d.steps <= 12, "无效的任务计划")
             local valid_status = { pending = true, in_progress = true, done = true, skipped = true }

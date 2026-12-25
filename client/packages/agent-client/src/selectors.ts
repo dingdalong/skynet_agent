@@ -223,6 +223,17 @@ export function isRewindingSession(state: AgentState, target: string): boolean {
     );
 }
 
+export function isRollingBackWorkspace(
+    state: AgentState,
+    target: string,
+): boolean {
+    return Object.values(state.connection.pending).some(
+        (request) =>
+            request.name === "AgentWorkspaceRollbackReq" &&
+            request.target === target,
+    );
+}
+
 export function isMutatingSteer(state: AgentState, target: string): boolean {
     return Object.values(state.connection.pending).some(
         (request) =>

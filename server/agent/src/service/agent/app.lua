@@ -370,6 +370,14 @@ function App:rewind_session(args)
     return session:rewind_and_resend(args)
 end
 
+---@param args table
+---@return table
+function App:rollback_workspace(args)
+    local session = self.sessions[args.session_id]
+    if not session then return failure(error_code.fail, "会话不存在或已经失效") end
+    return session:rollback_workspace(args.checkpoint_id)
+end
+
 function App:close()
     if next(self.active_streams) then
         require("agent.files_http").abort_all_streams(nil, self)

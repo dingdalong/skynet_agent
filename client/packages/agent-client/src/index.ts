@@ -47,6 +47,7 @@ import {
     isForkingSession,
     isReasoningEffort,
     isRewindingSession,
+    isRollingBackWorkspace,
     isSending,
     modelReasoningEfforts,
     pendingQuestion,
@@ -988,6 +989,25 @@ class Turn {
                 this.state.notice = "";
                 break;
             }
+            case "AgentWorkspaceRollbackReq": {
+                const updated = packet.body.chat_session as ChatSession;
+                if (updated?.session?.id) {
+                    this.updateSession(updated);
+                }
+                const nextSeq = (this.state.lastRollback?.seq ?? 0) + 1;
+                this.state.lastRollback = {
+                    seq: nextSeq,
+                    sessionId: pending.target,
+                    checkpointId: pending.text,
+                    backupCheckpointId: String(
+                        packet.body.backup_checkpoint_id ?? "",
+                    ),
+                    restoredCount: Number(packet.body.restored_count ?? 0),
+                    deletedCount: Number(packet.body.deleted_count ?? 0),
+                };
+                this.state.error = "";
+                break;
+            }
             case "AgentSessionModelSetReq":
             case "AgentQuestionAnswerReq":
             case "AgentSessionUpdateReq":
@@ -1532,6 +1552,49 @@ export function reduceAgent(
                         text: "",
                     },
                     sessionId,
+                );
+                break;
+            }
+            case "workspace.rollback": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const sessionId = String(body.session_id ?? "").trim();
+                const checkpointId = String(body.checkpoint_id ?? "").trim();
+                if (!sessionId || !state.sessions[sessionId])
+                    throw Error("会话不存在");
+                if (!checkpointId) throw Error("缺少检查点标识");
+                const session = state.sessions[sessionId];
+                if (session.read_only)
+                    throw Error("此会话仅可阅读，请另开会话");
+                if (session.needs_workspace)
+                    throw Error("原项目目录不可用，请先重建项目目录");
+                for (const peer of Object.values(state.sessions)) {
+                    if (
+                        peer.session.run_id &&
+                        peer.cloud_project &&
+                        peer.cloud_project === session.cloud_project
+                    ) {
+                        throw Error(
+                            "当前项目有任务正在执行，请先停止或等待完成后再回滚代码",
+                        );
+                    }
+                }
+                if (
+                    isSending(state, sessionId) ||
+                    isForkingSession(state, sessionId) ||
+                    isRewindingSession(state, sessionId) ||
+                    isRollingBackWorkspace(state, sessionId)
+                )
+                    throw Error("正在处理请求，请稍候");
+                state.error = "";
+                turn.request(
+                    "AgentWorkspaceRollbackReq",
+                    {
+                        session_id: sessionId,
+                        checkpoint_id: checkpointId,
+                    },
+                    sessionId,
+                    checkpointId,
                 );
                 break;
             }

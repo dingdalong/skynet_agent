@@ -184,6 +184,10 @@ function REQUEST:AgentSessionRewindReq(args)
     return self:rewind_session(args)
 end
 
+function REQUEST:AgentWorkspaceRollbackReq(args)
+    return self:rollback_workspace(args)
+end
+
 function REQUEST:AgentSteerCancelReq(args)
     return self:cancel_steer(args)
 end

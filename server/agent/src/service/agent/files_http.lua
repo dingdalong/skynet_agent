@@ -1001,6 +1001,129 @@ local function open_session_export(service, context, identity, stream_id, query)
     end)
 end
 
+local function json_array(list)
+    return setmetatable(list or {}, cjson.array_mt)
+end
+
+---@param service agent.Service
+---@param context base.CommandContext
+---@param identity table
+---@param query table<string, string>
+---@return table
+local function handle_changes(service, context, identity, query)
+    local Projects = require("agent.projects")
+    local Workspace = require("agent.workspace")
+    local GitCheckpoint = require("agent.git_checkpoint")
+    local project_id = query.project_id or ""
+    if project_id == "" then
+        return json_error(400, "缺少 project_id 参数")
+    end
+    local base_id = query.base or ""
+    if base_id ~= "" and base_id ~= "baseline" and not GitCheckpoint.valid_id(base_id) then
+        return json_error(400, "检查点标识无效")
+    end
+
+    -- 阶段 1（短锁）：校验项目归属并获取物理目录，随后在锁外执行 git diff，避免阻塞对话与停止操作。
+    local prep = service:_run_locked(identity.user_id, function()
+        local app, err_status, err_msg = service:_ensure_app(context, identity)
+        if not app then
+            return { err = json_error(err_status or 503, err_msg or "应用服务暂不可用") }
+        end
+        local ok_proj, project_root, item = pcall(Projects.by_id, app, project_id)
+        if not ok_proj or not item or not item.storage_key then
+            return { err = json_error(404, "项目不存在或已删除") }
+        end
+        return {
+            project_id = item.id,
+            project_root = project_root,
+            repo_dir = Workspace.checkpoint_repo(config.tools.workspace_root, identity.user_id, item.storage_key),
+        }
+    end)
+    if prep.err then
+        return prep.err
+    end
+
+    local ok_diff, res = pcall(GitCheckpoint.list_changes, prep.project_root, prep.repo_dir, base_id)
+    if not ok_diff then
+        log.failure("agent.files_http", "changes project=" .. project_id, res)
+        return json_error(500, "读取项目改动汇总失败")
+    end
+    if res.ok == false and res.not_found then
+        return json_error(404, res.error or "目标检查点不存在或已过期")
+    end
+    return json_response(200, {
+        project_id = prep.project_id,
+        has_baseline = res.has_baseline == true,
+        base_checkpoint_id = res.base_checkpoint_id or "",
+        checkpoints = json_array(res.checkpoints),
+        files = json_array(res.files),
+        total_additions = res.total_additions or 0,
+        total_deletions = res.total_deletions or 0,
+        truncated = res.truncated == true,
+    })
+end
+
+---@param service agent.Service
+---@param context base.CommandContext
+---@param identity table
+---@param query table<string, string>
+---@return table
+local function handle_change_diff(service, context, identity, query)
+    local Projects = require("agent.projects")
+    local Workspace = require("agent.workspace")
+    local GitCheckpoint = require("agent.git_checkpoint")
+    local project_id = query.project_id or ""
+    if project_id == "" then
+        return json_error(400, "缺少 project_id 参数")
+    end
+    local rel_path = normalize_rel_path(query.path or "", false)
+    if not rel_path then
+        return json_error(400, "文件路径无效")
+    end
+    local base_id = query.base or ""
+    if base_id ~= "" and base_id ~= "baseline" and not GitCheckpoint.valid_id(base_id) then
+        return json_error(400, "检查点标识无效")
+    end
+
+    local prep = service:_run_locked(identity.user_id, function()
+        local app, err_status, err_msg = service:_ensure_app(context, identity)
+        if not app then
+            return { err = json_error(err_status or 503, err_msg or "应用服务暂不可用") }
+        end
+        local ok_proj, project_root, item = pcall(Projects.by_id, app, project_id)
+        if not ok_proj or not item or not item.storage_key then
+            return { err = json_error(404, "项目不存在或已删除") }
+        end
+        return {
+            project_id = item.id,
+            project_root = project_root,
+            repo_dir = Workspace.checkpoint_repo(config.tools.workspace_root, identity.user_id, item.storage_key),
+        }
+    end)
+    if prep.err then
+        return prep.err
+    end
+
+    local ok_diff, res = pcall(GitCheckpoint.file_diff, prep.project_root, prep.repo_dir, rel_path, base_id)
+    if not ok_diff then
+        log.failure("agent.files_http", "change_diff project=" .. project_id .. " path=" .. rel_path, res)
+        return json_error(500, "生成文件差异失败")
+    end
+    if res.ok == false and res.not_found then
+        return json_error(404, res.error or "目标检查点不存在或已过期")
+    end
+    return json_response(200, {
+        project_id = prep.project_id,
+        path = res.path,
+        operation = res.operation or "update",
+        additions = res.additions or 0,
+        deletions = res.deletions or 0,
+        binary = res.binary == true,
+        truncated = res.truncated == true,
+        unified_diff = res.unified_diff or "",
+    })
+end
+
 ---处理 Gateway 转发的统一文件 HTTP 开启请求。
 ---@param service agent.Service
 ---@param context base.CommandContext
@@ -1019,6 +1142,12 @@ function FilesHttp.open(service, context, identity, stream_id, meta)
     local method, path = meta.method, meta.path
     if method == "GET" and path == "/files" then
         return handle_list(service, context, identity, query)
+    end
+    if method == "GET" and path == "/files/changes" then
+        return handle_changes(service, context, identity, query)
+    end
+    if method == "GET" and path == "/files/change-diff" then
+        return handle_change_diff(service, context, identity, query)
     end
     if method == "POST" and path == "/files/mkdir" then
         return open_mkdir(service, context, identity, stream_id, meta, query)

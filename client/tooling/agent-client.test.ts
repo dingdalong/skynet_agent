@@ -2772,4 +2772,59 @@ describe("Agent actor", () => {
             [],
         );
     });
+
+    it("dispatches AgentWorkspaceRollbackReq, blocks when peer session in same project is running, and records lastRollback", () => {
+        const s1 = session(1, 2);
+        s1.cloud_project = "项目A";
+        const s2 = session(2, 1);
+        s2.session.id = "s2";
+        s2.cloud_project = "项目A";
+        s2.session.run_id = "run-peer";
+        const client = new Client();
+        client.login([s1, s2]);
+        client.open(s1);
+
+        client.command("workspace.rollback", {
+            session_id: "s1",
+            checkpoint_id: "cp-1",
+        });
+        expect(client.state.error).toContain("当前项目有任务正在执行");
+        expect(client.pending("AgentWorkspaceRollbackReq")).toBeUndefined();
+
+        const idleS2: ChatSession = {
+            ...s2,
+            session: { ...s2.session, revision: 3, run_id: "" },
+        };
+        client.resource("AgentSessionUpdatedNtf", { chat_session: idleS2 });
+
+        client.command("workspace.rollback", {
+            session_id: "s1",
+            checkpoint_id: "cp-1",
+        });
+        const reqId = client.pending("AgentWorkspaceRollbackReq");
+        expect(reqId).toBeTruthy();
+
+        const nextS1: ChatSession = {
+            ...s1,
+            session: { ...s1.session, revision: 2 },
+        };
+        client.resource(
+            "AgentWorkspaceRollbackRes",
+            {
+                ret: 1,
+                chat_session: nextS1,
+                backup_checkpoint_id: "bak-1",
+                restored_count: 2,
+                deleted_count: 1,
+            },
+            reqId,
+        );
+        expect(client.state.lastRollback).toMatchObject({
+            sessionId: "s1",
+            checkpointId: "cp-1",
+            backupCheckpointId: "bak-1",
+            restoredCount: 2,
+            deletedCount: 1,
+        });
+    });
 });

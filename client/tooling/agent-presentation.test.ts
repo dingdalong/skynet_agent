@@ -2825,4 +2825,54 @@ describe("agent UI presentation helpers", () => {
         expect(citedHtml).not.toMatch(/href\s*=\s*"javascript:/i);
         expect(citedHtml).not.toContain("Blocked");
     });
+
+    it("renders rollback checkpoint action on user messages with boundary notice and builds diff URLs", () => {
+        const userWithCp = renderToStaticMarkup(
+            createElement(MessageRow, {
+                message: makeMessage({
+                    role: 1,
+                    status: 2,
+                    content: "帮我修改 3 个文件",
+                    checkpoint_id: "cp-1700000000000-abcd1234",
+                }),
+                canRollbackCheckpoint: true,
+                onRollbackCheckpoint: () => {},
+            }),
+        );
+        expect(userWithCp).toContain(
+            'data-message-action="rollback-checkpoint"',
+        );
+
+        const userWithoutCp = renderToStaticMarkup(
+            createElement(MessageRow, {
+                message: makeMessage({
+                    role: 1,
+                    status: 2,
+                    content: "纯问答不产生检查点",
+                }),
+                canRollbackCheckpoint: true,
+                onRollbackCheckpoint: () => {},
+            }),
+        );
+        expect(userWithoutCp).not.toContain(
+            'data-message-action="rollback-checkpoint"',
+        );
+
+        const messagesSource = readFileSync(
+            new URL("../builtins/agent/src/Messages.tsx", import.meta.url),
+            "utf8",
+        );
+        expect(messagesSource).toContain(".gitignore 忽略的文件");
+        expect(messagesSource).toContain("node_modules/");
+        expect(messagesSource).toContain("超过 10 MiB 的大文件");
+        expect(messagesSource).toContain(".skynet-attachments/");
+        expect(messagesSource).toContain("嵌套子 Git 仓库");
+
+        const projectFilesSource = readFileSync(
+            new URL("../builtins/agent/src/ProjectFiles.tsx", import.meta.url),
+            "utf8",
+        );
+        expect(projectFilesSource).toContain('data-project-files-tabs="true"');
+        expect(projectFilesSource).toContain('label="改动汇总"');
+    });
 });

@@ -333,3 +333,17 @@ message AgentSteerEditRes {
   ErrorInfo error = 2;
   ChatSession chat_session = 3;
 }
+
+message AgentWorkspaceRollbackReq {
+  string session_id = 1;
+  string checkpoint_id = 2;
+}
+
+message AgentWorkspaceRollbackRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  ChatSession chat_session = 3;
+  string backup_checkpoint_id = 4;
+  uint32 restored_count = 5;
+  uint32 deleted_count = 6;
+}

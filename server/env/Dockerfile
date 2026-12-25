@@ -7,11 +7,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends libarchive-dev 
     && rm -rf /var/lib/apt/lists/*
 
 FROM ${BASE_RUNTIME_IMAGE} AS platform-runtime
-RUN apt-get update && apt-get install -y --no-install-recommends libarchive13t64 \
+RUN apt-get update && apt-get install -y --no-install-recommends libarchive13t64 git \
     && rm -rf /var/lib/apt/lists/*
 
 FROM ${BASE_DEV_IMAGE} AS platform-dev
-RUN apt-get update && apt-get install -y --no-install-recommends libarchive-dev ripgrep \
+RUN apt-get update && apt-get install -y --no-install-recommends libarchive-dev ripgrep git \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=node:26.7.0-trixie-slim /usr/local/bin/node /usr/local/bin/node
 

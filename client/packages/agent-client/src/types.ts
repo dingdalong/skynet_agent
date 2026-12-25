@@ -152,6 +152,7 @@ export interface ChatMessage {
     attachments?: ChatAttachment[];
     usage?: TokenUsage | null;
     citations?: WebCitation[];
+    checkpoint_id?: string;
 }
 export interface ForkSource {
     session_id: string;
@@ -346,6 +347,14 @@ export interface AgentState {
     drafts: Record<string, string>;
     draftVersion: number;
     chatAcceptedSeq?: number;
+    lastRollback?: {
+        seq: number;
+        sessionId: string;
+        checkpointId: string;
+        backupCheckpointId: string;
+        restoredCount: number;
+        deletedCount: number;
+    } | null;
     buffered: import("./protocol").Packet[];
     snapshotBuffer?: SnapshotBuffer | null;
     syncing: boolean;

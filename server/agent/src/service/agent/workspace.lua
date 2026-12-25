@@ -70,11 +70,30 @@ function Workspace.write_binary(root, relative, data_base64)
     return { ok = true, path = relative, bytes = #bytes }
 end
 
-local function projects_root(root, user_id)
+local function user_root(root, user_id)
     assert(type(user_id) == "string" and user_id ~= "", "缺少账号身份")
     local encoded = user_id:gsub(".", function(byte) return string.format("%02x", byte:byte()) end)
-    local path = Workspace.resolve(root) .. "/" .. encoded .. "/projects-by-id"
+    local path = Workspace.resolve(root) .. "/" .. encoded
+    assert(Workspace.resolve(path) == path, "账号工作区根目录已变更")
+    return path
+end
+
+local function projects_root(root, user_id)
+    local path = user_root(root, user_id) .. "/projects-by-id"
     assert(Workspace.resolve(path) == path, "项目根目录已变更")
+    return path
+end
+
+---返回指定项目对应的外部影子 Git 仓库路径（<workspace_root>/<hex(user_id)>/checkpoints/<storage_key>.git）。
+---@param root string
+---@param user_id string
+---@param storage_key string
+---@return string
+function Workspace.checkpoint_repo(root, user_id, storage_key)
+    assert(type(storage_key) == "string" and #storage_key == 32 and storage_key:match("^%x+$"), "无效的项目存储键")
+    local dir = user_root(root, user_id) .. "/checkpoints"
+    local path = dir .. "/" .. storage_key .. ".git"
+    assert(not lfs.symlinkattributes(path) or lfs.symlinkattributes(path, "mode") == "directory", "影子检查点目录不可用")
     return path
 end
 
@@ -138,6 +157,11 @@ function Workspace.remove(root, user_id, storage_key)
         assert(os.rename(path, detached))
     end
     remove_tree(detached)
+    -- 同步清理对应的外部影子 Git 仓库，确保删项目后零残留。
+    local repo = Workspace.checkpoint_repo(root, user_id, storage_key)
+    if lfs.symlinkattributes(repo) then
+        remove_tree(repo)
+    end
 end
 
 ---返回上传临时文件目录路径（位于工作区根目录下 .skynet-tmp，确保与项目目录同文件系统以便原子 renameat）。

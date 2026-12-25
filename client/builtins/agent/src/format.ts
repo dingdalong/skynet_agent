@@ -139,6 +139,61 @@ export function buildSessionExportUrl(sessionId: string): string {
     return `/sessions/export?${params.toString()}`;
 }
 
+export interface ProjectChangeFile {
+    readonly path: string;
+    readonly old_path?: string;
+    readonly status: "added" | "modified" | "deleted" | "renamed";
+    readonly additions: number;
+    readonly deletions: number;
+    readonly binary: boolean;
+}
+
+export interface ProjectCheckpointSummary {
+    readonly id: string;
+    readonly created_at: number;
+}
+
+export interface ProjectChangesResponse {
+    readonly project_id: string;
+    readonly has_baseline: boolean;
+    readonly base_checkpoint_id: string;
+    readonly checkpoints: ProjectCheckpointSummary[];
+    readonly files: ProjectChangeFile[];
+    readonly total_additions: number;
+    readonly total_deletions: number;
+    readonly truncated: boolean;
+}
+
+export interface ProjectChangeDiffResponse {
+    readonly project_id: string;
+    readonly path: string;
+    readonly operation: "add" | "delete" | "update";
+    readonly additions: number;
+    readonly deletions: number;
+    readonly binary: boolean;
+    readonly truncated: boolean;
+    readonly unified_diff: string;
+}
+
+export function buildProjectChangesUrl(
+    projectId: string,
+    base?: string,
+): string {
+    const params = new URLSearchParams({ project_id: projectId });
+    if (base) params.set("base", base);
+    return `/files/changes?${params.toString()}`;
+}
+
+export function buildProjectChangeDiffUrl(
+    projectId: string,
+    path: string,
+    base?: string,
+): string {
+    const params = new URLSearchParams({ project_id: projectId, path });
+    if (base) params.set("base", base);
+    return `/files/change-diff?${params.toString()}`;
+}
+
 export function validateSessionTitle(rawTitle: string): {
     value: string;
     error: string;

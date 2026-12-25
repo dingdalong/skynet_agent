@@ -57,6 +57,7 @@ message ChatMessage {
   repeated ChatAttachment attachments = 14;
   TokenUsage usage = 15;
   repeated WebCitation citations = 16;
+  string checkpoint_id = 17;
 }
 
 message QuestionOption {

@@ -934,7 +934,7 @@ function AgentSession:send_message(args)
     run.id = make_id("run")
     run.owner = self
     run.session_id = self.id
-    self.messages[#self.messages + 1] = {
+    local user_msg = {
         id = make_id("message"),
         role = 1,
         content = text,
@@ -942,6 +942,8 @@ function AgentSession:send_message(args)
         status = enum.message_status.completed,
         attachments = attachments and table.deep_copy(attachments) or nil,
     }
+    self.messages[#self.messages + 1] = user_msg
+    run.user_message = user_msg
     run.assistant = {
         id = make_id("message"),
         role = 2,
@@ -1021,6 +1023,123 @@ end
 
 ---@param run agent.Run
 ---@param notice string?
+---在每轮首个可能修改项目文件的工具执行前自动在主进程拍摄影子检查点，关联到当前用户消息。
+---@param run agent.Run
+function AgentSession:ensure_turn_checkpoint(run)
+    if self.run ~= run or run.cancelled or run.checkpoint_taken then return end
+    if self.read_only or self.storage_failed or not self.cloud_project then return end
+    run.checkpoint_taken = true
+    local ok_proj, project_root, item = pcall(
+        require("agent.projects").cloud,
+        self.owner,
+        self.cloud_project,
+        self.project_id
+    )
+    if not ok_proj or not item or not item.storage_key then return end
+    local Workspace = require("agent.workspace")
+    local GitCheckpoint = require("agent.git_checkpoint")
+    local repo_dir = Workspace.checkpoint_repo(config.tools.workspace_root, self.owner.identity.user_id, item
+        .storage_key)
+    local ok_cp, cp = pcall(GitCheckpoint.create, project_root, repo_dir)
+    if not ok_cp or type(cp) ~= "table" or not cp.checkpoint_id then
+        log.failure("agent.git_checkpoint", "create session=" .. tostring(self.id), cp)
+        return
+    end
+    local user_msg = run.user_message
+    if not user_msg then return end
+    local saved, save_err = pcall(self.record, self, "checkpoint", {
+        run = run.id,
+        user_message = user_msg.id,
+        checkpoint_id = cp.checkpoint_id,
+        time = now_ms(),
+    })
+    if not saved then
+        log.failure("agent.git_checkpoint", "record session=" .. tostring(self.id), save_err)
+        return
+    end
+    user_msg.checkpoint_id = cp.checkpoint_id
+    self:_publish()
+end
+
+---将当前会话所属项目工作区一键回滚到指定检查点（自动先拍回滚前备份快照并向模型上下文追加环境事实提醒）。
+---@param checkpoint_id string
+---@return table
+function AgentSession:rollback_workspace(checkpoint_id)
+    if self.read_only or self.storage_failed then
+        return failure(error_code.fail, "历史不完整，请另开会话")
+    end
+    if self.needs_workspace or not self.cloud_project then
+        return failure(error_code.fail, "原项目目录不可用，请先恢复项目目录")
+    end
+    local GitCheckpoint = require("agent.git_checkpoint")
+    if not GitCheckpoint.valid_id(checkpoint_id) then
+        return failure(error_code.invalid_param, "无效的检查点标识")
+    end
+    local ok_proj, project_root, item = pcall(
+        require("agent.projects").cloud,
+        self.owner,
+        self.cloud_project,
+        self.project_id
+    )
+    if not ok_proj or not item or not item.storage_key then
+        return failure(error_code.fail, "原项目目录不可用，请先恢复项目目录")
+    end
+    -- 同一项目下任意会话有任务在途时均拒绝回滚，避免并发写工作区造成状态撕裂。
+    for _, peer in pairs(self.owner.sessions) do
+        if peer.run and (peer.project_id == item.id or peer.cloud_project == item.cloud_project) then
+            return failure(error_code.server_busy, "当前项目有任务正在执行，请先停止或等待完成后再回滚代码", true)
+        end
+    end
+
+    local Workspace = require("agent.workspace")
+    local repo_dir = Workspace.checkpoint_repo(config.tools.workspace_root, self.owner.identity.user_id, item
+        .storage_key)
+    local ok_rb, res = pcall(GitCheckpoint.rollback, project_root, repo_dir, checkpoint_id)
+    if not ok_rb then
+        log.failure("agent.git_checkpoint", "rollback session=" .. self.id .. " cp=" .. checkpoint_id, res)
+        return failure(error_code.call_fail, "回滚代码失败，请稍后重试", true)
+    end
+    if not res or res.ok ~= true then
+        return failure(error_code.fail, (type(res) == "table" and res.error) or "目标检查点不存在或已过期")
+    end
+
+    local now = now_ms()
+    local restored_count = res.restored_count or 0
+    local deleted_count = res.deleted_count or 0
+    local backup_id = res.backup_checkpoint_id or ""
+    local note = string.format(
+        "用户已将项目工作区代码回滚到检查点 %s（还原 %d 个文件、清理 %d 个新增文件；回滚前已自动保存备份检查点 %s）。继续操作前请重新核对当前工作区实际文件。",
+        checkpoint_id,
+        restored_count,
+        deleted_count,
+        backup_id
+    )
+    local saved, save_err = pcall(self.record, self, "rollback", {
+        checkpoint_id = checkpoint_id,
+        backup_checkpoint_id = backup_id,
+        restored_count = restored_count,
+        deleted_count = deleted_count,
+        time = now,
+    })
+    if not saved then
+        log.failure("agent.git_checkpoint", "record_rollback session=" .. self.id, save_err)
+    end
+    local env_item = { role = "developer", source = "environment", content = note }
+    if self.agent and type(self.agent.messages) == "table" then
+        self.agent.messages[#self.agent.messages + 1] = env_item
+    end
+    self.saved_context[#self.saved_context + 1] = table.copy(env_item)
+    self.updated_at = now
+    self:_publish()
+    return {
+        ret = error_code.succ,
+        chat_session = self:snapshot(),
+        backup_checkpoint_id = backup_id,
+        restored_count = restored_count,
+        deleted_count = deleted_count,
+    }
+end
+
 function AgentSession:set_status_notice(run, notice)
     if self.run ~= run then return end
     local normalized = type(notice) == "string" and notice or ""

@@ -32,6 +32,7 @@ import {
     StatusDot,
     Text,
     VStack,
+    useToast,
 } from "@astryxdesign/core";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
 import {
@@ -54,6 +55,7 @@ import {
     isCancellingRun,
     isForkingSession,
     isRewindingSession,
+    isRollingBackWorkspace,
     isSending,
     latestAssistant,
     pendingQuestion,
@@ -117,7 +119,10 @@ function sameJsonValue(a: unknown, b: unknown): boolean {
 
 function Agent() {
     const snapshot = useAppSnapshot<AgentState>();
+    const showToast = useToast();
     const iosPlatform = snapshot?.capabilities?.platform === "ios";
+    const [filesRefreshKey, setFilesRefreshKey] = useState(0);
+    const lastRollbackSeqRef = useRef(0);
     const [connectionOpen, setConnectionOpen] = useState(false);
     const [settingsOpen, setSettingsOpen] = useState(false);
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -357,6 +362,29 @@ function Agent() {
         },
         [selectedIdForRetry, send],
     );
+    const rollbackToCheckpoint = useCallback(
+        (message: ChatMessage) => {
+            if (!selectedIdForRetry || !message.checkpoint_id) return;
+            void send("workspace.rollback", {
+                session_id: selectedIdForRetry,
+                checkpoint_id: message.checkpoint_id,
+            });
+        },
+        [selectedIdForRetry, send],
+    );
+    const lastRollback = state?.lastRollback;
+    useEffect(() => {
+        if (!lastRollback || lastRollback.seq <= lastRollbackSeqRef.current)
+            return;
+        lastRollbackSeqRef.current = lastRollback.seq;
+        setFilesRefreshKey((n) => n + 1);
+        showToast({
+            uniqueID: "agent-workspace-rollback",
+            body: `已回滚项目代码（还原 ${lastRollback.restoredCount} 个、清理 ${lastRollback.deletedCount} 个；已自动备份）`,
+            type: "info",
+            autoHideDuration: 4000,
+        });
+    }, [lastRollback, showToast]);
     const toggleSidebar = () => {
         if (wide) setSidebarCollapsed((collapsed) => !collapsed);
         else setDrawerOpen((open) => !open);
@@ -602,7 +630,16 @@ function Agent() {
         online &&
         !isSending(state, state.selectedId) &&
         !isForkingSession(state, state.selectedId) &&
-        !isRewindingSession(state, state.selectedId);
+        !isRewindingSession(state, state.selectedId) &&
+        !isRollingBackWorkspace(state, state.selectedId);
+    const projectHasRunningSession = Boolean(
+        session?.cloud_project &&
+        sessions.some(
+            (item) =>
+                item.session.run_id &&
+                item.cloud_project === session.cloud_project,
+        ),
+    );
     const maxMessageBytes = resolveMaxMessageBytes(state);
     const forkedFrom = session?.session.forked_from?.session_id
         ? session.session.forked_from
@@ -1208,6 +1245,13 @@ function Agent() {
                                                     (message.status === 2 ||
                                                         message.status === 3 ||
                                                         message.status === 4);
+                                                const canRollbackThis =
+                                                    canOperateMessages &&
+                                                    !projectHasRunningSession &&
+                                                    message.role === 1 &&
+                                                    Boolean(
+                                                        message.checkpoint_id,
+                                                    );
                                                 return (
                                                     <Fragment key={message.id}>
                                                         {dateLabel && (
@@ -1257,6 +1301,14 @@ function Agent() {
                                                             onFork={
                                                                 canForkThis
                                                                     ? forkFromMessage
+                                                                    : undefined
+                                                            }
+                                                            canRollbackCheckpoint={
+                                                                canRollbackThis
+                                                            }
+                                                            onRollbackCheckpoint={
+                                                                canRollbackThis
+                                                                    ? rollbackToCheckpoint
                                                                     : undefined
                                                             }
                                                             maxMessageBytes={
@@ -1323,6 +1375,7 @@ function Agent() {
                                 online={online}
                                 mode={wideFilesPanel ? "panel" : "page"}
                                 onClose={closeProjectFiles}
+                                refreshKey={filesRefreshKey}
                             />
                         </VStack>
                     )}
