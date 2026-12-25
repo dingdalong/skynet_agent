@@ -123,22 +123,7 @@ end
 ---@return string mime_type
 ---@return "image"|"file" kind
 function FilesHttp.sniff_head(head)
-    if type(head) ~= "string" then
-        return "application/octet-stream", "file"
-    end
-    if #head >= 8 and head:sub(1, 8) == "\137PNG\r\n\026\n" then
-        return "image/png", "image"
-    end
-    if #head >= 3 and head:sub(1, 3) == "\255\216\255" then
-        return "image/jpeg", "image"
-    end
-    if #head >= 6 and (head:sub(1, 6) == "GIF87a" or head:sub(1, 6) == "GIF89a") then
-        return "image/gif", "image"
-    end
-    if #head >= 12 and head:sub(1, 4) == "RIFF" and head:sub(9, 12) == "WEBP" then
-        return "image/webp", "image"
-    end
-    return "application/octet-stream", "file"
+    return require("agent.media_image").sniff_head(head)
 end
 
 ---校验项目内相对路径（用于 dir/path 参数），拒绝绝对路径、反斜杠、空字节、. 与 ..。
@@ -1408,32 +1393,7 @@ end
 ---@return string? bytes
 ---@return string? mime_type
 local function read_attachment_image(project_root, rel_path)
-    if type(project_root) ~= "string" or project_root == "" then
-        return nil, nil
-    end
-    local filesystem = require("agent_filesystem")
-    local reader <close> = filesystem.open_read(project_root, rel_path)
-    if not reader then
-        return nil, nil
-    end
-    local size = reader:size()
-    if size <= 0 or size > MAX_ATTACHMENT_IMAGE_BYTES then
-        return nil, nil
-    end
-    local chunks = {}
-    local remaining = size
-    while remaining > 0 do
-        local piece, err = reader:read(math.min(READ_CHUNK_BYTES, remaining))
-        if err or not piece then return nil, nil end
-        chunks[#chunks + 1] = piece
-        remaining = remaining - #piece
-    end
-    local data = table.concat(chunks)
-    local mime, kind = FilesHttp.sniff_head(data:sub(1, 16))
-    if kind ~= "image" then
-        return nil, nil
-    end
-    return data, mime
+    return require("agent.media_image").read_snapshot_image(project_root, rel_path)
 end
 
 ---一次性组装稳定的用户多模态消息对象，发送后多轮工具循环复用内存副本，不重复读盘或改写前缀。

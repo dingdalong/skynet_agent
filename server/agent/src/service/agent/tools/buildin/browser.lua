@@ -1,3 +1,5 @@
+local crypto = require("helper.crypto")
+local MediaImage = require("agent.media_image")
 local workspace = require("agent.workspace")
 
 local Browser = {}
@@ -265,8 +267,26 @@ function Browser.execute(action, processes, run, record)
             result.path = saved.path
             record.changed_files = { saved.path }
         end
-        if args.include_image ~= false then
-            result._image_url = "data:" .. mime_type .. ";base64," .. image_base64
+        local ok_dec, raw_bytes = pcall(crypto.base64_decode, image_base64)
+        local project_root = processes.project_root or (processes.root ~= "/workspace" and processes.root or nil)
+        if ok_dec and type(raw_bytes) == "string" and #raw_bytes > 0 and project_root then
+            local ext = MediaImage.extension_for_mime(mime_type)
+            local snap, snap_err = MediaImage.save_bytes_snapshot(
+                project_root,
+                processes.config and processes.config.workspace_root or nil,
+                "browser",
+                "screenshot." .. ext,
+                raw_bytes
+            )
+            if snap then
+                record.image_paths = { snap.path }
+                if args.include_image ~= false then
+                    result.snapshot_path = snap.path
+                    result.image_paths = { snap.path }
+                end
+            elseif args.include_image ~= false then
+                result.image_error = snap_err
+            end
         end
     end
     record.output = format_record_output(result)

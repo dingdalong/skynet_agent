@@ -716,6 +716,11 @@
                       "type": "int32"
                     },
                     "id": { "id": 1, "type": "string" },
+                    "image_paths": {
+                      "id": 20,
+                      "rule": "repeated",
+                      "type": "string"
+                    },
                     "name": { "id": 2, "type": "string" },
                     "output": { "id": 7, "type": "string" },
                     "patch_diff_omitted": { "id": 19, "type": "bool" },

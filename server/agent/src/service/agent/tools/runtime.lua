@@ -156,6 +156,7 @@ end
 
 function Runtime:ctor(options)
     self.root = options.workspace
+    self.project_root = options.project_root
     self.config = options.tools
     self.skill_registry = options.skill_registry
     self.app_release = options.app_release

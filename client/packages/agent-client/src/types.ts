@@ -30,6 +30,7 @@ export interface ToolCall {
     exit_code?: number;
     truncated: boolean;
     changed_files: string[];
+    image_paths?: string[];
     patch_diffs?: PatchFileDiff[];
     patch_diff_omitted?: boolean;
     error: string;

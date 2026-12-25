@@ -161,12 +161,16 @@ describe("Agent 工作区与内置工具", function()
             assert.are.same(files, record.patch_diffs)
         end)
 
-        it("浏览器工具校验参数、保存工作区截图并输出多模态模型结果", function()
+        it("浏览器工具校验参数、保存工作区截图与不可变副本并输出多模态模型结果", function()
             local json = require("cjson")
+            local crypto = require("helper.crypto")
+            local sample_jpeg = "\255\216\255\224\0\16JFIF\0\1\1\0\0\1\0\1\0\0\255\217"
+            local sample_b64 = crypto.base64_encode(sample_jpeg)
             local received_task
             local tools = Tools:new({
                 tool_registry = Tools.discover(),
                 workspace = root,
+                project_root = root,
                 session_id = "sess-browser",
                 tools = {
                     timeout_ms = 300000,
@@ -181,8 +185,8 @@ describe("Agent 工作区与内置工具", function()
                                 mime_type = "image/jpeg",
                                 width = 1280,
                                 height = 800,
-                                bytes = 4,
-                                image_base64 = "AQIDBA=="
+                                bytes = #sample_jpeg,
+                                image_base64 = sample_b64
                             }
                         end
                         return {
@@ -209,7 +213,7 @@ describe("Agent 工作区与内置工具", function()
             assert.are.equal("sess-browser", received_task.session_id)
             assert.are.equal("completed", nav_record.status)
             assert.matches("@e1 button", nav_record.output, 1, true)
-            assert.is_string(Tools.format_model_output(nav_result))
+            assert.is_string(Tools.format_model_output(nav_result, root))
 
             local shot_record = {}
             local shot_result = tools:execute({
@@ -219,24 +223,32 @@ describe("Agent 工作区与内置工具", function()
             assert.is_true(shot_result.ok)
             assert.are.equal("shots/home.jpg", shot_result.path)
             assert.is_nil(shot_result.image_base64)
-            assert.are.equal("data:image/jpeg;base64,AQIDBA==", shot_result._image_url)
+            assert.is_nil(shot_result._image_url)
+            assert.is_table(shot_result.image_paths)
+            assert.are.equal(1, #shot_result.image_paths)
+            assert.matches("^%.skynet%-attachments/browser%-%x+%-screenshot%.jpg$", shot_result.image_paths[1])
+            assert.are.same(shot_result.image_paths, shot_record.image_paths)
             assert.are.same({ "shots/home.jpg" }, shot_record.changed_files)
-            assert.is_nil(shot_record.output:find("AQIDBA==", 1, true))
-            assert.are.equal("\1\2\3\4", filesystem.read_file(root .. "/shots/home.jpg", 16))
+            assert.is_nil(shot_record.output:find(sample_b64, 1, true))
+            assert.are.equal(sample_jpeg, filesystem.read_file(root .. "/shots/home.jpg", 64))
+            assert.are.equal(sample_jpeg, filesystem.read_file(root .. "/" .. shot_result.image_paths[1], 64))
 
-            local multimodal = Tools.format_model_output(shot_result)
+            local multimodal = Tools.format_model_output(shot_result, root)
             assert.are.equal("table", type(multimodal))
             assert.are.equal("input_text", multimodal[1].type)
-            assert.is_nil(multimodal[1].text:find("AQIDBA==", 1, true))
+            assert.is_nil(multimodal[1].text:find(sample_b64, 1, true))
             assert.are.equal("input_image", multimodal[2].type)
-            assert.are.equal("data:image/jpeg;base64,AQIDBA==", multimodal[2].image_url)
+            assert.are.equal("data:image/jpeg;base64," .. sample_b64, multimodal[2].image_url)
 
+            local no_img_record = {}
             local no_img_result = tools:execute({
                 name = "browser",
                 arguments = json.encode({ action = "screenshot", include_image = false })
-            }, {}, {}, {})
+            }, {}, {}, no_img_record)
             assert.is_nil(no_img_result._image_url)
-            assert.is_string(Tools.format_model_output(no_img_result))
+            assert.is_nil(no_img_result.image_paths)
+            assert.is_string(Tools.format_model_output(no_img_result, root))
+            assert.is_table(no_img_record.image_paths)
 
             -- reload 与批量 click(refs) 免权限审查，允许重复引用并正确透传参数。
             local judge_calls = 0

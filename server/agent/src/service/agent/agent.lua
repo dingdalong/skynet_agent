@@ -147,29 +147,29 @@ local function append_tool_record(call, tool_position, run)
     return record
 end
 
----保存单个工具结果并追加到模型上下文。
+---保存单个工具结果并追加到模型上下文（落盘剥离内部字段与 Base64，内存按不可变副本水合）。
 ---@param call llm.Message
 ---@param record agent.ToolCall?
 ---@param result table
 ---@param run agent.Run
 ---@param messages llm.Message[]
-local function commit_tool_result(call, record, result, run, messages)
+---@param project_root string?
+local function commit_tool_result(call, record, result, run, messages, project_root)
     local tools_mod = require("agent.tools")
+    local MediaImage = require("agent.media_image")
+    local clean_result = MediaImage.strip_result_for_persistence(result)
     if run.owner then
         run.stage = "save_tool_result"
         run.owner:record("result", {
             run = run.id,
             id = call.call_id,
-            result = result,
+            result = clean_result,
             tool = record and tools_mod.cap_tool_display(record) or nil,
         })
     end
-    messages[#messages + 1] = {
-        type = "function_call_output",
-        call_id = call.call_id,
-        output = tools_mod.format_model_output(result),
-        source = "tool",
-    }
+    messages[#messages + 1] = MediaImage.build_tool_output_item(project_root, call.call_id, clean_result, {
+        run_id = run.id,
+    })
     run.context_count = #messages
 end
 
@@ -513,9 +513,10 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
         end
         run.context_tokens = self:estimate_context_tokens(messages)
         if run.owner then
-            -- 每次完整模型响应只追加本轮新增的上下文；用户附件消息落库前剥离 Base64 仅存元数据。
+            -- 每次完整模型响应只追加本轮新增的上下文；多模态消息落库前统一剥离 Base64 仅存不可变路径元数据。
+            local MediaImage = require("agent.media_image")
             local items = {}
-            for i = start + 1, #messages do items[#items + 1] = FilesHttp.strip_for_persistence(messages[i]) end
+            for i = start + 1, #messages do items[#items + 1] = MediaImage.strip_context_item(messages[i]) end
             run.stage = "save_response"
             run.owner:record("response", {
                 run = run.id,
@@ -555,13 +556,13 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
                             ok = false,
                             skipped = true,
                             error = skip_reason,
-                        }, run, messages)
+                        }, run, messages, project_root)
                     end
                 elseif batch.parallel and #batch.calls > 1 then
                     run.stage = "execute_tool"
                     local records, results = execute_parallel_batch(self, batch.calls, context, run, tool_position)
                     for index, call in ipairs(batch.calls) do
-                        commit_tool_result(call, records[index], results[index], run, messages)
+                        commit_tool_result(call, records[index], results[index], run, messages, project_root)
                     end
                 else
                     local call = batch.calls[1]
@@ -573,7 +574,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
                         record = append_tool_record(call, tool_position, run)
                         result = self.tools:execute(call, context, run, record)
                     end
-                    commit_tool_result(call, record, result, run, messages)
+                    commit_tool_result(call, record, result, run, messages, project_root)
                     local aborts_batch = type(self.tools.aborts_batch_on_error) ~= "function"
                         or self.tools:aborts_batch_on_error(call.name)
                     if not run.cancelled and not batch.parallel and aborts_batch

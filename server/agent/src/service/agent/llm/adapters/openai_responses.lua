@@ -287,6 +287,7 @@ function Adapter.stream(client, input, on_text_delta, request, options, on_reaso
         end
         message.source = nil
         message.attachments = nil
+        message.image_paths = nil
         message.keep_images = nil
         message.images_compacted = nil
         if message.type == "function_call_output" then

@@ -713,6 +713,18 @@ const RISK_BOUNDARY_TOOLS = new Set([
     "ai_review_release",
 ]);
 
+/** 从不可变副本相对路径提取可读展示文件名（去除系统随机前缀）。 */
+export function formatToolImageName(path: string): string {
+    const file = path.replace(/^\.skynet-attachments\//, "");
+    const strippedTool = file.replace(
+        /^(?:read|browser|frame)-[0-9a-f]{16}-/i,
+        "",
+    );
+    if (strippedTool !== file && strippedTool) return strippedTool;
+    const strippedUpload = file.replace(/^[0-9a-f]{32,}-/i, "");
+    return strippedUpload || file || "图片";
+}
+
 /**
  * 只有已成功完成、无错误、未被拒绝授权且不属于提问/文件修改/发布风险边界的工具调用
  * 才允许参与连续成功步骤的折叠合并。
@@ -723,6 +735,7 @@ export function isCompressibleSuccessTool(tool: ToolCall): boolean {
     if (tool.permission_allowed === false) return false;
     if (RISK_BOUNDARY_TOOLS.has(tool.name)) return false;
     if ((tool.changed_files?.length ?? 0) > 0) return false;
+    if ((tool.image_paths?.length ?? 0) > 0) return false;
     return true;
 }
 

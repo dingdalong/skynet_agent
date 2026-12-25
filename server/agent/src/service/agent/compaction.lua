@@ -455,18 +455,18 @@ function Compaction.wrap_summary(summary)
     }
 end
 
----剥离开头连续的 source == "app" 静态系统前缀与用户图片 Base64，生成持久化到 compaction 事件的 saved_context（数据库零 Base64）。
+---剥离开头连续的 source == "app" 静态系统前缀与全部图片 Base64，生成持久化到 compaction 事件的 saved_context（数据库零 Base64）。
 ---@param messages llm.Message[]
 ---@return llm.Message[]
 function Compaction.saved_context(messages)
-    local FilesHttp = require("agent.files_http")
+    local MediaImage = require("agent.media_image")
     local start = 1
     while start <= #messages and messages[start].source == "app" do
         start = start + 1
     end
     local out = {}
     for index = start, #messages do
-        out[#out + 1] = FilesHttp.strip_for_persistence(messages[index])
+        out[#out + 1] = MediaImage.strip_context_item(messages[index])
     end
     return out
 end
@@ -635,7 +635,31 @@ function Compaction.run(agent, messages, opts)
         end
     end
 
-    local new_messages = assemble_context(rebuilt_prefix, recent_users, Compaction.wrap_summary(final_summary), last_step)
+    local MediaImage = require("agent.media_image")
+    local kept_last_step = {}
+    for _, item in ipairs(last_step) do
+        if item.type == "function_call_output"
+            and (type(item.image_paths) == "table" and #item.image_paths > 0 or MediaImage.has_inline_image(item)) then
+            local keep_current = not opts.at_turn_start
+                and type(opts.current_run_id) == "string" and opts.current_run_id ~= ""
+                and item._turn_run_id == opts.current_run_id
+                and item._images_compacted ~= true
+            if keep_current then
+                local copy = table.deep_copy(item)
+                copy._keep_images = true
+                copy.keep_images = true
+                kept_last_step[#kept_last_step + 1] = copy
+            else
+                kept_last_step[#kept_last_step + 1] = MediaImage.compact_tool_output_item(item)
+            end
+        else
+            kept_last_step[#kept_last_step + 1] = item
+        end
+    end
+
+    local new_messages = assemble_context(
+        rebuilt_prefix, recent_users, Compaction.wrap_summary(final_summary), kept_last_step
+    )
     local after_tokens = Compaction.estimate_context(new_messages, opts.tools_specs, nil, nil, opts.extra_user_input)
     local usage = final_response and final_response.usage or nil
     local input_tokens = usage and usage.input_tokens

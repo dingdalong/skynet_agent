@@ -157,6 +157,11 @@ function Store.append(session, kind, data)
     local seq = session.sequence + 1
     local created_at = (type(data) == "table" and type(data.time) == "number" and data.time > 0)
         and math.floor(data.time) or (os.time() * 1000)
+    local stored_data = data
+    if kind == "result" and type(data) == "table" and type(data.result) == "table" then
+        stored_data = table.copy(data)
+        stored_data.result = require("agent.media_image").strip_result_for_persistence(data.result)
+    end
     local doc = {
         _id = user .. "/" .. session.id .. "/" .. seq,
         user_id = user,
@@ -165,7 +170,7 @@ function Store.append(session, kind, data)
         schema_version = 1,
         kind = kind,
         created_at = created_at,
-        payload = json.encode(data),
+        payload = json.encode(stored_data),
     }
     local search_text = extract_search_text(kind, data)
     if search_text then
@@ -274,7 +279,7 @@ end
 
 local tool_fields = {
     "status", "permission_reason", "permission_allowed",
-    "output", "exit_code", "truncated", "changed_files", "error",
+    "output", "exit_code", "truncated", "changed_files", "image_paths", "error",
     "process_id", "run_id", "working_directory", "patch_diffs", "patch_diff_omitted",
 }
 
@@ -441,12 +446,9 @@ local function apply(s, state, kind, d)
             if tool.status == "interrupted" then tool.status = d.result.ok == false and "failed" or "completed" end
             if tool.status == "running" then tool.status, tool.error = "interrupted", interrupted() end
             state.results[d.id], state.resolved[d.id] = true, true
-            table.insert(s.saved_context, {
-                type = "function_call_output",
-                call_id = d.id,
-                output = require("agent.tools").format_model_output(d.result),
-                source = "tool",
-            })
+            table.insert(s.saved_context,
+                require("agent.media_image").build_tool_output_item(nil, d.id, d.result, { skip_hydrate = true })
+            )
         elseif kind == "compaction" then
             settle(s, state)
             assert(d.status == "completed" or d.status == "failed", "无效的压缩状态")

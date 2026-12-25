@@ -145,6 +145,7 @@ message ToolCall {
   optional bool permission_allowed = 17;
   repeated PatchFileDiff patch_diffs = 18;
   bool patch_diff_omitted = 19;
+  repeated string image_paths = 20;
 }
 
 message SessionState {

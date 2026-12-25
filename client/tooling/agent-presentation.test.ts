@@ -44,6 +44,7 @@ import {
     formatModelCapabilities,
     formatReasoningEffort,
     formatStorageBytes,
+    formatToolImageName,
     groupSessionsByProject,
     inferCodeLanguage,
     isCompressibleSuccessTool,
@@ -2542,5 +2543,39 @@ describe("agent UI presentation helpers", () => {
         expect(fullCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
         expect(fullCss).not.toContain("!important");
         expect(fullCss).not.toMatch(/\.x[a-z0-9]{5,}\b/);
+    });
+
+    it("formats immutable tool snapshot image names and prevents collapsing tool calls with images", () => {
+        expect(
+            formatToolImageName(
+                ".skynet-attachments/read-0123456789abcdef-mockup.png",
+            ),
+        ).toBe("mockup.png");
+        expect(
+            formatToolImageName(
+                ".skynet-attachments/browser-fedcba9876543210-screenshot.jpg",
+            ),
+        ).toBe("screenshot.jpg");
+        expect(
+            formatToolImageName(
+                ".skynet-attachments/0123456789abcdef0123456789abcdef-design.webp",
+            ),
+        ).toBe("design.webp");
+
+        const plainRead = makeToolCall({
+            id: "t-plain",
+            name: "read_file",
+            status: "completed",
+        });
+        const imageRead = makeToolCall({
+            id: "t-img",
+            name: "read_file",
+            status: "completed",
+            image_paths: [
+                ".skynet-attachments/read-0123456789abcdef-mockup.png",
+            ],
+        });
+        expect(isCompressibleSuccessTool(plainRead)).toBe(true);
+        expect(isCompressibleSuccessTool(imageRead)).toBe(false);
     });
 });

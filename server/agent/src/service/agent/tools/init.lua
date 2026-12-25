@@ -55,6 +55,7 @@ local builtin_modules = {
 ---@field exit_code integer?
 ---@field truncated boolean?
 ---@field changed_files string[]?
+---@field image_paths string[]?
 ---@field patch_diffs agent.PatchFileDiff[]?
 ---@field patch_diff_omitted boolean?
 ---@field error string?
@@ -174,10 +175,20 @@ function Tools.cap_tool_display(record, budget)
         end
         copy.changed_files = kept
     end
+    local image_bytes = 0
+    if type(copy.image_paths) == "table" and #copy.image_paths > 0 then
+        local normalized = require("agent.media_image").normalize_image_paths(copy.image_paths)
+        copy.image_paths = normalized
+        if normalized then
+            for _, path in ipairs(normalized) do
+                image_bytes = image_bytes + #path + 8
+            end
+        end
+    end
     local fixed = #(copy.id or "") + #(copy.name or "") + #(copy.status or "")
         + #(copy.permission_reason or "")
         + #(copy.error or "") + #(copy.process_id or "") + #(copy.run_id or "")
-        + #(copy.working_directory or "") + changed_bytes + 256
+        + #(copy.working_directory or "") + changed_bytes + image_bytes + 256
     local remaining = math.max(512, limit - fixed)
     local args_len = type(copy.arguments) == "string" and #copy.arguments or 0
     local out_len = type(copy.output) == "string" and #copy.output or 0
@@ -351,30 +362,22 @@ function Tools:execute(call, context, run, record)
     return result
 end
 
-local MAX_IMAGE_DATA_URL_BYTES = 768 * 1024
-
 ---将工具执行结果转为 OpenAI Responses API 的 function_call_output.output 格式。
----带合法截图数据时返回多模态数组，普通结果返回 JSON 字符串，实时执行与历史恢复保持一致。
+---统一经 media_image 按不可变副本路径水合多模态图片；无图片结果返回纯 JSON 字符串。
 ---@param result table
+---@param project_root string?
 ---@return string|table[]
-function Tools.format_model_output(result)
+function Tools.format_model_output(result, project_root)
     if type(result) ~= "table" then return cjson.encode(result) end
-    local image_url = result._image_url
-    if type(image_url) == "string" and #image_url <= MAX_IMAGE_DATA_URL_BYTES
-        and image_url:match("^data:image/[%w%+%-]+;base64,[A-Za-z0-9+/=]+$") then
-        local payload = table.copy(result)
-        payload._image_url = nil
-        return {
-            { type = "input_text",  text = cjson.encode(payload) },
-            { type = "input_image", image_url = image_url }
-        }
+    local MediaImage = require("agent.media_image")
+    local clean = MediaImage.strip_result_for_persistence(result)
+    local base_text = cjson.encode(clean)
+    local image_paths = MediaImage.extract_result_image_paths(clean)
+    if image_paths then
+        local output = MediaImage.hydrate_tool_output(project_root, base_text, image_paths, false)
+        return output
     end
-    if image_url ~= nil then
-        local payload = table.copy(result)
-        payload._image_url = nil
-        return cjson.encode(payload)
-    end
-    return cjson.encode(result)
+    return base_text
 end
 
 function Tools:close()

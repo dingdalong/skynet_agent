@@ -353,9 +353,9 @@ function AgentSession:open_agent()
     if self.project_loaded then
         self.agent.project_loaded = true
     end
-    local FilesHttp = require("agent.files_http")
+    local MediaImage = require("agent.media_image")
     for _, context_item in ipairs(self.saved_context) do
-        self.agent.messages[#self.agent.messages + 1] = FilesHttp.hydrate_context_item(project_root, context_item)
+        self.agent.messages[#self.agent.messages + 1] = MediaImage.hydrate_context_item(project_root, context_item)
     end
 end
 

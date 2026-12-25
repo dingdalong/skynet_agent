@@ -57,6 +57,7 @@ import {
     formatCompactionLabel,
     formatTokenUsageBrief,
     formatTokenUsageDetail,
+    formatToolImageName,
     isValidTimestampMs,
     presentToolCall,
     type AssistantPart,
@@ -274,12 +275,126 @@ export function PatchFileDiff({ file }: { file: PatchFile }) {
     );
 }
 
+function ToolImageGallery({
+    projectId,
+    imagePaths,
+    online = true,
+}: {
+    projectId?: string;
+    imagePaths: ReadonlyArray<string>;
+    online?: boolean;
+}) {
+    const showToast = useToast();
+    const [preview, setPreview] = useState<{
+        attachment: ChatAttachment;
+        url: string;
+    } | null>(null);
+    const items: ChatAttachment[] = imagePaths.map((path) => ({
+        name: formatToolImageName(path),
+        mime_type: "image/*",
+        size_bytes: 0,
+        kind: "image",
+        path,
+    }));
+
+    async function downloadImage(attachment: ChatAttachment) {
+        if (!projectId) {
+            showToast({
+                uniqueID: "agent-tool-image-download",
+                body: "当前项目不可用，无法下载图片",
+                type: "error",
+            });
+            return;
+        }
+        try {
+            await http.download({
+                path: buildFileContentUrl(
+                    projectId,
+                    attachment.path,
+                    "download",
+                ),
+                filename: attachment.name,
+            });
+        } catch (error) {
+            showToast({
+                uniqueID: "agent-tool-image-download",
+                body:
+                    error instanceof Error
+                        ? error.message
+                        : "下载图片失败，请稍后重试",
+                type: "error",
+            });
+        }
+    }
+
+    return (
+        <VStack gap={2} width="100%" data-tool-image-gallery="true">
+            <HStack gap={2} wrap="wrap" vAlign="center">
+                {items.map((attachment) => (
+                    <MessageImageAttachment
+                        key={attachment.path}
+                        projectId={projectId}
+                        attachment={attachment}
+                        online={online}
+                        onPreview={(item, url) =>
+                            setPreview({ attachment: item, url })
+                        }
+                    />
+                ))}
+            </HStack>
+            {preview && (
+                <Lightbox
+                    isOpen
+                    onOpenChange={(open) => {
+                        if (!open) setPreview(null);
+                    }}
+                    hasZoom
+                    media={{
+                        src: preview.url,
+                        alt: preview.attachment.name,
+                        caption: (
+                            <HStack
+                                gap={3}
+                                vAlign="center"
+                                hAlign="between"
+                                width="100%"
+                            >
+                                <Text type="supporting" color="primary">
+                                    {preview.attachment.name}
+                                </Text>
+                                <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    label="下载原图"
+                                    icon={
+                                        <Icon
+                                            icon={ArrowDownTrayIcon}
+                                            size="sm"
+                                        />
+                                    }
+                                    onClick={() =>
+                                        void downloadImage(preview.attachment)
+                                    }
+                                />
+                            </HStack>
+                        ),
+                    }}
+                />
+            )}
+        </VStack>
+    );
+}
+
 function ToolDetails({
     tool,
     presentation,
+    projectId,
+    online,
 }: {
     tool: ToolCall;
     presentation: ToolCallPresentation;
+    projectId?: string;
+    online?: boolean;
 }) {
     const [changedLimit, setChangedLimit] = useState(CHANGED_FILES_PAGE_SIZE);
     const visibleChangedFiles = tool.changed_files.slice(0, changedLimit);
@@ -407,6 +522,13 @@ function ToolDetails({
                     isWrapped
                 />
             )}
+            {tool.image_paths && tool.image_paths.length > 0 && (
+                <ToolImageGallery
+                    projectId={projectId}
+                    imagePaths={tool.image_paths}
+                    online={online}
+                />
+            )}
             {tool.output && (
                 <CodeBlock
                     title="输出"
@@ -424,7 +546,15 @@ function ToolDetails({
     );
 }
 
-function ToolCalls({ tools }: { tools: ToolCall[] }) {
+function ToolCalls({
+    tools,
+    projectId,
+    online,
+}: {
+    tools: ToolCall[];
+    projectId?: string;
+    online?: boolean;
+}) {
     return (
         <ChatToolCalls
             label={
@@ -460,7 +590,12 @@ function ToolCalls({ tools }: { tools: ToolCall[] }) {
                     errorMessage: presentation.errorMessage,
                     status: presentation.status,
                     resultDetail: (
-                        <ToolDetails tool={tool} presentation={presentation} />
+                        <ToolDetails
+                            tool={tool}
+                            presentation={presentation}
+                            projectId={projectId}
+                            online={online}
+                        />
                     ),
                 };
             })}
@@ -938,6 +1073,8 @@ export const MessageRow = memo(function MessageRow({
                                                 <ToolCalls
                                                     key={partKey(part)}
                                                     tools={part.tools}
+                                                    projectId={projectId}
+                                                    online={online}
                                                 />
                                             );
                                         case "compaction":

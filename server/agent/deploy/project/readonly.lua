@@ -405,7 +405,82 @@ local function run_rg(canonical_root, rg_args, opts)
     }
 end
 
----在沙盒容器内按行安全读取普通文本文件。
+---按文件头魔数识别常见光栅图片（仅 PNG/JPEG/WebP/GIF）。
+---@param head string?
+---@return string? mime_type
+local function sniff_raster_image(head)
+    if type(head) ~= "string" then return nil end
+    if #head >= 8 and head:sub(1, 8) == "\137PNG\r\n\026\n" then return "image/png" end
+    if #head >= 3 and head:sub(1, 3) == "\255\216\255" then return "image/jpeg" end
+    if #head >= 6 and (head:sub(1, 6) == "GIF87a" or head:sub(1, 6) == "GIF89a") then return "image/gif" end
+    if #head >= 12 and head:sub(1, 4) == "RIFF" and head:sub(9, 12) == "WEBP" then return "image/webp" end
+    return nil
+end
+
+---从光栅图片头部解析宽高（失败安全返回 nil, nil）。
+---@param data string
+---@param mime string
+---@return integer? width
+---@return integer? height
+local function parse_image_dimensions(data, mime)
+    if mime == "image/png" then
+        if #data >= 24 and data:sub(13, 16) == "IHDR" then
+            local w, h = string.unpack(">I4I4", data, 17)
+            if w > 0 and h > 0 then return w, h end
+        end
+        return nil, nil
+    end
+    if mime == "image/gif" then
+        if #data >= 10 then
+            local w, h = string.unpack("<I2I2", data, 7)
+            if w > 0 and h > 0 then return w, h end
+        end
+        return nil, nil
+    end
+    if mime == "image/webp" and #data >= 30 then
+        local chunk = data:sub(13, 16)
+        if chunk == "VP8X" then
+            local b1, b2, b3, b4, b5, b6 = data:byte(25, 30)
+            return (b1 + b2 * 256 + b3 * 65536) + 1, (b4 + b5 * 256 + b6 * 65536) + 1
+        elseif chunk == "VP8 " and data:byte(24) == 0x9d and data:byte(25) == 0x01 and data:byte(26) == 0x2a then
+            local raw_w, raw_h = string.unpack("<I2I2", data, 27)
+            return raw_w & 0x3FFF, raw_h & 0x3FFF
+        elseif chunk == "VP8L" and data:byte(21) == 0x2f then
+            local bits = string.unpack("<I4", data, 22)
+            return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+        end
+        return nil, nil
+    end
+    if mime == "image/jpeg" then
+        local pos, len = 3, #data
+        while pos + 3 <= len do
+            while pos <= len and data:byte(pos) ~= 0xFF do pos = pos + 1 end
+            while pos <= len and data:byte(pos) == 0xFF do pos = pos + 1 end
+            if pos > len then break end
+            local marker = data:byte(pos)
+            pos = pos + 1
+            if marker == 0xD9 or marker == 0xDA then break end
+            if marker ~= 0x01 and not (marker >= 0xD0 and marker <= 0xD7) then
+                if pos + 1 > len then break end
+                local seg_len = string.unpack(">I2", data, pos)
+                if seg_len < 2 or pos + seg_len - 1 > len then break end
+                local is_sof = (marker >= 0xC0 and marker <= 0xC3)
+                    or (marker >= 0xC5 and marker <= 0xC7)
+                    or (marker >= 0xC9 and marker <= 0xCB)
+                    or (marker >= 0xCD and marker <= 0xCF)
+                if is_sof and seg_len >= 7 then
+                    local h, w = string.unpack(">I2I2", data, pos + 3)
+                    if w > 0 and h > 0 then return w, h end
+                    return nil, nil
+                end
+                pos = pos + seg_len
+            end
+        end
+    end
+    return nil, nil
+end
+
+---在沙盒容器内安全读取普通文本文件或项目内光栅图片元信息。
 ---@param root string
 ---@param task table
 ---@param opts table?
@@ -432,9 +507,37 @@ function Readonly.read_file(root, task, opts)
     end
 
     -- 底层 C read_file 逐级使用 O_NOFOLLOW 打开并用 fstat 校验普通文件，覆盖 FIFO 阻塞与替换竞态。
-    local ok, raw = pcall(fs.read_file, resolved, MAX_FILE_BYTES)
+    local ok, raw = pcall(fs.read_file, resolved, MAX_FILE_BYTES + 1)
     if not ok then
         return { ok = false, error = "无法读取文件 " .. display_rel .. ": " .. tostring(raw) }
+    end
+    local image_mime = sniff_raster_image(raw:sub(1, 16))
+    if image_mime then
+        if #raw > MAX_FILE_BYTES then
+            return {
+                ok = false,
+                error = "图片文件超过 2 MiB 上限，无法直接读取查看: " .. display_rel,
+            }
+        end
+        local in_workspace = display_rel:sub(1, 1) ~= "/"
+        if not in_workspace then
+            return {
+                ok = false,
+                error = "暂不支持直接读取只读参考目录内的图片，请先复制到项目工作区后再读取: " .. display_rel,
+            }
+        end
+        local width, height = parse_image_dimensions(raw, image_mime)
+        return {
+            ok = true,
+            kind = "image",
+            in_workspace = true,
+            source_path = display_rel,
+            path = display_rel,
+            mime_type = image_mime,
+            size_bytes = #raw,
+            width = width,
+            height = height,
+        }
     end
     if #raw > MAX_FILE_BYTES then
         return {
