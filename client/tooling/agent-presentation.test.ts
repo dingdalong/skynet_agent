@@ -2502,6 +2502,16 @@ describe("agent UI presentation helpers", () => {
         );
         expect(questionSource).toContain("useImeCompositionGuard");
         expect(questionSource).toContain('data-agent-question-error="true"');
+        expect(questionSource).not.toContain(
+            "提交后 Agent 将按你的选择继续执行",
+        );
+
+        const welcomeSource = readFileSync(
+            new URL("../builtins/agent/src/WelcomeView.tsx", import.meta.url),
+            "utf8",
+        );
+        expect(welcomeSource).toContain('vAlign="start"');
+        expect(welcomeSource).toContain("clamp(2rem, 18vh, 8rem)");
 
         // 5. ProjectFiles drives columns from its own ResizeObserver container width (no viewport breakpoint) and never clips Table controls.
         const filesSource = readFileSync(
@@ -2522,6 +2532,8 @@ describe("agent UI presentation helpers", () => {
         expect(viewSource).toContain("stableMessagesRef");
         expect(viewSource).toContain('data-agent-project-files-full="true"');
         expect(viewSource).toContain('data-agent-project-files-compact="true"');
+        expect(viewSource).toContain('label="分支会话说明"');
+        expect(viewSource).not.toContain("· 独立对话，共享同一云端项目文件");
 
         // 7. Full Agent styles.css remains strictly semantic-token-only with container queries, zero hex, zero !important, zero StyleX hashes.
         const fullCss = readFileSync(

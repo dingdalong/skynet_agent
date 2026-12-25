@@ -54,9 +54,6 @@
     .agent-question-card > form {
         gap: var(--spacing-1-5);
     }
-    .agent-question-card [data-question-footer-hint="true"] {
-        display: none;
-    }
 }
 .agent-applied-diff {
     min-inline-size: 0;

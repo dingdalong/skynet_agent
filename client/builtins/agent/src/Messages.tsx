@@ -1315,7 +1315,7 @@ export const MessageRow = memo(function MessageRow({
                     <IconButton
                         data-message-action="edit-resend"
                         label="编辑并重发"
-                        tooltip="编辑并重发（将丢弃后续消息）"
+                        tooltip="编辑并重发（丢弃后续消息）"
                         variant="ghost"
                         size="sm"
                         icon={<Icon icon={PencilSquareIcon} size="sm" />}
@@ -1326,7 +1326,7 @@ export const MessageRow = memo(function MessageRow({
                     <IconButton
                         data-message-action="rollback-checkpoint"
                         label="回滚代码到此步前"
-                        tooltip="将项目代码还原到本轮执行修改前的快照"
+                        tooltip="还原代码到此步前快照"
                         variant="ghost"
                         size="sm"
                         icon={<Icon icon={ArrowUturnLeftIcon} size="sm" />}
@@ -1339,8 +1339,8 @@ export const MessageRow = memo(function MessageRow({
                         label="重新生成"
                         tooltip={
                             hasFollowingMessages
-                                ? "重新生成（将丢弃后续消息）"
-                                : "重新生成此回复"
+                                ? "重新生成（丢弃后续消息）"
+                                : "重新生成"
                         }
                         variant="ghost"
                         size="sm"
@@ -1358,7 +1358,7 @@ export const MessageRow = memo(function MessageRow({
                     <IconButton
                         data-message-action="fork"
                         label="从此分叉"
-                        tooltip="从此创建独立分支会话（共享同一项目文件）"
+                        tooltip="从此分叉新会话"
                         variant="ghost"
                         size="sm"
                         icon={<Icon icon={ForkArrowIcon} size="sm" />}

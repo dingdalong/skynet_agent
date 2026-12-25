@@ -4,7 +4,6 @@ import {
     Banner,
     Button,
     Card,
-    Center,
     CheckboxInput,
     Field,
     FormLayout,
@@ -17,6 +16,7 @@ import {
     VStack,
 } from "@astryxdesign/core";
 import type { HostAuthState } from "@skynet/contracts";
+import { InfoPopover } from "@skynet/ui";
 import {
     EyeIcon,
     EyeSlashIcon,
@@ -201,13 +201,14 @@ export function Login({
                     overscrollBehavior: "contain",
                 }}
             >
-                <Center
-                    axis="both"
+                <VStack
+                    hAlign="center"
+                    vAlign="start"
                     width="100%"
                     padding={6}
                     style={{
                         flex: "1 0 auto",
-                        paddingTop: 0,
+                        paddingTop: "clamp(2rem, 12vh, 5.5rem)",
                         paddingBottom:
                             "max(var(--spacing-6), var(--safe-area-bottom, env(safe-area-inset-bottom, 0px)))",
                         paddingInlineStart:
@@ -460,18 +461,6 @@ export function Login({
                                                   ? action
                                                   : "登录"}
                                         </Heading>
-                                        {(checking || connecting) && (
-                                            <Text
-                                                color="secondary"
-                                                size="sm"
-                                                justify="center"
-                                                role="status"
-                                            >
-                                                {checking
-                                                    ? "正在检查注册状态…"
-                                                    : "连接后将先核对服务器注册状态"}
-                                            </Text>
-                                        )}
                                     </VStack>
                                     {error ? (
                                         <Banner
@@ -522,7 +511,8 @@ export function Login({
                                                 isDisabled={busy}
                                                 value={url}
                                                 placeholder={gateway.url}
-                                                description="填写域名或 https:// 地址（本机默认明文），仅连接你信任的服务器。"
+                                                description="输入域名或 https:// 地址"
+                                                labelTooltip="本机地址默认明文连接，请仅连接你信任的服务器"
                                                 startIcon={GlobeAltIcon}
                                                 status={
                                                     fieldErrors.url
@@ -798,34 +788,52 @@ export function Login({
                                                         </Text>
                                                     </VStack>
                                                 )}
-                                                <CheckboxInput
-                                                    label="保持登录状态"
-                                                    description="连续 7 天未使用，或登录满 30 天后，再次连接需重新登录"
-                                                    htmlName="remember-me"
-                                                    isOptional
-                                                    isDisabled={busy}
-                                                    value={rememberMe}
-                                                    onChange={(checked) =>
-                                                        setRememberMe(checked)
-                                                    }
-                                                />
+                                                <HStack
+                                                    gap={1}
+                                                    vAlign="center"
+                                                    width="100%"
+                                                >
+                                                    <CheckboxInput
+                                                        label="保持登录状态"
+                                                        htmlName="remember-me"
+                                                        isOptional
+                                                        isDisabled={busy}
+                                                        value={rememberMe}
+                                                        onChange={(checked) =>
+                                                            setRememberMe(
+                                                                checked,
+                                                            )
+                                                        }
+                                                    />
+                                                    <InfoPopover
+                                                        label="保持登录状态说明"
+                                                        placement="above"
+                                                    >
+                                                        连续 7
+                                                        天未使用，或登录满 30
+                                                        天后，再次连接需重新登录。
+                                                    </InfoPopover>
+                                                </HStack>
                                             </>
                                         )}
                                     </FormLayout>
-                                    {!checking && !registrationClosed && (
+                                    {!registrationClosed && (
                                         <Button
                                             type="submit"
                                             label={
-                                                busy
-                                                    ? "正在连接…"
-                                                    : connecting
-                                                      ? "连接服务器"
-                                                      : action
+                                                checking
+                                                    ? "正在检查…"
+                                                    : busy
+                                                      ? "正在连接…"
+                                                      : connecting
+                                                        ? "连接服务器"
+                                                        : action
                                             }
                                             variant="primary"
                                             size="lg"
                                             width="100%"
-                                            isLoading={busy}
+                                            isLoading={busy || checking}
+                                            isDisabled={busy || checking}
                                         />
                                     )}
                                     {!discovery && !needsAdmin && (
@@ -845,7 +853,7 @@ export function Login({
                             )}
                         </Card>
                     </VStack>
-                </Center>
+                </VStack>
             </VStack>
         </VStack>
     );

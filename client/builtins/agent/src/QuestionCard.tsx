@@ -107,7 +107,7 @@ export function QuestionCard({
         }
         if (Object.keys(nextErrors).length > 0) {
             setFieldErrors(nextErrors);
-            setFormError("请先完成所有待确认问题后再提交");
+            setFormError("请先完成全部问题");
             requestAnimationFrame(() => {
                 cardRef.current
                     ?.querySelector<HTMLElement>('[data-question-error="true"]')
@@ -163,28 +163,6 @@ export function QuestionCard({
                         }
                     />
                 </HStack>
-                {formError && (
-                    <HStack
-                        role="alert"
-                        data-agent-question-error="true"
-                        gap={1.5}
-                        vAlign="center"
-                        paddingInline={2}
-                        paddingBlock={1}
-                        width="100%"
-                        style={{ flexShrink: 0 }}
-                    >
-                        <Icon
-                            icon={ExclamationCircleIcon}
-                            size="sm"
-                            color="error"
-                            style={{ flexShrink: 0 }}
-                        />
-                        <Text type="supporting" weight="medium" color="inherit">
-                            {formError}
-                        </Text>
-                    </HStack>
-                )}
                 <Divider variant="subtle" style={{ flexShrink: 0 }} />
                 <ScrollableArea
                     label="待确认问题"
@@ -331,13 +309,31 @@ export function QuestionCard({
                     wrap="wrap"
                     style={{ flexShrink: 0 }}
                 >
-                    <Text
-                        type="supporting"
-                        color="secondary"
-                        data-question-footer-hint="true"
-                    >
-                        提交后 Agent 将按你的选择继续执行
-                    </Text>
+                    {formError && (
+                        <HStack
+                            role="alert"
+                            data-agent-question-error="true"
+                            gap={1.5}
+                            vAlign="center"
+                            paddingInline={2}
+                            paddingBlock={1}
+                            style={{ minWidth: 0 }}
+                        >
+                            <Icon
+                                icon={ExclamationCircleIcon}
+                                size="sm"
+                                color="error"
+                                style={{ flexShrink: 0 }}
+                            />
+                            <Text
+                                type="supporting"
+                                weight="medium"
+                                color="inherit"
+                            >
+                                {formError}
+                            </Text>
+                        </HStack>
+                    )}
                     <Button
                         type="submit"
                         variant="primary"

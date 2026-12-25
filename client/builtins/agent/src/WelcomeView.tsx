@@ -85,12 +85,15 @@ export function WelcomeView({
         >
             <VStack
                 gap={wide ? 5 : 3}
-                vAlign="center"
+                vAlign="start"
                 width="100%"
                 style={{
                     minHeight: "100%",
                     maxWidth: "48rem",
                     marginInline: "auto",
+                    paddingTop: compactHeight
+                        ? "var(--spacing-3)"
+                        : "clamp(2rem, 18vh, 8rem)",
                 }}
             >
                 {!online ? (

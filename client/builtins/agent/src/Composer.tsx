@@ -377,40 +377,37 @@ export function Composer({
           : session?.read_only
             ? {
                   type: "warning" as const,
-                  message: "当前会话为只读模式，可浏览历史或新建会话继续。",
+                  message: "当前会话只读，请新建会话继续",
               }
             : session?.needs_workspace
               ? {
                     type: "warning" as const,
-                    message:
-                        "原项目目录不可用，可在上方重建项目目录或新建会话。",
+                    message: "原项目目录不可用，请重建目录或新建会话",
                 }
               : active && steerLimitReached
                 ? {
                       type: "warning" as const,
-                      message: `排队插话已达上限（${MAX_PENDING_STEERS} 条），请等待当前步骤完成后继续发送。`,
+                      message: `排队插话已满（${MAX_PENDING_STEERS} 条），请稍候`,
                   }
                 : active && hasAttachments
                   ? {
                         type: "warning" as const,
-                        message:
-                            "任务运行中插话暂不支持携带附件，请先移除草稿附件后再发送。",
+                        message: "运行中插话暂不支持附件，请先移除",
                     }
                   : imageUnsupportedByModel
                     ? {
                           type: "warning" as const,
-                          message:
-                              "当前所选模型不支持图片输入，请切换支持识图的模型或移除图片附件。",
+                          message: "当前模型不支持识图，请切换模型或移除图片",
                       }
                     : imageBytesExceeded
                       ? {
                             type: "error" as const,
-                            message: "单条消息图片总大小不能超过 4 MiB。",
+                            message: "图片总大小不能超过 4 MiB",
                         }
                       : hasErrorAttachment
                         ? {
                               type: "error" as const,
-                              message: "存在上传失败的附件，请移除后再发送。",
+                              message: "请先移除上传失败的附件",
                           }
                         : hasUploadingAttachment
                           ? {
@@ -423,14 +420,14 @@ export function Composer({
                               ? {
                                     type: "warning" as const,
                                     message:
-                                        "当前所选模型不支持识图，仅可查看视频元信息；如需分析视频画面请切换支持识图的模型。",
+                                        "当前模型不支持识图，仅可读取视频元信息",
                                 }
                               : missingProject && projectHint
                                 ? {
                                       type: "warning" as const,
                                       message: creating
                                           ? "正在创建云端项目，请稍候…"
-                                          : "请先在上方选择或新建云端项目，再发送消息。",
+                                          : "请先选择或新建云端项目",
                                   }
                                 : draftBytes > maxMessageBytes
                                   ? {
@@ -1240,7 +1237,7 @@ export function Composer({
                                     <VStack gap={2} width="100%">
                                         <FileInput
                                             label="添加聊天图片、视频或文件"
-                                            description={`支持图片、视频（MP4/WebM/MOV）与常见文件；单条最多 ${MAX_CHAT_ATTACHMENTS} 个附件（图片最多 ${MAX_CHAT_IMAGES} 张、视频最多 ${MAX_CHAT_VIDEOS} 个，上传前自动缩放大图）`}
+                                            description={`图片 ≤ ${MAX_CHAT_IMAGES} 张、视频 ≤ ${MAX_CHAT_VIDEOS} 个，共 ≤ ${MAX_CHAT_ATTACHMENTS} 个（大图自动压缩）`}
                                             mode="dropzone"
                                             isMultiple
                                             maxFiles={MAX_CHAT_ATTACHMENTS}
@@ -1257,7 +1254,7 @@ export function Composer({
                                     label="添加附件"
                                     tooltip={
                                         attachDisabledReason ??
-                                        "添加图片、视频或文件（也可直接粘贴或拖入输入框）"
+                                        "添加附件（支持粘贴或拖入）"
                                     }
                                     icon={
                                         <Icon

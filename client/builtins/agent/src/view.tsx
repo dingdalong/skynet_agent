@@ -46,6 +46,7 @@ import {
     useAppSnapshot,
     usePaneToolbar,
 } from "@skynet/app-sdk/react";
+import { InfoPopover } from "@skynet/ui";
 import { app } from "@skynet/app-sdk";
 import {
     activeProjectId,
@@ -908,8 +909,11 @@ function Agent() {
                                                         maxLines={1}
                                                         style={{ minWidth: 0 }}
                                                     >
-                                                        {`源自「${forkedFrom.title || "原会话"}」· 独立对话，共享同一云端项目文件`}
+                                                        {`源自「${forkedFrom.title || "原会话"}」`}
                                                     </Text>
+                                                    <InfoPopover label="分支会话说明">
+                                                        独立分支对话，与原会话共享同一云端项目文件。
+                                                    </InfoPopover>
                                                 </HStack>
                                                 {forkParentExists && (
                                                     <Button

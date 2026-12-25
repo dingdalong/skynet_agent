@@ -1229,7 +1229,8 @@ final class WebViewTests: XCTestCase {
             """
             document.querySelector('#gateway-url') !== null
                 && document.documentElement.dataset.glassIntensity === '35'
-                && document.body.innerText.includes('连续 7 天未使用，或登录满 30 天后，再次连接需重新登录')
+                && document.body.innerText.includes('保持登录状态')
+                && document.querySelector('[aria-label="保持登录状态说明"]') !== null
                 && document.documentElement.scrollWidth <= 390
             """,
             message:
