@@ -58,6 +58,7 @@ message ChatMessage {
   TokenUsage usage = 15;
   repeated WebCitation citations = 16;
   string checkpoint_id = 17;
+  repeated AgentTask tasks = 18;
 }
 
 message QuestionOption {
@@ -168,6 +169,25 @@ message ToolCall {
   repeated string image_paths = 20;
 }
 
+message AgentTask {
+  string id = 1;
+  // "subagent" | "command"
+  string kind = 2;
+  string title = 3;
+  // "running" | "completed" | "failed" | "cancelled" | "interrupted"
+  string status = 4;
+  uint32 turn_count = 5;
+  string output_path = 6;
+  string summary = 7;
+  optional int32 exit_code = 8;
+  string error = 9;
+  bool resumable = 10;
+  uint64 created_at = 11;
+  uint64 finished_at = 12;
+  uint32 position = 13;
+  string run_id = 14;
+}
+
 message ForkSource {
   string session_id = 1;
   string title = 2;
@@ -191,6 +211,8 @@ message SessionState {
   bool pinned = 13;
   bool title_locked = 14;
   ForkSource forked_from = 15;
+  repeated AgentTask active_tasks = 16;
+  string waiting_summary = 17;
 }
 
 message ChatSession {

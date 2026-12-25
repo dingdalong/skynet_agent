@@ -32,6 +32,10 @@ function REQUEST:AgentMessageCancelReq(args)
     return self:cancel_message(args)
 end
 
+function REQUEST:AgentTaskCancelReq(args)
+    return self:cancel_task(args)
+end
+
 function REQUEST:AgentQuestionAnswerReq(args)
     return self:answer_question(args)
 end

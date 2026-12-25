@@ -1357,4 +1357,111 @@ describe("Agent 应用服务、会话与持久化", function()
         assert.are.equal(44800, decoded.context_compaction_tokens)
         assert.are.equal(64000, decoded.context_window)
     end)
+
+    it("协作任务增量推送、单任务取消校验与 fit_message 192 KiB 预算裁剪", function()
+        open("a", "alice")
+        model.yield = true
+        local created = first("启动并发分析")
+        local user = apps.alice
+        local session = user.sessions[created.id]
+        local Scheduler = require("agent.scheduler")
+        session.run.scheduler = Scheduler:new(session.run)
+
+        local cancelled_t1 = false
+        local child1 = session.run.scheduler:create_child_run("sub-1-aaaa1111", enum.task_kind.subagent)
+        child1.executions.fake = {
+            terminate = function() cancelled_t1 = true end,
+        }
+        session.run.scheduler.tasks["sub-1-aaaa1111"] = {
+            id = "sub-1-aaaa1111",
+            kind = enum.task_kind.subagent,
+            title = "分析模块A",
+            status = enum.task_status.running,
+            turn_count = 1,
+            output_path = ".skynet-tasks/" .. session.id .. "/sub-1-aaaa1111-t1.md",
+            summary = "",
+            resumable = false,
+            created_at = 1700000001000,
+            finished_at = 0,
+            position = 1,
+            child_run = child1,
+        }
+        session.run.scheduler.task_order = { "sub-1-aaaa1111" }
+
+        -- 触发任务卡片增量推送与 waiting_summary 快照
+        session:set_waiting_summary(session.run, "等待 1 个任务 · 可随时插话")
+        session:on_task_update(session.run, Scheduler.snapshot_task(session.run.scheduler.tasks["sub-1-aaaa1111"]))
+        local ntf = events[#events]
+        assert.are.equal("AgentTaskUpdatedNtf", ntf.name)
+        assert.are.equal("sub-1-aaaa1111", ntf.args.task.id)
+        assert.are.equal("等待 1 个任务 · 可随时插话", ntf.args.waiting_summary)
+
+        local snap = session:snapshot()
+        local encoded = protobuf.encode("skynet.agent.v1.ChatSession", snap)
+        local decoded = protobuf.decode("skynet.agent.v1.ChatSession", encoded)
+        assert.are.equal(1, #decoded.session.active_tasks)
+        assert.are.equal("sub-1-aaaa1111", decoded.session.active_tasks[1].id)
+        assert.are.equal("等待 1 个任务 · 可随时插话", decoded.session.waiting_summary)
+
+        -- 非法 task_id 与错配 run_id 均被拒绝
+        local bad_id = request("AgentTaskCancelReq", {
+            session_id = session.id,
+            run_id = session.run.id,
+            task_id = "../escape",
+        })
+        assert.are.equal(error_code.invalid_param, bad_id.ret)
+        local bad_run = request("AgentTaskCancelReq", {
+            session_id = session.id,
+            run_id = "other-run",
+            task_id = "sub-1-aaaa1111",
+        })
+        assert.are.equal(error_code.fail, bad_run.ret)
+
+        -- 合法单任务取消精准取消子 Run，不取消主 Run
+        local ok_cancel = request("AgentTaskCancelReq", {
+            session_id = session.id,
+            run_id = session.run.id,
+            task_id = "sub-1-aaaa1111",
+        })
+        assert.are.equal(error_code.succ, ok_cancel.ret)
+        assert.is_true(cancelled_t1)
+        assert.is_true(child1.cancelled)
+        assert.is_false(session.run.cancelled)
+
+        -- 结束本轮
+        session.run.scheduler.tasks["sub-1-aaaa1111"].status = enum.task_status.cancelled
+        assert.is_true(coroutine.resume(tasks[1]))
+
+        -- fit_message 面对海量任务与超长摘要严格压入 192 KiB 预算
+        local AgentSession = require("agent.session")
+        local huge_tasks = {}
+        for i = 1, 220 do
+            huge_tasks[i] = {
+                id = "sub-" .. i .. "-deadbeef",
+                kind = "subagent",
+                title = "超长任务标题-" .. i .. "-" .. string.rep("标", 40),
+                status = "completed",
+                turn_count = 1,
+                output_path = ".skynet-tasks/s1/sub-" .. i .. "-deadbeef-t1.md",
+                summary = string.rep("摘要内容", 300),
+                error = string.rep("错误详情", 120),
+                resumable = true,
+                created_at = 1700000000000 + i,
+                finished_at = 1700000005000 + i,
+                position = i,
+                run_id = "run-huge",
+            }
+        end
+        local huge_msg = {
+            id = "m-huge",
+            role = 2,
+            status = enum.message_status.completed,
+            created_at = 1700000000000,
+            content = string.rep("回复正文", 8000),
+            tasks = huge_tasks,
+        }
+        local fitted, fitted_bytes = AgentSession.fit_message(huge_msg, 192 * 1024)
+        assert.is_true(fitted_bytes <= 192 * 1024)
+        assert.is_true(#protobuf.encode("skynet.agent.v1.ChatMessage", fitted) <= 192 * 1024)
+    end)
 end)

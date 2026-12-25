@@ -383,6 +383,18 @@ local function reply_text(replies, start)
     return table.concat(chunks)
 end
 
+---@param session_id string
+---@param raw_path any
+---@return string
+local function normalize_task_output_path(session_id, raw_path)
+    if type(raw_path) ~= "string" or raw_path == "" then return "" end
+    local filename = raw_path:match("^%.skynet%-tasks/[a-zA-Z0-9][a-zA-Z0-9_%-]*/([^/]+)$")
+    if filename and type(session_id) == "string" and session_id ~= "" then
+        return ".skynet-tasks/" .. session_id .. "/" .. filename
+    end
+    return raw_path
+end
+
 local function apply(s, state, kind, d)
     if kind == "ask" then
         assert(type(d.text) == "string" and type(d.run) == "string" and type(d.message) == "string")
@@ -467,6 +479,15 @@ local function apply(s, state, kind, d)
                 deleted_count,
                 backup_id
             ),
+        })
+        s.updated_at = math.tointeger(d.time) or s.updated_at
+    elseif kind == "fork_tasks" then
+        assert(type(d.src_session_id) == "string" and d.src_session_id ~= ""
+            and type(d.content) == "string" and d.content ~= "", "无效的分叉任务迁入记录")
+        table.insert(s.saved_context, {
+            role = "developer",
+            source = "environment",
+            content = d.content,
         })
         s.updated_at = math.tointeger(d.time) or s.updated_at
     else
@@ -627,6 +648,12 @@ local function apply(s, state, kind, d)
                 "无效的任务状态记录")
             local raw = d.task
             local tid = raw.id
+            local normalized_path = normalize_task_output_path(s.id, raw.output_path)
+            if raw.status == enum.task_status.running then
+                -- 同轮内追问同一 task_id 启动新轮次时重置已通知/已结算标记，防崩溃回放漏标 interrupted。
+                state.notified_tasks[tid] = nil
+                state.settled_tasks[tid] = nil
+            end
             msg.tasks = msg.tasks or {}
             local tracked = state.tasks[tid]
             if not tracked then
@@ -636,7 +663,7 @@ local function apply(s, state, kind, d)
                     title = type(raw.title) == "string" and raw.title or tid,
                     status = type(raw.status) == "string" and raw.status or enum.task_status.running,
                     turn_count = math.tointeger(raw.turn_count) or 1,
-                    output_path = type(raw.output_path) == "string" and raw.output_path or "",
+                    output_path = normalized_path,
                     summary = type(raw.summary) == "string" and raw.summary or "",
                     exit_code = raw.exit_code,
                     error = type(raw.error) == "string" and raw.error or nil,
@@ -662,9 +689,9 @@ local function apply(s, state, kind, d)
                     tracked.status = raw.status
                     tracked.card.status = raw.status
                 end
-                if type(raw.output_path) == "string" and raw.output_path ~= "" then
-                    tracked.output_path = raw.output_path
-                    tracked.card.output_path = raw.output_path
+                if normalized_path ~= "" then
+                    tracked.output_path = normalized_path
+                    tracked.card.output_path = normalized_path
                 end
                 if math.tointeger(raw.turn_count) then
                     tracked.turn_count = math.tointeger(raw.turn_count)
@@ -676,12 +703,18 @@ local function apply(s, state, kind, d)
                 if type(raw.summary) == "string" then
                     tracked.card.summary = raw.summary
                 end
-                if raw.exit_code ~= nil then tracked.card.exit_code = raw.exit_code end
-                if raw.error ~= nil then tracked.card.error = raw.error end
-                if raw.resumable ~= nil then tracked.card.resumable = raw.resumable == true end
-                if math.tointeger(raw.finished_at) then
-                    tracked.card.finished_at = math.tointeger(raw.finished_at)
+                if raw.status == enum.task_status.running then
+                    tracked.card.exit_code = nil
+                    tracked.card.error = nil
+                    tracked.card.finished_at = 0
+                else
+                    if raw.exit_code ~= nil then tracked.card.exit_code = raw.exit_code end
+                    if raw.error ~= nil then tracked.card.error = raw.error end
+                    if math.tointeger(raw.finished_at) then
+                        tracked.card.finished_at = math.tointeger(raw.finished_at)
+                    end
                 end
+                if raw.resumable ~= nil then tracked.card.resumable = raw.resumable == true end
             end
             s.updated_at = math.tointeger(d.time) or s.updated_at
         elseif kind == "checkpoint" then
@@ -1022,7 +1055,7 @@ function Store.locate_fork_cutoff(user_id, session_id, anchor_message_id, mode)
                 if current_turn and d.run == current_turn.run_id and type(d.id) == "string" then
                     current_turn.pending_calls[d.id] = nil
                 end
-            elseif kind == "compaction" or kind == "steer" then
+            elseif kind == "compaction" or kind == "steer" or kind == "task_notification" then
                 if current_turn and d.run == current_turn.run_id then
                     if next(current_turn.pending_calls) ~= nil then
                         current_turn.unsettled_tools = true
@@ -1070,8 +1103,39 @@ function Store.locate_fork_cutoff(user_id, session_id, anchor_message_id, mode)
     return target_turn.finish_seq, nil
 end
 
+---从保留消息历史中汇总分叉点前需要克隆的任务清单（仅包含截止点之前的任务与最大轮次）。
+---@param messages agent.session.Message[]
+---@return agent.TaskCloneItem[]
+local function collect_task_clone_manifest(messages)
+    local TaskFiles = require("agent.task_files")
+    local by_task, manifest = {}, {}
+    for _, msg in ipairs(messages or {}) do
+        for _, card in ipairs(type(msg) == "table" and msg.tasks or {}) do
+            if type(card) == "table" and TaskFiles.valid_task_id(card.id)
+                and (card.kind == enum.task_kind.subagent or card.kind == enum.task_kind.command) then
+                local entry = by_task[card.id]
+                if not entry then
+                    entry = {
+                        task_id = card.id,
+                        kind = card.kind,
+                        max_turn = math.tointeger(card.turn_count) or 1,
+                    }
+                    by_task[card.id] = entry
+                    manifest[#manifest + 1] = entry
+                elseif card.kind == enum.task_kind.subagent then
+                    local tc = math.tointeger(card.turn_count) or 1
+                    if tc > (entry.max_turn or 1) then
+                        entry.max_turn = tc
+                    end
+                end
+            end
+        end
+    end
+    return manifest
+end
+
 ---按 cutoff_seq 逐条复制父会话历史事件到新会话，先校验重放完整性，最后再写入 sessions 元数据。
----任何中间步骤失败时都不会暴露半成品 sessions 元数据，并尽力清理已写入的残留历史事件。
+---任何中间步骤失败时都不会暴露半成品 sessions 元数据，并尽力清理已写入的残留历史事件与分叉任务文件。
 ---@param app agent.App
 ---@param src_session_id string
 ---@param dst_session_id string
@@ -1082,8 +1146,14 @@ function Store.fork_session(app, src_session_id, dst_session_id, cutoff_seq, met
     local user = app.identity.user_id
     assert(math.type(cutoff_seq) == "integer" and cutoff_seq >= 1, "无效的分叉截止序号")
 
+    local cloned_project_root = nil
+    local cloned_workspace_root = nil
     local function cleanup_partial()
         pcall(Store.delete_session, app, dst_session_id)
+        if cloned_project_root or cloned_workspace_root then
+            pcall(require("agent.task_files").cleanup_session,
+                cloned_project_root, cloned_workspace_root, user, dst_session_id)
+        end
     end
 
     local ok_fork, result = pcall(function()
@@ -1108,6 +1178,54 @@ function Store.fork_session(app, src_session_id, dst_session_id, cutoff_seq, met
 
         local restored = restore_session(app, dst_session_id, valid)
         assert(not restored.read_only and restored.cloud_project, "分叉后的会话历史不完整")
+
+        -- 复制分叉点前保留的任务报告/日志与宿主机上下文快照，确保删父会话后子会话独立可读可追问。
+        local manifest = collect_task_clone_manifest(restored.messages)
+        if #manifest > 0 then
+            local ok_proj, project_root = pcall(
+                require("agent.projects").cloud, app, restored.cloud_project, restored.project_id
+            )
+            if ok_proj and type(project_root) == "string" and project_root ~= "" then
+                local ok_cfg, cfg = pcall(require, "etc.cfg")
+                local workspace_root = ok_cfg and type(cfg) == "table" and type(cfg.agent) == "table"
+                    and type(cfg.agent.tools) == "table" and cfg.agent.tools.workspace_root or nil
+                cloned_project_root = project_root
+                cloned_workspace_root = workspace_root
+                local stats = require("agent.task_files").clone_session(
+                    project_root, workspace_root, user, src_session_id, dst_session_id, manifest
+                )
+                if stats.copied_workspace_files > 0 or stats.copied_contexts > 0 then
+                    local note = string.format(
+                        "本会话由会话 %s 分叉而来；分叉点前保留的协作任务报告与日志已复制至当前会话目录 `.skynet-tasks/%s/`（历史记录中出现的 `.skynet-tasks/%s/` 路径在当前会话中均对应 `.skynet-tasks/%s/`，后续查阅产物或追问子智能体请读取当前会话目录）。",
+                        src_session_id, dst_session_id, src_session_id, dst_session_id
+                    )
+                    local fork_seq = restored.sequence + 1
+                    local fork_time = math.tointeger(meta.updated_at) or (os.time() * 1000)
+                    local fork_doc = {
+                        _id = user .. "/" .. dst_session_id .. "/" .. fork_seq,
+                        user_id = user,
+                        session_id = dst_session_id,
+                        seq = fork_seq,
+                        schema_version = 1,
+                        kind = "fork_tasks",
+                        created_at = fork_time,
+                        payload = json.encode({
+                            src_session_id = src_session_id,
+                            content = note,
+                            time = fork_time,
+                        }),
+                    }
+                    assert(database("append_once", "history", fork_doc) == 1, "写入分叉任务迁入记录未确认")
+                    restored.sequence = fork_seq
+                    restored.revision = math.max(restored.revision, fork_seq)
+                    table.insert(restored.saved_context, {
+                        role = "developer",
+                        source = "environment",
+                        content = note,
+                    })
+                end
+            end
+        end
 
         -- 若父会话当前已切换至新的可用模型（例如早期轮次使用了已下线/改名的旧模型），
         -- 向新分支末尾补记一条 model 事件，避免分叉后退回旧模型触发“原模型不可用”或重启回放回退。
@@ -1222,7 +1340,7 @@ function Store.locate_rewind_target(user_id, session_id, anchor_message_id, mode
                 if current_turn and d.run == current_turn.run_id and type(d.id) == "string" then
                     current_turn.pending_calls[d.id] = nil
                 end
-            elseif kind == "compaction" or kind == "steer" then
+            elseif kind == "compaction" or kind == "steer" or kind == "task_notification" then
                 if current_turn and d.run == current_turn.run_id then
                     if next(current_turn.pending_calls) ~= nil then
                         current_turn.unsettled_tools = true

@@ -483,6 +483,51 @@
                     "used_bytes": { "id": 3, "type": "uint64" }
                   }
                 },
+                "AgentTask": {
+                  "fields": {
+                    "created_at": { "id": 11, "type": "uint64" },
+                    "error": { "id": 9, "type": "string" },
+                    "exit_code": {
+                      "id": 8,
+                      "options": { "proto3_optional": true },
+                      "type": "int32"
+                    },
+                    "finished_at": { "id": 12, "type": "uint64" },
+                    "id": { "id": 1, "type": "string" },
+                    "kind": { "id": 2, "type": "string" },
+                    "output_path": { "id": 6, "type": "string" },
+                    "position": { "id": 13, "type": "uint32" },
+                    "resumable": { "id": 10, "type": "bool" },
+                    "run_id": { "id": 14, "type": "string" },
+                    "status": { "id": 4, "type": "string" },
+                    "summary": { "id": 7, "type": "string" },
+                    "title": { "id": 3, "type": "string" },
+                    "turn_count": { "id": 5, "type": "uint32" }
+                  },
+                  "oneofs": { "_exit_code": { "oneof": ["exit_code"] } }
+                },
+                "AgentTaskCancelReq": {
+                  "fields": {
+                    "run_id": { "id": 2, "type": "string" },
+                    "session_id": { "id": 1, "type": "string" },
+                    "task_id": { "id": 3, "type": "string" }
+                  }
+                },
+                "AgentTaskCancelRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AgentTaskUpdatedNtf": {
+                  "fields": {
+                    "message_id": { "id": 2, "type": "string" },
+                    "revision": { "id": 4, "type": "uint32" },
+                    "session_id": { "id": 1, "type": "string" },
+                    "task": { "id": 3, "type": "AgentTask" },
+                    "waiting_summary": { "id": 5, "type": "string" }
+                  }
+                },
                 "AgentToolUpdatedNtf": {
                   "fields": {
                     "context_tokens": { "id": 5, "type": "uint32" },
@@ -603,6 +648,11 @@
                       "id": 13,
                       "rule": "repeated",
                       "type": "SteerMessage"
+                    },
+                    "tasks": {
+                      "id": 18,
+                      "rule": "repeated",
+                      "type": "AgentTask"
                     },
                     "tool_calls": {
                       "id": 9,
@@ -817,6 +867,11 @@
                 },
                 "SessionState": {
                   "fields": {
+                    "active_tasks": {
+                      "id": 16,
+                      "rule": "repeated",
+                      "type": "AgentTask"
+                    },
                     "cancelling": { "id": 7, "type": "bool" },
                     "forked_from": { "id": 15, "type": "ForkSource" },
                     "id": { "id": 1, "type": "string" },
@@ -843,7 +898,8 @@
                     "status_notice": { "id": 12, "type": "string" },
                     "title": { "id": 2, "type": "string" },
                     "title_locked": { "id": 14, "type": "bool" },
-                    "updated_at": { "id": 3, "type": "uint64" }
+                    "updated_at": { "id": 3, "type": "uint64" },
+                    "waiting_summary": { "id": 17, "type": "string" }
                   }
                 },
                 "SteerMessage": {

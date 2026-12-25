@@ -29,6 +29,7 @@ local MESSAGE_OVERHEAD = 6
 ---@field compactions agent.CompactionBlock[]?
 ---@field steers agent.SteerMessage[]?
 ---@field attachments table[]?
+---@field tasks table[]?
 
 ---@class agent.session.AgentSession
 ---@field new fun(self: agent.session.AgentSession, owner: agent.App, model_id: string, existing_id: string?, cloud_project: string?, reasoning_effort: string?): agent.session.AgentSession
@@ -145,6 +146,23 @@ function AgentSession.fit_message(original, budget)
         end
     end
 
+    -- 2b. 收缩较早协作任务卡片的摘要与错误信息。
+    for _, task in ipairs(msg.tasks or {}) do
+        local changed = false
+        if type(task.summary) == "string" and #task.summary > 128 then
+            task.summary = Tools.truncate_utf8(task.summary, 128)
+            changed = true
+        end
+        if type(task.error) == "string" and #task.error > 128 then
+            task.error = Tools.truncate_utf8(task.error, 128)
+            changed = true
+        end
+        if changed then
+            size = encode_message_size(msg)
+            if size <= budget then return msg, size end
+        end
+    end
+
     -- 3. 按顺序收缩较早思考块预览。
     for _, block in ipairs(msg.reasoning or {}) do
         if type(block.text) == "string" and #block.text > 256 then
@@ -185,6 +203,17 @@ function AgentSession.fit_message(original, budget)
             steer.text = Tools.truncate_utf8(steer.text, 256)
         end
     end
+    for _, task in ipairs(msg.tasks or {}) do
+        if type(task.summary) == "string" and #task.summary > 0 then
+            task.summary = ""
+        end
+        if type(task.error) == "string" and #task.error > 64 then
+            task.error = Tools.truncate_utf8(task.error, 64)
+        end
+        if type(task.title) == "string" and #task.title > 64 then
+            task.title = Tools.truncate_utf8(task.title, 64)
+        end
+    end
     size = encode_message_size(msg)
     if size <= budget then return msg, size end
 
@@ -207,6 +236,10 @@ function AgentSession.fit_message(original, budget)
     end
     while base_size > budget - 512 and type(msg.citations) == "table" and #msg.citations > 0 do
         table.remove(msg.citations)
+        base_size = encode_message_size(msg)
+    end
+    while base_size > budget - 512 and type(msg.tasks) == "table" and #msg.tasks > 1 do
+        table.remove(msg.tasks, 1)
         base_size = encode_message_size(msg)
     end
     local text_budget = math.max(0, budget - base_size - 64)
@@ -236,6 +269,10 @@ function AgentSession.fit_message(original, budget)
     if size > budget then
         local trim = size - budget + 16
         msg.content = Tools.truncate_utf8(msg.content, math.max(0, #msg.content - trim))
+        size = encode_message_size(msg)
+    end
+    while size > budget and type(msg.tasks) == "table" and #msg.tasks > 0 do
+        table.remove(msg.tasks, 1)
         size = encode_message_size(msg)
     end
     return msg, size
@@ -479,6 +516,18 @@ function AgentSession:_build_snapshot(start, messages)
     end
     if not notice and self.needs_workspace then notice = "原项目目录不可用，请恢复原目录或新建会话" end
     local context_tokens, context_compaction_tokens, context_window = self:context_metrics()
+    local active_tasks = nil
+    if self.run and self.run.scheduler then
+        local Scheduler = require("agent.scheduler")
+        local list = {}
+        for _, tid in ipairs(self.run.scheduler.task_order or {}) do
+            local task = self.run.scheduler.tasks[tid]
+            if task and task.status == enum.task_status.running then
+                list[#list + 1] = Scheduler.snapshot_task(task)
+            end
+        end
+        if #list > 0 then active_tasks = list end
+    end
     return {
         needs_workspace = self.needs_workspace,
         session = {
@@ -500,6 +549,8 @@ function AgentSession:_build_snapshot(start, messages)
             pinned = self.pinned == true,
             title_locked = self.title_locked == true,
             forked_from = self.forked_from and table.deep_copy(self.forked_from) or nil,
+            active_tasks = active_tasks,
+            waiting_summary = self.run and self.run.waiting_summary or "",
         },
         recovery_notice = notice,
         read_only = self.read_only or self.storage_failed,
@@ -922,21 +973,31 @@ end
 function AgentSession:on_task_update(run, task_record)
     if self.run ~= run or type(task_record) ~= "table" then return end
     run.assistant.tasks = run.assistant.tasks or {}
+    local copy = table.deep_copy(task_record)
     local replaced = false
     for index, existing in ipairs(run.assistant.tasks) do
-        if existing.id == task_record.id then
-            run.assistant.tasks[index] = task_record
+        if existing.id == copy.id then
+            run.assistant.tasks[index] = copy
             replaced = true
             break
         end
     end
     if not replaced then
-        run.assistant.tasks[#run.assistant.tasks + 1] = task_record
+        run.assistant.tasks[#run.assistant.tasks + 1] = copy
     end
     pcall(self.record, self, "task_event", {
         run = run.id,
-        task = task_record,
+        task = copy,
         time = now_ms(),
+    })
+    self:_flush_delta()
+    self.revision = self.revision + 1
+    self.owner:publish("AgentTaskUpdatedNtf", {
+        session_id = self.id,
+        message_id = run.message_id,
+        task = table.deep_copy(copy),
+        revision = self.revision,
+        waiting_summary = run.waiting_summary or "",
     })
 end
 
@@ -1055,6 +1116,7 @@ function AgentSession:send_message(args)
         replies = {},
         compactions = {},
         steers = {},
+        tasks = {},
     }
     self.messages[#self.messages + 1] = run.assistant
     run.message_id = run.assistant.id
@@ -1484,6 +1546,7 @@ function AgentSession:_run_request(run, text, attachments)
     run.pending_question = nil
     run.pending_steers = {}
     run.status_notice = ""
+    run.waiting_summary = ""
     assistant.usage = type(run.usage) == "table" and table.copy(run.usage) or nil
     self.updated_at = now_ms()
     local final_context_tokens = self:current_context_tokens()
@@ -1692,8 +1755,31 @@ function AgentSession:cancel_run(args)
         run.cancelled = true
         run.pending_question = nil
         run.pending_steers = {}
+        run.waiting_summary = ""
         self:_publish()
         run:cancel()
+    end
+    return { ret = error_code.succ }
+end
+
+---精准取消当前运行中会话的单个异步协作任务（强校验 task_id，仅取消该任务独立子 Run）。
+---@param args table
+---@return table
+function AgentSession:cancel_task(args)
+    local TaskFiles = require("agent.task_files")
+    if type(args.task_id) ~= "string" or not TaskFiles.valid_task_id(args.task_id) then
+        return failure(error_code.invalid_param, "无效的任务标识")
+    end
+    local run = self.run
+    if not run or not run.scheduler then
+        return failure(error_code.fail, "当前会话没有运行中的协作任务")
+    end
+    if type(args.run_id) == "string" and args.run_id ~= "" and run.id ~= args.run_id then
+        return failure(error_code.fail, "目标任务所属轮次已结束")
+    end
+    local ok, err = run.scheduler:cancel_task(args.task_id)
+    if not ok then
+        return failure(error_code.fail, err or "无法取消目标任务")
     end
     return { ret = error_code.succ }
 end

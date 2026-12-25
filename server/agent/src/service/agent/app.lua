@@ -227,6 +227,14 @@ end
 
 ---@param args table
 ---@return table
+function App:cancel_task(args)
+    local session = self.sessions[args.session_id]
+    if not session then return failure(error_code.fail, "会话不存在或已经失效") end
+    return session:cancel_task(args)
+end
+
+---@param args table
+---@return table
 function App:answer_question(args)
     local session = self.sessions[args.session_id]
     if not session then return failure(error_code.fail, "会话不存在或已经失效") end

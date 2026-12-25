@@ -117,6 +117,25 @@ message AgentToolUpdatedNtf {
   uint32 context_tokens = 5;
 }
 
+message AgentTaskUpdatedNtf {
+  string session_id = 1;
+  string message_id = 2;
+  AgentTask task = 3;
+  uint32 revision = 4;
+  string waiting_summary = 5;
+}
+
+message AgentTaskCancelReq {
+  string session_id = 1;
+  string run_id = 2;
+  string task_id = 3;
+}
+
+message AgentTaskCancelRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+}
+
 message AgentPreferenceSetReq {
   string model_id = 1;
   string reasoning_effort = 2;

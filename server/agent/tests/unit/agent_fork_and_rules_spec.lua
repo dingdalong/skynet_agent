@@ -952,5 +952,340 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
             luassert.are.equal("p1/m1", fork2.chat_session.model_id)
             luassert.is_nil(fork2.chat_session.recovery_notice)
         end)
+
+        it("跨轮追问新卡片、同批通知与插话重启回放及在途任务中断 settle", function()
+            local turn = 0
+            local env = setup_service({
+                start_time = 1700000200,
+                chat_handler = function(_, text, on_delta, run)
+                    turn = turn + 1
+                    local reply = "第" .. turn .. "轮：" .. text
+                    on_delta(reply, "1:0:0:text")
+                    if turn == 1 then
+                        local t1_run = {
+                            id = "sub-1-aaaa0001",
+                            kind = "subagent",
+                            title = "模块A分析",
+                            status = "running",
+                            turn_count = 1,
+                            output_path = ".skynet-tasks/" .. run.session_id .. "/sub-1-aaaa0001-t1.md",
+                            summary = "",
+                            resumable = false,
+                            created_at = 1700000201000,
+                            finished_at = 0,
+                            position = 1,
+                            run_id = run.id,
+                        }
+                        run.owner:on_task_update(run, t1_run)
+                        local t1_done = table.deep_copy(t1_run)
+                        t1_done.status = "completed"
+                        t1_done.summary = "模块A完成"
+                        t1_done.resumable = true
+                        t1_done.finished_at = 1700000202000
+                        run.owner:on_task_update(run, t1_done)
+                        run.owner:commit_task_notification(run, {
+                            event_id = "ev-1",
+                            task_id = "sub-1-aaaa0001",
+                            kind = "subagent",
+                            status = "completed",
+                            turn = 1,
+                            title = "模块A分析",
+                            output_path = t1_done.output_path,
+                            content = "<task_notification task_id=\"sub-1-aaaa0001\">模块A完成</task_notification>",
+                            time = 1700000202000,
+                        })
+                        run.owner:commit_steer(run, {
+                            id = "steer-1",
+                            text = "顺便看看边界条件",
+                            created_at = 1700000202100,
+                            position = 2,
+                        })
+                        run.owner:record("response", {
+                            run = run.id,
+                            text = reply,
+                            calls = {},
+                            items = {
+                                { role = "user",      content = text,  source = "user" },
+                                { role = "assistant", content = reply, source = "model" },
+                            },
+                        })
+                        return reply
+                    end
+                    -- 第 2 轮：追问 sub-1（新卡片 turn_count=2），并新派 sub-2 模拟运行中崩溃未 finish
+                    run.owner:record("response", {
+                        run = run.id,
+                        text = reply,
+                        calls = {},
+                        items = {
+                            { role = "user",      content = text,  source = "user" },
+                            { role = "assistant", content = reply, source = "model" },
+                        },
+                    })
+                    run.owner:on_task_update(run, {
+                        id = "sub-1-aaaa0001",
+                        kind = "subagent",
+                        title = "模块A追问",
+                        status = "completed",
+                        turn_count = 2,
+                        output_path = ".skynet-tasks/" .. run.session_id .. "/sub-1-aaaa0001-t2.md",
+                        summary = "追问完成",
+                        resumable = true,
+                        created_at = 1700000210000,
+                        finished_at = 1700000212000,
+                        position = 1,
+                        run_id = run.id,
+                    })
+                    run.owner:commit_task_notification(run, {
+                        event_id = "ev-2",
+                        task_id = "sub-1-aaaa0001",
+                        kind = "subagent",
+                        status = "completed",
+                        turn = 2,
+                        title = "模块A追问",
+                        output_path = ".skynet-tasks/" .. run.session_id .. "/sub-1-aaaa0001-t2.md",
+                        content = "<task_notification task_id=\"sub-1-aaaa0001\">追问完成</task_notification>",
+                        time = 1700000212000,
+                    })
+                    run.owner:on_task_update(run, {
+                        id = "sub-2-bbbb0002",
+                        kind = "subagent",
+                        title = "未完成调研",
+                        status = "running",
+                        turn_count = 1,
+                        output_path = ".skynet-tasks/" .. run.session_id .. "/sub-2-bbbb0002-t1.md",
+                        summary = "",
+                        resumable = false,
+                        created_at = 1700000213000,
+                        finished_at = 0,
+                        position = 2,
+                        run_id = run.id,
+                    })
+                    coroutine.yield("crash_before_finish")
+                    return reply
+                end,
+            })
+
+            env.req("AgentSnapshotReq")
+            local r1 = env.req("AgentChatReq", { cloud_project = "分叉项目", text = "分析模块A" })
+            local sid = r1.chat_session.session.id
+            luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+
+            -- 重启回放第 1 轮，确认通知与插话 source 正确且会话可写
+            env.service.users.alice = nil
+            env.req("AgentSnapshotReq")
+            local h1 = env.req("AgentSessionHistoryReq", { session_id = sid, before = 0 })
+            luassert.is_false(h1.chat_session.read_only)
+            local s1 = env.service.users.alice.sessions[sid]
+            local saw_notif, saw_steer = false, false
+            for _, item in ipairs(s1.saved_context) do
+                if item.source == "task_event" and item.content:find("模块A完成", 1, true) then saw_notif = true end
+                if item.source == "user" and item.content == "顺便看看边界条件" then saw_steer = true end
+            end
+            luassert.is_true(saw_notif)
+            luassert.is_true(saw_steer)
+
+            -- 第 2 轮追问 sub-1 并留一个在途 sub-2 模拟重启崩溃
+            env.req("AgentChatReq", { session_id = sid, text = "继续追问模块A" })
+            luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+
+            -- 模拟服务崩溃重启
+            env.service.users.alice = nil
+            env.req("AgentSnapshotReq")
+            local h2 = env.req("AgentSessionHistoryReq", { session_id = sid, before = 0 })
+            luassert.is_false(h2.chat_session.read_only)
+            local msgs = h2.chat_session.session.messages
+            luassert.are.equal(4, #msgs)
+            -- 第 1 轮与第 2 轮各有独立卡片，沿用同一 task_id，turn_count 分别为 1 和 2
+            luassert.are.equal("sub-1-aaaa0001", msgs[2].tasks[1].id)
+            luassert.are.equal(1, msgs[2].tasks[1].turn_count)
+            luassert.are.equal("sub-1-aaaa0001", msgs[4].tasks[1].id)
+            luassert.are.equal(2, msgs[4].tasks[1].turn_count)
+            -- 在途 sub-2 在重启后被标为 interrupted，且 saved_context 补入客观 environment 中断提醒
+            luassert.are.equal("sub-2-bbbb0002", msgs[4].tasks[2].id)
+            luassert.are.equal("interrupted", msgs[4].tasks[2].status)
+            local s2 = env.service.users.alice.sessions[sid]
+            local last_ctx = s2.saved_context[#s2.saved_context]
+            luassert.are.equal("developer", last_ctx.role)
+            luassert.are.equal("environment", last_ctx.source)
+            luassert.is_truthy(last_ctx.content:find("sub-2-bbbb0002", 1, true))
+            luassert.is_nil(last_ctx.content:find("模块A完成", 1, true))
+        end)
+
+        it("分叉仅复制分叉前任务文件与快照（删父后子仍可读可追问），回退后追问不串入旧第2轮记忆", function()
+            local ws_root = os.tmpname()
+            assert(os.remove(ws_root))
+            workspace.mkdir(ws_root)
+            ws_root = assert(filesystem.realpath(ws_root))
+            local storage_key = string.rep("c", 32)
+            local proj_root = ws_root .. "/u-alice/projects-by-id/" .. storage_key
+            workspace.mkdir(proj_root)
+
+            local TaskFiles = require("agent.task_files")
+            local turn = 0
+            local env = setup_service({
+                start_time = 1700000300,
+                chat_handler = function(_, text, on_delta, run)
+                    turn = turn + 1
+                    local sid = run.session_id
+                    local reply = "第" .. turn .. "轮：" .. text
+                    on_delta(reply, "1:0:0:text")
+                    if turn == 1 then
+                        local rel = TaskFiles.write_report(proj_root, sid, "sub-1-dead0001", 1, "第1轮报告正文", ws_root)
+                        TaskFiles.save_context(ws_root, "u-alice", sid, "sub-1-dead0001", 1, {
+                            { role = "user", content = "首轮调研", source = "user" },
+                            { role = "assistant", content = "第1轮报告正文", source = "model" },
+                        })
+                        run.owner:on_task_update(run, {
+                            id = "sub-1-dead0001",
+                            kind = "subagent",
+                            title = "任务1",
+                            status = "completed",
+                            turn_count = 1,
+                            output_path = rel,
+                            summary = "第1轮完成",
+                            resumable = true,
+                            created_at = 1700000301000,
+                            finished_at = 1700000302000,
+                            position = 1,
+                            run_id = run.id,
+                        })
+                        run.owner:commit_task_notification(run, {
+                            event_id = "ev-f1",
+                            task_id = "sub-1-dead0001",
+                            kind = "subagent",
+                            status = "completed",
+                            turn = 1,
+                            title = "任务1",
+                            output_path = rel,
+                            content = "<task_notification>t1-done</task_notification>",
+                            time = 1700000302000,
+                        })
+                    elseif turn == 2 then
+                        local rel2 = TaskFiles.write_report(proj_root, sid, "sub-1-dead0001", 2, "旧第2轮报告秘密", ws_root)
+                        TaskFiles.save_context(ws_root, "u-alice", sid, "sub-1-dead0001", 2, {
+                            { role = "user", content = "追问", source = "user" },
+                            { role = "assistant", content = "旧第2轮秘密记忆", source = "model" },
+                        })
+                        run.owner:on_task_update(run, {
+                            id = "sub-1-dead0001",
+                            kind = "subagent",
+                            title = "任务1追问",
+                            status = "completed",
+                            turn_count = 2,
+                            output_path = rel2,
+                            summary = "第2轮完成",
+                            resumable = true,
+                            created_at = 1700000311000,
+                            finished_at = 1700000312000,
+                            position = 1,
+                            run_id = run.id,
+                        })
+                        local rel_t2 = TaskFiles.write_report(proj_root, sid, "sub-2-dead0002", 1, "第2轮新任务报告", ws_root)
+                        TaskFiles.save_context(ws_root, "u-alice", sid, "sub-2-dead0002", 1, {
+                            { role = "user", content = "新任务", source = "user" },
+                            { role = "assistant", content = "第2轮新任务报告", source = "model" },
+                        })
+                        run.owner:on_task_update(run, {
+                            id = "sub-2-dead0002",
+                            kind = "subagent",
+                            title = "任务2",
+                            status = "completed",
+                            turn_count = 1,
+                            output_path = rel_t2,
+                            summary = "任务2完成",
+                            resumable = true,
+                            created_at = 1700000313000,
+                            finished_at = 1700000314000,
+                            position = 2,
+                            run_id = run.id,
+                        })
+                    end
+                    run.owner:record("response", {
+                        run = run.id,
+                        text = reply,
+                        calls = {},
+                        items = {
+                            { role = "user",      content = text,  source = "user" },
+                            { role = "assistant", content = reply, source = "model" },
+                        },
+                    })
+                    return reply
+                end,
+            })
+
+            -- 指向真实临时工作区目录
+            local ws_mod = require("agent.workspace")
+            ws_mod.existing = function() return proj_root end
+            ws_mod.create = function() return proj_root end
+            require("etc.cfg").agent.tools.workspace_root = ws_root
+
+            local ok_test, test_err = pcall(function()
+                env.req("AgentSnapshotReq")
+                local r1 = env.req("AgentChatReq", { cloud_project = "分叉项目", text = "第一轮" })
+                local parent_id = r1.chat_session.session.id
+                luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+                local parent = env.service.users.alice.sessions[parent_id]
+                local turn1_assistant_id = parent.messages[2].id
+
+                env.req("AgentChatReq", { session_id = parent_id, text = "第二轮" })
+                luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+                local turn2_user_id = parent.messages[3].id
+
+                -- 1. 从第 1 轮后分叉 -> 只含 t1(-t1)，不含 t1(-t2) 或 t2
+                local fork_res = env.req("AgentSessionForkReq", {
+                    session_id = parent_id,
+                    anchor_message_id = turn1_assistant_id,
+                    mode = "after",
+                })
+                luassert.are.equal(error_code.succ, fork_res.ret)
+                local child_id = fork_res.chat_session.session.id
+                local child = env.service.users.alice.sessions[child_id]
+                luassert.are.equal(1, #child.messages[2].tasks)
+                luassert.are.equal(".skynet-tasks/" .. child_id .. "/sub-1-dead0001-t1.md",
+                    child.messages[2].tasks[1].output_path)
+
+                -- 尾部追加路径迁入 developer/environment 提醒，且不改写历史前缀
+                local last_note = child.saved_context[#child.saved_context]
+                luassert.are.equal("developer", last_note.role)
+                luassert.are.equal("environment", last_note.source)
+                luassert.is_truthy(last_note.content:find(".skynet-tasks/" .. child_id .. "/", 1, true))
+
+                -- 2. 回退父会话到第 2 轮前并重发：find_task_state 仅见第 1 轮（turn_count=1），绝不串入旧第 2 轮记忆
+                local rw_res = env.req("AgentSessionRewindReq", {
+                    session_id = parent_id,
+                    anchor_message_id = turn2_user_id,
+                    mode = "edit",
+                    text = "重新走第二轮",
+                })
+                luassert.are.equal(error_code.succ, rw_res.ret)
+                luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+                local t1_after_rewind = parent:find_task_state("sub-1-dead0001")
+                luassert.is_not_nil(t1_after_rewind)
+                luassert.are.equal(1, t1_after_rewind.turn_count)
+
+                -- 3. 清理父会话任务文件与数据库后，子会话仍独立拥有 t1(-t1.md / -t1.json)，且不含 t1(-t2) 或 t2
+                luassert.is_true((TaskFiles.cleanup_session(proj_root, ws_root, "u-alice", parent_id)))
+                luassert.is_nil((TaskFiles.read_report(proj_root, parent_id, "sub-1-dead0001", 1)))
+
+                local child_rep = TaskFiles.read_report(proj_root, child_id, "sub-1-dead0001", 1)
+                luassert.are.equal("第1轮报告正文", child_rep)
+                local child_ctx = TaskFiles.load_context(ws_root, "u-alice", child_id, "sub-1-dead0001", 1)
+                luassert.is_table(child_ctx)
+                luassert.are.equal("第1轮报告正文", child_ctx[2].content)
+                -- 第 2 轮的 -t2 与 sub-2 绝不出现在子会话中
+                luassert.is_nil((TaskFiles.read_report(proj_root, child_id, "sub-1-dead0001", 2)))
+                luassert.is_nil((TaskFiles.load_context(ws_root, "u-alice", child_id, "sub-1-dead0001", 2)))
+                luassert.is_nil((TaskFiles.read_report(proj_root, child_id, "sub-2-dead0002", 1)))
+
+                -- 重启后回放子会话：卡片路径依然映射到子会话目录，且迁入提醒保留
+                env.service.users.alice = nil
+                env.req("AgentSnapshotReq")
+                local child_hist = env.req("AgentSessionHistoryReq", { session_id = child_id, before = 0 })
+                luassert.are.equal(".skynet-tasks/" .. child_id .. "/sub-1-dead0001-t1.md",
+                    child_hist.chat_session.session.messages[2].tasks[1].output_path)
+            end)
+            remove_tree(ws_root)
+            assert(ok_test, test_err)
+        end)
     end)
 end)
