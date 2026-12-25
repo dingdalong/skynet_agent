@@ -2685,4 +2685,23 @@ describe("agent UI presentation helpers", () => {
         expect(html).toContain('data-message-action="regenerate"');
         expect(html).toContain('data-message-action="fork"');
     });
+
+    it("avoids mounting ChatMessageList before history arrives and positions scroll directly at latest on session switch", () => {
+        const viewSource = readFileSync(
+            new URL("../builtins/agent/src/view.tsx", import.meta.url),
+            "utf8",
+        );
+        // Do not mount ChatMessageList while messages are empty (otherwise Astryx's
+        // useChatNewMessages/useChatStreamScroll schedules a spring rAF from scrollTop=0
+        // before fast localhost history arrives, sweeping from top to bottom).
+        expect(viewSource).toMatch(
+            /\{!messages\.length\s*\?[\s\S]*?<Spinner\s+label="正在加载历史消息…"[\s\S]*?:\s*\(\s*<ChatMessageList/,
+        );
+        // Position the scroll container synchronously in useLayoutEffect once the selected
+        // session's messages are ready, without animating from top.
+        expect(viewSource).toContain("positionedSessionIdRef");
+        expect(viewSource).toContain(
+            "const target = Math.max(0, el.scrollHeight - el.clientHeight);",
+        );
+    });
 });

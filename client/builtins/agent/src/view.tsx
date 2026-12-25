@@ -144,6 +144,7 @@ function Agent() {
     const wasAtBottomRef = useRef(true);
     const wasChatHiddenRef = useRef(false);
     const prevSelectedIdRef = useRef<string | undefined>(undefined);
+    const positionedSessionIdRef = useRef<string | null>(null);
     const send = useCallback<Send>(async (name, payload = {}) => {
         try {
             await app.command(name, payload);
@@ -288,6 +289,23 @@ function Agent() {
             previousTop.current = target;
         }
     }, [hideChat]);
+    useLayoutEffect(() => {
+        if (!selectedSessionId || messages.length === 0) {
+            positionedSessionIdRef.current = null;
+            return;
+        }
+        if (hideChat || positionedSessionIdRef.current === selectedSessionId) {
+            return;
+        }
+        const el = scroll.current;
+        if (!el) return;
+        positionedSessionIdRef.current = selectedSessionId;
+        const target = Math.max(0, el.scrollHeight - el.clientHeight);
+        el.scrollTop = target;
+        previousTop.current = target;
+        savedChatScrollRef.current = target;
+        wasAtBottomRef.current = true;
+    }, [selectedSessionId, messages.length, hideChat]);
     const hasSession = state?.version === 1 && Boolean(session);
     useLayoutEffect(() => {
         if (!hadSessionRef.current && hasSession && !hideChat) {
@@ -1105,22 +1123,43 @@ function Agent() {
                                         )
                                     }
                                 >
-                                    <ChatMessageList
-                                        isStreaming={last?.status === 1}
-                                    >
-                                        {loading && !messages.length ? (
-                                            <Spinner label="正在加载历史消息…" />
-                                        ) : (
-                                            (start > 0 ||
-                                                (!messages.length &&
-                                                    error)) && (
+                                    {!messages.length ? (
+                                        loading ? (
+                                            <Center
+                                                axis="both"
+                                                height="100%"
+                                                padding={4}
+                                                style={{ flex: 1 }}
+                                            >
+                                                <Spinner label="正在加载历史消息…" />
+                                            </Center>
+                                        ) : error ? (
+                                            <Center
+                                                axis="both"
+                                                height="100%"
+                                                padding={4}
+                                                style={{ flex: 1 }}
+                                            >
+                                                <Button
+                                                    label="重新加载历史"
+                                                    variant="secondary"
+                                                    isDisabled={
+                                                        !online || loading
+                                                    }
+                                                    onClick={loadHistory}
+                                                />
+                                            </Center>
+                                        ) : null
+                                    ) : (
+                                        <ChatMessageList
+                                            isStreaming={last?.status === 1}
+                                        >
+                                            {start > 0 && (
                                                 <Button
                                                     label={
                                                         loading
                                                             ? "正在加载…"
-                                                            : messages.length
-                                                              ? "加载更早消息"
-                                                              : "重新加载历史"
+                                                            : "加载更早消息"
                                                     }
                                                     variant="secondary"
                                                     isDisabled={
@@ -1128,108 +1167,110 @@ function Agent() {
                                                     }
                                                     onClick={loadHistory}
                                                 />
-                                            )
-                                        )}
-                                        {messages.map((message, index) => {
-                                            const previous =
-                                                index > 0
-                                                    ? messages[index - 1]
-                                                    : undefined;
-                                            const dateLabel =
-                                                shouldShowDateDivider(
-                                                    previous,
-                                                    message,
-                                                )
-                                                    ? messageDateLabel(
-                                                          message.created_at,
-                                                      )
-                                                    : null;
-                                            const isRetryableLast =
-                                                canRetryLast &&
-                                                message.id === last?.id;
-                                            const activeStatusNotice =
-                                                message.id === last?.id &&
-                                                message.status === 1 &&
-                                                session?.session.run_id
-                                                    ? session.session
-                                                          .status_notice
-                                                    : undefined;
-                                            const canEditThis =
-                                                canOperateMessages &&
-                                                message.role === 1 &&
-                                                message.status === 2;
-                                            const canRegenerateThis =
-                                                canOperateMessages &&
-                                                message.role === 2 &&
-                                                message.status !== 1;
-                                            const hasFollowingMessages =
-                                                index < messages.length - 1;
-                                            const canForkThis =
-                                                canOperateMessages &&
-                                                message.role === 2 &&
-                                                (message.status === 2 ||
-                                                    message.status === 3 ||
-                                                    message.status === 4);
-                                            return (
-                                                <Fragment key={message.id}>
-                                                    {dateLabel && (
-                                                        <ChatSystemMessage variant="divider">
-                                                            {dateLabel}
-                                                        </ChatSystemMessage>
-                                                    )}
-                                                    <MessageRow
-                                                        message={message}
-                                                        projectId={
-                                                            currentProjectId
-                                                        }
-                                                        online={online}
-                                                        reduceMotion={
-                                                            reduceMotion
-                                                        }
-                                                        canRetry={
-                                                            isRetryableLast
-                                                        }
-                                                        onRetry={
-                                                            isRetryableLast
-                                                                ? retryLast
-                                                                : undefined
-                                                        }
-                                                        canEditResend={
-                                                            canEditThis
-                                                        }
-                                                        onEditResend={
-                                                            canEditThis
-                                                                ? editResendMessage
-                                                                : undefined
-                                                        }
-                                                        canRegenerate={
-                                                            canRegenerateThis
-                                                        }
-                                                        onRegenerate={
-                                                            canRegenerateThis
-                                                                ? regenerateMessage
-                                                                : undefined
-                                                        }
-                                                        hasFollowingMessages={
-                                                            hasFollowingMessages
-                                                        }
-                                                        canFork={canForkThis}
-                                                        onFork={
-                                                            canForkThis
-                                                                ? forkFromMessage
-                                                                : undefined
-                                                        }
-                                                        maxMessageBytes={
-                                                            maxMessageBytes
-                                                        }
-                                                        statusNotice={
-                                                            activeStatusNotice
-                                                        }
-                                                    />
-                                                </Fragment>
-                                            );
-                                        })}
-                                    </ChatMessageList>
+                                            )}
+                                            {messages.map((message, index) => {
+                                                const previous =
+                                                    index > 0
+                                                        ? messages[index - 1]
+                                                        : undefined;
+                                                const dateLabel =
+                                                    shouldShowDateDivider(
+                                                        previous,
+                                                        message,
+                                                    )
+                                                        ? messageDateLabel(
+                                                              message.created_at,
+                                                          )
+                                                        : null;
+                                                const isRetryableLast =
+                                                    canRetryLast &&
+                                                    message.id === last?.id;
+                                                const activeStatusNotice =
+                                                    message.id === last?.id &&
+                                                    message.status === 1 &&
+                                                    session?.session.run_id
+                                                        ? session.session
+                                                              .status_notice
+                                                        : undefined;
+                                                const canEditThis =
+                                                    canOperateMessages &&
+                                                    message.role === 1 &&
+                                                    message.status === 2;
+                                                const canRegenerateThis =
+                                                    canOperateMessages &&
+                                                    message.role === 2 &&
+                                                    message.status !== 1;
+                                                const hasFollowingMessages =
+                                                    index < messages.length - 1;
+                                                const canForkThis =
+                                                    canOperateMessages &&
+                                                    message.role === 2 &&
+                                                    (message.status === 2 ||
+                                                        message.status === 3 ||
+                                                        message.status === 4);
+                                                return (
+                                                    <Fragment key={message.id}>
+                                                        {dateLabel && (
+                                                            <ChatSystemMessage variant="divider">
+                                                                {dateLabel}
+                                                            </ChatSystemMessage>
+                                                        )}
+                                                        <MessageRow
+                                                            message={message}
+                                                            projectId={
+                                                                currentProjectId
+                                                            }
+                                                            online={online}
+                                                            reduceMotion={
+                                                                reduceMotion
+                                                            }
+                                                            canRetry={
+                                                                isRetryableLast
+                                                            }
+                                                            onRetry={
+                                                                isRetryableLast
+                                                                    ? retryLast
+                                                                    : undefined
+                                                            }
+                                                            canEditResend={
+                                                                canEditThis
+                                                            }
+                                                            onEditResend={
+                                                                canEditThis
+                                                                    ? editResendMessage
+                                                                    : undefined
+                                                            }
+                                                            canRegenerate={
+                                                                canRegenerateThis
+                                                            }
+                                                            onRegenerate={
+                                                                canRegenerateThis
+                                                                    ? regenerateMessage
+                                                                    : undefined
+                                                            }
+                                                            hasFollowingMessages={
+                                                                hasFollowingMessages
+                                                            }
+                                                            canFork={
+                                                                canForkThis
+                                                            }
+                                                            onFork={
+                                                                canForkThis
+                                                                    ? forkFromMessage
+                                                                    : undefined
+                                                            }
+                                                            maxMessageBytes={
+                                                                maxMessageBytes
+                                                            }
+                                                            statusNotice={
+                                                                activeStatusNotice
+                                                            }
+                                                        />
+                                                    </Fragment>
+                                                );
+                                            })}
+                                        </ChatMessageList>
+                                    )}
                                 </ChatLayout>
                             )}
                         </Layout>
