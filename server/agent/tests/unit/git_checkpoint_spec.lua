@@ -4,6 +4,7 @@ local filesystem = require("agent_filesystem")
 local process_runner = require("helper.process_runner")
 local Workspace = require("agent.workspace")
 local Scope = require("testkit.modules")
+local TestConfig = require("tests.support.test_config")
 
 local function rm_rf(path)
     local info = lfs.symlinkattributes(path)
@@ -39,6 +40,8 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
     before_each(function()
         scope = Scope.new({
             log = { info = function() end, failure = function() end, warn = function() end, error = function() end },
+            ["skynet.queue"] = TestConfig.queue(),
+            ["skynet.crypt"] = TestConfig.crypt("gc"),
             ["agent.git_checkpoint"] = false,
         })
         GitCheckpoint = require("agent.git_checkpoint")
@@ -270,10 +273,19 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
         write_text(proj .. "/alpha.js", "export const v = 2;\n")
 
         local cjson = require("cjson")
+        local posix_time = require("posix.time")
+        local now_ticks = 100
         local http_scope = Scope.new({
-            skynet = { now = function() return 100 end },
+            skynet = {
+                now = function() return now_ticks end,
+                sleep = function(ticks)
+                    local n = ticks or 1
+                    posix_time.nanosleep({ tv_sec = 0, tv_nsec = n * 10 * 1000000 })
+                    now_ticks = now_ticks + n
+                end,
+            },
             log = { info = function() end, failure = function() end },
-            ["etc.cfg"] = { agent = { tools = { workspace_root = tmp_root } } },
+            ["etc.cfg"] = TestConfig.build({ agent = { tools = { workspace_root = tmp_root } } }),
             ["agent.files_http"] = false,
             ["agent.projects"] = {
                 by_id = function(_, pid)
@@ -783,5 +795,58 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
         luassert.is_false(diff_res.ok)
         luassert.is_true(diff_res.not_found)
         luassert.is_nil(lfs.symlinkattributes(repo))
+    end)
+
+    it("任务 3.1：缺少 skynet.queue、skynet.crypt 或默认路径缺少有效 skynet 时显式失败", function()
+        local key = string.rep("8", 31) .. "b"
+        local proj = Workspace.create(tmp_root, "alice", key)
+        local repo = Workspace.checkpoint_repo(tmp_root, "alice", key)
+        write_text(proj .. "/a.txt", "v1\n")
+
+        -- 1. 缺少 skynet.queue 时不得无锁继续
+        local no_q_scope = Scope.new({
+            ["skynet.queue"] = {},
+            ["skynet.crypt"] = TestConfig.crypt("nq"),
+            ["agent.git_checkpoint"] = false,
+        })
+        local ok1, err1 = pcall(function()
+            local GC = require("agent.git_checkpoint")
+            luassert.has_error(function()
+                GC.create(proj, repo, "cp-1000000000001-noq00001", opts)
+            end)
+        end)
+        no_q_scope:restore()
+        assert(ok1, err1)
+
+        -- 2. 未显式传 opts.skynet = false 且缺少有效 skynet.now/sleep 时不得静默退化
+        local no_sky_scope = Scope.new({
+            skynet = {},
+            ["skynet.queue"] = TestConfig.queue(),
+            ["skynet.crypt"] = TestConfig.crypt("ns"),
+            ["agent.git_checkpoint"] = false,
+        })
+        local ok2, err2 = pcall(function()
+            local GC = require("agent.git_checkpoint")
+            luassert.has_error(function()
+                GC.create(proj, repo, "cp-1000000000001-nosky001")
+            end)
+        end)
+        no_sky_scope:restore()
+        assert(ok2, err2)
+
+        -- 3. 缺少 skynet.crypt 时 generate_id 显式失败
+        local no_crypt_scope = Scope.new({
+            ["skynet.queue"] = TestConfig.queue(),
+            ["skynet.crypt"] = {},
+            ["agent.git_checkpoint"] = false,
+        })
+        local ok3, err3 = pcall(function()
+            local GC = require("agent.git_checkpoint")
+            luassert.has_error(function()
+                GC.generate_id("cp")
+            end)
+        end)
+        no_crypt_scope:restore()
+        assert(ok3, err3)
     end)
 end)

@@ -585,9 +585,6 @@ end
 ---@param record agent.ToolCall?
 ---@return table
 function Runtime:web_fetch(task, run, record)
-    if type(self.config.web_fetch_handler) == "function" then
-        return self.config.web_fetch_handler(task, run, record)
-    end
     local internal = { output = "", internal = true }
     local outer_timeout = self.config.timeout_ms or 300000
     local request = table.copy(task)
@@ -623,9 +620,6 @@ end
 ---@param record agent.ToolCall?
 ---@return table
 function Runtime:video_slice(task, run, record)
-    if type(self.config.video_slice_handler) == "function" then
-        return self.config.video_slice_handler(task, run, record)
-    end
     local internal = { output = "", internal = true }
     local outer_timeout = self.config.timeout_ms or 300000
     local request = table.copy(task)
@@ -741,20 +735,14 @@ end
 function Runtime:wait_process(process, max_wait_ms)
     if not process or process.done then return true end
     if max_wait_ms == 0 then return false end
-    local can_wait = type(skynet.wait) == "function"
+    assert(
+        type(skynet.wait) == "function"
         and type(skynet.wakeup) == "function"
-        and type(process.done_waiters) == "table"
-    if not can_wait then
-        if max_wait_ms == nil then
-            while not process.done do skynet.sleep(1) end
-            return true
-        end
-        local ticks = math.max(1, math.ceil(max_wait_ms / 10))
-        local deadline = skynet.now() + ticks
-        while not process.done and skynet.now() < deadline do
-            skynet.sleep(1)
-        end
-        return process.done == true
+        and type(process.done_waiters) == "table",
+        "Runtime:wait_process 依赖 skynet.wait/wakeup 与 process.done_waiters"
+    )
+    if max_wait_ms ~= nil then
+        assert(type(skynet.timeout) == "function", "Runtime:wait_process 定时等待依赖 skynet.timeout")
     end
 
     local co = coroutine.running()
@@ -995,9 +983,6 @@ function Runtime:run_shell_background(action, run, record)
 end
 
 function Runtime:browser(task, run, record)
-    if type(self.config.browser_handler) == "function" then
-        return self.config.browser_handler(task, run, record)
-    end
     -- 浏览器守护进程按单步超时给动作设整体截止时间，超时会重置会话并返回原因；进程超时只作外层兜底。
     -- 若跟随模型传入的 timeout_ms，连接会先于守护进程被断开，会话被误重置且模型拿不到真实错误。
     local timeout = self.config.timeout_ms or 300000

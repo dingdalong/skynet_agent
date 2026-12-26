@@ -1,6 +1,7 @@
 local luassert = require("luassert")
 local cjson = require("cjson")
 local Scope = require("testkit.modules")
+local TestConfig = require("tests.support.test_config")
 
 describe("任务 3.1：web_fetch 串行过审与官方 web_search / url_citation", function()
     local scope
@@ -25,14 +26,7 @@ describe("任务 3.1：web_fetch 串行过审与官方 web_search / url_citation
                 error = function() end,
                 warn = function() end,
             },
-            ["etc.cfg"] = {
-                agent = {
-                    llm = {
-                        default_context_window = 128000,
-                        request_timeout_ticks = 12000,
-                    },
-                },
-            },
+            ["etc.cfg"] = TestConfig.build(),
             ["agent.agent"] = false,
             ["agent.model_provider"] = false,
             ["agent.tools"] = false,

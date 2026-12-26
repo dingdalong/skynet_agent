@@ -232,28 +232,25 @@ local id_sequence = 0
 ---@param fn fun(): ...
 ---@return ...
 local function with_repo_lock(repo_dir, fn)
-    local ok_q, queue_mod = pcall(require, "skynet.queue")
-    if ok_q and type(queue_mod) == "function" then
-        local lock = repo_locks[repo_dir]
-        if not lock then
-            lock = queue_mod()
-            repo_locks[repo_dir] = lock
-        end
-        return lock(fn)
+    local queue_mod = require("skynet.queue")
+    assert(type(queue_mod) == "function", "skynet.queue 不可用")
+    local lock = repo_locks[repo_dir]
+    if not lock then
+        lock = queue_mod()
+        repo_locks[repo_dir] = lock
     end
-    return fn()
+    return lock(fn)
 end
 
 ---@return table?
 local function resolve_skynet(opts)
-    if type(opts) == "table" and opts.skynet ~= nil then
-        return opts.skynet or nil
+    if type(opts) == "table" and opts.skynet == false then
+        return nil
     end
-    local ok, mod = pcall(require, "skynet")
-    if ok and type(mod) == "table" and type(mod.now) == "function" and type(mod.sleep) == "function" then
-        return mod
-    end
-    return nil
+    local mod = (type(opts) == "table" and opts.skynet ~= nil) and opts.skynet or require("skynet")
+    assert(type(mod) == "table" and type(mod.now) == "function" and type(mod.sleep) == "function",
+        "GitCheckpoint 依赖有效 skynet.now/sleep（离线单测请显式传 opts.skynet = false）")
+    return mod
 end
 
 ---@param checkpoint_id any
@@ -269,13 +266,10 @@ end
 ---@return string
 function GitCheckpoint.generate_id(prefix)
     id_sequence = id_sequence + 1
-    local suffix
-    local ok_crypt, crypt = pcall(require, "skynet.crypt")
-    if ok_crypt and type(crypt) == "table" and type(crypt.randomkey) == "function" then
-        suffix = crypt.hexencode(crypt.randomkey()):sub(1, 8)
-    else
-        suffix = string.format("%04x%04x", math.random(0, 65535), id_sequence % 65536)
-    end
+    local crypt = require("skynet.crypt")
+    assert(type(crypt) == "table" and type(crypt.randomkey) == "function" and type(crypt.hexencode) == "function",
+        "skynet.crypt 不可用")
+    local suffix = crypt.hexencode(crypt.randomkey()):sub(1, 8)
     local tag = type(prefix) == "string" and prefix ~= "" and prefix or "cp"
     return string.format("%s-%013d-%s", tag, os.time() * 1000, suffix)
 end

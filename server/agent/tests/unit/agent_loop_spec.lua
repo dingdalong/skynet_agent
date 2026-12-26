@@ -1,5 +1,6 @@
 local FakeLlm = require("tests.support.fake_llm")
 local Scope = require("testkit.modules")
+local TestConfig = require("tests.support.test_config")
 local lfs = require("lfs")
 local filesystem = require("agent_filesystem")
 local workspace = require("agent.workspace")
@@ -703,7 +704,7 @@ describe("Agent 工具循环检查点", function()
                     return { checkpoint_id = "cp-sess-1" }
                 end,
             },
-            ["etc.cfg"] = { agent = { tools = { workspace_root = "/secret/host/work" } } },
+            ["etc.cfg"] = TestConfig.build({ agent = { tools = { workspace_root = "/secret/host/work" } } }),
             log = {
                 info = function() end,
                 failure = function(mod, tag, err_val)

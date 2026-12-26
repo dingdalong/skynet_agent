@@ -1598,6 +1598,18 @@ end
 ---@param text string
 ---@param attachments table[]?
 function AgentSession:_run_request(run, text, attachments)
+    local _run_release_guard <close> = setmetatable({ session = self, target = run }, {
+        __close = function(guard)
+            local sess, target = guard.session, guard.target
+            if not sess or not target then return end
+            guard.session = nil
+            guard.target = nil
+            if sess.run == target then sess.run = nil end
+            sess.pending_runs[target] = nil
+        end,
+    })
+    local _ = _run_release_guard
+
     local replies_by_key, reasoning_by_key = {}, {}
     run._replies_by_key = replies_by_key
     run._reasoning_by_key = reasoning_by_key
@@ -1641,20 +1653,8 @@ function AgentSession:_run_request(run, text, attachments)
     local ok, result, err = xpcall(function()
         return self.agent:chat(text, on_text, run, on_reasoning, attachments)
     end, debug.traceback)
-    -- 兜底确保释放 session.run 前所有子任务协程均已彻底退出。
-    if run.scheduler then
-        if run.cancelled or not ok or not result then
-            pcall(run.scheduler.cancel_all, run.scheduler)
-        end
-        pcall(run.scheduler.await_all_stopped, run.scheduler)
-    end
-    -- 终态先整理已收到的正文与思考并一次落盘，再释放占用。
+    -- 终态先整理已收到的正文与思考并一次落盘，再释放占用；整理异常只记日志，绝不阻塞 finish 落盘或泄漏 run。
     local assistant = run.assistant
-    if assistant.replies and #assistant.replies > 0 then
-        local chunks = {}
-        for _, reply in ipairs(assistant.replies) do chunks[#chunks + 1] = reply.text end
-        assistant.content = table.concat(chunks)
-    end
     run.finalizing = true
     local dropped_steers = #(run.pending_steers or {})
     local terminal_block_status
@@ -1679,30 +1679,50 @@ function AgentSession:_run_request(run, text, attachments)
     else
         assistant.status = enum.message_status.completed
         terminal_block_status = "completed"
-        if not assistant.replies or #assistant.replies == 0 then assistant.content = result end
     end
-    -- 移除未落盘的进行中压缩标记，保持内存展示与重启回放一致。
-    if type(assistant.compactions) == "table" then
-        for index = #assistant.compactions, 1, -1 do
-            if assistant.compactions[index].status == "running" then
-                table.remove(assistant.compactions, index)
+
+    local final_context_tokens = self.context_tokens or 0
+    local prep_ok, prep_err = xpcall(function()
+        if assistant.replies and #assistant.replies > 0 then
+            local chunks = {}
+            for _, reply in ipairs(assistant.replies) do chunks[#chunks + 1] = reply.text end
+            assistant.content = table.concat(chunks)
+        elseif assistant.status == enum.message_status.completed then
+            assistant.content = result
+        end
+        -- 移除未落盘的进行中压缩标记，保持内存展示与重启回放一致。
+        if type(assistant.compactions) == "table" then
+            for index = #assistant.compactions, 1, -1 do
+                if assistant.compactions[index].status == "running" then
+                    table.remove(assistant.compactions, index)
+                end
             end
         end
-    end
-    for _, block in ipairs(assistant.reasoning or {}) do
-        if block.status == "streaming" then
-            block.status = terminal_block_status
-            self:_on_reasoning(run, block, "")
+        for _, block in ipairs(assistant.reasoning or {}) do
+            if block.status == "streaming" then
+                block.status = terminal_block_status
+                self:_on_reasoning(run, block, "")
+            end
+        end
+        assistant.usage = type(run.usage) == "table" and table.copy(run.usage) or nil
+        final_context_tokens = self:current_context_tokens()
+    end, debug.traceback)
+    if not prep_ok then
+        log.failure("agent.session", "prepare_finish session=" .. tostring(self.id) .. " run=" .. tostring(run.id),
+            prep_err)
+        if assistant.status == enum.message_status.completed
+            and (type(assistant.content) ~= "string" or assistant.content == "")
+            and type(result) == "string" then
+            assistant.content = result
         end
     end
+
     run.pending_question = nil
     run.pending_steers = {}
     run.pending_monitor_hints = {}
     run.status_notice = ""
     run.waiting_summary = ""
-    assistant.usage = type(run.usage) == "table" and table.copy(run.usage) or nil
     self.updated_at = now_ms()
-    local final_context_tokens = self:current_context_tokens()
     self.context_tokens = final_context_tokens
     local saved, save_error = pcall(self.record, self, "finish", {
         status = assistant.status,
@@ -1716,20 +1736,30 @@ function AgentSession:_run_request(run, text, attachments)
         context_tokens = final_context_tokens,
         usage = assistant.usage,
     })
-    self.run = nil
+    if self.run == run then self.run = nil end
     self.pending_runs[run] = nil
     if not saved then
         run:log_failure("save_finish", save_error)
         assistant.status = enum.message_status.failed
         assistant.error = { message = "保存结果未确认，请重新同步", retryable = false }
     end
-    self:_publish()
+    local pub_ok, pub_err = xpcall(function() self:_publish() end, debug.traceback)
+    if not pub_ok then
+        log.failure("agent.session", "publish_finish session=" .. tostring(self.id) .. " run=" .. tostring(run.id),
+            pub_err)
+    end
     if saved and assistant.status == enum.message_status.completed then
-        local title_source = text
-        if title_source == "" and attachments then
-            title_source = require("agent.files_http").summarize_attachments_text(text, attachments)
+        local title_ok, title_err = xpcall(function()
+            local title_source = text
+            if title_source == "" and attachments then
+                title_source = require("agent.files_http").summarize_attachments_text(text, attachments)
+            end
+            self:_maybe_generate_title(title_source, assistant.content or "")
+        end, debug.traceback)
+        if not title_ok then
+            log.failure("agent.session", "auto_title session=" .. tostring(self.id) .. " run=" .. tostring(run.id),
+                title_err)
         end
-        self:_maybe_generate_title(title_source, assistant.content or "")
     end
 end
 

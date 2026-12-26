@@ -1,5 +1,6 @@
 local cjson = require("cjson")
 local Scope = require("testkit.modules")
+local TestConfig = require("tests.support.test_config")
 ---@type luassert
 ---@diagnostic disable-next-line: assign-type-mismatch
 local luassert = assert
@@ -85,29 +86,44 @@ describe("agent.llm.retry 三类分级退避重试", function()
                     return assert(transport_handler)(...)
                 end,
             },
-            ["etc.cfg"] = {
-                agent = {
-                    llm = {
-                        request_timeout_ticks = 12000,
-                        default_context_window = 128000,
-                        retry_base_delay_ms = 1000,
-                        retry_max_delay_ms = 60000,
-                        retry_after_max_ms = 900000,
-                        paid_failure_threshold_ms = 30000,
-                        paid_max_retries = 1,
-                        retry_max_elapsed_ms = 0,
-                    },
-                },
-            },
-            skynet = {
-                now = function() return now_ticks end,
-                timeout = function() end,
-                sleep = function(ticks)
-                    limiter_active_at_sleep[#limiter_active_at_sleep + 1] = limiter_active
-                    waited_delays[#waited_delays + 1] = ticks * 10
-                    now_ticks = now_ticks + ticks
-                end,
-            },
+            ["etc.cfg"] = TestConfig.build(),
+            skynet = (function()
+                local timers = {}
+                local waiting = {}
+                return {
+                    now = function() return now_ticks end,
+                    timeout = function(ticks, fn)
+                        timers[#timers + 1] = { at = now_ticks + math.max(1, ticks or 1), fn = fn, fired = false }
+                    end,
+                    wait = function(co)
+                        co = co or coroutine.running()
+                        limiter_active_at_sleep[#limiter_active_at_sleep + 1] = limiter_active
+                        local start_ticks = now_ticks
+                        waiting[co] = true
+                        while waiting[co] do
+                            local best = nil
+                            for _, entry in ipairs(timers) do
+                                if not entry.fired and (not best or entry.at < best.at) then
+                                    best = entry
+                                end
+                            end
+                            assert(best, "retry_spec skynet.wait 未找到待触发定时器")
+                            best.fired = true
+                            now_ticks = math.max(now_ticks, best.at)
+                            best.fn()
+                        end
+                        waited_delays[#waited_delays + 1] = (now_ticks - start_ticks) * 10
+                    end,
+                    wakeup = function(co)
+                        if co then waiting[co] = nil end
+                    end,
+                    sleep = function(ticks)
+                        limiter_active_at_sleep[#limiter_active_at_sleep + 1] = limiter_active
+                        waited_delays[#waited_delays + 1] = ticks * 10
+                        now_ticks = now_ticks + ticks
+                    end,
+                }
+            end)(),
             log = {
                 info = function(tag, action, fmt, ...)
                     if tag == "agent.llm" and action == "retry" then
@@ -840,14 +856,36 @@ describe("agent.llm.retry 三类分级退避重试", function()
             ["agent.llm.registry"] = false,
             ["agent.llm.adapters.openai_responses"] = false,
             ["agent.llm.openai.client"] = false,
-            skynet = {
-                now = function() return now_ticks end,
-                timeout = schedule_timer,
-                sleep = function(ticks)
-                    waited_delays[#waited_delays + 1] = ticks * 10
-                    now_ticks = now_ticks + ticks
-                end,
-            },
+            skynet = (function()
+                local idle_waiting = {}
+                return {
+                    now = function() return now_ticks end,
+                    timeout = schedule_timer,
+                    wait = function(co)
+                        co = co or coroutine.running()
+                        local start_ticks = now_ticks
+                        idle_waiting[co] = true
+                        while idle_waiting[co] do
+                            local best = nil
+                            for _, entry in ipairs(timers) do
+                                if not entry.fired and (not best or entry.at < best.at) then
+                                    best = entry
+                                end
+                            end
+                            assert(best, "idle_scope skynet.wait 未找到待触发定时器")
+                            advance_to(best.at)
+                        end
+                        waited_delays[#waited_delays + 1] = (now_ticks - start_ticks) * 10
+                    end,
+                    wakeup = function(co)
+                        if co then idle_waiting[co] = nil end
+                    end,
+                    sleep = function(ticks)
+                        waited_delays[#waited_delays + 1] = ticks * 10
+                        now_ticks = now_ticks + ticks
+                    end,
+                }
+            end)(),
         })
         local IdleBase = require("agent.llm.base")
 

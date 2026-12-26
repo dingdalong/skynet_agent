@@ -1,4 +1,5 @@
 local Scope = require("testkit.modules")
+local TestConfig = require("tests.support.test_config")
 local FakeLlm = require("tests.support.fake_llm")
 local error_code = require("error_code")
 local cjson = require("cjson")
@@ -104,17 +105,15 @@ describe("任务 1.4 可见的任务计划清单（update_plan）", function()
             },
             ["helper.protobuf"] = { attach = function() end, encode = protobuf.encode },
             ["skynet.queue"] = function() return function(fn, ...) return fn(...) end end,
-            ["etc.cfg"] = {
+            ["etc.cfg"] = TestConfig.build({
                 agent = {
                     storage_limit_mib = 5120,
                     llm = { request_timeout_ticks = 100, default_context_window = 128000 },
-                    project_instructions_max_bytes = 32768,
                     tools = { workspace_root = "/workspace" },
                     permission = { timeout_ticks = 100 },
                     max_message_length = 4096,
-                    session_title_length = 24,
                 },
-            },
+            }),
             skynet = {
                 localname = function(name) return ({ [".app_endpoint"] = 10 })[name] end,
                 now = function() return 100 end,

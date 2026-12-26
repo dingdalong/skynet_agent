@@ -382,28 +382,28 @@ function Run:wait_retry(delay_ms)
     if self.cancelled then return false end
     local ticks = math.max(1, math.ceil((delay_ms or 0) / 10))
     local skynet = require("skynet")
+    assert(
+        type(skynet.wait) == "function"
+        and type(skynet.wakeup) == "function"
+        and type(skynet.timeout) == "function",
+        "Run:wait_retry 依赖 skynet.wait/wakeup/timeout"
+    )
     local co = coroutine.running()
-    if type(skynet.wait) == "function" and type(skynet.wakeup) == "function" and type(skynet.timeout) == "function" then
-        local done = false
-        self.retry_waiter = co
-        skynet.timeout(ticks, function()
-            if not done and self.retry_waiter == co then
-                done = true
-                self.retry_waiter = nil
-                skynet.wakeup(co)
-            end
-        end)
-        while not done and not self.cancelled do
-            skynet.wait(co)
-        end
-        done = true
-        if self.retry_waiter == co then
+    local done = false
+    self.retry_waiter = co
+    skynet.timeout(ticks, function()
+        if not done and self.retry_waiter == co then
+            done = true
             self.retry_waiter = nil
+            skynet.wakeup(co)
         end
-        return not self.cancelled
+    end)
+    while not done and not self.cancelled do
+        skynet.wait(co)
     end
-    if type(skynet.sleep) == "function" then
-        skynet.sleep(ticks)
+    done = true
+    if self.retry_waiter == co then
+        self.retry_waiter = nil
     end
     return not self.cancelled
 end

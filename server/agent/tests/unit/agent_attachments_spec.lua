@@ -1,6 +1,7 @@
 local cjson = require("cjson")
 local lfs = require("lfs")
 local Scope = require("testkit.modules")
+local TestConfig = require("tests.support.test_config")
 local FakeLlm = require("tests.support.fake_llm")
 local Prompts = require("agent.prompts")
 local error_code = require("error_code")
@@ -184,17 +185,13 @@ describe("Agent 统一文件 HTTP 接口与锁外配额", function()
                 end,
             },
             ["helper.protobuf"] = { attach = function() end, encode = protobuf.encode },
-            ["etc.cfg"] = {
+            ["etc.cfg"] = TestConfig.build({
                 agent = {
                     storage_limit_mib = 64,
                     llm = { request_timeout_ticks = 100, default_context_window = 128000 },
-                    project_instructions_max_bytes = 32768,
                     tools = { workspace_root = root },
-                    permission = {},
-                    max_message_length = 20000,
-                    session_title_length = 24,
                 },
-            },
+            }),
             log = { info = function() end, failure = function() end },
         })
 
@@ -476,17 +473,14 @@ describe("Agent 聊天多模态、16 MiB 压缩触发、缓存稳定与重启一
                 end,
                 base64encode = test_base64_encode,
             },
-            ["etc.cfg"] = {
+            ["etc.cfg"] = TestConfig.build({
                 agent = {
                     storage_limit_mib = 64,
                     llm = { request_timeout_ticks = 100, default_context_window = 128000 },
-                    project_instructions_max_bytes = 32768,
                     tools = { workspace_root = root },
                     permission = { timeout_ticks = 100 },
-                    max_message_length = 20000,
-                    session_title_length = 24,
                 },
-            },
+            }),
         })
         FilesHttp = require("agent.files_http")
         Compaction = require("agent.compaction")

@@ -53,9 +53,6 @@ local READONLY_SUBAGENT_TOOLS = {
 ---@field sandbox_template string?
 ---@field app_builder_addr string?
 ---@field app_id string?
----@field browser_handler (fun(task: table, run: agent.Run, record: agent.ToolCall): table)?
----@field web_fetch_handler (fun(task: table, run: agent.Run, record: agent.ToolCall): table)?
----@field video_slice_handler (fun(task: table, run: agent.Run, record: agent.ToolCall): table)?
 ---@field workspace_root string
 ---@field timeout_ms integer
 ---@field max_processes integer

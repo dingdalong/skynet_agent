@@ -1,4 +1,5 @@
 local Scope = require("testkit.modules")
+local TestConfig = require("tests.support.test_config")
 local error_code = require("error_code")
 local cjson = require("cjson")
 local enum = require("enum")
@@ -125,17 +126,14 @@ describe("Agent 应用服务、会话与持久化", function()
                     return templates
                 end,
             },
-            ["etc.cfg"] = {
+            ["etc.cfg"] = TestConfig.build({
                 agent = {
                     storage_limit_mib = 5120,
                     llm = { request_timeout_ticks = 100, default_context_window = 128000 },
-                    project_instructions_max_bytes = 32768,
                     tools = { workspace_root = "/test" },
-                    permission = {},
                     max_message_length = 100,
-                    session_title_length = 24,
                 },
-            },
+            }),
             skynet = {
                 localname = function(name)
                     return ({ [".app_endpoint"] = 10 })[name]
@@ -1853,5 +1851,69 @@ describe("Agent 应用服务、会话与持久化", function()
         os.time = orig_time
         contract_scope:restore()
         assert(ok_run, tostring(run_err))
+    end)
+
+    it("任务 3.1：排队中取消与 finish 整理异常时仅写一次 finish、保留成功回答并确保 self.run 与 pending_runs 归零", function()
+        open("a", "alice")
+        -- 1) 排队中取消：AgentChatReq 刚入队尚未执行 _run_request 就收到取消
+        local created = first("排队取消测试")
+        local sid1 = created.id
+        local run_id1 = created.run_id
+        local sess1 = apps.alice.sessions[sid1]
+        assert.is_not_nil(sess1.run)
+        assert.is_not_nil(next(apps.alice.pending_runs))
+
+        local cancel_res = request("AgentMessageCancelReq", { session_id = sid1, run_id = run_id1 })
+        assert.are.equal(error_code.succ, cancel_res.ret)
+
+        -- 放行排队的 _run_request 协程
+        while #tasks > 0 do
+            local co = table.remove(tasks, 1)
+            local ok_c, err_c = coroutine.resume(co)
+            assert(ok_c, tostring(err_c))
+        end
+
+        assert.is_nil(sess1.run)
+        assert.is_nil(next(apps.alice.pending_runs))
+        local finish_count1 = 0
+        for _, w in ipairs(db_writes) do
+            if w.collection == "history" and w.arg1 and w.arg1.session_id == sid1 and w.arg1.kind == "finish" then
+                finish_count1 = finish_count1 + 1
+                local payload = cjson.decode(w.arg1.payload)
+                assert.are.equal(enum.message_status.cancelled, payload.status)
+            end
+        end
+        assert.are.equal(1, finish_count1)
+
+        -- 2) finish 整理异常：current_context_tokens 抛错时，成功回答保持 completed、仍只写一次 finish 且释放 run 与 pending_runs
+        model.text = "整理异常仍保留的成功回答"
+        local s2_res = send(sid1, "正常完成但整理抛错")
+        assert.are.equal(error_code.succ, s2_res.ret)
+        local run_id2 = s2_res.chat_session.session.run_id
+        local orig_ctx = sess1.current_context_tokens
+        sess1.current_context_tokens = function()
+            error("模拟 finish 整理异常", 0)
+        end
+        while #tasks > 0 do
+            local co = table.remove(tasks, 1)
+            local ok_c, err_c = coroutine.resume(co)
+            assert(ok_c, tostring(err_c))
+        end
+        sess1.current_context_tokens = orig_ctx
+
+        assert.is_nil(sess1.run)
+        assert.is_nil(next(apps.alice.pending_runs))
+        local finish_count2 = 0
+        for _, w in ipairs(db_writes) do
+            if w.collection == "history" and w.arg1 and w.arg1.session_id == sid1 and w.arg1.kind == "finish" then
+                local payload = cjson.decode(w.arg1.payload)
+                if payload.run == run_id2 then
+                    finish_count2 = finish_count2 + 1
+                    assert.are.equal(enum.message_status.completed, payload.status)
+                    assert.are.equal("回答", payload.content)
+                end
+            end
+        end
+        assert.are.equal(1, finish_count2)
     end)
 end)

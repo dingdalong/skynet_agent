@@ -1,6 +1,7 @@
 local cjson = require("cjson")
 local FakeHttp = require("tests.support.fake_http")
 local Scope = require("testkit.modules")
+local TestConfig = require("tests.support.test_config")
 ---@type luassert
 ---@diagnostic disable-next-line: assign-type-mismatch
 local luassert = assert
@@ -42,6 +43,7 @@ local function setup_env()
                 }), nil
             end,
         },
+        ["etc.cfg"] = TestConfig.build(),
         skynet = { now = function() return 0 end, timeout = function() end },
         log = { info = function() end, failure = function() end },
     })

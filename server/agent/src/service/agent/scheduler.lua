@@ -5,8 +5,6 @@ local Run = require("agent.run")
 local TaskFiles = require("agent.task_files")
 local log = require("log")
 
-local DEFAULT_MAX_ACTIVE_TASKS = 5
-local DEFAULT_MAX_BACKGROUND_COMMANDS = 3
 local MAX_DELAY_SECONDS = 600
 local MAX_SUMMARY_BYTES = 1536
 local MAX_CARD_SUMMARY_BYTES = 512
@@ -66,8 +64,6 @@ local MAX_CARD_SUMMARY_BYTES = 512
 ---@field in_flight_monitors integer
 local Scheduler = class()
 
-Scheduler.DEFAULT_MAX_ACTIVE_TASKS = DEFAULT_MAX_ACTIVE_TASKS
-Scheduler.DEFAULT_MAX_BACKGROUND_COMMANDS = DEFAULT_MAX_BACKGROUND_COMMANDS
 Scheduler.MAX_DELAY_SECONDS = MAX_DELAY_SECONDS
 Scheduler.MAX_SUMMARY_BYTES = MAX_SUMMARY_BYTES
 
@@ -101,17 +97,19 @@ local function resolve_limits(options)
     local max_active = options and options.max_active_tasks or nil
     local max_commands = options and options.max_background_commands or nil
     if not max_active or not max_commands then
-        local ok, cfg = pcall(require, "etc.cfg")
-        local tasks_cfg = ok and type(cfg) == "table" and type(cfg.agent) == "table" and cfg.agent.tasks or nil
-        if not max_active and type(tasks_cfg) == "table" and math.type(tasks_cfg.max_active_tasks) == "integer" then
+        local cfg = require("etc.cfg")
+        local tasks_cfg = type(cfg) == "table" and type(cfg.agent) == "table" and cfg.agent.tasks or nil
+        assert(type(tasks_cfg) == "table", "etc.cfg.agent.tasks 未配置")
+        if not max_active then
             max_active = tasks_cfg.max_active_tasks
         end
-        if not max_commands and type(tasks_cfg) == "table"
-            and math.type(tasks_cfg.max_background_commands) == "integer" then
+        if not max_commands then
             max_commands = tasks_cfg.max_background_commands
         end
     end
-    return max_active or DEFAULT_MAX_ACTIVE_TASKS, max_commands or DEFAULT_MAX_BACKGROUND_COMMANDS
+    assert(math.type(max_active) == "integer" and max_active > 0, "etc.cfg.agent.tasks.max_active_tasks 无效")
+    assert(math.type(max_commands) == "integer" and max_commands > 0, "etc.cfg.agent.tasks.max_background_commands 无效")
+    return max_active, max_commands
 end
 
 ---@param run agent.Run
@@ -137,13 +135,10 @@ end
 function Scheduler:next_task_id(prefix)
     self.task_seq = self.task_seq + 1
     local tag = (type(prefix) == "string" and prefix:match("^[a-z0-9][a-z0-9_-]*$")) and prefix or "task"
-    local suffix = ""
-    local ok_crypt, crypt = pcall(require, "skynet.crypt")
-    if ok_crypt and type(crypt) == "table" and type(crypt.randomkey) == "function" then
-        suffix = crypt.hexencode(crypt.randomkey()):sub(1, 8):lower()
-    else
-        suffix = string.format("%04x%04x", math.random(0, 65535), self.task_seq % 65536)
-    end
+    local crypt = require("skynet.crypt")
+    assert(type(crypt) == "table" and type(crypt.randomkey) == "function" and type(crypt.hexencode) == "function",
+        "skynet.crypt 不可用")
+    local suffix = crypt.hexencode(crypt.randomkey()):sub(1, 8):lower()
     return string.format("%s-%d-%s", tag, self.task_seq, suffix)
 end
 
@@ -918,16 +913,12 @@ end
 ---等待当前 Run 下全部异步任务协程与在途监控巡检协程彻底退出，避免删会话或释放 session.run 后残留写文件。
 function Scheduler:await_all_stopped()
     if self.in_flight_coroutines <= 0 and self.in_flight_monitors <= 0 then return end
+    assert(type(skynet.wait) == "function" and type(skynet.wakeup) == "function",
+        "Scheduler:await_all_stopped 依赖 skynet.wait/wakeup")
     local co = coroutine.running()
     while self.in_flight_coroutines > 0 or self.in_flight_monitors > 0 do
-        if type(skynet.wait) == "function" and type(skynet.wakeup) == "function" then
-            self.stop_waiters[#self.stop_waiters + 1] = co
-            skynet.wait(co)
-        elseif type(skynet.sleep) == "function" then
-            skynet.sleep(1)
-        else
-            break
-        end
+        self.stop_waiters[#self.stop_waiters + 1] = co
+        skynet.wait(co)
     end
 end
 

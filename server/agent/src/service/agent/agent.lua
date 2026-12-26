@@ -808,34 +808,66 @@ function Agent:chat(user_input, on_text_delta, run, on_reasoning_delta, attachme
     assert(not self.running, "Agent 已有任务正在执行")
     run = run or Run:new()
     self.running = true
+    local _running_guard <close> = setmetatable({ agent = self }, {
+        __close = function(guard)
+            if guard.agent then
+                guard.agent.running = false
+                guard.agent = nil
+            end
+        end,
+    })
+    local _ = _running_guard
+
     local ok, text, err = xpcall(function()
         return self:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachments)
     end, debug.traceback)
     if run.scheduler then
+        local log = require("log")
+        local function run_cleanup(stage, fn)
+            local clean_ok, clean_err = xpcall(fn, debug.traceback)
+            if not clean_ok then
+                log.failure(
+                    "agent.agent",
+                    string.format("session=%s run=%s stage=%s", tostring(run.session_id), tostring(run.id), stage),
+                    clean_err
+                )
+            end
+            return clean_ok
+        end
+
         local abnormal = (not ok) or (text == nil) or run.cancelled
         if abnormal then
-            pcall(run.scheduler.cancel_all, run.scheduler)
-            pcall(run.scheduler.await_all_stopped, run.scheduler)
-            local interrupted = run.scheduler:unnotified_interruption_tasks()
-            if #interrupted > 0 then
-                local note = require("agent.scheduler").build_interruption_reminder(interrupted)
-                if note then
-                    if run.owner and type(run.owner.commit_task_interruption) == "function" then
-                        pcall(run.owner.commit_task_interruption, run.owner, run, note, interrupted)
-                    end
-                    self.messages[#self.messages + 1] = {
-                        role = "developer",
-                        source = "environment",
-                        content = note,
-                    }
-                    run.context_count = #self.messages
-                end
-            end
+            run_cleanup("cancel_all", function() run.scheduler:cancel_all() end)
+            run_cleanup("await_all_stopped", function() run.scheduler:await_all_stopped() end)
         else
-            pcall(run.scheduler.await_all_stopped, run.scheduler)
+            run_cleanup("await_all_stopped", function() run.scheduler:await_all_stopped() end)
+            if run.cancelled then
+                abnormal = true
+                run_cleanup("cancel_all_reentrant", function() run.scheduler:cancel_all() end)
+                run_cleanup("await_all_stopped_reentrant", function() run.scheduler:await_all_stopped() end)
+            end
+        end
+
+        if abnormal then
+            run_cleanup("interruption_reminder", function()
+                local interrupted = run.scheduler:unnotified_interruption_tasks()
+                if #interrupted > 0 then
+                    local note = require("agent.scheduler").build_interruption_reminder(interrupted)
+                    if note then
+                        if run.owner and type(run.owner.commit_task_interruption) == "function" then
+                            run.owner:commit_task_interruption(run, note, interrupted)
+                        end
+                        self.messages[#self.messages + 1] = {
+                            role = "developer",
+                            source = "environment",
+                            content = note,
+                        }
+                        run.context_count = #self.messages
+                    end
+                end
+            end)
         end
     end
-    self.running = false
     if not ok then
         if Run.is_error(text) then return nil, text end
         return nil, text

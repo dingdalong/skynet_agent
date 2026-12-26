@@ -1,5 +1,6 @@
 local class = require("class")
 local Scope = require("testkit.modules")
+local TestConfig = require("tests.support.test_config")
 
 local FakeLlm = {}
 
@@ -10,6 +11,15 @@ function FakeLlm.new(overrides)
     overrides["agent.llm.base"] = false
     overrides["agent.llm.registry"] = false
     overrides["agent.llm.adapters.openai_responses"] = false
+    if overrides["etc.cfg"] == nil then
+        overrides["etc.cfg"] = TestConfig.build()
+    end
+    if overrides["skynet.crypt"] == nil then
+        overrides["skynet.crypt"] = TestConfig.crypt("fl")
+    end
+    if overrides["skynet.queue"] == nil then
+        overrides["skynet.queue"] = TestConfig.queue()
+    end
     if overrides["agent.llm.limiter"] == nil then
         overrides["agent.llm.limiter"] = {
             acquire = function()

@@ -1,12 +1,12 @@
 local Run = require("agent.run")
 
-local DEFAULT_CONFIG = {
-    retry_base_delay_ms = 1000,
-    retry_max_delay_ms = 60000,
-    retry_after_max_ms = 900000,
-    paid_failure_threshold_ms = 30000,
-    paid_max_retries = 1,
-    retry_max_elapsed_ms = 0,
+local CONFIG_KEYS = {
+    "retry_base_delay_ms",
+    "retry_max_delay_ms",
+    "retry_after_max_ms",
+    "paid_failure_threshold_ms",
+    "paid_max_retries",
+    "retry_max_elapsed_ms",
 }
 
 local NON_RETRYABLE_CODES = {
@@ -52,24 +52,19 @@ local RETRYABLE_HTTP_STATUS = {
 
 local Retry = {}
 
----解析生效的重试配置（兼容单测简化 cfg mock）。
+---解析生效的重试配置（直接读取已校验的 etc.cfg.agent.llm，并保留单模型 llm_cfg 覆盖）。
 ---@param llm_cfg table?
 ---@return table
 function Retry.resolve_config(llm_cfg)
-    local global_llm
-    local ok, loaded = pcall(require, "etc.cfg")
-    if ok and type(loaded) == "table" and type(loaded.agent) == "table" and type(loaded.agent.llm) == "table" then
-        global_llm = loaded.agent.llm
-    end
+    local loaded = require("etc.cfg")
+    local global_llm = type(loaded) == "table" and type(loaded.agent) == "table" and loaded.agent.llm or nil
+    assert(type(global_llm) == "table", "etc.cfg.agent.llm 未配置")
     local resolved = {}
-    for key, fallback in pairs(DEFAULT_CONFIG) do
-        local value = (type(llm_cfg) == "table" and llm_cfg[key])
-            or (type(global_llm) == "table" and global_llm[key])
-        if type(value) == "number" then
-            resolved[key] = value
-        else
-            resolved[key] = fallback
-        end
+    for _, key in ipairs(CONFIG_KEYS) do
+        local override = type(llm_cfg) == "table" and llm_cfg[key] or nil
+        local value = override ~= nil and override or global_llm[key]
+        assert(type(value) == "number", "etc.cfg.agent.llm." .. key .. " 未配置或无效")
+        resolved[key] = value
     end
     if resolved.retry_max_delay_ms < resolved.retry_base_delay_ms then
         resolved.retry_max_delay_ms = resolved.retry_base_delay_ms
@@ -207,7 +202,9 @@ function Retry.classify(err, cfg)
     end
 
     local resolved = cfg or Retry.resolve_config()
-    local threshold_ms = resolved.paid_failure_threshold_ms or DEFAULT_CONFIG.paid_failure_threshold_ms
+    local threshold_ms = assert(
+        type(resolved.paid_failure_threshold_ms) == "number" and resolved.paid_failure_threshold_ms,
+        "paid_failure_threshold_ms 无效")
     local elapsed_ms = type(meta.elapsed_after_send_ms) == "number" and meta.elapsed_after_send_ms or 0
 
     -- 请求体发出超过 30 秒才失败（含 llm_timeout、流式空闲超时、中转站 504 或断连）归入第 2 类，防反复烧钱。
@@ -238,11 +235,14 @@ function Retry.compute_delay_ms(attempt, err, cfg, rand_fn)
     local resolved = cfg or Retry.resolve_config()
     local meta = Run.is_error(err) and type(err._retry_meta) == "table" and err._retry_meta or nil
     if meta and type(meta.retry_after_ms) == "number" and meta.retry_after_ms > 0 then
-        local cap = resolved.retry_after_max_ms or DEFAULT_CONFIG.retry_after_max_ms
+        local cap = assert(type(resolved.retry_after_max_ms) == "number" and resolved.retry_after_max_ms,
+            "retry_after_max_ms 无效")
         return math.max(100, math.min(math.floor(meta.retry_after_ms), cap))
     end
-    local base = resolved.retry_base_delay_ms or DEFAULT_CONFIG.retry_base_delay_ms
-    local max_delay = resolved.retry_max_delay_ms or DEFAULT_CONFIG.retry_max_delay_ms
+    local base = assert(type(resolved.retry_base_delay_ms) == "number" and resolved.retry_base_delay_ms,
+        "retry_base_delay_ms 无效")
+    local max_delay = assert(type(resolved.retry_max_delay_ms) == "number" and resolved.retry_max_delay_ms,
+        "retry_max_delay_ms 无效")
     local shift = math.max(0, math.min(attempt - 1, 16))
     local raw = math.min(max_delay, base * (2 ^ shift))
     local r = type(rand_fn) == "function" and rand_fn() or math.random()

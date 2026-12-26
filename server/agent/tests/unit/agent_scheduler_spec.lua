@@ -1120,4 +1120,152 @@ describe("阶段 3：异步调度器、原地挂起 wait_tasks、独立子 Run�
 
         persist_scope:restore()
     end)
+
+    it("任务 3.1：正常排空让出期间重入取消补跑中断提醒；外围清理抛错只记日志且不把成功回答改成失败", function()
+        local env = create_env()
+        local logged_errors = {}
+        local log_mod = require("log")
+        local orig_failure = log_mod.failure
+        log_mod.failure = function(mod, tag, err)
+            logged_errors[#logged_errors + 1] = { mod = mod, tag = tag, err = tostring(err) }
+        end
+
+        local ok_test, err_test = pcall(function()
+            -- 场景 A：正常排空让出期间重入取消 -> 补跑 cancel_all + 二次排空 + commit_task_interruption，且 self.running 必然归零
+            local run_a = env.Run:new()
+            run_a.id = "run-reentrant"
+            run_a.session_id = "sess-reentrant"
+            local committed_notes = {}
+            run_a.owner = {
+                record = function() end,
+                commit_task_interruption = function(_, r, note, tasks)
+                    committed_notes[#committed_notes + 1] = { run = r.id, note = note, count = #tasks }
+                end,
+            }
+            local agent_a = env.Agent:new(
+                { api_key = "k", base_url = "https://x", model = "m", context_window = 128000 },
+                { base = "sys" }
+            )
+            agent_a.llm.stream = function()
+                return "正常答复", nil, { output = { { role = "assistant", content = "正常答复" } }, calls = {} }
+            end
+            local sched_a = env.Scheduler:new(run_a)
+            run_a.scheduler = sched_a
+            -- 挂入一个未通知的已结束任务并开启一个在途监控，使正常退出必须进入 await_all_stopped 让出
+            sched_a.tasks["sub-r1"] = {
+                id = "sub-r1",
+                kind = "subagent",
+                title = "背景任务",
+                status = enum.task_status.interrupted,
+                output_path = ".skynet-tasks/sess-reentrant/sub-r1-t1.md",
+                notified = false,
+                settled = true,
+                child_run = env.Run:new(),
+            }
+            sched_a.task_order = { "sub-r1" }
+            sched_a:begin_monitor_flight()
+
+            local chat_done = false
+            env.spawn(function()
+                agent_a:chat("hi", function() end, run_a)
+                chat_done = true
+            end)
+            luassert.is_false(chat_done)
+            luassert.is_true(agent_a.running)
+
+            -- 排空等待期间用户触发取消，随后监控结束释放排空等待
+            run_a:cancel()
+            sched_a:end_monitor_flight()
+            env.pump()
+
+            luassert.is_true(chat_done)
+            luassert.is_false(agent_a.running)
+            luassert.are.equal(1, #committed_notes)
+            luassert.are.equal("run-reentrant", committed_notes[1].run)
+            luassert.are.equal(1, committed_notes[1].count)
+
+            -- 场景 B：收尾清理抛错时，只记完整日志且绝不把已经成功的回答改成失败，self.running 仍必然复位
+            local run_b = env.Run:new()
+            run_b.id = "run-clean-err"
+            run_b.session_id = "sess-clean-err"
+            local agent_b = env.Agent:new(
+                { api_key = "k", base_url = "https://x", model = "m", context_window = 128000 },
+                { base = "sys" }
+            )
+            agent_b.llm.stream = function()
+                return "已成功完成写文件", nil, { output = { { role = "assistant", content = "已成功完成写文件" } }, calls = {} }
+            end
+            local sched_b = env.Scheduler:new(run_b)
+            sched_b.await_all_stopped = function()
+                error("模拟排空清理异常", 0)
+            end
+            run_b.scheduler = sched_b
+
+            local text_b, err_b = agent_b:chat("执行写操作", function() end, run_b)
+            luassert.are.equal("已成功完成写文件", text_b)
+            luassert.is_nil(err_b)
+            luassert.is_false(agent_b.running)
+            luassert.is_true(#logged_errors >= 1)
+            luassert.matches("await_all_stopped", logged_errors[#logged_errors].tag, 1, true)
+        end)
+
+        log_mod.failure = orig_failure
+        assert(ok_test, err_test)
+    end)
+
+    it("任务 3.1：缺少必要配置或 skynet 调度能力时明确失败，不静默退化", function()
+        local strict_scope = Scope.new({
+            ["agent.scheduler"] = false,
+            ["agent.run"] = false,
+            ["agent.llm.retry"] = false,
+            ["agent.tools.runtime"] = false,
+            ["etc.cfg"] = { agent = {} },
+            skynet = { now = function() return 0 end },
+            ["skynet.crypt"] = {},
+            ["skynet.socket"] = {},
+            ["helper.dns"] = {},
+            log = { info = function() end, failure = function() end, warn = function() end },
+        })
+        local ok_strict, err_strict = pcall(function()
+            local StrictScheduler = require("agent.scheduler")
+            local StrictRun = require("agent.run")
+            local StrictRetry = require("agent.llm.retry")
+            local StrictRuntime = require("agent.tools.runtime")
+
+            -- 缺 etc.cfg.agent.tasks 必须显式失败
+            luassert.has_error(function()
+                StrictScheduler:new(StrictRun:new())
+            end)
+            -- 缺 skynet.crypt 必须显式失败
+            local s_with_opts = StrictScheduler:new(StrictRun:new(),
+                { max_active_tasks = 2, max_background_commands = 1 })
+            luassert.has_error(function()
+                s_with_opts:next_task_id("sub")
+            end)
+            -- 缺 skynet.wait/wakeup 时 await_all_stopped 有在途协程必须显式失败
+            s_with_opts.in_flight_coroutines = 1
+            luassert.has_error(function()
+                s_with_opts:await_all_stopped()
+            end)
+            -- 缺 skynet.wait/wakeup/timeout 时 Run:wait_retry 必须显式失败
+            luassert.has_error(function()
+                StrictRun:new():wait_retry(100)
+            end)
+            -- 缺 etc.cfg.agent.llm 时 Retry.resolve_config 必须显式失败
+            luassert.has_error(function()
+                StrictRetry.resolve_config()
+            end)
+            -- 缺 skynet.wait 时 Runtime:wait_process 对未完成进程必须显式失败
+            local rt = StrictRuntime:new({
+                workspace = "/tmp",
+                session_id = "s-strict",
+                tools = { max_processes = 4, timeout_ms = 5000 },
+            })
+            luassert.has_error(function()
+                rt:wait_process({ done = false, done_waiters = {} })
+            end)
+        end)
+        strict_scope:restore()
+        assert(ok_strict, err_strict)
+    end)
 end)

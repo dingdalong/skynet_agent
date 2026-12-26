@@ -187,32 +187,33 @@ describe("Agent 工作区与内置工具", function()
                 session_id = "sess-browser",
                 tools = {
                     timeout_ms = 300000,
-                    browser_handler = function(task)
-                        received_task = task
-                        if task.action == "screenshot" then
-                            return {
-                                ok = true,
-                                action = "screenshot",
-                                url = "http://127.0.0.1:4173/",
-                                title = "预览",
-                                mime_type = "image/jpeg",
-                                width = 1280,
-                                height = 800,
-                                bytes = #sample_jpeg,
-                                image_base64 = sample_b64
-                            }
-                        end
-                        return {
-                            ok = true,
-                            action = task.action,
-                            url = "http://127.0.0.1:4173/",
-                            title = "预览",
-                            snapshot = "[frame 0 · main]\n- @e1 button \"提交\""
-                        }
-                    end
                 },
                 permission = { timeout_ticks = 3000 }
             }, {})
+            local default_browser = function(_, task)
+                received_task = task
+                if task.action == "screenshot" then
+                    return {
+                        ok = true,
+                        action = "screenshot",
+                        url = "http://127.0.0.1:4173/",
+                        title = "预览",
+                        mime_type = "image/jpeg",
+                        width = 1280,
+                        height = 800,
+                        bytes = #sample_jpeg,
+                        image_base64 = sample_b64
+                    }
+                end
+                return {
+                    ok = true,
+                    action = task.action,
+                    url = "http://127.0.0.1:4173/",
+                    title = "预览",
+                    snapshot = "[frame 0 · main]\n- @e1 button \"提交\""
+                }
+            end
+            tools.runtime.browser = default_browser
             tools.runtime.write_workspace_binary = function(_, relative, base64_data)
                 return workspace.write_binary(root, relative, base64_data)
             end
@@ -317,14 +318,13 @@ describe("Agent 工作区与内置工具", function()
             assert.are.equal(0, judge_calls)
 
             -- 含中文的超长浏览器快照按 UTF-8 边界安全截断。
-            local orig_handler = tools.config.browser_handler
-            tools.config.browser_handler = function()
+            tools.runtime.browser = function()
                 return { ok = true, action = "snapshot", url = "http://127.0.0.1:4173/", snapshot = string.rep("中", 7000) }
             end
             local big_record = {}
             local big_res = tools:execute({ name = "browser", arguments = json.encode({ action = "snapshot" }) },
                 {}, {}, big_record)
-            tools.config.browser_handler = orig_handler
+            tools.runtime.browser = default_browser
             assert.is_true(big_res.ok)
             assert.is_true(#big_record.output <= 16384)
             assert.is_truthy(utf8.len(big_record.output))
