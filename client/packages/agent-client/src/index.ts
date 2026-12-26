@@ -1156,6 +1156,16 @@ class Turn {
                     ),
                 };
                 this.state.error = message;
+                // 若因回滚落库未确认进入只读态，主动发一次轻量 history(0) 触发服务端 Store.reload 恢复权威状态。
+                if (
+                    updated?.read_only &&
+                    updated.session?.id &&
+                    updated.session.id === this.state.selectedId &&
+                    this.state.connection.status === "online" &&
+                    Object.keys(this.state.connection.pending).length < 16
+                ) {
+                    this.history();
+                }
                 return;
             }
             if (pending.name === "AgentSnapshotReq" && packet.body.ret === 4)

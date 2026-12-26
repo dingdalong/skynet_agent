@@ -218,7 +218,8 @@ function Database:search_history(_, user_id, query, limit)
         search_text = { ["$regex"] = pattern, ["$options"] = "i" },
     }
     local projection = { session_id = 1, seq = 1, created_at = 1, search_text = 1, _id = 0 }
-    -- 只按 created_at 倒序排序，直接复用 user_created_at_desc 索引零排序流式读取，并以 limit(5000) 作为总扫描安全阀。
+    -- 只按 created_at 倒序排序，直接复用 user_created_at_desc 索引零排序流式读取；
+    -- limit(5000) 限制匹配文档返回上限（非全表扫描上限），低命中率冷门词仍可能扫描该用户全部历史。
     local cursor = history_col
         :find(filter, projection)
         :sort(bson.encode_order("created_at", -1))

@@ -3018,12 +3018,32 @@ describe("Agent actor", () => {
             backupCheckpointId: "bak-unconfirmed-1",
             partialOrUnconfirmed: true,
         });
+        // 落库未确认返回只读会话后，自动发一次轻量 AgentSessionHistoryReq(before=0) 触发服务端 Store.reload 恢复权威态
+        const reloadHistoryReqId = client.pending("AgentSessionHistoryReq")!;
+        expect(reloadHistoryReqId).toBeTruthy();
+        expect(client.pending("AgentSnapshotReq")).toBeUndefined();
+        const healedS1: ChatSession = {
+            ...nextS1,
+            read_only: false,
+            recovery_notice: "",
+            session: { ...nextS1.session, revision: 4 },
+        };
+        client.resource(
+            "AgentSessionHistoryRes",
+            { ret: 1, chat_session: healedS1 },
+            reloadHistoryReqId,
+        );
+        expect(client.state.sessions.s1.read_only).toBe(false);
+        expect(client.state.filesRefreshSeq).toBe(2);
+        expect(client.state.lastRollbackError?.backupCheckpointId).toBe(
+            "bak-unconfirmed-1",
+        );
 
         // 4b. 回滚部分完成（即使响应仅携带 backup_checkpoint_id 未携带 chat_session）也必须刷新文件与改动页
         const partialS1: ChatSession = {
             ...nextS1,
             read_only: false,
-            session: { ...nextS1.session, revision: 4 },
+            session: { ...nextS1.session, revision: 5 },
         };
         client.resource("AgentSessionUpdatedNtf", { chat_session: partialS1 });
         client.command("workspace.rollback", {
@@ -3078,7 +3098,7 @@ describe("Agent actor", () => {
         const writableS1: ChatSession = {
             ...nextS1,
             read_only: false,
-            session: { ...nextS1.session, revision: 5 },
+            session: { ...nextS1.session, revision: 6 },
         };
         client.resource("AgentSessionUpdatedNtf", { chat_session: writableS1 });
         client.command("workspace.rollback", {

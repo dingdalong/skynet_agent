@@ -121,6 +121,111 @@ function RewindFilter.compute_ranges(rewinds, max_seq)
     return intervals, nil
 end
 
+---在线性时间内计算首个损坏重发事件之前的可信有效区间前缀，供只读恢复与损坏会话分叉共用。
+---若全部重发事件合法，返回值与 `compute_ranges` 一致且 `corrupted = false`；
+---若存在非法、重复或指向已作废序号的重发事件，在首个损坏点前截断且不复活此前已作废的历史。
+---@param rewinds { seq: integer, rewind_to: integer }[]?
+---@param max_seq integer?
+---@return { from: integer, to: integer|number }[] ranges
+---@return boolean corrupted
+---@return string? err
+function RewindFilter.compute_valid_prefix(rewinds, max_seq)
+    if max_seq ~= nil then
+        local bound = math.tointeger(max_seq)
+        if not bound or bound < 0 or bound ~= max_seq then
+            return {}, true, "invalid max_seq"
+        end
+        max_seq = bound
+        if max_seq == 0 then
+            return {}, false, nil
+        end
+    end
+
+    local entries = {}
+    local earliest_invalid_seq = nil
+    local first_err = nil
+
+    if type(rewinds) == "table" then
+        for i = 1, #rewinds do
+            local item = rewinds[i]
+            if type(item) ~= "table" then
+                return {}, true, "invalid rewind entry"
+            end
+            local s = math.tointeger(item.seq)
+            local k = math.tointeger(item.rewind_to)
+            if not s or s ~= item.seq or s < 1 then
+                return {}, true, "invalid rewind seq"
+            end
+            if max_seq == nil or s <= max_seq then
+                if not k or k ~= item.rewind_to then
+                    if not earliest_invalid_seq or s < earliest_invalid_seq then
+                        earliest_invalid_seq = s
+                        first_err = "invalid rewind_to"
+                    end
+                else
+                    entries[#entries + 1] = { seq = s, rewind_to = k }
+                end
+            end
+        end
+    end
+
+    table.sort(entries, function(a, b) return a.seq < b.seq end)
+
+    local intervals = {}
+    local cursor = 1
+    local stop_bound = earliest_invalid_seq and (earliest_invalid_seq - 1) or max_seq
+    local corrupted = earliest_invalid_seq ~= nil
+    local err = first_err
+
+    for i = 1, #entries do
+        local s = entries[i].seq
+        local k = entries[i].rewind_to
+        if earliest_invalid_seq and s >= earliest_invalid_seq then
+            break
+        end
+        local invalid_reason = nil
+        if i < #entries and s == entries[i + 1].seq then
+            invalid_reason = "duplicate rewind seq"
+        elseif k < 0 or k >= s then
+            invalid_reason = "rewind_to out of range"
+        end
+        if invalid_reason then
+            corrupted = true
+            err = invalid_reason
+            stop_bound = s - 1
+            break
+        end
+        if s > cursor then
+            push_segment(intervals, cursor, s - 1)
+        end
+        if k == 0 then
+            intervals = {}
+        else
+            if not RewindFilter.is_effective(intervals, k) then
+                corrupted = true
+                err = "rewind_to targets voided seq"
+                stop_bound = s - 1
+                cursor = s
+                break
+            end
+            while #intervals > 0 and intervals[#intervals].from > k do
+                intervals[#intervals] = nil
+            end
+            if #intervals > 0 and intervals[#intervals].to > k then
+                intervals[#intervals].to = k
+            end
+        end
+        cursor = s
+    end
+
+    if stop_bound == nil then
+        push_segment(intervals, cursor, math.huge)
+    elseif cursor <= stop_bound then
+        push_segment(intervals, cursor, stop_bound)
+    end
+    return intervals, corrupted, err
+end
+
 ---返回严格小于 `seq` 的最大有效物理序号；若此前无任何有效事件则返回 0。
 ---@param ranges { from: integer, to: integer|number }[]
 ---@param seq integer

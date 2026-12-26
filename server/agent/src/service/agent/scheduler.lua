@@ -559,7 +559,9 @@ function Scheduler:drain_inbox()
                     out[#out + 1] = ev
                 end
             else
-                if task then task.notified = true end
+                if task and (ev.turn == nil or ev.turn == (task.turn_count or 1)) then
+                    task.notified = true
+                end
                 out[#out + 1] = ev
             end
         end
@@ -631,7 +633,9 @@ function Scheduler:_consume_matching_events(target_set)
                     }
                 end
             else
-                if task then task.notified = true end
+                if task and (ev.turn == nil or ev.turn == (task.turn_count or 1)) then
+                    task.notified = true
+                end
                 delivered[#delivered + 1] = {
                     task_id = ev.task_id,
                     kind = ev.kind,

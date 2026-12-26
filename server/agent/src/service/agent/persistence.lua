@@ -663,7 +663,11 @@ local function apply(s, state, kind, d)
                 for _, ev in ipairs(d.result.events) do
                     if type(ev) == "table" and type(ev.task_id) == "string" and ev.task_id ~= ""
                         and ev.monitor_alert ~= true and ev.non_terminal ~= true then
-                        state.notified_tasks[ev.task_id] = true
+                        local tracked = state.tasks[ev.task_id]
+                        local ev_turn = math.tointeger(ev.turn)
+                        if not tracked or not ev_turn or ev_turn == (tracked.turn_count or 1) then
+                            state.notified_tasks[ev.task_id] = true
+                        end
                     end
                 end
             end
@@ -719,7 +723,11 @@ local function apply(s, state, kind, d)
                 and type(d.content) == "string" and d.content ~= "",
                 "无效的任务通知记录")
             if d.non_terminal ~= true then
-                state.notified_tasks[d.task_id] = true
+                local tracked = state.tasks[d.task_id]
+                local ev_turn = math.tointeger(d.turn)
+                if not tracked or not ev_turn or ev_turn == (tracked.turn_count or 1) then
+                    state.notified_tasks[d.task_id] = true
+                end
             end
             table.insert(s.saved_context, {
                 role = "user",
@@ -1072,13 +1080,10 @@ local function restore_session(app, id, rows)
         end
     end
 
-    local ranges, range_err = RewindFilter.compute_ranges(rewinds, max_seq)
-    local rewind_corrupted = false
-    if not ranges then
-        rewind_corrupted = true
+    local ranges, rewind_corrupted, range_err = RewindFilter.compute_valid_prefix(rewinds, max_seq)
+    if rewind_corrupted then
         log.info("agent.persistence", "restore", "session=%s reason=invalid_rewind_ranges detail=%s",
             tostring(id), tostring(range_err))
-        ranges = max_seq > 0 and { { from = 1, to = max_seq } } or {}
     end
 
     -- 第二遍：仅对有效区间内的记录执行 JSON 解码与回放；若作废区存在物理异常，仍标记会话只读防静默放过。
@@ -1270,31 +1275,13 @@ local function scan_history_turns(user_id, session_id, opts)
     local allow_valid_prefix = opts.allow_valid_prefix == true
     local label = opts.action_label
     local rewinds = Store.find_session_rewinds(user_id, session_id)
-    local ranges, range_err = RewindFilter.compute_ranges(rewinds)
+    local ranges = RewindFilter.compute_ranges(rewinds)
     if not ranges then
         if not allow_valid_prefix then
             return nil, "会话历史记录损坏，无法" .. label
         end
-        -- 只读损坏会话中若重发记账在某个损坏点后出现异常，保留首个非法重发之前的有效区间前缀。
-        local sorted = {}
-        for _, item in ipairs(rewinds) do sorted[#sorted + 1] = item end
-        table.sort(sorted, function(a, b) return (tonumber(a.seq) or 0) < (tonumber(b.seq) or 0) end)
-        local prefix_rewinds = {}
-        local bound = nil
-        for _, item in ipairs(sorted) do
-            local candidate = {}
-            for i = 1, #prefix_rewinds do candidate[i] = prefix_rewinds[i] end
-            candidate[#candidate + 1] = item
-            local ok_ranges = RewindFilter.compute_ranges(candidate)
-            if ok_ranges then
-                prefix_rewinds = candidate
-            else
-                local bad_seq = math.tointeger(item.seq)
-                bound = bad_seq and math.max(0, bad_seq - 1) or 0
-                break
-            end
-        end
-        ranges = RewindFilter.compute_ranges(prefix_rewinds, bound) or {}
+        -- 只读损坏会话中若重发记账在某个损坏点后出现异常，保留首个非法重发之前的可信有效区间前缀。
+        ranges = RewindFilter.compute_valid_prefix(rewinds)
     end
 
     local workspace = require("agent.workspace")

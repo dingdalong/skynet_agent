@@ -653,13 +653,13 @@ local function collect_untracked_excludes(project_root, repo_dir, index_file, op
     local max_list_bytes = (type(opts) == "table" and tonumber(opts.max_list_bytes))
         or GitCheckpoint.MAX_LIST_BYTES
 
+    -- 1. 先按当前工作区 .gitignore 列出未忽略的未跟踪文件（不叠加目标规则，避免工作区 ! 规则干扰后续判断）。
     local ls_args = { "ls-files", "--others", "--exclude-standard", "-z", "--", "." }
     for i = 1, #HARD_EXCLUDE_PATHSPECS do
         ls_args[#ls_args + 1] = HARD_EXCLUDE_PATHSPECS[i]
     end
     local ok_ls, ls_out, ls_err, _, ls_timeout = run_git(project_root, repo_dir, ls_args, {
         index_file = index_file,
-        excludes_file = opts and opts.excludes_file,
         max_bytes = max_list_bytes,
         check_truncation = true,
         timeout_ms = opts and opts.timeout_ms,
@@ -670,6 +670,7 @@ local function collect_untracked_excludes(project_root, repo_dir, index_file, op
     check_git_ok(ok_ls, ls_timeout, "扫描项目文件清单失败", ls_err, ls_out)
 
     local excludes = {}
+    local candidates = {}
     local dir_cache = {}
     for _, rel in ipairs(split_nul_paths(ls_out)) do
         if has_excluded_ancestor(project_root, rel, dir_cache) then
@@ -682,10 +683,40 @@ local function collect_untracked_excludes(project_root, repo_dir, index_file, op
             elseif attr.mode == "file" then
                 if (attr.size or 0) > max_file_bytes or not is_readable_file(abs_path) then
                     excludes[#excludes + 1] = rel
+                else
+                    candidates[#candidates + 1] = rel
                 end
             elseif attr.mode ~= "link" then
                 -- FIFO、socket、设备节点等特殊文件类型按不受保护跳过，防止 git add 失败或阻塞。
                 excludes[#excludes + 1] = rel
+            else
+                candidates[#candidates + 1] = rel
+            end
+        end
+    end
+
+    -- 2. 若目标检查点携带忽略规则，独立按目标规则判定候选路径（不读工作区 .gitignore），
+    --    任意一方忽略即通过 pathspec 显式排除，避免工作区根目录 ! 规则覆盖目标子目录忽略规则导致误删 .env。
+    local target_excludes = type(opts) == "table" and opts.excludes_file or nil
+    if type(target_excludes) == "string" and target_excludes ~= "" and #candidates > 0 then
+        for start_idx = 1, #candidates, BATCH_PATH_LIMIT do
+            local args = { "ls-files", "--others", "--exclude-from=" .. target_excludes, "--ignored", "-z", "--" }
+            local end_idx = math.min(#candidates, start_idx + BATCH_PATH_LIMIT - 1)
+            for i = start_idx, end_idx do
+                args[#args + 1] = ":(top,literal)" .. candidates[i]
+            end
+            local ok_ig, ig_out, ig_err, _, ig_timeout = run_git(project_root, repo_dir, args, {
+                index_file = index_file,
+                max_bytes = max_list_bytes,
+                check_truncation = true,
+                timeout_ms = opts and opts.timeout_ms,
+                git_sandbox = opts and opts.git_sandbox,
+                skynet = opts and opts.skynet,
+                launcher = opts and opts.launcher,
+            })
+            check_git_ok(ok_ig, ig_timeout, "校验目标检查点忽略规则失败", ig_err, ig_out)
+            for _, ignored_rel in ipairs(split_nul_paths(ig_out)) do
+                excludes[#excludes + 1] = ignored_rel
             end
         end
     end
@@ -742,14 +773,20 @@ local function build_target_excludes_file(project_root, repo_dir, index_file, ca
     for _, p in ipairs(gi_paths) do
         local exported = prefix .. p
         local attr = lfs.symlinkattributes(exported)
-        if attr and attr.mode == "file" then
-            local f = io.open(exported, "rb")
-            if f then
-                local content = f:read("a") or ""
-                f:close()
-                local dir = p == ".gitignore" and "" or p:sub(1, -12)
-                rewrite_gitignore_lines(dir, content, rewritten)
+        if not attr then
+            error("读取目标检查点忽略规则失败: 缺少导出文件 " .. p, 0)
+        elseif attr.mode == "file" then
+            local f, open_err = io.open(exported, "rb")
+            if not f then
+                error("读取目标检查点忽略规则失败: " .. tostring(open_err), 0)
             end
+            local content, read_err = f:read("a")
+            f:close()
+            if content == nil then
+                error("读取目标检查点忽略规则失败: " .. tostring(read_err), 0)
+            end
+            local dir = p == ".gitignore" and "" or p:sub(1, -12)
+            rewrite_gitignore_lines(dir, content, rewritten)
         end
     end
     if #rewritten == 0 then return nil end
@@ -950,7 +987,6 @@ local function snapshot_against_target(project_root, repo_dir, target_commit, in
         { "add", "-A", "--pathspec-from-file=" .. ps_file, "--pathspec-file-nul" },
         {
             index_file = index_file,
-            excludes_file = excludes_file,
             timeout_ms = opts and opts.timeout_ms,
             git_sandbox = opts and opts.git_sandbox,
             skynet = opts and opts.skynet,
@@ -1057,20 +1093,26 @@ end
 ---@param project_root string
 ---@param repo_dir string
 ---@param opts table?
-local function prune_old_checkpoints(project_root, repo_dir, opts)
+---@param protected_id string?
+local function prune_old_checkpoints(project_root, repo_dir, opts, protected_id)
     local max_keep = (type(opts) == "table" and tonumber(opts.max_checkpoints)) or GitCheckpoint.MAX_CHECKPOINTS
     local items = list_checkpoint_refs(project_root, repo_dir, opts)
     local excess = #items - max_keep
     if excess <= 0 then return end
-    for i = 1, excess do
-        run_git(project_root, repo_dir, { "update-ref", "-d", "refs/checkpoints/" .. items[i].id }, {
-            with_work_tree = false,
-            git_sandbox = opts and opts.git_sandbox,
-            skynet = opts and opts.skynet,
-            launcher = opts and opts.launcher,
-        })
+    local removed = 0
+    for i = 1, #items do
+        if removed >= excess then break end
+        if items[i].id ~= protected_id then
+            run_git(project_root, repo_dir, { "update-ref", "-d", "refs/checkpoints/" .. items[i].id }, {
+                with_work_tree = false,
+                git_sandbox = opts and opts.git_sandbox,
+                skynet = opts and opts.skynet,
+                launcher = opts and opts.launcher,
+            })
+            removed = removed + 1
+        end
     end
-    local count = (state.prune_gc_counters[repo_dir] or 0) + excess
+    local count = (state.prune_gc_counters[repo_dir] or 0) + removed
     if count >= 10 or (type(opts) == "table" and opts.force_gc == true) then
         state.prune_gc_counters[repo_dir] = 0
         run_git(project_root, repo_dir, { "gc", "--prune=now", "--quiet" }, {
@@ -1163,7 +1205,7 @@ function GitCheckpoint.create(project_root, repo_dir, checkpoint_id, opts)
             end
         end
 
-        local ok_prune, prune_err = pcall(prune_old_checkpoints, project_root, repo_dir, opts)
+        local ok_prune, prune_err = pcall(prune_old_checkpoints, project_root, repo_dir, opts, cp_id)
         if not ok_prune then
             log.failure("agent.git_checkpoint", "prune cp=" .. cp_id, prune_err)
         end
@@ -1758,7 +1800,7 @@ function GitCheckpoint.rollback(project_root, repo_dir, checkpoint_id, opts)
             }
         end
 
-        local ok_prune, prune_err = pcall(prune_old_checkpoints, project_root, repo_dir, opts)
+        local ok_prune, prune_err = pcall(prune_old_checkpoints, project_root, repo_dir, opts, backup_id)
         if not ok_prune then
             log.failure("agent.git_checkpoint", "rollback prune bak=" .. backup_id, prune_err)
         end

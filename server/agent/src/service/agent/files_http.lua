@@ -1411,7 +1411,8 @@ function FilesHttp.read(service, stream_id)
             local ranges, rw_err = RewindFilter.compute_ranges(rewinds, max_seq)
             if not ranges then
                 log.failure("agent.files_http", "session_export_rewind session=" .. stream.session_id, rw_err)
-                ranges = max_seq > 0 and { { from = 1, to = max_seq } } or {}
+                abort_stream(service, stream)
+                return { error = "会话历史重发记录损坏，无法导出" }
             end
             stream.export_ranges = ranges
             stream.range_index = 1

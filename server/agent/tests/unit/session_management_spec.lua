@@ -753,7 +753,7 @@ describe("任务 1.2 会话管理、自动标题、锁外检索与流式导出",
         db_scope:restore()
         luassert.is_true(ok, tostring(err))
 
-        -- session_export 遇到损坏 rewind_to 时保持全量导出兜底并记录 log.failure
+        -- session_export 遇到损坏 rewind_to 时直接报错留痕（fail-closed），绝不导出已作废历史
         local export_failures = {}
         local env = setup_env()
         local log_mod = require("log")
@@ -771,8 +771,27 @@ describe("任务 1.2 会话管理、自动标题、锁外检索与流式导出",
             seq = 4,
             schema_version = 1,
             kind = "ask",
-            rewind_to = 4, -- 损坏：rewind_to >= seq
+            rewind_to = 0,
             created_at = 1700000010000,
+            payload = cjson.encode({
+                run = "r-new",
+                message = "a-new",
+                user_message = "u-new",
+                text = "有效重发提问",
+                model_id = "p1/m1",
+                cloud_project = "演示项目",
+                time = 1700000010000,
+            }),
+        }
+        env.db_history[#env.db_history + 1] = {
+            _id = "u-alice/" .. sid .. "/5",
+            user_id = "u-alice",
+            session_id = sid,
+            seq = 5,
+            schema_version = 1,
+            kind = "ask",
+            rewind_to = 2, -- 损坏：指向已作废序号 2
+            created_at = 1700000011000,
             payload = cjson.encode({
                 run = "r-bad",
                 message = "a-bad",
@@ -780,7 +799,7 @@ describe("任务 1.2 会话管理、自动标题、锁外检索与流式导出",
                 text = "损坏重发记录",
                 model_id = "p1/m1",
                 cloud_project = "演示项目",
-                time = 1700000010000,
+                time = 1700000011000,
             }),
         }
         local opened = env.service:handle_http_open(
@@ -790,19 +809,28 @@ describe("任务 1.2 会话管理、自动标题、锁外检索与流式导出",
             { method = "GET", path = "/sessions/export", query = "session_id=" .. sid, content_length = 0 }
         )
         luassert.are.equal(200, opened.status)
-        local chunks = {}
-        while true do
-            local r = env.service:handle_http_read({ source = 10 }, "stream-export-corrupt")
-            luassert.is_nil(r.error)
-            if r.chunk then chunks[#chunks + 1] = r.chunk end
-            if r.eof then break end
-        end
+        local r = env.service:handle_http_read({ source = 10 }, "stream-export-corrupt")
         log_mod.failure = orig_failure
-        local md = table.concat(chunks)
-        luassert.is_not_nil(md:find("原始导出提问", 1, true))
-        luassert.is_not_nil(md:find("损坏重发记录", 1, true))
+        luassert.is_truthy(r.error and r.error:find("损坏", 1, true))
+        luassert.is_nil(r.chunk)
         luassert.are.equal(1, #export_failures)
         luassert.is_truthy(export_failures[1].action:find(sid, 1, true))
+
+        -- 同份损坏历史经 Store.reload 回放：只保留首个损坏点之前的可信有效前缀（不复活原始提问），并标只读
+        env.service.users.alice = nil
+        env.req("AgentSnapshotReq", nil, "alice")
+        local reloaded = env.req("AgentSessionHistoryReq", { session_id = sid, before = 0 }, "alice")
+        luassert.are.equal(error_code.succ, reloaded.ret)
+        luassert.is_true(reloaded.chat_session.read_only)
+        local texts = {}
+        for _, m in ipairs(reloaded.chat_session.session.messages) do
+            texts[#texts + 1] = m.content
+        end
+        luassert.are.equal("有效重发提问", texts[1])
+        for _, text in ipairs(texts) do
+            luassert.is_nil(text:find("原始导出提问", 1, true))
+            luassert.is_nil(text:find("损坏重发记录", 1, true))
+        end
     end)
 
     it("Store.append 清洗 search_text 中的 NUL 与非法 UTF-8；build_rewind_session 回到 0 时重置 title_auto_generated", function()

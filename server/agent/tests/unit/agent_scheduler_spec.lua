@@ -1268,4 +1268,202 @@ describe("阶段 3：异步调度器、原地挂起 wait_tasks、独立子 Run�
         strict_scope:restore()
         assert(ok_strict, err_strict)
     end)
+
+    it("同 task_id 跨轮追问时，消费第 1 轮终态通知不得吃掉第 2 轮的中断提醒（运行态与回放态一致）", function()
+        -- 1. 运行态 Scheduler：第 1 轮完成事件留在收件箱 -> 第 2 轮启动 -> 消费第 1 轮事件（drain_inbox / _consume_matching_events）-> 第 2 轮仍保持 notified=false 且收尾产出中断提醒
+        local env = create_env()
+        local run = env.Run:new()
+        run.id = "run-cross-turn"
+        run.session_id = "sess-cross-turn"
+        local sched = env.Scheduler:new(run)
+        sched.tasks["sub-ct"] = {
+            id = "sub-ct",
+            kind = "subagent",
+            title = "跨轮子任务",
+            status = enum.task_status.interrupted,
+            turn_count = 2,
+            output_path = ".skynet-tasks/sess-cross-turn/sub-ct-t2.md",
+            notified = false,
+            settled = true,
+        }
+        sched.task_order = { "sub-ct" }
+        sched.inbox = {
+            {
+                event_id = "ev-turn-1-a",
+                task_id = "sub-ct",
+                kind = "subagent",
+                status = enum.task_status.completed,
+                turn = 1,
+                title = "跨轮子任务",
+                output_path = ".skynet-tasks/sess-cross-turn/sub-ct-t1.md",
+            },
+        }
+        local drained = sched:drain_inbox()
+        luassert.are.equal(1, #drained)
+        luassert.is_false(sched.tasks["sub-ct"].notified)
+
+        -- _consume_matching_events（wait_tasks 路径）同样不得把第 1 轮通知记到第 2 轮上
+        sched.inbox = {
+            {
+                event_id = "ev-turn-1-b",
+                task_id = "sub-ct",
+                kind = "subagent",
+                status = enum.task_status.completed,
+                turn = 1,
+                title = "跨轮子任务",
+                output_path = ".skynet-tasks/sess-cross-turn/sub-ct-t1.md",
+            },
+        }
+        local consumed = sched:_consume_matching_events({ ["sub-ct"] = true })
+        luassert.are.equal(1, #consumed)
+        luassert.is_false(sched.tasks["sub-ct"].notified)
+
+        -- 核实收尾未通知中断任务清单仍包含第 2 轮（不会丢失中断提醒）
+        local unnotified = sched:unnotified_interruption_tasks()
+        luassert.are.equal(1, #unnotified)
+        luassert.are.equal("sub-ct", unnotified[1].id)
+
+        -- 2. 回放态 Persistence：第 2 轮已启动后回放第 1 轮的 task_notification，不得误标第 2 轮已通知
+        local history_rows = {}
+        local sessions_db = {}
+        local persist_scope = Scope.new({
+            ["agent.persistence"] = false,
+            ["agent.session"] = {
+                new = function(_, app, model_id, sid)
+                    return {
+                        owner = app,
+                        id = sid,
+                        model_id = model_id,
+                        sequence = 0,
+                        messages = {},
+                        saved_context = {},
+                        plan = {},
+                        read_only = false,
+                        storage_failed = false,
+                    }
+                end,
+            },
+            ["agent.projects"] = {
+                cloud = function() return "/tmp/demo", { id = "p1", cloud_project = "demo" } end,
+            },
+            ["agent.workspace"] = { valid_name = function() return true end },
+            rpc = {
+                call_timeout = function(_, _, cmd, col, arg1)
+                    if cmd == "append_once" and col == "history" then
+                        history_rows[#history_rows + 1] = table.deep_copy(arg1)
+                        return error_code.succ, 1
+                    elseif cmd == "store_fields" then
+                        sessions_db[arg1._id] = arg1
+                        return error_code.succ, 1
+                    elseif cmd == "find_page" and col == "history" then
+                        return error_code.succ, { rows = table.deep_copy(history_rows), after = nil }
+                    elseif cmd == "find_one" then
+                        return error_code.succ, sessions_db[arg1._id]
+                    end
+                    return error_code.succ, {}
+                end,
+            },
+            log = { info = function() end, failure = function() end },
+        })
+        local ok_p, err_p = pcall(function()
+            local Store = require("agent.persistence")
+            local app = {
+                identity = { user_id = "u-ct" },
+                sessions = {},
+                session_order = {},
+            }
+            local writer = {
+                id = "sess-ct-replay",
+                owner = app,
+                sequence = 0,
+                title = "跨轮回放",
+                cloud_project = "demo",
+                project_id = "p1",
+                model_id = "p1/m1",
+                reasoning_effort = "",
+                updated_at = 1000,
+                context_tokens = 0,
+                has_session_meta = true,
+            }
+            Store.append(writer, "ask", {
+                run = "run-ct-1",
+                user_message = "u1",
+                message = "a1",
+                text = "跨轮任务测试",
+                cloud_project = "demo",
+                project_id = "p1",
+                model_id = "p1/m1",
+                time = 1001,
+            })
+            Store.append(writer, "task_event", {
+                run = "run-ct-1",
+                task = {
+                    id = "sub-ct",
+                    kind = "subagent",
+                    title = "跨轮子任务",
+                    status = enum.task_status.completed,
+                    turn_count = 1,
+                    output_path = ".skynet-tasks/sess-ct-replay/sub-ct-t1.md",
+                    position = 1,
+                    created_at = 1002,
+                    finished_at = 1003,
+                },
+            })
+            -- 第 2 轮已启动（running）
+            Store.append(writer, "task_event", {
+                run = "run-ct-1",
+                task = {
+                    id = "sub-ct",
+                    kind = "subagent",
+                    title = "跨轮子任务",
+                    status = enum.task_status.running,
+                    turn_count = 2,
+                    output_path = ".skynet-tasks/sess-ct-replay/sub-ct-t2.md",
+                    position = 2,
+                    created_at = 1004,
+                },
+            })
+            -- 迟到的第 1 轮终态通知落盘（turn = 1），不应把第 2 轮标成已通知
+            Store.append(writer, "task_notification", {
+                run = "run-ct-1",
+                event_id = "ev-t1-late",
+                task_id = "sub-ct",
+                turn = 1,
+                content = "第 1 轮已完成",
+                time = 1005,
+            })
+            -- 未写 finish 模拟服务崩溃中断，重载后第 2 轮必须被 settle_tasks 标为 interrupted 并生成环境提醒
+            local target = {
+                id = "sess-ct-replay",
+                owner = app,
+                sequence = 0,
+                revision = 0,
+                title = "跨轮回放",
+                has_session_meta = true,
+                cloud_project = "demo",
+                project_id = "p1",
+                model_id = "p1/m1",
+                reasoning_effort = "",
+                close = function() end,
+            }
+            app.sessions["sess-ct-replay"] = target
+            app.session_order = { "sess-ct-replay" }
+            Store.reload(app, target)
+            local reloaded = assert(app.sessions["sess-ct-replay"])
+            luassert.is_false(reloaded.read_only)
+            local cards = reloaded.messages[2].tasks
+            luassert.are.equal(2, #cards)
+            luassert.are.equal(enum.task_status.interrupted, cards[2].status)
+            local has_env_notice = false
+            for _, item in ipairs(reloaded.saved_context) do
+                if item.source == "environment" and type(item.content) == "string"
+                    and item.content:find("sub-ct", 1, true) then
+                    has_env_notice = true
+                end
+            end
+            luassert.is_true(has_env_notice)
+        end)
+        persist_scope:restore()
+        assert(ok_p, err_p)
+    end)
 end)

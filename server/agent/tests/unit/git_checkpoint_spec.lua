@@ -1186,4 +1186,60 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
         hf_scope:restore()
         assert(ok, err)
     end)
+
+    it("根目录 ! 取反规则与目标子目录 .gitignore 冲突时，回滚与撤回回滚均保留 .env 不误删", function()
+        local key = string.rep("f", 31) .. "1"
+        local proj = Workspace.create(tmp_root, "alice", key)
+        local repo = Workspace.checkpoint_repo(tmp_root, "alice", key)
+
+        write_text(proj .. "/.gitignore", "*.env\n!backend/.env\n")
+        write_text(proj .. "/backend/app.lua", "return 'v1'\n")
+        local cp_a = GitCheckpoint.create(proj, repo, "cp-1000000000001-neg00001", opts)
+
+        -- 检查点 A 之后新增 backend/.gitignore 忽略 .env，并创建 backend/.env
+        write_text(proj .. "/backend/.gitignore", ".env\n")
+        write_text(proj .. "/backend/.env", "DB_PASS=topsecret\n")
+        write_text(proj .. "/backend/app.lua", "return 'v2'\n")
+
+        -- 1. 回滚到检查点 A：backend/.gitignore 被移除，backend/.env 完整保留
+        local rb_a = GitCheckpoint.rollback(proj, repo, cp_a.checkpoint_id, opts)
+        luassert.is_true(rb_a.ok)
+        luassert.are.equal("return 'v1'\n", read_text(proj .. "/backend/app.lua"))
+        luassert.is_nil(lfs.symlinkattributes(proj .. "/backend/.gitignore"))
+        luassert.are.equal("DB_PASS=topsecret\n", read_text(proj .. "/backend/.env"))
+
+        -- 2. 撤回回滚（回滚到备份 B）：目标 B 里的 backend/.gitignore 不得被工作区 !backend/.env 覆盖，.env 绝不误删
+        local rb_b = GitCheckpoint.rollback(proj, repo, rb_a.backup_checkpoint_id, opts)
+        luassert.is_true(rb_b.ok)
+        luassert.are.equal(0, rb_b.deleted_count)
+        luassert.are.equal("return 'v2'\n", read_text(proj .. "/backend/app.lua"))
+        luassert.are.equal(".env\n", read_text(proj .. "/backend/.gitignore"))
+        luassert.are.equal("DB_PASS=topsecret\n", read_text(proj .. "/backend/.env"))
+    end)
+
+    it("同秒达到检查点数量上限时，回滚刚生成的 bak-* 备份不会被字典序提前淘汰", function()
+        local key = string.rep("f", 31) .. "2"
+        local proj = Workspace.create(tmp_root, "alice", key)
+        local repo = Workspace.checkpoint_repo(tmp_root, "alice", key)
+        local same_sec_ms = os.time() * 1000
+        local prune_opts = { skynet = false, max_checkpoints = 3 }
+
+        write_text(proj .. "/x.txt", "v1\n")
+        local cp1 = GitCheckpoint.create(proj, repo, string.format("cp-%d-00000001", same_sec_ms), prune_opts)
+        write_text(proj .. "/x.txt", "v2\n")
+        GitCheckpoint.create(proj, repo, string.format("cp-%d-00000002", same_sec_ms), prune_opts)
+        write_text(proj .. "/x.txt", "v3\n")
+        GitCheckpoint.create(proj, repo, string.format("cp-%d-00000003", same_sec_ms), prune_opts)
+        write_text(proj .. "/x.txt", "v4\n")
+
+        -- 此时同秒已满 3 个 cp-*；回滚到 cp1 会生成同秒 bak-*（字典序排在 cp-* 之前），不得被本次淘汰误删
+        local rb = GitCheckpoint.rollback(proj, repo, cp1.checkpoint_id, prune_opts)
+        luassert.is_true(rb.ok)
+        luassert.are.equal("v1\n", read_text(proj .. "/x.txt"))
+
+        -- 用刚返回的 backup_checkpoint_id 撤回回滚必须成功恢复到 v4
+        local undo = GitCheckpoint.rollback(proj, repo, rb.backup_checkpoint_id, prune_opts)
+        luassert.is_true(undo.ok)
+        luassert.are.equal("v4\n", read_text(proj .. "/x.txt"))
+    end)
 end)
