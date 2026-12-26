@@ -294,4 +294,50 @@ describe("gateway.app_router 应用目录与路由转发", function()
         assert.are.equal(Frame.routing_error, writes[1].kind)
         assert.matches("失去该应用管理权限", writes[1].body.message)
     end)
+
+    it("reconcile_permissions 前置查库让出期间登出或换代次时，返回后立即拦截或使用最新路由", function()
+        local conn, user = bind_user("alice", "20")
+        mock_gateway.auth_store.has_dirty_permissions = function() return true end
+
+        -- 场景 1：对账让出期间连接已断开 -> 直接返回，既不发应用 RPC 也不写回包
+        mock_gateway.auth_store.reconcile_permissions = function()
+            mock_gateway.connections[conn.id] = nil
+            return true
+        end
+        writes, app_requests = {}, {}
+        router:handle_request(conn, user, 1, "echo", "after-logout")
+        assert.are.equal(0, #app_requests)
+        assert.are.equal(0, #writes)
+
+        -- 场景 2：对账让出期间应用已下线 -> 随后读取最新 route_table，当场返回 server_busy，不向旧地址发 RPC
+        conn, user = bind_user("alice", "21")
+        mock_gateway.auth_store.reconcile_permissions = function()
+            router:update("cluster-key", {
+                epoch = "e1",
+                revision = 2,
+                apps = {
+                    { app_id = "app-center", generation = "e1", enabled = true, notification = "ntf-center" },
+                    {
+                        app_id = "echo",
+                        endpoint = "127.0.0.1:21001",
+                        generation = "gen-1",
+                        enabled = false,
+                        key = "app-key",
+                        notification = "ntf-echo-off",
+                    },
+                },
+            })
+            return true
+        end
+        writes, app_requests = {}, {}
+        router:handle_request(conn, user, 2, "echo", "after-offline")
+        assert.are.equal(0, #app_requests)
+        assert.are.equal(Frame.routing_error, writes[#writes].kind)
+        assert.are.equal(error_code.server_busy, writes[#writes].body.ret)
+
+        -- 场景 3：update 拒绝空串或错误集群密钥
+        assert.has_error(function()
+            router:update("wrong-key", { epoch = "e1", revision = 3, apps = {} })
+        end)
+    end)
 end)

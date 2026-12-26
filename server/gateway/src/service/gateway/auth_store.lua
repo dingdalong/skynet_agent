@@ -788,24 +788,39 @@ function AuthStore:_open_connection(raw_token, test_app_hash)
     }
 end
 
----连接断开时扣减会话引用；最后一条连接下线时刷新持久化会话过期时间（带 1 小时节流）并立刻从内存删除。
+---连接断开时扣减会话引用；最后一条连接下线如需刷新库内过期时间，先在内存中保留计数为 0 的会话直至写库返回再删除，
+---防止连续在线超过 7 天时闪断重连读到旧过期时间误删合法会话，同时避免阻塞全局 write_queue。
 ---@param session_id string
 ---@param skip_touch boolean?
 function AuthStore:close_connection(session_id, skip_touch)
     local session = self.sessions[session_id]
     if not session then return end
-    session.count = session.count - 1
+    if session.count > 0 then
+        session.count = session.count - 1
+    end
     if session.count > 0 then return end
-    self.sessions[session_id] = nil
-    if skip_touch or not session.persistent then return end
     local now = os.time()
-    if now >= session.absolute_expires_at or now - session.last_persisted_at < TOUCH_MIN_INTERVAL_SECONDS then
+    local should_touch = not skip_touch
+        and session.persistent
+        and now < session.absolute_expires_at
+        and now - session.last_persisted_at >= TOUCH_MIN_INTERVAL_SECONDS
+    if not should_touch then
+        if self.sessions[session_id] == session and session.count == 0 then
+            self.sessions[session_id] = nil
+        end
         return
     end
     local next_expires = math.min(now + PERSISTENT_SLIDING_SECONDS, session.absolute_expires_at)
     local ok, err = pcall(db, "touch_user_session", session.id, now, next_expires)
-    if not ok then
+    if ok then
+        session.last_used_at = math.max(session.last_used_at or 0, now)
+        session.last_persisted_at = math.max(session.last_persisted_at or 0, now)
+        session.expires_at = math.max(session.expires_at or 0, next_expires)
+    else
         log.failure("gateway.auth", "disconnect_touch session=" .. session.id, err)
+    end
+    if self.sessions[session_id] == session and session.count == 0 then
+        self.sessions[session_id] = nil
     end
 end
 
@@ -1002,7 +1017,10 @@ function AuthStore:revoke_all_app_admins(app_id)
             self.sessions[online.id] = nil
             self.gateway:close_session_connections(online.identity.username, online.id, "应用已下架，测试会话已关闭")
         end
-        pcall(db, "delete_user_session", { ["test_scope.app_id"] = app_id })
+        local del_ok, del_err = pcall(db, "delete_user_session", { ["test_scope.app_id"] = app_id })
+        if not del_ok then
+            log.failure("gateway.auth", "revoke_all_app_admins delete_sessions app_id=" .. tostring(app_id), del_err)
+        end
         log.info("gateway.auth", "revoke_all_app_admins", "app_id=%s count=%d", app_id, #(affected or {}))
         return true
     end)
@@ -1047,8 +1065,14 @@ end
 ---@return table
 function AuthStore:issue_test_ticket(opts)
     if type(opts) ~= "table" or type(opts.user_id) ~= "string" or opts.user_id == ""
-        or not Frame.valid_app(opts.app_id) or Frame.is_reserved_app(opts.app_id) then
+        or opts.user_id:find("%z") or not utf8.len(opts.user_id)
+        or not Frame.valid_app(opts.app_id) or Frame.is_reserved_app(opts.app_id)
+        or (opts.as_admin ~= nil and type(opts.as_admin) ~= "boolean") then
         return { ok = false, error = "签发测试会话票据参数无效" }
+    end
+    local as_admin = true
+    if opts.as_admin ~= nil then
+        as_admin = opts.as_admin
     end
     local ok, res = pcall(self.write_queue, function()
         local doc = db("find_one", ACCOUNT, { user_id = opts.user_id })
@@ -1077,7 +1101,7 @@ function AuthStore:issue_test_ticket(opts)
             user_id = doc.user_id,
             username = doc._id,
             app_id = opts.app_id,
-            as_admin = opts.as_admin ~= false,
+            as_admin = as_admin,
             created_at = now,
             expires_at = now + TEST_TICKET_TTL_SECONDS,
         }
@@ -1109,7 +1133,10 @@ function AuthStore:_sync_permissions(doc)
     end
     for _, online in ipairs(revoked_test_sessions) do
         self.sessions[online.id] = nil
-        pcall(db, "delete_user_session", { _id = online.id })
+        local del_ok, del_err = pcall(db, "delete_user_session", { _id = online.id })
+        if not del_ok then
+            log.failure("gateway.auth", "sync_permissions delete_session session=" .. online.id, del_err)
+        end
         self.gateway:close_session_connections(doc._id, online.id, "应用管理权限已收回，测试会话已失效")
     end
     self.gateway:apply_permissions(doc._id, updated)
@@ -1119,6 +1146,9 @@ function AuthStore:_set_permissions(actor, args)
     local super = actor.system_role == "super_admin"
     if type(args) ~= "table" or type(args.user_id) ~= "string" or args.user_id == "" then
         return failure("缺少目标用户标识", error_code.invalid_param)
+    end
+    if args.user_id:find("%z") or not utf8.len(args.user_id) then
+        return failure("目标用户标识无效", error_code.invalid_param)
     end
     if not ROLES[args.expected_system_role] then
         return failure("缺少或无效的原系统角色基线", error_code.invalid_param)

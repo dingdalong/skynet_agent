@@ -5,12 +5,27 @@ local error_code = require("error_code")
 local cjson = require("cjson")
 
 describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade 鉴权与转发）", function()
-    local scope, service, http_responses, ws_writes, ws_closes, socket_closes, timeouts, routed
-    local listen_cb, http_request, ws_accept_fn, auth_store_mock, router_mock
+    local scope, service, http_responses, ws_writes, ws_closes, socket_closes, socket_shutdowns, timeouts, routed
+    local listen_cb, http_request, ws_accept_fn, auth_store_mock, router_mock, open_conn_calls
+
+    local function ws_headers(extra)
+        local headers = {
+            host = "127.0.0.1:18787",
+            upgrade = "websocket",
+            connection = "Upgrade",
+            ["sec-websocket-key"] = "dGhlIHNhbXBsZSBub25jZQ==",
+            ["sec-websocket-version"] = "13",
+        }
+        for k, v in pairs(extra or {}) do
+            headers[k] = v
+        end
+        return headers
+    end
 
     before_each(function()
-        http_responses, ws_writes, ws_closes, socket_closes, timeouts, routed = {}, {}, {}, {}, {}, {}
-        listen_cb, http_request, ws_accept_fn = nil, nil, nil
+        http_responses, ws_writes, ws_closes, socket_closes, socket_shutdowns, timeouts, routed =
+            {}, {}, {}, {}, {}, {}, {}
+        listen_cb, http_request, ws_accept_fn, open_conn_calls = nil, nil, nil, 0
 
         auth_store_mock = {
             init = function() end,
@@ -35,10 +50,14 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
                     end
                     return { ret = error_code.fail, error = { message = "登录会话已过期，请重新登录" } }
                 end
-                if action == "logout" then return { ret = error_code.succ } end
+                if action == "logout" then
+                    auth_store_mock.last_logout_token = args.token
+                    return { ret = error_code.succ }
+                end
                 return { ret = error_code.fail }
             end,
             open_connection = function(self, token)
+                open_conn_calls = open_conn_calls + 1
                 if token ~= string.rep("a", 64) then
                     return { ret = error_code.fail, error = { message = "登录会话已过期，请重新登录" } }
                 end
@@ -73,6 +92,7 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
 
         router_mock = {
             init = function() end,
+            key = "cluster-key",
             update = function() return true end,
             publish_batch = function() return true end,
             encode_permissions_changed = function() return "perm-ntf" end,
@@ -88,12 +108,21 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
         }
 
         local function build_raw_http(req)
+            if type(req.raw) == "string" then
+                return req.raw
+            end
             local lines = { string.format("%s %s HTTP/1.1", req.method or "GET", req.url or "/") }
             local headers = req.header or {}
             local has_cl = false
             for name, value in pairs(headers) do
                 if tostring(name):lower() == "content-length" then has_cl = true end
-                lines[#lines + 1] = string.format("%s: %s", name, tostring(value))
+                if type(value) == "table" then
+                    for _, item in ipairs(value) do
+                        lines[#lines + 1] = string.format("%s: %s", name, tostring(item))
+                    end
+                else
+                    lines[#lines + 1] = string.format("%s: %s", name, tostring(value))
+                end
             end
             local body = req.body or ""
             if #body > 0 and not has_cl then
@@ -135,6 +164,7 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
                 end,
                 close = function(fd) socket_closes[#socket_closes + 1] = fd end,
                 close_fd = function(fd) socket_closes[#socket_closes + 1] = fd end,
+                shutdown = function(fd) socket_shutdowns[#socket_shutdowns + 1] = fd end,
                 write = function() return true end,
                 warning = function() end,
                 onclose = function() end,
@@ -142,7 +172,10 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
                 disconnected = function() return false end,
             },
             ["http.sockethelper"] = {
-                readfunc = function()
+                readfunc = function(fd)
+                    if type(http_request.readfunc) == "function" then
+                        return http_request.readfunc(fd)
+                    end
                     local buf = build_raw_http(http_request)
                     local pos = 1
                     return function(sz)
@@ -220,7 +253,7 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
 
     it("WS Upgrade 在握手前拒绝无凭证、跨站与浏览器 Bearer 请求并返回 401/403", function()
         -- 1. 缺少凭证 -> 401
-        http_request = { code = 200, url = "/agent", method = "GET", header = { host = "127.0.0.1:18787" }, body = "" }
+        http_request = { code = 200, url = "/agent", method = "GET", header = ws_headers(), body = "" }
         listen_cb(11, "127.0.0.1:50002")
         assert.are.equal(401, http_responses[1].status)
 
@@ -229,11 +262,11 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
             code = 200,
             url = "/agent",
             method = "GET",
-            header = {
+            header = ws_headers({
                 host = "127.0.0.1:18788",
                 origin = "https://evil.example",
                 cookie = "skynet_session_v1=" .. string.rep("a", 64),
-            },
+            }),
             body = "",
         }
         listen_cb(12, "127.0.0.1:50003")
@@ -244,11 +277,11 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
             code = 200,
             url = "/agent",
             method = "GET",
-            header = {
+            header = ws_headers({
                 host = "127.0.0.1:18788",
                 origin = "http://127.0.0.1:18788",
                 authorization = "Bearer " .. string.rep("a", 64),
-            },
+            }),
             body = "",
         }
         listen_cb(13, "127.0.0.1:50004")
@@ -261,10 +294,9 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
             code = 200,
             url = "/agent",
             method = "GET",
-            header = {
-                host = "127.0.0.1:18787",
+            header = ws_headers({
                 authorization = "Bearer " .. valid_token,
-            },
+            }),
             body = "",
         }
         ws_accept_fn = function(_, handle)
@@ -294,7 +326,7 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
             code = 200,
             url = "/agent",
             method = "GET",
-            header = { host = "127.0.0.1:18787", authorization = "Bearer " .. valid_token },
+            header = ws_headers({ authorization = "Bearer " .. valid_token }),
             body = "",
         }
         local big_body = string.rep("m", 300 * 1024)
@@ -350,13 +382,13 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
         assert.are.equal(error_code.websocket_message_too_big, ws_closes[1].code)
     end)
 
-    it("在途超限返回 too_many_requests(5)，慢客户端超缓冲阈值自动断开", function()
+    it("在途超限返回 too_many_requests(5)，慢客户端超缓冲阈值立即 shutdown 释放缓冲", function()
         local valid_token = string.rep("a", 64)
         http_request = {
             code = 200,
             url = "/agent",
             method = "GET",
-            header = { host = "127.0.0.1:18787", authorization = "Bearer " .. valid_token },
+            header = ws_headers({ authorization = "Bearer " .. valid_token }),
             body = "",
         }
         ws_accept_fn = function(_, handle)
@@ -371,15 +403,16 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
             assert.are.equal("agent", app_id)
             assert.are.equal(error_code.too_many_requests, body:byte(1))
 
-            -- 低于 16 MiB 不关闭，达到 16 MiB 通过 websocket handle.warning 回调关闭慢连接。
+            -- 低于 16 MiB 不关闭，达到 16 MiB 直接摘除连接并调用 socket.shutdown 释放发送缓冲。
             handle.warning(50, 8 * 1024)
-            assert.are.equal(0, #ws_closes)
+            assert.are.equal(0, #socket_shutdowns)
             handle.warning(50, 16 * 1024)
+            assert.is_nil(service.connections[conn.id])
             return true
         end
         listen_cb(50, "127.0.0.1:50008")
-        assert.are.equal(1, #ws_closes)
-        assert.are.equal(error_code.websocket_policy_violation, ws_closes[1].code)
+        assert.are.equal(0, #ws_closes)
+        assert.same({ 50 }, socket_shutdowns)
     end)
 
     it("close() 先向在线连接发 1001 并刷回活跃持久化会话，关服中忽略迟到入站帧不误发 1008", function()
@@ -388,7 +421,7 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
             code = 200,
             url = "/agent",
             method = "GET",
-            header = { host = "127.0.0.1:18787", authorization = "Bearer " .. valid_token },
+            header = ws_headers({ authorization = "Bearer " .. valid_token }),
             body = "",
         }
         ws_accept_fn = function(_, handle)
@@ -404,5 +437,157 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
         assert.are.equal(1, #ws_closes)
         assert.are.equal(error_code.websocket_going_away, ws_closes[1].code)
         assert.is_not_nil(auth_store_mock.flushed["sess-alice"])
+    end)
+
+    it("显式 Bearer 缺 Authorization 时绝不回落读取 Cookie", function()
+        -- /auth/resume 带 X-Skynet-Auth-Mode: bearer + Cookie，无 Authorization -> state = none 且不清 Cookie
+        http_request = {
+            url = "/auth/resume",
+            method = "POST",
+            header = {
+                host = "127.0.0.1:18787",
+                ["x-skynet-auth"] = "1",
+                ["x-skynet-auth-mode"] = "bearer",
+                cookie = "skynet_session_v1=" .. string.rep("a", 64),
+            },
+            body = "",
+        }
+        listen_cb(60, "127.0.0.1:50060")
+        assert.are.equal(200, http_responses[1].status)
+        assert.is_false(http_responses[1].body.ok)
+        assert.are.equal("none", http_responses[1].body.state)
+        assert.is_nil(http_responses[1].headers["set-cookie"])
+
+        -- /auth/logout 同理，不把 Cookie 令牌交给 auth_store 登出
+        auth_store_mock.last_logout_token = "sentinel"
+        http_request = {
+            url = "/auth/logout",
+            method = "POST",
+            header = {
+                host = "127.0.0.1:18787",
+                ["x-skynet-auth"] = "1",
+                ["x-skynet-auth-mode"] = "bearer",
+                cookie = "skynet_session_v1=" .. string.rep("a", 64),
+            },
+            body = "",
+        }
+        listen_cb(61, "127.0.0.1:50061")
+        assert.are.equal(200, http_responses[2].status)
+        assert.is_nil(auth_store_mock.last_logout_token)
+        assert.is_nil(http_responses[2].headers["set-cookie"])
+    end)
+
+    it("拒绝重复 Content-Length、重复 Host 及无效/重复 WS Upgrade 头且不进入 open_connection", function()
+        -- 1. 重复 Content-Length -> 400
+        http_request = {
+            url = "/auth/status",
+            method = "POST",
+            header = {
+                host = "127.0.0.1:18787",
+                ["x-skynet-auth"] = "1",
+                ["content-length"] = { "0", "0" },
+            },
+            body = "",
+        }
+        listen_cb(70, "127.0.0.1:50070")
+        assert.are.equal(400, http_responses[1].status)
+
+        -- 2. 非法 Content-Length（非十进制）-> 400
+        http_request = {
+            url = "/auth/status",
+            method = "POST",
+            header = {
+                host = "127.0.0.1:18787",
+                ["x-skynet-auth"] = "1",
+                ["content-length"] = "0x10",
+            },
+            body = "",
+        }
+        listen_cb(71, "127.0.0.1:50071")
+        assert.are.equal(400, http_responses[2].status)
+
+        -- 3. 重复 Host -> 400
+        http_request = {
+            url = "/auth/status",
+            method = "POST",
+            header = {
+                host = { "127.0.0.1:18787", "evil.example" },
+                ["x-skynet-auth"] = "1",
+            },
+            body = "",
+        }
+        listen_cb(72, "127.0.0.1:50072")
+        assert.are.equal(400, http_responses[3].status)
+
+        -- 4. /agent 缺少 Upgrade 头 -> 400 且未调 open_connection
+        http_request = {
+            url = "/agent",
+            method = "GET",
+            header = {
+                host = "127.0.0.1:18787",
+                authorization = "Bearer " .. string.rep("a", 64),
+            },
+            body = "",
+        }
+        listen_cb(73, "127.0.0.1:50073")
+        assert.are.equal(400, http_responses[4].status)
+        assert.are.equal(0, open_conn_calls)
+
+        -- 5. /agent 重复 Sec-WebSocket-Key -> 400 且未调 open_connection
+        http_request = {
+            url = "/agent",
+            method = "GET",
+            header = ws_headers({
+                ["sec-websocket-key"] = { "key1", "key2" },
+                authorization = "Bearer " .. string.rep("a", 64),
+            }),
+            body = "",
+        }
+        listen_cb(74, "127.0.0.1:50074")
+        assert.are.equal(400, http_responses[5].status)
+        assert.are.equal(0, open_conn_calls)
+    end)
+
+    it("握手超时与关服仅调用 socket.shutdown 唤醒，由读协程唯一执行 socket.close", function()
+        -- 场景 1：握手超时
+        http_request = {
+            readfunc = function()
+                return function()
+                    coroutine.yield("reading_header")
+                    error("socket closed")
+                end
+            end,
+        }
+        local co1 = coroutine.create(function()
+            service:_serve(80, "127.0.0.1:50080")
+        end)
+        local ok1, y1 = coroutine.resume(co1)
+        assert.is_true(ok1)
+        assert.are.equal("reading_header", y1)
+        assert.are.equal(0, #socket_closes)
+        assert.are.equal(0, #socket_shutdowns)
+        -- 定时器仅调用 shutdown，不直接 close
+        timeouts[#timeouts]()
+        assert.same({ 80 }, socket_shutdowns)
+        assert.are.equal(0, #socket_closes)
+        assert.is_true(coroutine.resume(co1))
+        assert.are.equal("dead", coroutine.status(co1))
+        assert.same({ 80 }, socket_closes)
+
+        -- 场景 2：Gateway:close() 唤醒正在握手的连接
+        socket_shutdowns, socket_closes = {}, {}
+        local co2 = coroutine.create(function()
+            service:_serve(81, "127.0.0.1:50081")
+        end)
+        local ok2, y2 = coroutine.resume(co2)
+        assert.is_true(ok2)
+        assert.are.equal("reading_header", y2)
+        service:close()
+        -- close() 关闭 listen_id(99)，对在途握手 81 仅调 shutdown
+        assert.same({ 81 }, socket_shutdowns)
+        assert.same({ 99 }, socket_closes)
+        assert.is_true(coroutine.resume(co2))
+        assert.are.equal("dead", coroutine.status(co2))
+        assert.same({ 99, 81 }, socket_closes)
     end)
 end)

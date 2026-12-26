@@ -3,6 +3,7 @@ local credentials = require("helper.crypto")
 
 ---独立无状态密码派生服务，隔离同步 CPU 密集的 scrypt 运算以免阻塞 .gateway 网络协程。
 ---@class scrypt.Service
+---@field new fun(self: scrypt.Service): scrypt.Service
 local Scrypt = class()
 
 Scrypt.commands = {

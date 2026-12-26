@@ -141,6 +141,9 @@ end
 ---@return string? test_app_hash
 function HttpAuth.authenticate_upgrade(header)
     header = type(header) == "table" and header or {}
+    if type(header["host"]) == "table" then
+        return false, 400, "无效的 Host 请求头"
+    end
     local same_origin, origin_err, is_browser = check_same_origin(header)
     if not same_origin then
         return false, 403, origin_err
@@ -167,6 +170,9 @@ end
 ---@return string? test_app_hash
 function HttpAuth.authenticate_http(method, header)
     header = type(header) == "table" and header or {}
+    if type(header["host"]) == "table" then
+        return false, 400, "无效的 Host 请求头"
+    end
     local same_origin, origin_err, is_browser = check_same_origin(header)
     if not same_origin then
         return false, 403, origin_err
@@ -204,6 +210,10 @@ function HttpAuth.handle(gateway, fd, method, path, header, body)
     local action = AUTH_ROUTES[path]
     if method ~= "POST" then
         HttpAuth.write_json(fd, 405, { ok = false, state = "rejected", message = "仅支持 POST 请求" })
+        return
+    end
+    if type(header["host"]) == "table" then
+        HttpAuth.write_json(fd, 400, { ok = false, state = "rejected", message = "无效的 Host 请求头" })
         return
     end
     local content_length = header["content-length"]
@@ -267,7 +277,12 @@ function HttpAuth.handle(gateway, fd, method, path, header, body)
         return
     end
     local secure = is_secure_request(header)
-    local token = is_bearer and bearer_token or extract_cookie(header["cookie"], COOKIE_NAME)
+    local token
+    if is_bearer then
+        token = bearer_token
+    else
+        token = extract_cookie(header["cookie"], COOKIE_NAME)
+    end
     if action == "resume" then
         if not token or token == "" then
             HttpAuth.write_json(fd, 200, { ok = false, state = "none" })

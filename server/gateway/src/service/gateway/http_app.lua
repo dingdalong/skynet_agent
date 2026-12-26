@@ -1,3 +1,4 @@
+local class = require("class")
 local skynet = require("skynet")
 local socket = require("skynet.socket")
 local cjson = require("cjson")
@@ -234,7 +235,7 @@ local function wake_backpressure(stream)
     end
 end
 
----@param stream table
+---@param stream gateway.HttpStream
 local function abort_stream_local(stream)
     stream.aborted = true
     stream.force_close = true
@@ -249,6 +250,45 @@ local function abort_stream_local(stream)
         pcall(socket.shutdown, stream.fd)
     end
 end
+
+---@class gateway.HttpStream
+---@field new fun(self: gateway.HttpStream, id: string, fd: integer, username: string, session_id: string): gateway.HttpStream
+---@field id string
+---@field fd integer
+---@field username string
+---@field session_id string
+---@field aborted boolean
+---@field closed boolean
+---@field fd_closing boolean
+---@field force_close boolean
+---@field fd_shutdown boolean
+---@field remote_opened boolean
+---@field wait_co thread?
+---@field idle_timer table?
+---@field stall_timer table?
+local HttpStream = class()
+
+function HttpStream:ctor(id, fd, username, session_id)
+    self.id = id
+    self.fd = fd
+    self.username = username
+    self.session_id = session_id
+    self.aborted = false
+    self.closed = false
+    self.fd_closing = false
+    self.force_close = false
+    self.fd_shutdown = false
+    self.remote_opened = false
+    self.wait_co = nil
+    self.idle_timer = nil
+    self.stall_timer = nil
+end
+
+function HttpStream:abort()
+    abort_stream_local(self)
+end
+
+HttpApp.Stream = HttpStream
 
 ---@param fd integer
 ---@return integer? write_bytes
@@ -413,11 +453,23 @@ local function run_upload(gateway, stream, target, content_length, buffered, rea
 end
 
 ---@param gateway gateway.Gateway
----@param stream table
+---@param stream gateway.HttpStream
 ---@param target table
 ---@param download_meta table
 local function run_download(gateway, stream, target, download_meta)
     local fd = stream.fd
+    local expected_length
+    if download_meta.content_length ~= nil then
+        local raw_length = download_meta.content_length
+        local parsed = type(raw_length) == "number" and math.tointeger(raw_length) or nil
+        if not parsed or parsed < 0 then
+            log.failure("gateway.http_app", "invalid_content_length app=" .. target.app_id, tostring(raw_length))
+            write_json_error(fd, 502, "应用文件响应长度无效")
+            return
+        end
+        expected_length = parsed
+    end
+
     local paused = false
     local stalled = false
 
@@ -486,10 +538,6 @@ local function run_download(gateway, stream, target, download_meta)
     end)
 
     local code_num = normalize_status(download_meta.status or 200)
-    local expected_length = download_meta.content_length ~= nil and math.tointeger(download_meta.content_length) or nil
-    if expected_length ~= nil and expected_length < 0 then
-        expected_length = nil
-    end
     local lines = {
         string.format("HTTP/1.1 %03d %s\r\n", code_num, STATUS_TEXT[code_num] or "OK"),
     }
@@ -634,22 +682,7 @@ function HttpApp.handle(gateway, fd, method, url, path, header, buffered, readby
         return
     end
 
-    local stream = {
-        id = gateway:_next_http_stream_id(),
-        fd = fd,
-        username = username,
-        session_id = resolved.session.id,
-        aborted = false,
-        closed = false,
-        fd_closing = false,
-        remote_opened = false,
-        wait_co = nil,
-        idle_timer = nil,
-        stall_timer = nil,
-    }
-    function stream:abort()
-        abort_stream_local(self)
-    end
+    local stream = HttpStream:new(gateway:_next_http_stream_id(), fd, username, resolved.session.id)
 
     gateway.http_streams[fd] = stream
     gateway.http_stream_count = gateway.http_stream_count + 1

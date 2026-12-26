@@ -889,4 +889,43 @@ describe("gateway 通用应用 HTTP 通道（鉴权、在线直查、背压与�
         gateway_stub.http_stream_count = 0
         assert.are.equal(0, pre_slot_reads)
     end)
+
+    it("HttpStream 通过导出类表挂载 abort 方法，且 download_meta.content_length 非法时直接返 502 并 http_abort", function()
+        local token = make_token("7")
+        add_online_session(token, { username = "alice" })
+
+        -- 1. HttpStream 导出类表合规（实例不自挂函数字段）
+        local s = HttpApp.Stream:new("http-1", 90, "alice", "sess-1")
+        assert.is_nil(rawget(s, "abort"))
+        assert.are.equal(HttpApp.Stream.abort, s.abort)
+        assert.is_false(s.force_close)
+        assert.is_false(s.fd_shutdown)
+
+        -- 2. download_meta.content_length 为负数/字符串/小数 -> 返 502 并触发 http_abort，绝不静默降级为 chunked
+        for idx, bad_len in ipairs({ -1, "12", 1.5 }) do
+            local aborted = false
+            rpc_handler = function(_, command)
+                if command == "http_open" then
+                    return error_code.succ, {
+                        mode = "download",
+                        status = 200,
+                        content_length = bad_len,
+                    }
+                end
+                if command == "http_abort" then
+                    aborted = true
+                    return error_code.succ, true
+                end
+            end
+            local fd = 90 + idx
+            HttpApp.handle(gateway_stub, fd, "GET", "/apps/agent/bad-len", "/apps/agent/bad-len", {
+                host = "127.0.0.1:18787",
+                authorization = "Bearer " .. token,
+            }, "", new_reader({}))
+            local st, hdrs = parse_http_response(socket_writes[fd])
+            assert.are.equal(502, st)
+            assert.is_nil(hdrs["transfer-encoding"])
+            assert.is_true(aborted)
+        end
+    end)
 end)

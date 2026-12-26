@@ -3,11 +3,11 @@ local error_code = require("error_code")
 local crypto = require("helper.crypto")
 
 describe("gateway.auth_store 认证、极简续期与离线清内存", function()
-    local scope, store, accounts, sessions, settings, kicks, perm_pushes, touches
+    local scope, store, accounts, sessions, settings, kicks, perm_pushes, touches, failure_logs
     local now_sec, now_ticks, original_time, mock_gateway, db_timeout
 
     before_each(function()
-        accounts, sessions, settings, kicks, perm_pushes, touches = {}, {}, {}, {}, {}, {}
+        accounts, sessions, settings, kicks, perm_pushes, touches, failure_logs = {}, {}, {}, {}, {}, {}, {}
         now_sec, now_ticks, db_timeout = 1700000000, 100, false
         original_time = os.time
         os.time = function() return now_sec end
@@ -37,7 +37,12 @@ describe("gateway.auth_store 认证、极简续期与离线清内存", function(
             skynet = {
                 now = function() return now_ticks end,
             },
-            log = { info = function() end, failure = function() end },
+            log = {
+                info = function() end,
+                failure = function(tag, action, detail)
+                    failure_logs[#failure_logs + 1] = { tag = tag, action = action, detail = detail }
+                end,
+            },
             rpc = {
                 call_no_timeout = function(address, command, ...)
                     assert.are.equal(".scrypt", address)
@@ -729,6 +734,107 @@ describe("gateway.auth_store 认证、极简续期与离线清内存", function(
             enabled = true,
         })
         assert.are_not.equal(error_code.succ, legacy_app.ret)
+        package.loaded.rpc.call = orig_call
+    end)
+
+    it("连续在线超 7 天闪断重连不误删会话，且断连写库失败计数归零仍清理内存不残留", function()
+        local reg = register_first("alice", true)
+        assert.are.equal(error_code.succ, store:open_connection(reg.token).ret)
+        now_sec = now_sec + 10 * 86400
+
+        -- 场景 1：断连触库期间让出，同时客户端闪断重连 -> 直接复用内存会话且库内会话不被误删
+        local orig_call = package.loaded.rpc.call
+        local yield_touch = true
+        package.loaded.rpc.call = function(address, command, ...)
+            if command == "touch_user_session" and yield_touch then
+                yield_touch = false
+                coroutine.yield("touching")
+                return orig_call(address, command, ...)
+            end
+            return orig_call(address, command, ...)
+        end
+        local close_co = coroutine.create(function()
+            store:close_connection(reg.session)
+        end)
+        local ok_c, y_c = coroutine.resume(close_co)
+        assert.is_true(ok_c)
+        assert.are.equal("touching", y_c)
+        -- 写库在途期间，会话以 count == 0 保留在内存中
+        assert.is_not_nil(store.sessions[reg.session])
+        assert.are.equal(0, store.sessions[reg.session].count)
+        -- 闪断重连命中内存会话，不会去查库内旧 expires_at 而误删会话
+        local reconnected = store:open_connection(reg.token)
+        assert.are.equal(error_code.succ, reconnected.ret)
+        assert.are.equal(1, store.sessions[reg.session].count)
+        -- touch 完成返回后因 count == 1 保留在内存中，且更新了 last_persisted_at/expires_at
+        assert.is_true(coroutine.resume(close_co))
+        assert.are.equal("dead", coroutine.status(close_co))
+        assert.is_not_nil(store.sessions[reg.session])
+        assert.are.equal(now_sec + 7 * 86400, store.sessions[reg.session].expires_at)
+
+        -- 场景 2：再次超 1 小时断连，写库失败且期间无重连（count == 0）-> 记 log.failure 且释放内存不残留
+        now_sec = now_sec + 2 * 3600
+        failure_logs = {}
+        package.loaded.rpc.call = function(address, command, ...)
+            if command == "touch_user_session" then
+                return error_code.timeout
+            end
+            return orig_call(address, command, ...)
+        end
+        store:close_connection(reg.session)
+        assert.is_nil(store.sessions[reg.session])
+        assert.are.equal(1, #failure_logs)
+        assert.matches("disconnect_touch", failure_logs[1].action)
+        package.loaded.rpc.call = orig_call
+    end)
+
+    it("issue_test_ticket 拒绝非布尔 as_admin，_set_permissions 拒绝非法 user_id，revoke 删库失败记日志", function()
+        local admin = register_first("admin", true)
+        assert.are.equal(error_code.succ, store:open_connection(admin.token).ret)
+        local bob = store:platform_request(admin.session, "UserManagementCreateReq", {
+            username = "bob",
+            password = "bob-password",
+        })
+        assert.are.equal(error_code.succ, bob.ret)
+
+        -- 1. issue_test_ticket 非布尔 as_admin 必须拒绝；nil 默认 true；false 保持 false
+        local bad_str = store:issue_test_ticket({ user_id = bob.account.user_id, app_id = "notes", as_admin = "false" })
+        assert.is_false(bad_str.ok)
+        local bad_num = store:issue_test_ticket({ user_id = bob.account.user_id, app_id = "notes", as_admin = 1 })
+        assert.is_false(bad_num.ok)
+        local ok_default = store:issue_test_ticket({ user_id = bob.account.user_id, app_id = "notes" })
+        assert.is_true(ok_default.ok)
+        local ok_false = store:issue_test_ticket({ user_id = bob.account.user_id, app_id = "notes", as_admin = false })
+        assert.is_true(ok_false.ok)
+
+        -- 2. _set_permissions 拒绝含 NUL 或非法 UTF-8 的 user_id
+        local nul_res = store:platform_request(admin.session, "UserManagementSetPermissionsReq", {
+            user_id = "\0user-bad",
+            expected_system_role = "user",
+            expected_app_admin_ids = {},
+            app_admin_changes = { { app_id = "agent", enabled = true } },
+        })
+        assert.are.equal(error_code.invalid_param, nul_res.ret)
+        local bad_utf8 = store:platform_request(admin.session, "UserManagementSetPermissionsReq", {
+            user_id = "user-\255\254",
+            expected_system_role = "user",
+            expected_app_admin_ids = {},
+            app_admin_changes = { { app_id = "agent", enabled = true } },
+        })
+        assert.are.equal(error_code.invalid_param, bad_utf8.ret)
+
+        -- 3. revoke_all_app_admins 删除测试会话失败时记录 log.failure
+        failure_logs = {}
+        local orig_call = package.loaded.rpc.call
+        package.loaded.rpc.call = function(address, command, ...)
+            if command == "delete_user_session" then
+                return error_code.timeout
+            end
+            return orig_call(address, command, ...)
+        end
+        assert.is_true(store:revoke_all_app_admins("notes"))
+        assert.are.equal(1, #failure_logs)
+        assert.matches("delete_sessions", failure_logs[1].action)
         package.loaded.rpc.call = orig_call
     end)
 end)

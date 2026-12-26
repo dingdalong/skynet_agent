@@ -85,10 +85,6 @@ function Gateway:init()
     self.version = require("helper.node_version").read()
     self.auth_store:init()
     self.app_router:init()
-    local allowed_host = config.socket.host == "127.0.0.1"
-        or config.socket.host == "::1"
-        or (type(config.pod_ip) == "string" and config.pod_ip ~= "" and config.socket.host == config.pod_ip)
-    assert(allowed_host, "明文 Gateway 只允许监听回环地址或注入的 POD_IP")
     self.listen_id = assert(socket.listen(config.socket.host, config.socket.port))
     socket.start(self.listen_id, function(fd, addr)
         self:accept(fd, addr)
@@ -244,7 +240,10 @@ function Gateway:_handle_write_warning(connection, size_kb)
     end
     log.failure("gateway", "slow_client connection=" .. connection.id,
         string.format("pending_kb=%d limit_kb=%d", size_kb, MAX_WRITE_BUFFER_KB))
-    self:_close(connection, error_code.websocket_policy_violation, "发送缓冲超限，请重连")
+    -- 慢客户端已积压 16 MiB 发送缓冲，直接用 socket.shutdown 立即释放缓冲而非等待发完。
+    if self:_detach(connection) then
+        socket.shutdown(connection.fd)
+    end
 end
 
 ---@param connection gateway.Connection
@@ -350,7 +349,7 @@ local function read_request_header(readbytes)
             return 505
         end
         local parsed_header = http_internal.parseheader(tmpline, 2, {})
-        if not parsed_header then
+        if not parsed_header or type(parsed_header["host"]) == "table" then
             return 400
         end
         return 200, req_url, req_method, parsed_header, rest
@@ -359,6 +358,50 @@ local function read_request_header(readbytes)
         return nil
     end
     return code, url, method, header, buffered
+end
+
+---@param header table<string, any>
+---@return boolean
+local function valid_websocket_upgrade_header(header)
+    local upgrade = header["upgrade"]
+    local connection = header["connection"]
+    local ws_key = header["sec-websocket-key"]
+    local ws_version = header["sec-websocket-version"]
+    local ws_protocol = header["sec-websocket-protocol"]
+    if type(upgrade) ~= "string" or upgrade:lower() ~= "websocket" then
+        return false
+    end
+    if type(connection) ~= "string" then
+        return false
+    end
+    local has_upgrade = false
+    for token in connection:lower():gmatch("[^,%s]+") do
+        if token == "upgrade" then
+            has_upgrade = true
+            break
+        end
+    end
+    if not has_upgrade then
+        return false
+    end
+    if type(ws_key) ~= "string" or ws_key == "" then
+        return false
+    end
+    if ws_version ~= "13" then
+        return false
+    end
+    if ws_protocol ~= nil and type(ws_protocol) ~= "string" then
+        return false
+    end
+    return true
+end
+
+---@param expected string?
+---@param actual any
+local function assert_cluster_key(expected, actual)
+    assert(type(expected) == "string" and expected ~= ""
+        and type(actual) == "string" and crypto.equals(actual, expected),
+        "无效的集群凭据")
 end
 
 ---@param readbytes fun(sz?: integer): string
@@ -384,9 +427,12 @@ local function read_small_body(readbytes, header, buffered, bodylimit)
             return 200, decoded, next_header
         end
         local raw_length = header["content-length"]
-        local length = raw_length and tonumber(raw_length) or nil
-        if length ~= nil then
-            if length < 0 then
+        if raw_length ~= nil then
+            if type(raw_length) ~= "string" or not raw_length:match("^%d+$") then
+                return 400
+            end
+            local length = math.tointeger(raw_length)
+            if not length or length < 0 then
                 return 400
             end
             if length > bodylimit then
@@ -434,7 +480,8 @@ function Gateway:_serve(fd, addr)
         timer.done = true
         if self.handshakes[fd] == timer then
             self.handshakes[fd] = nil
-            socket.close(fd)
+            -- 仅用 socket.shutdown 唤醒阻塞读，由读协程唯一执行 socket.close，避免 L-165 挂死竞态。
+            socket.shutdown(fd)
         end
     end)
     local function finish_handshake_timer()
@@ -498,6 +545,11 @@ function Gateway:_serve(fd, addr)
         return
     end
     if type(body) == "string" and #body > 0 then
+        pcall(httpd.write_response, sockethelper.writefunc(fd), 400)
+        socket.close(fd)
+        return
+    end
+    if not valid_websocket_upgrade_header(header) then
         pcall(httpd.write_response, sockethelper.writefunc(fd), 400)
         socket.close(fd)
         return
@@ -600,22 +652,22 @@ function Gateway:publish_batch(_, app_id, generation, key, items, slot)
 end
 
 function Gateway:grant_app_admin(_, key, user_id, app_id)
-    assert(key == self.app_router.key, "无效的集群凭据")
+    assert_cluster_key(self.app_router.key, key)
     return self.auth_store:grant_app_admin(user_id, app_id)
 end
 
 function Gateway:revoke_all_app_admins(_, key, app_id)
-    assert(key == self.app_router.key, "无效的集群凭据")
+    assert_cluster_key(self.app_router.key, key)
     return self.auth_store:revoke_all_app_admins(app_id)
 end
 
 function Gateway:check_app_admin(_, key, user_id, app_id)
-    assert(key == self.app_router.key, "无效的集群凭据")
+    assert_cluster_key(self.app_router.key, key)
     return self.auth_store:check_app_admin(user_id, app_id)
 end
 
 function Gateway:issue_test_ticket(_, key, opts)
-    assert(key == self.app_router.key, "无效的集群凭据")
+    assert_cluster_key(self.app_router.key, key)
     return self.auth_store:issue_test_ticket(opts)
 end
 
@@ -630,7 +682,7 @@ function Gateway:close()
         if not fd then break end
         timer.done = true
         self.handshakes[fd] = nil
-        socket.close(fd)
+        socket.shutdown(fd)
     end
     local active_streams = {}
     for _, stream in pairs(self.http_streams) do

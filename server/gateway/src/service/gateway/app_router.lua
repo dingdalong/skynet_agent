@@ -8,6 +8,7 @@ local log = require("log")
 local error_code = require("error_code")
 local Frame = require("network.frame")
 local Protocol = require("network.protocol")
+local crypto = require("helper.crypto")
 local hashing = require("helper.hash")
 local Permissions = require("gateway.permissions")
 
@@ -199,7 +200,9 @@ end
 ---@param snapshot table
 ---@return boolean
 function AppRouter:update(key, snapshot)
-    assert(key == self.key)
+    assert(type(self.key) == "string" and self.key ~= ""
+        and type(key) == "string" and crypto.equals(key, self.key),
+        "无效的集群凭据")
     if self.epoch ~= snapshot.epoch then return false end
     return self:_apply(snapshot)
 end
@@ -251,18 +254,22 @@ function AppRouter:handle_request(connection, user, message_id, app_id, body)
     elseif app_id == "user-management" then
         return self:_handle_user_management(connection, message_id, body)
     end
+    local auth_store = self.gateway.auth_store
+    if auth_store:has_dirty_permissions(user.identity.username) then
+        local reconciled = auth_store:reconcile_permissions(user.identity.username)
+        if self.gateway.closing or self.gateway.connections[connection.id] ~= connection then
+            return
+        end
+        if not reconciled then
+            return failed(error_code.call_fail, "用户权限尚未同步，请稍后重试")
+        end
+    end
     local use_test_slot = test_scope ~= nil and app_id == test_scope.app_id
     local route_table = use_test_slot and self.test_apps or self.apps
     local app = route_table[app_id]
     if not app then return failed(error_code.invalid_param, "未知应用") end
     if not app.address or not app.enabled then
         return failed(error_code.server_busy, "应用服务已下线")
-    end
-    local auth_store = self.gateway.auth_store
-    if auth_store:has_dirty_permissions(user.identity.username) then
-        if not auth_store:reconcile_permissions(user.identity.username) then
-            return failed(error_code.call_fail, "用户权限尚未同步，请稍后重试")
-        end
     end
     local current_admin = Permissions.is_app_admin(user.permissions, app_id)
     local can_test = test_scope ~= nil and Permissions.can_access_test_slot(user.permissions, test_scope.app_id)
@@ -361,7 +368,9 @@ function AppRouter:publish_batch(app_id, generation, key, items, slot)
     local is_test = slot == "test"
     local app = is_test and self.test_apps[app_id] or self.apps[app_id]
     if not app or app_id == "app-center" or app.generation ~= generation
-        or not app.key or app.key ~= key or type(items) ~= "table" then
+        or type(app.key) ~= "string" or app.key == ""
+        or type(key) ~= "string" or not crypto.equals(app.key, key)
+        or type(items) ~= "table" then
         return false
     end
     for _, item in ipairs(items) do
