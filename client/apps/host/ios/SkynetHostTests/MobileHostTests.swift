@@ -2178,19 +2178,23 @@ final class MobileHostTests: XCTestCase {
                     let bounds = web.bounds.size
                     let targetWidth = Int(round(bounds.width))
                     let targetHeight = Int(round(bounds.height))
-                    let ready =
+                    let boundsReady =
                         targetWidth > portraitWidth
                         && targetWidth > targetHeight
                         && targetHeight > 0
                         && abs(bounds.width - lastLandscapeBounds.width) < 1
                         && abs(bounds.height - lastLandscapeBounds.height) < 1
-                        && (try? await web.evaluateJavaScript(
-                            """
-                            Math.abs(innerWidth - \(targetWidth)) <= 1
-                                && Math.abs(innerHeight - \(targetHeight)) <= 1
-                                && (innerHeight > 240 || document.querySelector('[data-agent-project-bar="true"]') === null)
-                            """
-                        )) as? Bool == true
+                    var ready = false
+                    if boundsReady {
+                        ready =
+                            (try? await web.evaluateJavaScript(
+                                """
+                                Math.abs(innerWidth - \(targetWidth)) <= 1
+                                    && Math.abs(innerHeight - \(targetHeight)) <= 1
+                                    && (innerHeight > 240 || document.querySelector('[data-agent-project-bar="true"]') === null)
+                                """
+                            )) as? Bool == true
+                    }
                     lastLandscapeBounds = bounds
                     if ready {
                         stableLandscapeFrames += 1
