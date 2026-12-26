@@ -304,7 +304,8 @@ local function validate_deploy_json(raw)
             if def.secret ~= nil then assert(type(def.secret) == "boolean", "secret 必须是布尔值") end
             if def.required ~= nil then assert(type(def.required) == "boolean", "required 必须是布尔值") end
             if def.default ~= nil then
-                assert(type(def.default) == "string" and #def.default <= 4096 and not def.default:find("[%z\r\n]"),
+                assert(type(def.default) == "string" and #def.default <= 4096
+                    and utf8.len(def.default) and not def.default:find("[%z\r\n]"),
                     "default 必须是有效字符串")
                 assert(not (def.secret and def.default ~= ""), "机密参数不能声明默认值: " .. key)
             end
@@ -318,8 +319,168 @@ local function validate_deploy_json(raw)
     }
 end
 
+local SCHEMA_KEYWORDS = {
+    type = true,
+    properties = true,
+    required = true,
+    additionalProperties = true,
+    items = true,
+    enum = true,
+    minimum = true,
+    maximum = true,
+    minLength = true,
+    maxLength = true,
+    maxItems = true,
+}
+local SCHEMA_TYPES = {
+    object = true, array = true, string = true, number = true, integer = true, boolean = true, null = true,
+}
+local CLIENT_MAX_ENTRIES = 512
+local CLIENT_MAX_FILES = 256
+local CLIENT_MAX_PACKAGE_BYTES = 64 * 1024 * 1024
+
+local function count_keys(value)
+    local count = 0
+    for _ in pairs(value) do count = count + 1 end
+    return count
+end
+
+local function valid_client_text(value, min, max)
+    local length = type(value) == "string" and utf8.len(value)
+    return length and length >= min and length <= max and not value:find("%c")
+end
+
+local function valid_client_origin(origin)
+    if not valid_client_text(origin, 1, 255) then return false end
+    local scheme, authority = origin:match("^(wss?)://([^/]+)/?$")
+    if not authority then return false end
+    local host, port = authority:match("^(%[[%x:]+%]):(%d+)$")
+    if not host then
+        host = authority:match("^(%[[%x:]+%])$")
+        port = ""
+    end
+    if not host then
+        host, port = authority:match("^([%w%.%-]+):(%d+)$")
+    end
+    if not host then
+        host = authority:match("^([%w%.%-]+)$")
+        port = ""
+    end
+    if not host or (port ~= "" and not (tonumber(port) >= 1 and tonumber(port) <= 65535)) then
+        return false
+    end
+    return scheme == "wss" or host == "localhost" or host == "127.0.0.1" or host == "[::1]"
+end
+
+local function validate_client_list(values, limit, validator, message)
+    assert(is_array(values) and #values <= limit, message)
+    local entries, seen = 0, {}
+    for index, value in pairs(values) do
+        assert(math.type(index) == "integer" and index >= 1 and index <= #values
+            and validator(value) and not seen[value], message)
+        seen[value], entries = true, entries + 1
+    end
+    assert(entries == #values, message)
+end
+
+local function bounded_int(value, limit)
+    return type(value) == "number" and value == math.floor(value) and value >= 0 and value <= limit
+end
+
+local function check_action_value(value, schema, depth)
+    assert(depth < 16, "动作 schema 枚举值过深")
+    local kind = schema.type
+    if kind == "object" then
+        assert(is_object(value), "动作 schema 枚举值类型不符")
+        local properties = schema.properties or {}
+        for _, key in ipairs(schema.required or {}) do assert(value[key] ~= nil, "动作 schema 枚举值缺少字段") end
+        for key, item in pairs(value) do
+            assert(properties[key], "动作 schema 枚举值包含未知字段")
+            check_action_value(item, properties[key], depth + 1)
+        end
+    elseif kind == "array" then
+        assert(is_array(value) and #value <= (schema.maxItems or 1024), "动作 schema 枚举值数组无效")
+        for _, item in ipairs(value) do check_action_value(item, schema.items, depth + 1) end
+    elseif kind == "string" then
+        local length = type(value) == "string" and utf8.len(value)
+        assert(length and length >= (schema.minLength or 0) and length <= (schema.maxLength or 65536),
+            "动作 schema 枚举字符串无效")
+    elseif kind == "number" or kind == "integer" then
+        assert(type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+            and (kind ~= "integer" or value == math.floor(value))
+            and value >= (schema.minimum or -math.huge) and value <= (schema.maximum or math.huge),
+            "动作 schema 枚举数值无效")
+    elseif kind == "boolean" then
+        assert(type(value) == "boolean", "动作 schema 枚举值类型不符")
+    else
+        assert(value == strict.null, "动作 schema 枚举值类型不符")
+    end
+end
+
+local function check_action_schema(schema, depth)
+    assert(depth < 16 and is_object(schema), "动作 schema 无效")
+    for key in pairs(schema) do assert(SCHEMA_KEYWORDS[key], "动作 schema 含不支持的关键字") end
+    local kind = schema.type
+    assert(SCHEMA_TYPES[kind], "动作 schema 类型无效")
+    assert((kind == "object" or (schema.properties == nil and schema.required == nil
+            and schema.additionalProperties == nil))
+        and (kind == "array" or (schema.items == nil and schema.maxItems == nil))
+        and (kind == "string" or (schema.minLength == nil and schema.maxLength == nil))
+        and ((kind == "number" or kind == "integer") or (schema.minimum == nil and schema.maximum == nil)),
+        "动作 schema 关键字与类型不符")
+    if kind == "object" then
+        assert(schema.additionalProperties == false and (schema.properties == nil or is_object(schema.properties))
+            and (schema.required == nil or is_array(schema.required)), "动作 schema 对象必须禁止额外字段")
+        local properties, required = schema.properties or {}, schema.required or {}
+        assert(count_keys(properties) <= 64, "动作 schema 属性过多")
+        for key, child in pairs(properties) do
+            local length = utf8.len(key)
+            assert(length and length >= 1 and length <= 128 and is_object(child), "动作 schema 属性无效")
+            check_action_schema(child, depth + 1)
+        end
+        local seen = {}
+        for _, key in ipairs(required) do
+            assert(type(key) == "string" and properties[key] and not seen[key], "动作 schema 必填字段无效")
+            seen[key] = true
+        end
+        assert(#required == count_keys(required), "动作 schema 必填字段无效")
+    end
+    if kind == "array" then
+        assert(is_object(schema.items), "动作 schema 数组缺少 items")
+        check_action_schema(schema.items, depth + 1)
+    end
+    for key, limit in pairs({ minLength = 65536, maxLength = 65536, maxItems = 1024 }) do
+        assert(schema[key] == nil or bounded_int(schema[key], limit), "动作 schema 边界无效")
+    end
+    for _, key in ipairs({ "minimum", "maximum" }) do
+        local value = schema[key]
+        assert(value == nil or (type(value) == "number" and value == value and value ~= math.huge
+            and value ~= -math.huge), "动作 schema 数值边界无效")
+    end
+    assert((schema.minLength or 0) <= (schema.maxLength or 65536)
+        and (schema.minimum or -math.huge) <= (schema.maximum or math.huge), "动作 schema 边界颠倒")
+    if schema.enum ~= nil then
+        assert(is_array(schema.enum) and #schema.enum >= 1 and #schema.enum <= 64
+            and #schema.enum == count_keys(schema.enum), "动作 schema 枚举无效")
+        local base = {}
+        for key, value in pairs(schema) do if key ~= "enum" then base[key] = value end end
+        for _, choice in ipairs(schema.enum) do check_action_value(choice, base, depth) end
+    end
+end
+
+local function validate_client_actions(actions)
+    assert(is_object(actions) and count_keys(actions) <= 64, "client/manifest.json.actions 必须是对象")
+    for name, action in pairs(actions) do
+        assert(type(name) == "string" and #name <= 64 and name:match("^[a-z][a-zA-Z0-9.]*$")
+            and is_object(action) and valid_client_text(action.title, 1, 128),
+            "client/manifest.json.actions 名称或标题无效: " .. tostring(name))
+        check_action_schema(action.input, 0)
+        check_action_schema(action.output, 0)
+    end
+end
+
 local function valid_client_permission(permission)
-    if type(permission) ~= "string" or #permission == 0 or #permission > 160 or permission:find("%c") then
+    if not valid_client_text(permission, 1, 160) then
         return false
     end
     if permission == "storage" or permission == "network" or permission == "gateway" or permission == "user.identity" then
@@ -335,31 +496,39 @@ local function validate_client_dir(client_dir, app_id)
     assert(ok and is_object(manifest), "client/manifest.json 必须是 JSON 对象")
     assert(manifest.id == app_id and manifest.schemaVersion == 1 and manifest.stateVersion == 1
         and manifest.minimumHostVersion == 1, "client/manifest.json 标识或版本无效")
-    local nlen = type(manifest.name) == "string" and utf8.len(manifest.name)
-    assert(nlen and nlen >= 1 and nlen <= 64 and not manifest.name:find("%c"), "client/manifest.json.name 无效")
+    assert(valid_client_text(manifest.name, 1, 64), "client/manifest.json.name 无效")
     assert(type(manifest.version) == "string" and manifest.version:match("^%d+%.%d+%.%d+$"),
         "client/manifest.json.version 无效")
     assert(manifest.description == nil or StoreMeta.valid_single_line(manifest.description, 0,
         StoreMeta.MAX_DESCRIPTION_CHARS), "client/manifest.json.description 无效")
-    assert(is_array(manifest.permissions) and #manifest.permissions <= 64, "client/manifest.json.permissions 无效")
-    for _, perm in ipairs(manifest.permissions) do
-        assert(valid_client_permission(perm), "client/manifest.json 包含不允许的权限: " .. tostring(perm))
-    end
-    assert(is_array(manifest.networkOrigins) and #manifest.networkOrigins <= 16,
-        "client/manifest.json.networkOrigins 无效")
+    validate_client_list(manifest.permissions, 64, valid_client_permission, "client/manifest.json.permissions 无效")
+    validate_client_list(manifest.networkOrigins, 16, valid_client_origin, "client/manifest.json.networkOrigins 无效")
+    assert(manifest.sessionDefaults == nil or is_object(manifest.sessionDefaults),
+        "client/manifest.json.sessionDefaults 必须是对象")
+    validate_client_actions(manifest.actions)
     assert(is_object(manifest.files) and manifest.files["ui/index.html"] and manifest.files["runtime.js"],
         "客户端包缺少入口文件 ui/index.html 或 runtime.js")
 
-    local disk_files = {}
+    local disk_files, entries, total_bytes = {}, 0, 0
     local function scan(abs_dir, rel_prefix)
         for item in lfs.dir(abs_dir) do
             if item ~= "." and item ~= ".." then
+                entries = entries + 1
+                assert(entries <= CLIENT_MAX_ENTRIES, "客户端包条目数超出上限")
                 local full = abs_dir .. "/" .. item
                 local rel = rel_prefix == "" and item or (rel_prefix .. "/" .. item)
+                for seg in rel:gmatch("[^/]+") do
+                    assert(seg:match("^[%w._@+~-]+$"), "客户端包路径只能使用字母、数字和 ._@+~- 字符: " .. rel)
+                end
                 local attr = assert(lfs.symlinkattributes(full))
                 if attr.mode == "directory" then
                     scan(full, rel)
                 elseif attr.mode == "file" then
+                    local size = attr.size or 0
+                    local limit = rel == "manifest.json" and M.MAX_MANIFEST_BYTES or M.MAX_FILE_BYTES
+                    assert(size <= limit and total_bytes + size <= CLIENT_MAX_PACKAGE_BYTES,
+                        "客户端包文件或总体积超过上限: " .. rel)
+                    total_bytes = total_bytes + size
                     disk_files[rel] = full
                 else
                     error("客户端包仅允许普通文件或目录: " .. rel)
@@ -370,8 +539,10 @@ local function validate_client_dir(client_dir, app_id)
     scan(client_dir, "")
     disk_files["manifest.json"] = nil
 
-    local verified_files = {}
+    local verified_files, file_count = {}, 0
     for rel, expected_digest in pairs(manifest.files) do
+        file_count = file_count + 1
+        assert(file_count <= CLIENT_MAX_FILES, "客户端包文件数量超出上限")
         assert(type(expected_digest) == "string" and #expected_digest == 64 and expected_digest:match("^[0-9a-f]+$"),
             "客户端包文件摘要格式无效: " .. tostring(rel))
         local full = assert(disk_files[rel], "客户端包缺少清单声明的文件: " .. tostring(rel))

@@ -7,6 +7,7 @@ local Base = require("database.base")
 local AppDatabase = require("database.app")
 
 ---@class app_center.Database: database.Base
+---@field new fun(self: app_center.Database): app_center.Database
 local Database = setmetatable(class(), { __index = Base })
 
 Database.initial_collection = "app_center"
@@ -38,6 +39,7 @@ end
 
 function Database:provision(context, request_id, slot)
     assert(type(request_id) == "string" and request_id:match("^%x+$") and #request_id == 32, "审批请求标识无效")
+    assert(slot == nil or slot == "prod" or slot == "test", "应用数据库槽位无效")
     local prefix = slot == "test" and "app_test_" or "app_"
     local name = prefix .. request_id
     local account = { name = name, username = name, password = crypto.random_hex(32) }
@@ -62,8 +64,11 @@ function Database:provision(context, request_id, slot)
         password = account.password,
         authdb = config.app_center.user_authdb,
     })
+    local _conn_guard <close> = setmetatable({}, {
+        __close = function() pcall(connection.disconnect, connection) end,
+    })
+    local _ = _conn_guard
     local ok = pcall(self.ensure_collection, self, connection:getDB(account.name), AppDatabase.initial_collection)
-    connection:disconnect()
     assert(ok, "未能创建应用数据库")
     return account
 end

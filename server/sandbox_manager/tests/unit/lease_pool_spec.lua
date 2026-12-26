@@ -381,4 +381,69 @@ describe("sandbox_manager 租约池与同生共死回收", function()
         assert.are.equal(2, #created)
         assert.is_false(l2.doomed)
     end)
+
+    it("reap_idle 在 resolve_app_owner 让出期间并发增删租约不触发 invalid key to next，且 acquire 透传 resolved_internal_targets", function()
+        local policies = make_policy(4)
+        policies.agent.sandboxes.templates.workspace.resolved_internal_targets = {
+            platform_web = "web-client.skynet-agent-core.svc:18788",
+            platform_web_entry_port = "18788",
+        }
+        local seen_targets
+        on_create = function(spec)
+            seen_targets = spec.resolved_internal_targets
+        end
+        local pool = LeasePool:new(driver, function() return now end)
+        local auth1 = make_auth(policies, "k1")
+        local auth2 = make_auth(policies, "k2", "workspace", { subpath = "u1/p2" })
+        local l1 = pool:acquire(auth1)
+        assert.same({
+            platform_web = "web-client.skynet-agent-core.svc:18788",
+            platform_web_entry_port = "18788",
+        }, seen_targets)
+        pool:finish_exec(l1)
+        local l2 = pool:acquire(auth2)
+        pool:finish_exec(l2)
+
+        -- 构造多个不同 app_id 的租约，并在 resolve_app_owner 让出时删除并新增 pool.leases 键
+        pool.leases["other-hash"] = {
+            lease_hash = "other-hash",
+            app_id = "other-app",
+            template_name = "workspace",
+            lease_key = "ko",
+            owner_uid = "uid-other",
+            idle_timeout_seconds = 60,
+            handle = { lease_hash = "other-hash", containers = {} },
+            active = 0,
+            last_used = now,
+            execs = {},
+            doomed = false,
+        }
+        local orig_resolve = driver.resolve_app_owner
+        local mutated = false
+        driver.resolve_app_owner = function(self_drv, app_id)
+            if not mutated then
+                mutated = true
+                pool.leases[auth1.lease_hash] = nil
+                pool.leases["new-concurrent-hash"] = {
+                    lease_hash = "new-concurrent-hash",
+                    app_id = "new-app",
+                    template_name = "workspace",
+                    lease_key = "kn",
+                    owner_uid = "uid-new",
+                    idle_timeout_seconds = 60,
+                    handle = { lease_hash = "new-concurrent-hash", containers = {} },
+                    active = 1,
+                    last_used = now,
+                    execs = {},
+                    doomed = false,
+                }
+            end
+            return orig_resolve(self_drv, app_id)
+        end
+
+        assert.has_no.errors(function()
+            pool:reap_idle()
+        end)
+        assert.is_table(pool.leases["new-concurrent-hash"])
+    end)
 end)

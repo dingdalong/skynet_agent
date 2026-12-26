@@ -716,7 +716,9 @@ describe("应用中心审批与写入边界", function()
             ai_review = { status = "completed", verdict = "pass", image_id = echo_v2_img },
         }
         local next_id = catalog.submit_release(center, "echo", { name = "Echo" })
-        assert.are.equal(string.rep("c", 32), next_id)
+        assert.are.equal(32, #next_id)
+        assert.is_truthy(next_id:match("^%x+$"))
+        assert.are_not.equal(request_id, next_id)
     end)
 
     it("建库后写库失败重试时按 request_id 幂等建库并一次写入", function()
@@ -988,7 +990,7 @@ describe("应用中心审批与写入边界", function()
         assert.are.equal("ep-1", snap.epoch)
         assert.are.equal(0, snap.revision)
         assert.are.equal("tok-64", snap.apps.agent.token)
-        local expected_pvc = require("k8s_compiler").pvc_name("agent")
+        local expected_pvc = require("k8s.names").pvc_name("agent")
         assert.are.equal(expected_pvc, snap.apps.agent.volume_name)
         assert.is_nil(center:sandbox_policies({}, "k", "ep-1", 0))
 
@@ -1652,6 +1654,153 @@ describe("应用中心审批与写入边界", function()
         })
         assert.is_true(after_rm.ok)
         assert.are.equal("pending_create", after_rm.status)
+
+        -- 11. 管理员经前端 AppCenterCreateAppReq 新建应用也必须进入待审（auto_approved = false）；
+        --     批准立项后重复提交才幂等返回 auto_approved = true；无效名称/简介不分配锁表条目
+        local bad_name_res = center:handle_request({
+            user_id = "u-admin",
+            username = "admin",
+            administrator = true,
+        }, "AppCenterCreateAppReq", { app_id = "brand-new", name = "bad\nname" })
+        assert.are.equal(error_code.fail, bad_name_res.ret)
+        assert.is_nil(center.locks["brand-new"])
+
+        local admin_ui_create = center:handle_request({
+            user_id = "u-admin",
+            username = "admin",
+            administrator = true,
+        }, "AppCenterCreateAppReq", { app_id = "brand-new", name = "Brand New", description = "管理员立项也需审批" })
+        assert.are.equal(error_code.succ, admin_ui_create.ret)
+        assert.is_false(admin_ui_create.auto_approved)
+        assert.is_string(admin_ui_create.request_id)
+        assert.is_falsy(center.documents["brand-new"].created)
+        assert.is_truthy(center.documents["brand-new"].pending_create)
+
+        local approve_admin_new = center:handle_request({
+            user_id = "u-admin",
+            username = "admin",
+            administrator = true,
+        }, "AppCenterReviewCreateReq", {
+            app_id = "brand-new",
+            request_id = admin_ui_create.request_id,
+            approve = true,
+        })
+        assert.are.equal(error_code.succ, approve_admin_new.ret)
+        assert.is_true(center.documents["brand-new"].created)
+
+        local dup_created = center:handle_request({
+            user_id = "u-admin",
+            username = "admin",
+            administrator = true,
+        }, "AppCenterCreateAppReq", { app_id = "brand-new", name = "Brand New" })
+        assert.are.equal(error_code.succ, dup_created.ret)
+        assert.is_true(dup_created.auto_approved)
+
+        -- 12. complete_build 在锁内副作用前复核管理权限：签票后若用户被撤权，核销必须拒绝且不改测试槽
+        user_admins["u-dev"].is_app_admin = true
+        center.documents["revoke-check"] = { _id = "revoke-check", created = true, name = "RevokeCheck" }
+        local rev_ticket = center:platform_issue_build_ticket({}, "agent", agent_key, {
+            app_id = "revoke-check",
+            name = "RevokeCheck",
+            user_id = "u-dev",
+            reset = true,
+        })
+        assert.is_true(rev_ticket.ok)
+        assert.is_true(center:verify_build_ticket({}, center.key, rev_ticket.build_ticket, "revoke-check").ok)
+        -- 模拟用户在构建期间被撤权
+        user_admins["u-dev"].is_app_admin = false
+        local rev_built = center:complete_build({}, center.key, rev_ticket.build_ticket, {
+            app_id = "revoke-check",
+            build_id = rev_ticket.build_id,
+            image = "registry.local/revoke-check:build-1",
+            image_id = pinned,
+            name = "RevokeCheck",
+        })
+        assert.is_false(rev_built.ok)
+        assert.matches("管理权限", rev_built.error)
+        assert.is_nil(center.documents["revoke-check"].test_slot)
+        assert.is_nil(center.build_tickets[rev_ticket.build_ticket])
+    end)
+
+    it("AppCatalog.open 隔离非法文档、_catalog_page 隔离单条损坏记录、_reconcile_all 跳过已彻底下架应用且 register 严校 slot", function()
+        local failure_logs = {}
+        local forked = {}
+        local iso_scope = Scope.new({
+            skynet = {
+                now = function() return 100 end,
+                fork = function(fn)
+                    forked[#forked + 1] = fn
+                end,
+            },
+            ["skynet.cluster"] = {},
+            ["skynet.queue"] = function() return function(fn, ...) return fn(...) end end,
+            ["platform.nodes"] = {},
+            ["app_center.deployment"] = { cleanup_packages = function() end },
+            ["etc.cfg"] = config,
+            log = {
+                info = function() end,
+                failure = function(tag, action, detail)
+                    failure_logs[#failure_logs + 1] = { tag = tag, action = action, detail = detail }
+                end,
+            },
+            rpc = {
+                call_timeout = function(_, _, cmd)
+                    if cmd == "find" then
+                        return error_code.succ, {
+                            { _id = "healthy", created = true, approved = { name = "Healthy" } },
+                            { _id = "BAD_ID!", created = true },
+                            "not-a-table",
+                        }
+                    end
+                    return error_code.succ, 1
+                end,
+            },
+            ["app_center"] = false,
+            ["app_center.app_catalog"] = false,
+        })
+        finally(function() iso_scope:restore() end)
+        pb.clear()
+        protoc.reload()
+        assert.is_true(protobuf.load("../../common/proto", "app_center/schema.proto"))
+
+        local AppCatalog = require("app_center.app_catalog")
+        local c = require("app_center"):new()
+        c.codec:init("app-center")
+        c.apps["app-center"] = { enabled = true, version = "1.12.2" }
+
+        -- 1. AppCatalog.open 跳过坏文档不阻断启动
+        AppCatalog.open(c)
+        assert.is_truthy(c.documents.healthy)
+        assert.is_nil(c.documents["BAD_ID!"])
+        assert.are.equal(2, #failure_logs)
+
+        -- 2. _catalog_page 单条损坏文档在序列化时被 pcall 局部隔离，不连坐健康应用
+        failure_logs = {}
+        c.documents.broken = {
+            _id = "broken",
+            created = true,
+            approved = { name = 12345 }, -- 非字符串导致 protobuf 编码失败
+        }
+        local page = c:handle_request({ administrator = true }, "AppCenterListReq", {})
+        assert.are.equal(error_code.succ, page.ret)
+        local seen = {}
+        for _, item in ipairs(page.catalog) do seen[item.app_id] = true end
+        assert.is_true(seen["app-center"])
+        assert.is_true(seen.healthy)
+        assert.is_nil(seen.broken)
+        assert.are.equal(1, #failure_logs)
+
+        -- 3. _reconcile_all 跳过已彻底下架且无残留资源的应用
+        forked = {}
+        c.documents.broken = nil
+        c.documents.gone = { _id = "gone", removed = true }
+        c:_reconcile_all()
+        assert.are.equal(1, #forked) -- 仅对 healthy 派发，不对已彻底下架的 gone 派发
+
+        -- 4. register 拒绝非法 slot（绝不静默回落 prod）
+        c.documents.healthy.desired = true
+        c.apps.healthy = { app_id = "healthy", key = "secret-k", host = "127.0.0.1" }
+        assert.is_false(c:register({}, "healthy", "secret-k", 18090, "g1", "staging"))
     end)
 
     it("AI 审查跨节点白名单、抽码防落盘、同摘要同名继承、exception_note 透传、非丢损计数与转正剥离", function()

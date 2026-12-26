@@ -191,7 +191,7 @@ local function validate_argv(raw, label)
     local out = {}
     for index, item in pairs(raw) do
         assert(math.type(index) == "integer" and index >= 1 and index <= #raw, label .. " 数组索引无效")
-        assert(type(item) == "string" and #item >= 1 and #item <= 1024 and not item:find("%z"),
+        assert(type(item) == "string" and #item >= 1 and #item <= 1024 and utf8.len(item) and not item:find("%z"),
             label .. " 参数项无效")
         count = count + 1
         out[index] = item
@@ -421,6 +421,7 @@ function M.parse(raw, opts)
             if def.default ~= nil then
                 assert(type(def.default) == "string"
                     and #def.default <= AppEnvironment.MAX_SETTING_VALUE_BYTES
+                    and utf8.len(def.default)
                     and not def.default:find("[%z\r\n]"),
                     def_label .. ".default 必须是有效字符串")
                 assert(not (secret and def.default ~= ""), "部署清单机密参数不能声明默认值: " .. key)

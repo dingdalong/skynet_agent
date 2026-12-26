@@ -363,6 +363,16 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
                 { key = "NOTE", value = "b" },
             })
         end, "重复键")
+        -- 拒绝非法 UTF-8 字节
+        assert.error_matches(function()
+            app_environment.apply_settings(deploy, values, secrets, {
+                { key = "NOTE", value = "bad-\255\254" },
+            })
+        end, "UTF%-8")
+        assert.has_error(function()
+            deploy_manifest.parse(
+                '{"schemaVersion":1,"main":{"schema":"echo.proto"},"settings":{"NOTE":{"title":"备注","default":"bad-\255"}}}')
+        end)
     end)
 
     it("app_center 配置加载并校验 K8s 编排与 sandbox_manager_addr", function()

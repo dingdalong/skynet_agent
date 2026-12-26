@@ -124,4 +124,25 @@ describe("sandbox_manager 鉴权与 subpath 校验", function()
             })
         end, "子路径非法")
     end)
+
+    it("中文 display_name 按 UTF-8 字符边界截断保持合法编码，op 仅在 nil 时默认 exec（拒绝 false）", function()
+        -- 50 个中文字符共 150 字节 -> 截断至 <= 128 字节且仍为合法 UTF-8（42 字 = 126 字节）
+        local long_cn = string.rep("中", 50)
+        local sanitized = Policy.sanitize_display_name(long_cn)
+        assert.is_string(sanitized)
+        assert.is_true(#sanitized <= 128)
+        assert.are.equal(42, utf8.len(sanitized))
+
+        assert.error_matches(function()
+            Policy.authorize(policies, {
+                op = false,
+                app_id = "agent",
+                token = policies.agent.token,
+                template = "workspace",
+                lease_key = "k1",
+                subpath = "aa/p1",
+                channel = "exec",
+            })
+        end, "不支持的沙盒操作")
+    end)
 end)

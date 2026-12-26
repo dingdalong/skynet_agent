@@ -5,9 +5,9 @@ local error_code = require("error_code")
 local enum = require("enum")
 local config = require("etc.cfg")
 local cluster = require("skynet.cluster")
-local crypt = require("skynet.crypt")
 local crypto = require("helper.crypto")
 local nodes = require("platform.nodes")
+local k8s_names = require("k8s.names")
 local log = require("log")
 local Protocol = require("network.protocol")
 local Frame = require("network.frame")
@@ -15,7 +15,6 @@ local Deployment = require("app_center.deployment")
 local AppCatalog = require("app_center.app_catalog")
 local AppEnvironment = require("app_environment")
 local Packages = require("app_center.client_package_store")
-local K8sCompiler = require("k8s_compiler")
 local StoreMeta = require("platform.store_meta")
 
 local HEARTBEAT_TIMEOUT_TICKS = 500
@@ -34,7 +33,6 @@ local MAX_PENDING_BUILD_TICKETS = 256
 ---@field reconciling table
 ---@field platform_syncing table<string, boolean>
 ---@field uncertain table
----@field retired table
 ---@field build_tickets table<string, table>
 ---@field revision integer
 ---@field closed boolean
@@ -68,7 +66,7 @@ function Center:ctor()
     self.apps = {}
     self.test_apps = {}
     self.key, self.epoch, self.gateway, self.sandbox_manager = nil, nil, nil, nil
-    self.documents, self.locks, self.reconciling, self.uncertain, self.retired = {}, {}, {}, {}, {}
+    self.documents, self.locks, self.reconciling, self.uncertain = {}, {}, {}, {}
     self.platform_syncing = {}
     self.build_tickets = {}
     self.revision = 0
@@ -76,6 +74,12 @@ function Center:ctor()
     self.freezing = false
     self.codec = Protocol:new()
     self.package_files = {}
+end
+
+local function assert_cluster_key(expected, actual, message)
+    assert(type(expected) == "string" and expected ~= ""
+        and type(actual) == "string" and crypto.equals(actual, expected),
+        message or "无效的集群凭据")
 end
 
 local function is_identity_app_admin(identity, app_id)
@@ -157,7 +161,7 @@ function Center:_issue_test_url(user_id, username, app_id, as_admin)
         return nil, type(res) == "table" and res.error or "向网关签发测试会话票据失败"
     end
     local port = config.app_center.web_entry_port or 18788
-    local host = K8sCompiler.test_subdomain(app_id, port)
+    local host = k8s_names.test_subdomain(app_id, port)
     return string.format("http://%s:%d/#test-ticket=%s", host, port, res.ticket)
 end
 
@@ -270,7 +274,6 @@ function Center:_reconcile(id)
         local has_prod = doc.approved ~= nil or doc.database ~= nil or self.apps[id] ~= nil
         local needs_revoke = doc.revoke_admins_pending == true
         if not has_test and not has_prod and not needs_revoke then
-            self.retired[id] = true
             return
         end
         if has_test then
@@ -310,7 +313,6 @@ function Center:_reconcile(id)
             end
             AppCatalog.clear_revoke_admins_pending(self, id)
         end
-        self.retired[id] = true
         self:_sync()
         return
     end
@@ -329,7 +331,6 @@ function Center:_reconcile(id)
             self.apps[id] = app
         end
         if skynet.now() >= (app.retry_at or 0) then
-            self.retired[id] = nil
             if app.address and app.enabled and skynet.now() - (app.last_seen or 0) >= HEARTBEAT_TIMEOUT_TICKS then
                 log.failure("app_center", "heartbeat timeout app=" .. id, "last_seen=" .. tostring(app.last_seen))
                 app.address, app.endpoint, app.count, app.enabled = nil, nil, 0, false
@@ -372,8 +373,13 @@ function Center:_reconcile_all()
     for id in pairs(self.test_apps) do ids[id] = true end
     for id in pairs(ids) do
         local doc = self.documents[id]
+        local retired = doc ~= nil and doc.removed == true
+            and not AppCatalog.has_pending_removal(doc)
+            and self.apps[id] == nil
+            and self.test_apps[id] == nil
+            and not self.uncertain[id]
         local awaiting_platform_sync = self.platform_syncing[id] and not (doc and doc.removed)
-        if not self.reconciling[id] and not awaiting_platform_sync then
+        if not retired and not self.reconciling[id] and not awaiting_platform_sync then
             self.reconciling[id] = true
             skynet.fork(function()
                 local ok, err = pcall(AppCatalog.lock(self, id), self._reconcile, self, id)
@@ -426,7 +432,7 @@ function Center:_reconcile_platform_app(spec)
 end
 
 function Center:init()
-    self.key, self.epoch = nodes.key(), crypt.hexencode(crypt.randomkey())
+    self.key, self.epoch = nodes.key(), crypto.random_hex(8)
     cluster.register("center")
     self.codec:init("app-center")
     AppCatalog.open(self)
@@ -493,7 +499,7 @@ function Center:_desired(app, slot)
 end
 
 function Center:directory(_, key, epoch, revision)
-    assert(key == self.key)
+    assert_cluster_key(self.key, key)
     if not self.gateway then self.gateway = cluster.proxy("gateway", "@gateway") end
     if epoch ~= self.epoch or revision ~= self.revision then return self:_snapshot() end
 end
@@ -529,7 +535,7 @@ function Center:_sandbox_policies_snapshot()
             policies[id] = {
                 app_id = id,
                 token = doc.sandbox_token,
-                volume_name = deploy.volume_mount_path and K8sCompiler.pvc_name(id) or nil,
+                volume_name = deploy.volume_mount_path and k8s_names.pvc_name(id) or nil,
                 sandboxes = sandboxes,
             }
         end
@@ -538,7 +544,7 @@ function Center:_sandbox_policies_snapshot()
 end
 
 function Center:sandbox_policies(_, key, epoch, revision)
-    assert(key == self.key)
+    assert_cluster_key(self.key, key)
     if not self.sandbox_manager then
         local ok, proxy = pcall(cluster.proxy, "sandbox_manager", "@sandbox_manager")
         if ok then self.sandbox_manager = proxy end
@@ -568,9 +574,14 @@ function Center:_sync()
 end
 
 function Center:register(_, id, key, port, generation, slot)
+    if slot ~= nil and slot ~= "prod" and slot ~= "test" then
+        return false
+    end
     local norm_slot = slot == "test" and "test" or "prod"
     local app = norm_slot == "test" and self.test_apps[id] or self.apps[id]
-    if not app or not app.key or app.key ~= key or not app.host or not self:_desired(app, norm_slot)
+    if not app or type(app.key) ~= "string" or app.key == ""
+        or type(key) ~= "string" or not crypto.equals(app.key, key)
+        or not app.host or not self:_desired(app, norm_slot)
         or self.freezing or app.transition == "disabling" then
         return false
     end
@@ -661,6 +672,12 @@ function Center:platform_create_app(_, caller_app_id, caller_key, args)
     if type(args) ~= "table" or not Frame.valid_app(args.app_id) or Frame.is_reserved_app(args.app_id) then
         return { ok = false, error = "应用 ID 无效" }
     end
+    if not AppCatalog.valid_app_name(args.name) then
+        return { ok = false, error = "应用名称无效" }
+    end
+    if not AppCatalog.valid_description(args.description) then
+        return { ok = false, error = "应用简介无效" }
+    end
     local perm = self:_check_user_permission(args.user_id, args.app_id)
     if not perm.ok then return { ok = false, error = perm.error or "用户身份无效" } end
     local ok, res = pcall(AppCatalog.lock(self, args.app_id), function()
@@ -672,11 +689,7 @@ function Center:platform_create_app(_, caller_app_id, caller_key, args)
         }, {
             user_id = perm.user_id,
             username = perm.username,
-            -- Agent 侧入口绝不自动批准新建应用立项，须经人工在应用中心审批。
-            is_center_admin = false,
-        }, function(uid, aid)
-            return self:_grant_app_admin(uid, aid)
-        end)
+        })
     end)
     if not ok then
         local msg = extract_error_message(res, "提交立项申请失败")
@@ -697,6 +710,9 @@ function Center:platform_issue_build_ticket(_, caller_app_id, caller_key, args)
     if AppCatalog.is_platform_app(args.app_id) then
         return { ok = false, error = "平台内置应用不可部署业务测试槽" }
     end
+    if args.as_admin ~= nil and type(args.as_admin) ~= "boolean" then
+        return { ok = false, error = "as_admin 必须是布尔值" }
+    end
     local app_id = args.app_id
     local perm = self:_check_user_permission(args.user_id, app_id)
     if not perm.ok then return { ok = false, error = perm.error or "用户身份无效" } end
@@ -705,7 +721,6 @@ function Center:platform_issue_build_ticket(_, caller_app_id, caller_key, args)
         assert(not self.freezing and not self.closed, "节点正在关闭")
         AppCatalog.refresh(self, app_id)
         local doc = self.documents[app_id]
-        local just_created = false
         if not AppCatalog.is_created(doc) then
             local name = (type(args.name) == "string" and args.name ~= "" and args.name) or app_id
             local create_res = AppCatalog.request_create(self, app_id, {
@@ -714,11 +729,7 @@ function Center:platform_issue_build_ticket(_, caller_app_id, caller_key, args)
             }, {
                 user_id = perm.user_id,
                 username = perm.username,
-                -- Agent 仅协助提交立项申请，即使发起者是超管也必须经人工在应用中心 UI 显式批准。
-                is_center_admin = false,
-            }, function(uid, aid)
-                return self:_grant_app_admin(uid, aid)
-            end)
+            })
             if create_res.status == "pending_create" then
                 return {
                     ok = true,
@@ -728,15 +739,18 @@ function Center:platform_issue_build_ticket(_, caller_app_id, caller_key, args)
                     request_id = create_res.request_id,
                 }
             end
-            just_created = true
         end
-        if not just_created and not perm.is_app_admin then
+        if not perm.is_app_admin then
             error("当前用户不是该应用的管理员，无权部署测试槽", 0)
         end
         local now = os.time()
         self:_prune_build_tickets(now)
         local ticket = crypto.random_hex(32)
         local build_id = crypto.random_hex(16)
+        local as_admin = true
+        if args.as_admin ~= nil then
+            as_admin = args.as_admin
+        end
         self.build_tickets[ticket] = {
             app_id = app_id,
             build_id = build_id,
@@ -744,7 +758,7 @@ function Center:platform_issue_build_ticket(_, caller_app_id, caller_key, args)
             username = perm.username,
             name = type(args.name) == "string" and args.name ~= "" and args.name or nil,
             reset = args.reset == true,
-            as_admin = args.as_admin ~= false,
+            as_admin = as_admin,
             created_at = now,
             expires_at = now + BUILD_TICKET_TTL_SECONDS,
             verified = false,
@@ -768,7 +782,7 @@ end
 
 ---App Builder 内部 RPC：上传开始前回查验证一次性 build_ticket，拒绝无效/过期/重放票据。
 function Center:verify_build_ticket(_, key, ticket, app_id)
-    assert(key == self.key, "无效的集群凭据")
+    assert_cluster_key(self.key, key)
     if self.freezing or self.closed then return { ok = false, error = "应用中心正在关闭" } end
     if type(ticket) ~= "string" or #ticket ~= 64 then
         return { ok = false, error = "无效构建票据" }
@@ -793,7 +807,7 @@ end
 
 ---App Builder 内部 RPC：在 crane append 推镜之前预检测试槽资源额度，超额直接提交审批并核销票据，避免推送废镜像。
 function Center:precheck_build(_, key, ticket, app_id, deploy)
-    assert(key == self.key, "无效的集群凭据")
+    assert_cluster_key(self.key, key)
     if self.freezing or self.closed then return { ok = false, error = "应用中心正在关闭" } end
     if type(ticket) ~= "string" or type(app_id) ~= "string" then
         return { ok = false, error = "无效构建预检参数" }
@@ -839,7 +853,7 @@ end
 
 ---App Builder 内部 RPC：持同一 build_ticket 直报不可变 @sha256 镜像摘要、核销票据并启动测试槽。
 function Center:complete_build(_, key, ticket, report)
-    assert(key == self.key, "无效的集群凭据")
+    assert_cluster_key(self.key, key)
     if self.freezing or self.closed then return { ok = false, error = "应用中心正在关闭" } end
     if type(ticket) ~= "string" or type(report) ~= "table" then
         return { ok = false, error = "无效构建回报" }
@@ -885,6 +899,10 @@ function Center:complete_build(_, key, ticket, report)
     local ok_apply, result = pcall(AppCatalog.lock(self, app_id), function()
         assert(not self.freezing and not self.closed, "节点正在关闭")
         AppCatalog.refresh(self, app_id)
+        local perm = self:_check_user_permission(info.user_id, app_id)
+        if not perm.ok or not perm.is_app_admin then
+            error(perm.error or "当前用户已失去该应用管理权限，无法部署测试槽", 0)
+        end
         local quota_pending = AppCatalog.check_or_request_test_quota(self, app_id, packaged.deploy, {
             user_id = info.user_id,
             username = info.username,
@@ -1236,102 +1254,117 @@ function Center:_catalog_page(identity, after)
     local count = 0
     for _, id in ipairs(ids) do
         if id > after then
-            local doc, app = self.documents[id], self.apps[id]
-            local test_app = self.test_apps[id]
-            local approved = doc and not doc.removed and doc.approved or nil
-            local catalog, service
-            local online = app and app.enabled or false
-            if id == "app-center" then
-                catalog = {
-                    app_id = id,
-                    name = "应用中心",
-                    online = true,
-                    version = app.version,
-                    developer = "平台内置",
-                }
-                if administrator then
-                    service = {
-                        app_id = id,
-                        name = catalog.name,
-                        instances = 1,
-                        enabled = true,
-                        created = true,
-                        is_app_admin = true,
-                    }
-                end
-            elseif doc then
-                if approved then
+            local prev_cat_n = #page.catalog
+            local prev_svc_n = #page.services
+            local previous = page.next_app_id
+            local ok_entry, entry_status = pcall(function()
+                local doc, app = self.documents[id], self.apps[id]
+                local test_app = self.test_apps[id]
+                local approved = doc and not doc.removed and doc.approved or nil
+                local catalog, service
+                local online = app and app.enabled or false
+                if id == "app-center" then
                     catalog = {
                         app_id = id,
-                        name = approved.name,
-                        online = online,
-                        version = online and app.version or nil,
-                        client = approved.client,
-                        developer = catalog_developer(id, doc),
+                        name = "应用中心",
+                        online = true,
+                        version = app.version,
+                        developer = "平台内置",
                     }
+                    if administrator then
+                        service = {
+                            app_id = id,
+                            name = catalog.name,
+                            instances = 1,
+                            enabled = true,
+                            created = true,
+                            is_app_admin = true,
+                        }
+                    end
+                elseif doc then
+                    if approved then
+                        catalog = {
+                            app_id = id,
+                            name = approved.name,
+                            online = online,
+                            version = online and app.version or nil,
+                            client = approved.client,
+                            developer = catalog_developer(id, doc),
+                        }
+                    end
+                    local app_admin = is_identity_app_admin(identity, id)
+                    local own_pending_create = doc.pending_create ~= nil
+                        and doc.pending_create.applicant_user_id == identity.user_id
+                    local visible_state = not doc.removed or doc.pending ~= nil or doc.pending_create ~= nil
+                        or doc.test_slot ~= nil or doc.pending_test_quota ~= nil or app ~= nil or doc.created == true
+                    if visible_state and (administrator or app_admin or own_pending_create) then
+                        local version = approved or doc.pending or doc.test_slot or doc.pending_create
+                            or doc.approved or doc.last
+                        local display_name = (version and version.name) or doc.name or id
+                        service = {
+                            app_id = id,
+                            name = display_name,
+                            description = doc.description,
+                            created = AppCatalog.is_created(doc),
+                            is_app_admin = app_admin,
+                            approved = approved,
+                            pending = doc.pending,
+                            pending_create = doc.pending_create,
+                            test_slot = build_test_slot_view(doc.test_slot, test_app),
+                            test_quota = AppCatalog.effective_test_quota(doc),
+                            pending_test_quota = doc.pending_test_quota,
+                            last = doc.last,
+                            instances = app and app.count or 0,
+                            enabled = online,
+                            can_set_enabled = AppCatalog.can_set_enabled(doc),
+                            desired = doc.desired,
+                            transition = app and app.transition,
+                            settings = AppEnvironment.mask_settings(
+                                approved and approved.deploy,
+                                doc.pending and doc.pending.deploy,
+                                doc.settings,
+                                doc.secret_keys
+                            ),
+                            test_settings = AppEnvironment.mask_settings(
+                                doc.test_slot and doc.test_slot.deploy,
+                                nil,
+                                doc.test_settings,
+                                doc.test_secret_keys
+                            ),
+                        }
+                    end
                 end
-                local app_admin = is_identity_app_admin(identity, id)
-                local own_pending_create = doc.pending_create ~= nil
-                    and doc.pending_create.applicant_user_id == identity.user_id
-                local visible_state = not doc.removed or doc.pending ~= nil or doc.pending_create ~= nil
-                    or doc.test_slot ~= nil or doc.pending_test_quota ~= nil or app ~= nil or doc.created == true
-                if visible_state and (administrator or app_admin or own_pending_create) then
-                    local version = approved or doc.pending or doc.test_slot or doc.pending_create
-                        or doc.approved or doc.last
-                    local display_name = (version and version.name) or doc.name or id
-                    service = {
-                        app_id = id,
-                        name = display_name,
-                        description = doc.description,
-                        created = AppCatalog.is_created(doc),
-                        is_app_admin = app_admin,
-                        approved = approved,
-                        pending = doc.pending,
-                        pending_create = doc.pending_create,
-                        test_slot = build_test_slot_view(doc.test_slot, test_app),
-                        test_quota = AppCatalog.effective_test_quota(doc),
-                        pending_test_quota = doc.pending_test_quota,
-                        last = doc.last,
-                        instances = app and app.count or 0,
-                        enabled = online,
-                        can_set_enabled = AppCatalog.can_set_enabled(doc),
-                        desired = doc.desired,
-                        transition = app and app.transition,
-                        settings = AppEnvironment.mask_settings(
-                            approved and approved.deploy,
-                            doc.pending and doc.pending.deploy,
-                            doc.settings,
-                            doc.secret_keys
-                        ),
-                        test_settings = AppEnvironment.mask_settings(
-                            doc.test_slot and doc.test_slot.deploy,
-                            nil,
-                            doc.test_settings,
-                            doc.test_secret_keys
-                        ),
-                    }
+                if not catalog and not service then
+                    return "skip"
                 end
-            end
-            if catalog or service then
-                if catalog then page.catalog[#page.catalog + 1] = catalog end
-                if service then page.services[#page.services + 1] = service end
-                local previous = page.next_app_id
+                if catalog then page.catalog[prev_cat_n + 1] = catalog end
+                if service then page.services[prev_svc_n + 1] = service end
                 page.next_app_id = id
                 -- 常规分页按单帧无分片阈值（192 KiB）控制；单条极限记录放宽至整包上限（4 MiB）交由网关透明分片下发。
                 local encoded_len = #self.codec:encode_body("AppCenterListRes", page) + 6 + #"app-center"
                 if count == 0 then
                     if encoded_len > limits.max_message_bytes then
-                        return failure("应用目录单条记录超过消息上限")
+                        error("应用目录单条记录超过消息上限", 0)
                     end
                     count = 1
+                    return "added"
                 elseif count == 64 or encoded_len > page_target_bytes then
-                    if catalog then table.remove(page.catalog) end
-                    if service then table.remove(page.services) end
-                    page.next_app_id = previous
-                    return page
+                    return "full"
                 else
                     count = count + 1
+                    return "added"
                 end
+            end)
+            if not ok_entry then
+                while #page.catalog > prev_cat_n do table.remove(page.catalog) end
+                while #page.services > prev_svc_n do table.remove(page.services) end
+                page.next_app_id = previous
+                log.failure("app_center", "catalog_page app=" .. id, entry_status)
+            elseif entry_status == "full" then
+                while #page.catalog > prev_cat_n do table.remove(page.catalog) end
+                while #page.services > prev_svc_n do table.remove(page.services) end
+                page.next_app_id = previous
+                return page
             end
         end
     end
@@ -1406,14 +1439,20 @@ function Center:handle_request(identity, name, args)
     end
 
     if name == "AppCenterCreateAppReq" then
+        if not Frame.valid_app(args.app_id) or Frame.is_reserved_app(args.app_id) then
+            return failure("应用 ID 无效")
+        end
+        if not AppCatalog.valid_app_name(args.name) then
+            return failure("应用名称无效")
+        end
+        if not AppCatalog.valid_description(args.description) then
+            return failure("应用简介无效")
+        end
         return self:_manage(args.app_id, function(center, id)
             local res = AppCatalog.request_create(center, id, args, {
                 user_id = identity.user_id,
                 username = identity.username,
-                is_center_admin = administrator,
-            }, function(uid, aid)
-                return center:_grant_app_admin(uid, aid)
-            end)
+            })
             return {
                 ret = error_code.succ,
                 request_id = res.request_id,
@@ -1539,7 +1578,8 @@ function Center:_change(app, enabled)
 end
 
 function Center:request(_, key, generation, identity, body)
-    assert(key == self.key and generation == self.epoch, "无效的目录请求")
+    assert_cluster_key(self.key, key, "无效的目录请求")
+    assert(generation == self.epoch, "无效的目录请求")
     local name, args = self.codec:decode_body(body, "Req")
     local response = self:handle_request(identity, name, args)
     return self.codec:encode_body(name:gsub("Req$", "Res"), response)

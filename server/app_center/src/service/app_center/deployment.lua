@@ -1,5 +1,5 @@
 local skynet = require("skynet")
-local crypt = require("skynet.crypt")
+local crypto = require("helper.crypto")
 local json = require("cjson")
 local process_runner = require("helper.process_runner")
 local config = require("etc.cfg")
@@ -109,7 +109,7 @@ end
 
 function Deployment.package(app, opts)
     validate_app(app)
-    local extract_id = crypt.hexencode(crypt.randomkey())
+    local extract_id = crypto.random_hex(8)
     local payload = {
         action = "package",
         app_id = app.app_id,
@@ -130,6 +130,7 @@ end
 
 function Deployment.manage(app, action, extra)
     validate_app(app)
+    assert(app.slot == nil or app.slot == "prod" or app.slot == "test", "应用槽位无效")
     local payload = {
         action = action,
         app_id = app.app_id,
@@ -144,9 +145,11 @@ end
 
 function Deployment.logs(app_id, tail_lines)
     assert(Frame.valid_app(app_id) and not Frame.is_reserved_app(app_id), "应用 ID 无效")
-    local lines = math.tointeger(tail_lines) or 100
-    if lines < 1 then lines = 1 end
-    if lines > 500 then lines = 500 end
+    local lines = 100
+    if tail_lines ~= nil then
+        lines = type(tail_lines) == "number" and math.tointeger(tail_lines) or nil
+        assert(lines and lines >= 1 and lines <= 500, "日志行数须为 1–500 的整数")
+    end
     return run_container({
         action = "logs",
         app_id = app_id,

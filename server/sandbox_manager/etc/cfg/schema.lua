@@ -3,13 +3,13 @@ local Schema = {}
 function Schema.env(loader)
     local env = {}
     local bind_host = loader.env("CLUSTER_BIND_HOST")
-    local cluster_port = loader.env("SANDBOX_MANAGER_CLUSTER_PORT")
+    local cluster_port = loader.env_number("SANDBOX_MANAGER_CLUSTER_PORT")
     local center_addr = loader.cluster_peer("APP_CENTER_ADDR", "APP_CENTER_PORT")
     local key_file = loader.env("CLUSTER_KEY_FILE")
-    if bind_host or cluster_port or center_addr or key_file then
+    if bind_host or cluster_port ~= nil or center_addr or key_file then
         env.cluster = {
             bind_host = bind_host,
-            port = cluster_port and (tonumber(cluster_port) or cluster_port) or nil,
+            port = cluster_port,
             key_file = key_file,
         }
         if center_addr then

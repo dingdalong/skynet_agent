@@ -136,9 +136,14 @@ describe("sandbox_manager.driver_k8s", function()
     end)
 
     it("resolve_app_owner 与 check_group 返回三态，destroy_group 按租约标签删除并透出结果", function()
-        local get_reply, get_err, del_calls, del_ok, del_err = nil, nil, {}, true, ""
+        local get_reply, get_err, del_calls, del_ok, del_err, failure_logs = nil, nil, {}, true, "", {}
         local driver_scope = Scope.new({
             skynet = { now = function() return 100 end, sleep = function() end },
+            log = {
+                failure = function(tag, action, detail)
+                    failure_logs[#failure_logs + 1] = { tag = tag, action = action, detail = detail }
+                end,
+            },
             ["k8s.kubectl"] = {
                 get_json = function() return get_reply, get_err end,
                 delete = function(ns, resource, target, opts)
@@ -238,6 +243,10 @@ describe("sandbox_manager.driver_k8s", function()
             local ok2, err2 = drv:destroy_group("1122334455667788")
             assert.is_false(ok2)
             assert.are.equal("apiserver unavailable", err2)
+
+            drv:cleanup_orphans()
+            assert.are.equal(1, #failure_logs)
+            assert.are.equal("cleanup_orphans", failure_logs[1].action)
         end)
         driver_scope:restore()
         assert.is_true(ok_test, tostring(test_err))

@@ -191,6 +191,7 @@ function LeasePool:acquire(auth)
             display_name = auth.display_name,
             volume_name = auth.app_policy.volume_name,
             template = auth.template,
+            resolved_internal_targets = auth.resolved_internal_targets,
             owner = owner,
         })
         self.pending_creates[lease_hash] = nil
@@ -262,12 +263,19 @@ end
 ---统一空闲回收、归属应用已下线清理与失败删除重试。
 function LeasePool:reap_idle()
     local now = self.now()
-    local owner_by_app = {}
+    -- 先快照待查 app_id，避免在遍历 self.leases 期间因 resolve_app_owner 让出触发并发修改崩溃。
+    local app_ids = {}
+    local seen_apps = {}
     for _, lease in pairs(self.leases) do
-        if not lease.doomed and lease.active == 0 and owner_by_app[lease.app_id] == nil then
-            local owner, state = self.driver:resolve_app_owner(lease.app_id)
-            owner_by_app[lease.app_id] = { owner = owner, state = state }
+        if not lease.doomed and lease.active == 0 and not seen_apps[lease.app_id] then
+            seen_apps[lease.app_id] = true
+            app_ids[#app_ids + 1] = lease.app_id
         end
+    end
+    local owner_by_app = {}
+    for _, app_id in ipairs(app_ids) do
+        local owner, state = self.driver:resolve_app_owner(app_id)
+        owner_by_app[app_id] = { owner = owner, state = state }
     end
 
     local candidates = {}

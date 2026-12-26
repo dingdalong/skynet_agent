@@ -5,6 +5,7 @@ local socket = require("skynet.socket")
 local cluster = require("skynet.cluster")
 local errno = require("posix.errno")
 local unistd = require("posix.unistd")
+local crypto = require("helper.crypto")
 local process_runner = require("helper.process_runner")
 local nodes = require("platform.nodes")
 local rpc = require("rpc")
@@ -119,11 +120,6 @@ function SandboxManager:init()
     assert(snapshot, "沙盒策略目录未就绪")
     self:_apply_policies(snapshot)
 
-    local allowed_host = config.listen_host == "127.0.0.1"
-        or config.listen_host == "::1"
-        or config.listen_host == "0.0.0.0"
-        or (type(config.pod_ip) == "string" and config.pod_ip ~= "" and config.listen_host == config.pod_ip)
-    assert(allowed_host, "Sandbox Manager 监听地址无效")
     self.listen_id = assert(socket.listen(config.listen_host, config.port))
     socket.start(self.listen_id, function(fd, addr)
         self:_accept(fd, addr)
@@ -156,7 +152,8 @@ end
 ---@param snapshot table
 ---@return boolean
 function SandboxManager:update_policies(_, key, snapshot)
-    assert(key == self.key, "无效的集群凭据")
+    assert(type(self.key) == "string" and self.key ~= ""
+        and type(key) == "string" and crypto.equals(key, self.key), "无效的集群凭据")
     if self.epoch and self.epoch ~= snapshot.epoch then
         return false
     end
@@ -244,9 +241,7 @@ function SandboxManager:_run_exec(fd, auth)
     local out_fd, err_fd = child:fds()
     local open_out = out_fd and out_fd >= 0 and out_fd or nil
     local open_err = err_fd and err_fd >= 0 and err_fd or nil
-    if open_out then process_runner.set_nonblocking(open_out) end
-    if open_err then process_runner.set_nonblocking(open_err) end
-    local in_fd = child:stdin_fd()
+    local in_fd = nil
     local exec_done = false
     local client_closed = false
     local stdin_eof_sent = false
@@ -282,6 +277,7 @@ function SandboxManager:_run_exec(fd, auth)
         end
     end
 
+    -- 取得子进程 fd 后立即建立 <close> 守卫，确保后续 set_nonblocking / stdin_fd 等抛错时不泄漏管道 fd。
     local exec_guard <close> = setmetatable({}, {
         __close = function()
             exec_done = true
@@ -291,6 +287,11 @@ function SandboxManager:_run_exec(fd, auth)
             finish_once()
         end,
     })
+    local _ = exec_guard
+
+    if open_out then process_runner.set_nonblocking(open_out) end
+    if open_err then process_runner.set_nonblocking(open_err) end
+    in_fd = child:stdin_fd()
 
     exec_id = self.lease_pool:register_exec(lease, function()
         client_closed = true

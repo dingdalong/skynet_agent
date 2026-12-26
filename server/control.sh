@@ -15,7 +15,7 @@ kctl() {
 }
 
 usage() {
-    echo '用法: control.sh status|stop|force-stop|hotfix <gateway|app-center|app-builder|sandbox-manager|应用ID> <源码文件>...' >&2
+    echo '用法: control.sh status|stop|force-stop|hotfix <gateway|app-center|sandbox-manager|平台应用ID> <源码文件>...' >&2
     exit 1
 }
 
@@ -142,11 +142,18 @@ $relative"
     return 1
 }
 
-wait_ns_pods_zero() {
+wait_pods_zero() {
     target_ns=$1
+    selector=$2
+    timeout_sec=${3:-60}
+    max_attempts=$((timeout_sec * 2))
     attempt=0
-    while [ "$attempt" -lt 90 ]; do
-        count=$(kctl -n "$target_ns" get pods --no-headers 2>/dev/null | wc -l | tr -d ' ')
+    while [ "$attempt" -lt "$max_attempts" ]; do
+        if [ -n "$selector" ]; then
+            count=$(kctl -n "$target_ns" get pods -l "$selector" --no-headers 2>/dev/null | wc -l | tr -d ' ')
+        else
+            count=$(kctl -n "$target_ns" get pods --no-headers 2>/dev/null | wc -l | tr -d ' ')
+        fi
         [ "$count" -eq 0 ] && return 0
         attempt=$((attempt + 1))
         sleep 0.5
@@ -163,25 +170,37 @@ case "${1:-status}" in
         ;;
     stop)
         if kctl get ns "$core_ns" >/dev/null 2>&1; then
-            # 停服顺序：先停入口和沙盒/应用控制面（SIGTERM 由底座入口脚本翻译为 skynet-stop 优雅排空），最后停 MongoDB。
-            for dep in local-entry web-client app-builder app-center sandbox-manager gateway; do
+            # ① 先停入口、构建器、沙盒管理器与 App Center，让 App Center 在 Gateway/MongoDB 在线窗口内尽量排空应用（最多等 100s）。
+            for dep in local-entry web-client app-builder sandbox-manager app-center; do
                 if kctl -n "$core_ns" get "deployment/$dep" >/dev/null 2>&1; then
                     kctl -n "$core_ns" scale "deployment/$dep" --replicas=0 >/dev/null
                 fi
             done
+            if ! wait_pods_zero "$core_ns" "skynet.io/component=app-center" 100; then
+                echo "警告：等待 app-center 退出超时（100s），继续执行兜底停服" >&2
+            fi
+            # ② 兜底缩容应用命名空间残留 Deployment 并清理残留沙盒 Pod（最多等 60s，超时告警后继续）。
             if kctl get ns "$apps_ns" >/dev/null 2>&1; then
                 for dep in $(kctl -n "$apps_ns" get deploy -o name 2>/dev/null || true); do
                     kctl -n "$apps_ns" scale "$dep" --replicas=0 >/dev/null 2>&1 || true
                 done
                 kctl -n "$apps_ns" delete pods -l skynet.io/role=sandbox --grace-period=2 --ignore-not-found >/dev/null 2>&1 || true
+                if ! wait_pods_zero "$apps_ns" "" 60; then
+                    echo "警告：等待 $apps_ns 残留 Pod 退出超时（60s），继续停服" >&2
+                fi
             fi
+            # ③ 缩容 Gateway 并等待退出，刷回在线持久化会话（最多等 60s，超时告警后继续，避免留下 MongoDB 未停）。
+            if kctl -n "$core_ns" get deployment/gateway >/dev/null 2>&1; then
+                kctl -n "$core_ns" scale deployment/gateway --replicas=0 >/dev/null
+                if ! wait_pods_zero "$core_ns" "skynet.io/component=gateway" 60; then
+                    echo "警告：等待 gateway 退出超时（60s），继续停止 MongoDB" >&2
+                fi
+            fi
+            # ④ 最后缩容 MongoDB 并等待核心命名空间全部 Pod 归零（超时 60s 报错退出）。
             if kctl -n "$core_ns" get statefulset/mongodb >/dev/null 2>&1; then
                 kctl -n "$core_ns" scale statefulset/mongodb --replicas=0 >/dev/null
             fi
-            wait_ns_pods_zero "$core_ns" || { echo "等待 $core_ns Pod 停止超时" >&2; exit 1; }
-            if kctl get ns "$apps_ns" >/dev/null 2>&1; then
-                wait_ns_pods_zero "$apps_ns" || true
-            fi
+            wait_pods_zero "$core_ns" "" 60 || { echo "等待 $core_ns Pod 停止超时" >&2; exit 1; }
         fi
         ;;
     force-stop)

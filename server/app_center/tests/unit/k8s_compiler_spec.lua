@@ -1,4 +1,5 @@
 local compiler = require("k8s_compiler")
+local names = require("k8s.names")
 local json = require("cjson")
 
 describe("k8s_compiler", function()
@@ -77,8 +78,9 @@ describe("k8s_compiler", function()
             },
         }
 
-        local hash = compiler.app_hash("agent")
-        assert.are.equal("app-" .. hash .. ".skynet-agent-apps.svc", compiler.app_host("agent", "skynet-agent-apps"))
+        assert.is_nil(compiler.app_hash)
+        local hash = names.app_hash("agent")
+        assert.are.equal("app-" .. hash .. ".skynet-agent-apps.svc", names.app_host("agent", "skynet-agent-apps"))
 
         local svc = compiler.app_service(opts)
         assert.is_nil(svc.spec.clusterIP)
@@ -173,7 +175,7 @@ describe("k8s_compiler", function()
 
         local sb_policies = compiler.sandbox_network_policies(opts)
         assert.are.equal(2, #sb_policies)
-        local hash = compiler.app_hash("agent")
+        local hash = names.app_hash("agent")
         local iso_np, ws_np = sb_policies[1], sb_policies[2]
 
         assert.are.equal("sb-" .. hash .. "-isolated", iso_np.metadata.name)
@@ -202,7 +204,7 @@ describe("k8s_compiler", function()
     it("编译测试槽隔离资源、平台应用 app-builder 出网与沙盒 platform_web 内部目标", function()
         local long_app_id = "a" .. string.rep("-b", 31) -- 63 字符上限
         assert.are.equal(63, #long_app_id)
-        local sub = compiler.test_subdomain(long_app_id, 18788)
+        local sub = names.test_subdomain(long_app_id, 18788)
         assert.is_true(#sub <= 63)
         assert.is_truthy(sub:match("^skynet%-test%-[0-9a-f]+%-18788%.localhost$"))
 
@@ -228,7 +230,7 @@ describe("k8s_compiler", function()
             env = test_env,
             deploy = { schema = "notes/schema.proto", volume_mount_path = "/data" },
         }
-        local hash = compiler.app_hash("notes")
+        local hash = names.app_hash("notes")
         local test_dep = compiler.deployment(test_opts)
         assert.are.equal("app-test-" .. hash, test_dep.metadata.name)
         assert.are.equal("app-test", test_dep.spec.selector.matchLabels["skynet.io/role"])

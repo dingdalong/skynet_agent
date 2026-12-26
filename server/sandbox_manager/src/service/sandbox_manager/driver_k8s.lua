@@ -4,6 +4,7 @@ local skynet = require("skynet")
 local json = require("cjson")
 local kubectl = require("k8s.kubectl")
 local names = require("k8s.names")
+local log = require("log")
 
 local READY_POLL_TICKS = 20
 local FATAL_WAIT_REASONS = {
@@ -270,11 +271,14 @@ end
 
 function K8sDriver:cleanup_orphans()
     local selector = "skynet.io/sandbox-manager=" .. self.project
-    kubectl.delete(self.apps_namespace, "pod", nil, self:_kubectl_opts({
+    local ok, err = kubectl.delete(self.apps_namespace, "pod", nil, self:_kubectl_opts({
         selector = selector,
         grace_period = 2,
         wait = false,
     }))
+    if not ok then
+        log.failure("sandbox_manager", "cleanup_orphans", err)
+    end
 end
 
 ---查找应用当前运行中的主 Pod（作为沙盒 Pod 的 ownerReference 归属对象）。

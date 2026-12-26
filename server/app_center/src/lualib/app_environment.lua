@@ -139,6 +139,7 @@ function M.apply_settings(deploy, current_values, current_secrets, inputs, opts)
             else
                 local value = item.value
                 assert(type(value) == "string", "参数值必须是字符串: " .. key)
+                assert(utf8.len(value), "参数值必须是合法 UTF-8: " .. key)
                 assert(not value:find("[%z\r\n]"), "参数值不能包含 NUL 或换行: " .. key)
                 assert(#value <= M.MAX_SETTING_VALUE_BYTES, "参数值超过 4 KiB 上限: " .. key)
                 if def.secret and value == "" then

@@ -275,7 +275,7 @@ export async function verifyClientPackages({
             "rollout",
             "status",
             "deployment/app-center",
-            "--timeout=90s",
+            "--timeout=180s",
         );
         await until(
             async () => (await ask("AppCenterListReq")).ret === 1,

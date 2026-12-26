@@ -30,18 +30,6 @@ M.BLOCKED_IPV4_CIDRS = {
     "240.0.0.0/4",
 }
 
-M.app_hash = names.app_hash
-M.app_name = names.app_name
-M.test_app_name = names.test_app_name
-M.normalize_slot = names.normalize_slot
-M.slot_role = names.slot_role
-M.slot_app_name = names.slot_app_name
-M.env_secret_name = names.env_secret_name
-M.pvc_name = names.pvc_name
-M.sandbox_policy_name = names.sandbox_policy_name
-M.app_host = names.app_host
-M.test_subdomain = names.test_subdomain
-
 local function slot_labels(project, app_id, slot, extra)
     local norm = names.normalize_slot(slot)
     local role = names.slot_role(norm)
@@ -186,7 +174,7 @@ function M.app_service(opts)
         apiVersion = "v1",
         kind = "Service",
         metadata = {
-            name = M.slot_app_name(opts.app_id, slot),
+            name = names.slot_app_name(opts.app_id, slot),
             namespace = opts.apps_namespace,
             labels = labels,
         },
@@ -223,7 +211,7 @@ function M.runtime_secret(opts)
         kind = "Secret",
         immutable = true,
         metadata = {
-            name = M.env_secret_name(opts.app_id, env_hash, slot),
+            name = names.env_secret_name(opts.app_id, env_hash, slot),
             namespace = opts.apps_namespace,
             labels = labels,
         },
@@ -257,7 +245,7 @@ function M.pvc(opts)
         apiVersion = "v1",
         kind = "PersistentVolumeClaim",
         metadata = {
-            name = M.pvc_name(opts.app_id, slot),
+            name = names.pvc_name(opts.app_id, slot),
             namespace = opts.apps_namespace,
             labels = labels,
         },
@@ -274,11 +262,11 @@ function M.deployment(opts)
     local role = names.slot_role(slot)
     local deploy = type(opts.deploy) == "table" and opts.deploy or {}
     local labels = slot_labels(opts.project, opts.app_id, slot)
-    local name = M.slot_app_name(opts.app_id, slot)
+    local name = names.slot_app_name(opts.app_id, slot)
     local env_secret_name = opts.env_secret_name
     if not env_secret_name then
         local env_hash = opts.env_hash or (type(opts.env) == "table" and M.env_hash(opts.env) or nil)
-        env_secret_name = M.env_secret_name(opts.app_id, assert(env_hash, "缺少 env_hash 或 env_secret_name"), slot)
+        env_secret_name = names.env_secret_name(opts.app_id, assert(env_hash, "缺少 env_hash 或 env_secret_name"), slot)
     end
     local memory_mib = math.tointeger(deploy.memory_mib) or 512
     local is_platform = opts.is_platform_app == true
@@ -327,7 +315,7 @@ function M.deployment(opts)
         volumes[#volumes + 1] = {
             name = "app-vol",
             persistentVolumeClaim = {
-                claimName = M.pvc_name(opts.app_id, slot),
+                claimName = names.pvc_name(opts.app_id, slot),
             },
         }
         volume_mounts[#volume_mounts + 1] = {
@@ -559,7 +547,7 @@ function M.app_network_policy(opts)
         apiVersion = "networking.k8s.io/v1",
         kind = "NetworkPolicy",
         metadata = {
-            name = M.slot_app_name(opts.app_id, slot),
+            name = names.slot_app_name(opts.app_id, slot),
             namespace = opts.apps_namespace,
             labels = labels,
         },
@@ -614,7 +602,7 @@ function M.sandbox_network_policies(opts)
     end
     table.sort(tpl_names)
 
-    local app_hash = M.app_hash(opts.app_id)
+    local app_hash = names.app_hash(opts.app_id)
     local policies = {}
     for _, tpl_name in ipairs(tpl_names) do
         local tpl = deploy.sandboxes.templates[tpl_name]
@@ -662,7 +650,7 @@ function M.sandbox_network_policies(opts)
             apiVersion = "networking.k8s.io/v1",
             kind = "NetworkPolicy",
             metadata = {
-                name = M.sandbox_policy_name(opts.app_id, tpl_name),
+                name = names.sandbox_policy_name(opts.app_id, tpl_name),
                 namespace = opts.apps_namespace,
                 labels = labels,
             },

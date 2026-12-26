@@ -68,7 +68,21 @@ function M.sanitize_display_name(display_name)
         return nil
     end
     if #cleaned > 128 then
-        cleaned = cleaned:sub(1, 128)
+        local cut = 0
+        for pos, codepoint in utf8.codes(cleaned) do
+            local char_len = (codepoint < 0x80 and 1)
+                or (codepoint < 0x800 and 2)
+                or (codepoint < 0x10000 and 3)
+                or 4
+            if pos + char_len - 1 > 128 then
+                break
+            end
+            cut = pos + char_len - 1
+        end
+        cleaned = cleaned:sub(1, cut)
+        if cleaned == "" then
+            return nil
+        end
     end
     return cleaned
 end
@@ -142,7 +156,10 @@ end
 ---@return table
 function M.authorize(policies, req)
     assert(type(req) == "table", "无效的沙盒请求")
-    local op = req.op or "exec"
+    local op = req.op
+    if op == nil then
+        op = "exec"
+    end
     assert(op == "exec" or op == "release", "不支持的沙盒操作")
     local app_id = req.app_id
     assert(Frame.valid_app(app_id), "应用 ID 无效")

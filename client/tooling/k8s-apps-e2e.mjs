@@ -1706,6 +1706,7 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         securityContext: {
             runAsNonRoot: true,
             runAsUser: 65532,
+            runAsGroup: 65532,
             readOnlyRootFilesystem: true,
             allowPrivilegeEscalation: false,
             capabilities: { drop: ["ALL"] },
@@ -1876,6 +1877,31 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
                         {
                             ...goodContainer,
                             image: `${registry}/${project}-agent-workspace:local`,
+                        },
+                    ],
+                },
+            },
+        ],
+        [
+            "bad-run-as-group",
+            /ValidatingAdmissionPolicy|65532:65532|denied|Forbidden/i,
+            {
+                apiVersion: "v1",
+                kind: "Pod",
+                metadata: {
+                    name: `sb-${agentHash}-badgid`,
+                    labels: sandboxLabels,
+                    ownerReferences: validOwnerRefs,
+                },
+                spec: {
+                    automountServiceAccountToken: false,
+                    containers: [
+                        {
+                            ...goodContainer,
+                            securityContext: {
+                                ...goodContainer.securityContext,
+                                runAsGroup: 1000,
+                            },
                         },
                     ],
                 },
@@ -4215,7 +4241,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         "rollout",
         "status",
         "deployment/app-center",
-        "--timeout=90s",
+        "--timeout=180s",
     );
     await until(
         async () =>

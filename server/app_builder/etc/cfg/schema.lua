@@ -53,7 +53,11 @@ end
 
 function Schema.validate(config, loader)
     local builder = loader.table_field(config.app_builder, "app_builder")
-    loader.string_field(builder.listen_host, "app_builder.listen_host")
+    local listen_host = loader.string_field(builder.listen_host, "app_builder.listen_host")
+    local allowed_host = listen_host == "127.0.0.1"
+        or listen_host == "::1"
+        or listen_host == "0.0.0.0"
+    assert(allowed_host, "App Builder 监听地址无效")
     loader.integer_field(builder.port, "app_builder.port", 1, 65535)
     assert(
         loader.string_field(builder.project, "app_builder.project"):match("^[a-z0-9][a-z0-9_-]*$"),

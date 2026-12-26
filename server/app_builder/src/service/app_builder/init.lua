@@ -14,15 +14,20 @@ local Wire = require("platform.builder_wire")
 local ArchiveValidator = require("archive_validator")
 local LayerBuilder = require("layer_builder")
 
+local CLOSE_WAIT_TICKS = 2000
+
 ---@class app_builder.Service
+---@field new fun(self: app_builder.Service, options?: table): app_builder.Service
 ---@field key string? 集群共享凭据（仅核心控制面节点持有）
 ---@field center integer? App Center 集群代理
 ---@field listen_id integer? TCP 监听句柄
 ---@field handshakes table<integer, table>
 ---@field active_clients table<integer, boolean>
+---@field active_builds integer
+---@field close_waiter thread?
 ---@field closing boolean
----@field crane_append fun(base: string, layer: string, tag: string, opts: table): string, string
----@field center_call fun(self: app_builder.Service, command: string, ...): integer, any
+---@field crane_append (fun(base: string, layer: string, tag: string, opts: table): string, string)?
+---@field center_call (fun(self: app_builder.Service, command: string, ...): integer, any)?
 local AppBuilder = class()
 
 function AppBuilder:ctor(options)
@@ -32,8 +37,10 @@ function AppBuilder:ctor(options)
     self.listen_id = nil
     self.handshakes = {}
     self.active_clients = {}
+    self.active_builds = 0
+    self.close_waiter = nil
     self.closing = false
-    self.crane_append = opts.crane_append or crane.append
+    self.crane_append = opts.crane_append
     self.center_call = opts.center_call
 end
 
@@ -57,10 +64,6 @@ end
 
 function AppBuilder:init()
     self.key = nodes.key()
-    local allowed_host = config.listen_host == "127.0.0.1"
-        or config.listen_host == "::1"
-        or config.listen_host == "0.0.0.0"
-    assert(allowed_host, "App Builder 监听地址无效")
     self.listen_id = assert(socket.listen(config.listen_host, config.port))
     socket.start(self.listen_id, function(fd, addr)
         self:_accept(fd, addr)
@@ -95,6 +98,18 @@ end
 function AppBuilder:process_build(handshake, receive_archive, opts)
     opts = opts or {}
     local cfg = opts.config or config
+    self.active_builds = self.active_builds + 1
+    local _build_guard <close> = setmetatable({}, {
+        __close = function()
+            self.active_builds = math.max(0, self.active_builds - 1)
+            if self.active_builds == 0 and self.close_waiter then
+                local waiter = self.close_waiter
+                self.close_waiter = nil
+                skynet.wakeup(waiter)
+            end
+        end,
+    })
+    local _ = _build_guard
     assert(type(handshake) == "table", "无效构建请求")
     local ticket = handshake.build_ticket
     local app_id = handshake.app_id
@@ -147,7 +162,8 @@ function AppBuilder:process_build(handshake, receive_archive, opts)
     LayerBuilder.build_layer(bundle_dir, layer_tar)
     local target_registry = cfg.target_registry:gsub("/+$", "")
     local new_tag = string.format("%s/%s-%s:build-%s", target_registry, cfg.project, app_id, build_id)
-    local pinned_image = self.crane_append(cfg.base_image, layer_tar, new_tag, {
+    local append_fn = self.crane_append or crane.append
+    local pinned_image = append_fn(cfg.base_image, layer_tar, new_tag, {
         insecure = cfg.crane_insecure,
         platform = cfg.crane_platform,
         timeout_ms = cfg.build_timeout_ticks * 10,
@@ -228,7 +244,7 @@ function AppBuilder:_serve(fd, addr)
     local function receive_archive(dest_path, expected_bytes)
         local upload_done = false
         local upload_timed_out = false
-        skynet.timeout(config.upload_timeout_ticks or config.build_timeout_ticks or 30000, function()
+        skynet.timeout(config.build_timeout_ticks or 30000, function()
             if upload_done then return end
             upload_done = true
             upload_timed_out = true
@@ -281,6 +297,29 @@ function AppBuilder:close()
         timer.done = true
         self.handshakes[fd] = nil
         pcall(socket.shutdown, fd)
+    end
+    if self.active_builds > 0 then
+        local co = coroutine.running()
+        self.close_waiter = co
+        local done = false
+        local timed_out = false
+        skynet.timeout(CLOSE_WAIT_TICKS, function()
+            if done then return end
+            timed_out = true
+            if self.close_waiter == co then
+                self.close_waiter = nil
+                skynet.wakeup(co)
+            end
+        end)
+        skynet.wait(co)
+        done = true
+        if self.close_waiter == co then
+            self.close_waiter = nil
+        end
+        if timed_out and self.active_builds > 0 then
+            log.failure("app_builder", "close",
+                "等待在途构建超时（20s），剩余=" .. tostring(self.active_builds))
+        end
     end
     for fd in pairs(self.active_clients) do
         pcall(socket.shutdown, fd)

@@ -156,7 +156,7 @@ kctl -n "$core_ns" scale deployment/app-center --replicas=1 >/dev/null
 if [ "$skip_build" != "1" ]; then
     kctl -n "$core_ns" rollout restart deployment/app-center >/dev/null
 fi
-kctl -n "$core_ns" rollout status deployment/app-center --timeout=120s >/dev/null
+kctl -n "$core_ns" rollout status deployment/app-center --timeout=180s >/dev/null
 
 for dep in app-builder sandbox-manager gateway; do
     kctl -n "$core_ns" scale "deployment/${dep}" --replicas=1 >/dev/null

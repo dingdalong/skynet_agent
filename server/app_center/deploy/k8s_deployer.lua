@@ -8,6 +8,7 @@ local json = require("cjson")
 local time = require("posix.time")
 local Frame = require("network.frame")
 local kubectl = require("k8s.kubectl")
+local names = require("k8s.names")
 local compiler = require("k8s_compiler")
 json.encode_escape_forward_slash(false)
 
@@ -78,25 +79,27 @@ local function operate()
 
     if action == "retain" then
         assert(type(image) == "string" and image:find("@sha256:", 1, true), "待批准主镜像必须锁定 @sha256 摘要")
-        if type(req.sandbox_images) == "table" then
+        if req.sandbox_images ~= nil then
+            assert(type(req.sandbox_images) == "table", "待批准沙盒镜像列表格式无效")
             for _, item in ipairs(req.sandbox_images) do
-                if type(item) == "table" and type(item.image_id) == "string" and item.image_id ~= "" then
-                    assert(item.image_id:find("@sha256:", 1, true), "待批准沙盒镜像必须锁定 @sha256 摘要")
-                end
+                assert(type(item) == "table" and type(item.image_id) == "string"
+                    and item.image_id ~= "" and item.image_id:find("@sha256:", 1, true),
+                    "待批准沙盒镜像必须锁定 @sha256 摘要")
             end
         end
         return { exit_code = 0 }
     end
 
-    local slot = compiler.normalize_slot(req.slot)
-    local role = compiler.slot_role(slot)
-    local app_hash = compiler.app_hash(app)
-    local app_name = compiler.slot_app_name(app, slot)
-    local pvc_name = compiler.pvc_name(app, slot)
+    local slot = names.normalize_slot(req.slot)
+    local role = names.slot_role(slot)
+    local app_hash = names.app_hash(app)
+    local app_name = names.slot_app_name(app, slot)
+    local pvc_name = names.pvc_name(app, slot)
 
     if action == "inspect" then
-        local dep = kubectl.get_json(apps_ns, "deployment", app_name, { timeout_ms = 10000 })
+        local dep, err = kubectl.get_json(apps_ns, "deployment", app_name, { timeout_ms = 10000 })
         if not dep then
+            assert(err == "not_found", "查询应用 Deployment 失败: " .. tostring(err))
             return { running = false }
         end
         local desired = dep.spec and dep.spec.replicas or 0
@@ -106,14 +109,17 @@ local function operate()
 
     if action == "logs" then
         assert(slot == "test", "仅允许读取测试槽 Pod 日志")
-        local tail_lines = math.tointeger(req.tail_lines) or 100
-        if tail_lines < 1 then tail_lines = 1 end
-        if tail_lines > 500 then tail_lines = 500 end
-        local list = kubectl.get_json(apps_ns, "pods", nil, {
+        local tail_lines = 100
+        if req.tail_lines ~= nil then
+            tail_lines = type(req.tail_lines) == "number" and math.tointeger(req.tail_lines) or nil
+            assert(tail_lines and tail_lines >= 1 and tail_lines <= 500, "日志行数须为 1–500 的整数")
+        end
+        local list, err = kubectl.get_json(apps_ns, "pods", nil, {
             selector = "skynet.io/app-hash=" .. app_hash .. ",skynet.io/role=app-test",
             timeout_ms = 10000,
         })
-        local expected_prefix = compiler.test_app_name(app) .. "-"
+        assert(list ~= nil or err == "not_found", "查询测试槽 Pod 列表失败: " .. tostring(err))
+        local expected_prefix = names.test_app_name(app) .. "-"
         local chosen
         for _, item in ipairs(list and type(list.items) == "table" and list.items or {}) do
             local meta = type(item.metadata) == "table" and item.metadata or nil
@@ -171,7 +177,7 @@ local function operate()
         })
 
         local env_hash = compiler.env_hash(desired_env)
-        local env_secret_name = compiler.env_secret_name(app, env_hash, slot)
+        local env_secret_name = names.env_secret_name(app, env_hash, slot)
 
         local compile_opts = {
             project = project,
@@ -244,14 +250,16 @@ local function operate()
         assert(ok_sec_clean, "清理过期应用 Secret 失败: " .. tostring(err_sec_clean))
 
         return {
-            host = compiler.app_host(app, apps_ns, slot),
+            host = names.app_host(app, apps_ns, slot),
         }
     end
 
     if action == "stop" then
         local warning
-        local dep = kubectl.get_json(apps_ns, "deployment", app_name, { timeout_ms = 10000 })
-        if dep then
+        local dep, err = kubectl.get_json(apps_ns, "deployment", app_name, { timeout_ms = 10000 })
+        if not dep then
+            assert(err == "not_found", "查询应用 Deployment 失败: " .. tostring(err))
+        else
             local ok, stderr = kubectl.scale(apps_ns, "deployment/" .. app_name, 0, { timeout_ms = 20000 })
             assert(ok, "停用缩容应用 Deployment 失败: " .. tostring(stderr))
             if not wait_pods_gone(apps_ns, "skynet.io/role=" .. role .. ",skynet.io/app=" .. app, 25000) then

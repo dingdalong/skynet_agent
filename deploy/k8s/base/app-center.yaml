@@ -51,7 +51,7 @@ spec:
         skynet.io/component: app-center
     spec:
       serviceAccountName: app-center
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: 90
       containers:
         - name: app-center
           image: registry.skynet-registry.svc:15000/skynet-platform-app-center:local

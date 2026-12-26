@@ -54,6 +54,18 @@ describe("sandbox_manager 配置校验", function()
         assert.are.equal("10.42.0.21", cfg.sandbox_manager.listen_host)
     end)
 
+    it("仅修改 APP_PROJECT 不设 APPS_NAMESPACE 时自动派生 apps_namespace", function()
+        local saved_getenv = os.getenv
+        finally(function() os.getenv = saved_getenv end)
+        os.getenv = function(name)
+            if name == "APP_PROJECT" then return "my_demo" end
+            return nil
+        end
+        local cfg = loader.build(common, {}, schema, schema.env(loader))
+        assert.are.equal("my_demo", cfg.sandbox_manager.project)
+        assert.are.equal("my-demo-apps", cfg.sandbox_manager.apps_namespace)
+    end)
+
     it("拒绝非法监听地址、非法端口、非法项目名和非法命名空间", function()
         assert.error_matches(function()
             loader.build(common, { sandbox_manager = { listen_host = "192.168.1.9" } }, schema)

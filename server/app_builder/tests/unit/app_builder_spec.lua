@@ -461,4 +461,145 @@ describe("App Builder 独立构建器", function()
         assert.is_false(crane_called)
         assert.are.equal(2, precheck_calls)
     end)
+
+    it("启动期校验 listen_host，拒绝非法客户端包 schema/UTF-8，热修 crane.append 生效且 close 有界等待 20s", function()
+        -- 1. schema.validate 拒绝非法 listen_host
+        local loader = require("platform.config")
+        local schema = require("etc.cfg.schema")
+        local cfg_scope = Scope.new({
+            skynet = {
+                getenv = function(key)
+                    if key == "thread" then return "8" end
+                    if key == "common_root" then return "../../common/" end
+                end,
+            },
+            ["etc.cfg"] = false,
+            ["etc.cfg.common"] = false,
+        })
+        local common = require("etc.cfg.common")
+        cfg_scope:restore()
+        assert.error_matches(function()
+            loader.build(common, { app_builder = { listen_host = "192.168.1.9" } }, schema)
+        end, "监听地址无效")
+
+        -- 2. archive_validator 前置拦截非法 networkOrigins、非对象 actions / sessionDefaults 与非法 UTF-8 default
+        local tmp = assert(mkdtemp("/tmp/skynet-val-extra-XXXXXX"))
+        local guard <close> = setmetatable({}, {
+            __close = function() ArchiveValidator.remove_tree(tmp) end,
+        })
+        local html = "<!doctype html><html><body>ok</body></html>"
+        local runtime = "globalThis.SkynetApp={initialState:()=>({}),reduce:(s)=>({state:s})};\n"
+        local function make_manifest_tar(name, patch_manifest, patch_deploy)
+            local entries = sample_entries({ deploy = patch_deploy })
+            for _, item in ipairs(entries) do
+                if item.path == "client/manifest.json" and patch_manifest then
+                    local m = json.decode(item.content)
+                    patch_manifest(m)
+                    item.content = json.encode(m)
+                end
+            end
+            local p = tmp .. "/" .. name .. ".tar"
+            build_tar_from_entries(p, entries)
+            return p
+        end
+        local bad_origin = make_manifest_tar("bad-origin", function(m)
+            m.networkOrigins = { "ws://evil.example:8080" }
+        end)
+        assert.is_false(pcall(ArchiveValidator.validate_archive, bad_origin, tmp .. "/o1", "notes",
+            "/opt/skynet-sdk-app", { skip_sdk_checks = true }))
+
+        local bad_actions = make_manifest_tar("bad-actions", function(m)
+            m.actions = json.empty_array
+        end)
+        assert.is_false(pcall(ArchiveValidator.validate_archive, bad_actions, tmp .. "/o2", "notes",
+            "/opt/skynet-sdk-app", { skip_sdk_checks = true }))
+
+        local bad_session_defaults = make_manifest_tar("bad-sd", function(m)
+            m.sessionDefaults = json.empty_array
+        end)
+        assert.is_false(pcall(ArchiveValidator.validate_archive, bad_session_defaults, tmp .. "/o3", "notes",
+            "/opt/skynet-sdk-app", { skip_sdk_checks = true }))
+
+        local bad_utf8_default = make_manifest_tar("bad-utf8", nil, {
+            schemaVersion = 1,
+            main = { schema = "notes/schema.proto" },
+            settings = { NOTE = { title = "备注", default = "bad-\255" } },
+        })
+        assert.is_false(pcall(ArchiveValidator.validate_archive, bad_utf8_default, tmp .. "/o4", "notes",
+            "/opt/skynet-sdk-app", { skip_sdk_checks = true }))
+        assert.is_string(html)
+        assert.is_string(runtime)
+
+        -- 3. close() 等待在途构建完成，并在 20s 超时后记录告警安全退出（同时验证不缓存 crane.append）
+        local timers, wait_co, failure_logs, crane_v = {}, nil, {}, 1
+        local mock_crane = {
+            append = function()
+                return "registry.local/skynet-agent-notes@sha256:" .. string.rep(tostring(crane_v), 64)
+            end,
+        }
+        local close_scope = Scope.new({
+            skynet = {
+                now = function() return 100 end,
+                fork = function(fn) fn() end,
+                timeout = function(ticks, fn) timers[#timers + 1] = { ticks = ticks, fn = fn } end,
+                wait = function(co)
+                    wait_co = co
+                    coroutine.yield("wait_close")
+                end,
+                wakeup = function(co)
+                    if wait_co == co then
+                        wait_co = nil
+                        coroutine.resume(co)
+                    end
+                end,
+            },
+            ["skynet.socket"] = { close = function() end, shutdown = function() end },
+            ["skynet.cluster"] = {},
+            ["platform.nodes"] = {},
+            ["k8s.crane"] = mock_crane,
+            ["etc.cfg"] = { app_builder = {} },
+            log = {
+                info = function() end,
+                failure = function(tag, action, detail)
+                    failure_logs[#failure_logs + 1] = { tag = tag, action = action, detail = detail }
+                end,
+            },
+            rpc = {},
+            app_builder = false,
+        })
+        finally(function() close_scope:restore() end)
+
+        local AppBuilder = require("app_builder")
+        local b = AppBuilder:new({ key = string.rep("k", 64) })
+        assert.is_nil(b.crane_append) -- 未在 ctor 缓存 crane.append
+
+        -- 3a. 在途构建在 close 等待期间完成 -> 立即唤醒返回
+        b.active_builds = 1
+        local close_res
+        local closer1 = coroutine.create(function() close_res = b:close() end)
+        local ok1, y1 = coroutine.resume(closer1)
+        assert.is_true(ok1)
+        assert.are.equal("wait_close", y1)
+        assert.are.equal(2000, timers[#timers].ticks)
+        b.active_builds = 0
+        local w = b.close_waiter
+        b.close_waiter = nil
+        package.loaded.skynet.wakeup(w)
+        assert.are.equal("dead", coroutine.status(closer1))
+        assert.is_true(close_res)
+        assert.are.equal(0, #failure_logs)
+
+        -- 3b. 在途构建超时 20s -> 触发定时兜底告警并安全返回
+        timers, failure_logs = {}, {}
+        b.active_builds = 1
+        local closer2 = coroutine.create(function() close_res = b:close() end)
+        local ok2, y2 = coroutine.resume(closer2)
+        assert.is_true(ok2)
+        assert.are.equal("wait_close", y2)
+        timers[#timers].fn()
+        assert.are.equal("dead", coroutine.status(closer2))
+        assert.is_true(close_res)
+        assert.are.equal(1, #failure_logs)
+        assert.matches("20s", failure_logs[1].detail)
+    end)
 end)

@@ -3,8 +3,8 @@ local error_code = require("error_code")
 local enum = require("enum")
 local cjson = require("cjson")
 local queue = require("skynet.queue")
-local crypt = require("skynet.crypt")
 local crypto = require("helper.crypto")
+local Frame = require("network.frame")
 local Deployment = require("app_center.deployment")
 local Packages = require("app_center.client_package_store")
 local AppEnvironment = require("app_environment")
@@ -154,6 +154,9 @@ local function valid_description(desc)
     return len and len <= 256 and not desc:find("%c")
 end
 
+AppCatalog.valid_app_name = valid_app_name
+AppCatalog.valid_description = valid_description
+
 function AppCatalog.effective_test_quota(doc)
     return K8sCompiler.normalize_test_quota(type(doc) == "table" and doc.test_quota or nil)
 end
@@ -266,7 +269,12 @@ function AppCatalog.open(center)
     local code, documents = store("find")
     assert(code == error_code.succ, "无法读取应用目录")
     for _, doc in ipairs(documents) do
-        center.documents[doc._id] = doc
+        if type(doc) == "table" and Frame.valid_app(doc._id) then
+            center.documents[doc._id] = doc
+        else
+            log.failure("app_center", "open",
+                "跳过无效应用文档 _id=" .. tostring(type(doc) == "table" and doc._id or doc))
+        end
     end
     local ok, err = pcall(Packages.prune_all, config.app_center.client_package_root, center.documents)
     if not ok then log.failure("app_center", "prune all packages", err) end
@@ -415,14 +423,13 @@ function AppCatalog.reconcile_platform_app(center, spec, packaged)
     return true
 end
 
----双入口新建应用立项申请（幂等返回同申请人的待审申请；应用中心管理员直接自动批准并经内部 RPC 授予应用管理员）。
+---双入口新建应用立项申请（无论普通用户或管理员均进入待审队列须人工批准；同申请人重复提交幂等返回，已立项幂等返回 already_created）。
 ---@param center app_center.Service
 ---@param id string
 ---@param args { name: string, description?: string }
----@param actor { user_id: string, username: string, is_center_admin?: boolean }
----@param grant_admin_fn fun(user_id: string, app_id: string): boolean, string?
+---@param actor { user_id: string, username: string }
 ---@return table
-function AppCatalog.request_create(center, id, args, actor, grant_admin_fn)
+function AppCatalog.request_create(center, id, args, actor)
     assert(not AppCatalog.is_platform_app(id), "平台内置应用不可手动立项")
     local name = args and args.name or ""
     local description = args and args.description or ""
@@ -440,35 +447,6 @@ function AppCatalog.request_create(center, id, args, actor, grant_admin_fn)
             status = "already_created",
             app_id = id,
             name = doc.name or (doc.approved and doc.approved.name) or name,
-            auto_approved = true,
-        }
-    end
-
-    if actor.is_center_admin == true then
-        local granted, grant_err = grant_admin_fn(actor.user_id, id)
-        if not granted then
-            retryable_error(grant_err or "授予初始应用管理员权限未完成，请重试")
-        end
-        local request_id = crypto.random_hex(16)
-        doc.created = true
-        doc.name = name
-        doc.description = description
-        doc.creator_user_id = actor.user_id
-        doc.creator_username = actor.username
-        doc.pending_create = nil
-        doc.removed = nil
-        doc.last_create = {
-            request_id = request_id,
-            accepted = true,
-            reviewer = actor.username,
-            name = name,
-        }
-        save(center, doc)
-        return {
-            status = "created",
-            app_id = id,
-            name = name,
-            request_id = request_id,
             auto_approved = true,
         }
     end
@@ -854,7 +832,7 @@ function AppCatalog.submit_release(center, id, args)
         return doc.pending.request_id
     end
     assert(doc.removed or not same(doc.approved, candidate), "此版本已正式发布")
-    candidate.request_id = crypt.hexencode(crypt.randomkey() .. crypt.randomkey())
+    candidate.request_id = crypto.random_hex(16)
     doc.pending = candidate
     save(center, doc)
     return candidate.request_id
@@ -908,9 +886,7 @@ function AppCatalog.review(center, id, args, reviewer)
         end
         if type(pending.deploy) == "table" and type(pending.deploy.sandboxes) == "table" then
             if doc.removed or not doc.sandbox_token then
-                doc.sandbox_token = crypt.hexencode(
-                    crypt.randomkey() .. crypt.randomkey() .. crypt.randomkey() .. crypt.randomkey()
-                )
+                doc.sandbox_token = crypto.random_hex(32)
             end
         else
             doc.sandbox_token = nil
