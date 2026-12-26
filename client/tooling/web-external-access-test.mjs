@@ -315,6 +315,51 @@ try {
         "非 LOCAL_ENTRY_CIDR 来源（沙盒）访问合法测试子域应放行 200",
     );
 
+    // 1.4b 纵深防误配：即使来自可信 LOCAL_ENTRY_CIDR，只要携带反代转发头（X-Forwarded-* / CF-Connecting-IP）
+    // 却访问本机主域或测试子域（例如公网默认站点误把 Host: skynet-*.localhost 透传进来），一律 403 拒绝。
+    const proxyToLocalMain = await rawHttp({
+        port: xffPort,
+        path: "/",
+        headers: {
+            Host: `skynet-${xffPort}.localhost:${xffPort}`,
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-For": "198.51.100.99",
+        },
+    });
+    assert.equal(
+        proxyToLocalMain.status,
+        403,
+        "携带公网反代转发头访问本机主域必须返 403",
+    );
+
+    const proxyToLocalTestSub = await rawHttp({
+        port: xffPort,
+        path: "/",
+        headers: {
+            Host: `skynet-test-0123456789ab-${xffPort}.localhost:${xffPort}`,
+            "X-Forwarded-For": "198.51.100.99",
+        },
+    });
+    assert.equal(
+        proxyToLocalTestSub.status,
+        403,
+        "携带公网反代转发头访问本机测试子域必须返 403",
+    );
+
+    const cfToLocalLoopback = await rawHttp({
+        port: cfPort,
+        path: "/",
+        headers: {
+            Host: `127.0.0.1:${cfPort}`,
+            "CF-Connecting-IP": "198.51.100.99",
+        },
+    });
+    assert.equal(
+        cfToLocalLoopback.status,
+        403,
+        "携带 CF-Connecting-IP 访问本机回环地址必须返 403",
+    );
+
     // 1.5 畸形/缺失真实 IP 头与伪造 XFF 前缀 + IPv4 隔离限流 + IPv6 /64 归并限流。
     const malformedXff = await rawHttp({
         port: xffPort,

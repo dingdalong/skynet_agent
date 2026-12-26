@@ -136,9 +136,9 @@ case "${1:-}" in
         export SKYNET_WEB_GATEWAY_PORT="$gw_port"
         run_browser web-browser-test.mjs --label "io.skynet.test-project=$test_project"
 
-        # 启动两套外网模式容器（XFF + 非标端口 :8443；CF-Connecting-IP + 大小写/:443 规范化），执行外网入口自动化验收。
+        # 启动两套外网模式容器（仅监听回环 127.0.0.1，分别测试 XFF + 非标端口 :8443 与 CF-Connecting-IP + 大小写/:443 规范化）。
         docker run -d --name "$ctr_xff" --label "io.skynet.test-project=$test_project" --network host \
-            -e "WEB_LISTEN_HOST=0.0.0.0" \
+            -e "WEB_LISTEN_HOST=127.0.0.1" \
             -e "WEB_CLIENT_PORT=$ext_xff_port" \
             -e "GATEWAY_UPSTREAM=127.0.0.1:$gw_port" \
             -e "DNS_RESOLVER=127.0.0.11" \
@@ -148,7 +148,7 @@ case "${1:-}" in
             -e 'NGINX_ENVSUBST_FILTER=^(WEB_LISTEN_HOST|WEB_CLIENT_PORT|GATEWAY_UPSTREAM|DNS_RESOLVER)$' \
             "$web_image" >/dev/null
         docker run -d --name "$ctr_cf" --label "io.skynet.test-project=$test_project" --network host \
-            -e "WEB_LISTEN_HOST=0.0.0.0" \
+            -e "WEB_LISTEN_HOST=127.0.0.1" \
             -e "WEB_CLIENT_PORT=$ext_cf_port" \
             -e "GATEWAY_UPSTREAM=127.0.0.1:$gw_port" \
             -e "DNS_RESOLVER=127.0.0.11" \

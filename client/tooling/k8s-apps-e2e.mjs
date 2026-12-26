@@ -4052,8 +4052,95 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
                     createHash("sha256").update(dlRes.buffer).digest("hex"),
                     expectedSha,
                 );
+
+                // 真实 64 MiB 完整流式上传到 Echo（断言 201、字节数与 SHA-256）以及 64 MiB + 1 被 Nginx 拒收 413。
+                const payload64m = Buffer.alloc(64 * 1024 * 1024, 0x6d);
+                const expectedSha64m = createHash("sha256")
+                    .update(payload64m)
+                    .digest("hex");
+                const up64m = await rawWebHttp(
+                    "/apps/echo/stream/upload?key=nginx-k8s-64m",
+                    "POST",
+                    {
+                        Origin: `http://${mainHost}`,
+                        Cookie: webCookie,
+                        "Sec-Fetch-Site": "same-origin",
+                        "X-Skynet-Auth": "1",
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": String(payload64m.length),
+                    },
+                    payload64m,
+                );
+                assert.equal(
+                    up64m.statusCode,
+                    201,
+                    `64 MiB Echo 完整上传失败: ${up64m.buffer.toString("utf8")}`,
+                );
+                const up64mJson = JSON.parse(up64m.buffer.toString("utf8"));
+                assert.equal(up64mJson.size, payload64m.length);
+                assert.equal(up64mJson.sha256, expectedSha64m);
+
+                const over64mStatus = await new Promise((resolve, reject) => {
+                    let settled = false;
+                    let gotResponse = false;
+                    const finish = (err, status) => {
+                        if (settled) return;
+                        settled = true;
+                        clearTimeout(timer);
+                        if (err) {
+                            req.destroy();
+                            reject(err);
+                        } else {
+                            resolve(status);
+                        }
+                    };
+                    const req = httpRequest(
+                        {
+                            hostname: "127.0.0.1",
+                            port: webPort,
+                            path: "/apps/echo/stream/upload?key=nginx-k8s-over",
+                            method: "POST",
+                            headers: {
+                                Host: mainHost,
+                                Origin: `http://${mainHost}`,
+                                Cookie: webCookie,
+                                "Sec-Fetch-Site": "same-origin",
+                                "X-Skynet-Auth": "1",
+                                "Content-Type": "application/octet-stream",
+                                "Content-Length": String(64 * 1024 * 1024 + 1),
+                            },
+                        },
+                        (res) => {
+                            gotResponse = true;
+                            res.resume();
+                            res.on("end", () => {
+                                req.destroy();
+                                finish(null, res.statusCode ?? 0);
+                            });
+                        },
+                    );
+                    const timer = setTimeout(
+                        () => finish(new Error("64 MiB + 1 超限探测超时")),
+                        15000,
+                    );
+                    req.on("error", (err) => {
+                        if (
+                            gotResponse &&
+                            (err?.code === "EPIPE" ||
+                                err?.code === "ECONNRESET")
+                        )
+                            return;
+                        finish(err);
+                    });
+                    req.flushHeaders();
+                });
+                assert.equal(
+                    over64mStatus,
+                    413,
+                    `64 MiB + 1 上传必须被 Nginx 返回 413，实际=${over64mStatus}`,
+                );
                 console.log(
-                    "K8s web-client Nginx /apps/<app_id>/... 通用流式 HTTP 通道与同源鉴权验收通过",
+                    "K8s web-client Nginx /apps/<app_id>/... 通用流式 HTTP 通道（含 64 MiB 完整上传校验与超限 413）验收通过",
                 );
 
                 // 阶段三全链路真实 K8s 验收：Agent 聊天附件 + 项目文件 CRUD + .tar.gz 解压逐字节核对 + 全套安全负面用例

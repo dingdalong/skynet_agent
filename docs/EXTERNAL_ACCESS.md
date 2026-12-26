@@ -21,7 +21,7 @@ flowchart LR
 核心边界：
 
 - **单一上游入口**：外部反代只需转发到 `http://127.0.0.1:18788`（包含 Web 页面、`/auth/*`、`/agent` WebSocket 与 `/apps/*` 64 MiB 流式通道）。`127.0.0.1:18787`（原生直连口）与 `127.0.0.1:18790`（内置 Gitea OCI 拉镜口）仅保留本机回环，绝不对外暴露。
-- **入口访问矩阵强制隔离**：`web-client` 依据 `LOCAL_ENTRY_CIDR` 校验真实来源地址。`<project>-apps` 中的沙盒 Pod 即使绕过内置浏览器代理直连 `web-client` Service，访问本机主域与外网域名也会在 Nginx 入口被直接拒绝（`403`），仅合法独立测试子域放行（`200`）。
+- **入口访问矩阵强制隔离**：`web-client` 依据 `LOCAL_ENTRY_CIDR` 校验真实来源地址。`<project>-apps` 中的沙盒 Pod 即使绕过内置浏览器代理直连 `web-client` Service，访问本机主域与外网域名也会在 Nginx 入口被直接拒绝（`403`），仅合法独立测试子域放行（`200`）。同时，带有反代转发头（`X-Forwarded-Proto` / `X-Forwarded-For` / `CF-Connecting-IP`）的请求若试图访问本机回环域或 `.localhost` 域，也会被 `web-client` 直接拒绝（`403`），作为防公网默认站点串流至本机域的纵深兜底。
 - **连接保活与僵尸回收**：Gateway 内置 25 秒周期的协议层 WebSocket `Ping` 保活，并在连接连续 60 秒无任何入站帧（含 `Pong` 与业务帧）后于 60–85 秒窗口内自动回收半开连接，适配常见反代 60–100 秒空闲超时。
 - **独立测试版边界**：外网单域名部署暂不支持在远程浏览器打开子应用独立测试版（Web 与 macOS 客户端点击时会给出明确提示；本机回环连接照常可用，集群内 Agent 浏览器沙盒自测不受影响）。
 
@@ -65,6 +65,7 @@ flowchart LR
 
 注意事项：
 
+- **严禁配置兜底通配规则指向 `18788`**：Tunnel 中仅按精确公网域名配置 Public Hostname（如 `skynet.example.com`），不要使用通配符或将最末条 catch-all 规则指向 `127.0.0.1:18788`（catch-all 保持 `http_status:404`）。
 - **不要给主域名开启阻塞式 Cloudflare Access 登录页或交互式挑战**：Web 浏览器虽可跳转认证，但 iOS / macOS 原生客户端直连 `/auth/*` 与 `/agent` 时无法完成第三方网页登录跳转，会被直接拦截。
 - **上传体积边界**：Cloudflare 免费版单次请求体上限为 `100 MiB`，平台 `/apps/` 通道上限 `64 MiB` 与 Agent 业务文件上传上限 `50 MiB` 均在其允许范围内。
 
@@ -76,9 +77,9 @@ flowchart LR
 
 1. **同机运行网络模式**：NPM 与 `skynet_agent` 部署在同一宿主机时，请为 NPM 容器启用 `network_mode: host`，使其可以直接访问宿主机 `127.0.0.1:18788`（第一层暂不要求对外暴露 `18788` 到非回环网卡）。
 2. 在 NPM 中新增 **Proxy Host**：
-   - **Details**：Domain Names 填 `skynet.example.com`，Scheme 选 `http`，Forward Hostname / IP 填 `127.0.0.1`，Forward Port 填 `18788`，开启 **Websockets Support**。
+   - **Details**：Domain Names 仅填写精确公网域名（如 `skynet.example.com`，勿设通配符；并在 NPM Settings 中保持 Default Site 为 `404 Page` 或 `Close Connection`，绝不转发至 `18788`——NPM 按精确 `server_name` 匹配该站点，且 `web-client` 已在入口端拒绝携带反代转发头访问本机回环或 `.localhost` 域），Scheme 选 `http`，Forward Hostname / IP 填 `127.0.0.1`，Forward Port 填 `18788`，开启 **Websockets Support**。
    - **SSL**：申请或选择对应证书，开启 **Force SSL**（推荐同时开启 HTTP/2 Support）。
-   - **Advanced**：填入以下 4 行配置，保证 64 MiB 流式传输不缓冲、WebSocket 长连接不被提前断开：
+   - **Advanced**：填入以下 4 行配置，保证 64 MiB 流式传输不缓冲、WebSocket 长连接不被提前断开（注意：不要在 NPM 的 Advanced 顶层填写 `proxy_set_header`，因为 NPM 模板内置的 `location /` 自带 `proxy_set_header` 会覆盖父级继承）：
      ```nginx
      client_max_body_size 64m;
      proxy_request_buffering off;
@@ -109,9 +110,17 @@ flowchart LR
 
 ### 通用 Nginx
 
-同机 Nginx 反代须**显式覆盖并清洗** `Host`、`X-Forwarded-Proto` 与 `X-Forwarded-For`（切勿使用 `$proxy_add_x_forwarded_for` 或省略设置，避免透传客户端伪造的左侧 IP）：
+同机 Nginx 反代必须同时做到两点：
+1. **严格拒绝非预期域名**：添加独立的 `default_server` 块直接断开未知域名/IP 直连（避免本 `server` 块退化为 443 默认站点）；
+2. **显式固定规范公网 `Host` 并清洗转发头**：将 `Host` 固定写为与 `PUBLIC_ORIGIN` 一致的规范权威地址（如 `skynet.example.com`，非标端口写 `skynet.example.com:8443`，切勿透传 `$http_host`），并用 `$remote_addr` 覆盖 `X-Forwarded-For`（切勿使用 `$proxy_add_x_forwarded_for` 透传客户端伪造的左侧 IP）：
 
 ```nginx
+# 兜底拒绝所有未匹配域名与公网 IP 直连，防止请求落入下方业务 server 块
+server {
+    listen 443 ssl http2 default_server;
+    ssl_reject_handshake on;
+}
+
 server {
     listen 443 ssl http2;
     server_name skynet.example.com;
@@ -124,7 +133,7 @@ server {
     location / {
         proxy_pass http://127.0.0.1:18788;
         proxy_http_version 1.1;
-        proxy_set_header Host $http_host;
+        proxy_set_header Host skynet.example.com;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header Upgrade $http_upgrade;
@@ -146,11 +155,12 @@ REAL_IP_HEADER=X-Forwarded-For
 
 ### Caddy
 
-同机 Caddy 自动申请证书、自动支持 WebSocket 并设置标准转发头，仅需关闭响应缓冲：
+同机 Caddy 默认仅匹配显式声明的站点域名、自动申请证书与支持 WebSocket 并设置标准转发头；显式固定上游 `Host` 并关闭响应缓冲即可：
 
 ```caddyfile
 skynet.example.com {
     reverse_proxy 127.0.0.1:18788 {
+        header_up Host skynet.example.com
         flush_interval -1
     }
 }
@@ -176,8 +186,8 @@ Web（`window.isSecureContext`）与 Apple 原生客户端（`ServerOrigin`）�
 3. **验证外网登录限流已生效**：开启 `PUBLIC_ORIGIN` 后，`web-client` 会对外网 `/auth/login` 与 `/auth/register` 额外施加按 IPv4 单地址与 IPv6 `/64` 网段的严格限流（`12r/m`，`burst=6`），防止单来源耗尽 Gateway 全局密码额度。
 4. **防火墙封禁内部端口**：确保云安全组与宿主机防火墙禁止公网访问 `18788`、`18787`、`18790` 及任何 K8s 内部端口。
 5. **实测交付检查**：
-   - 测试环境可运行 `sh server/tests/integration/external_access_smoke.sh` 验证隔离集群下的外网 `Secure` Cookie、原生 Bearer WSS、64 MiB `/apps/` 通道与沙盒访问矩阵。
-   - 实际服务器上线后，使用真机完成 iOS 前台 Wi-Fi ↔ 4G/5G 切网恢复、macOS 与 Web 同域登录，以及 Agent 项目文件 `50 MiB` 上传成功与超限拒收核验。
+   - 测试环境可运行 `sh server/tests/integration/external_access_smoke.sh` 验证隔离集群下模拟 HTTPS 回源（不含公网 TLS）的 `Secure` Cookie、原生 Bearer 明文 WS Upgrade(101) 与双向帧收发、`/apps/` `64 MiB` 放行与超限 `413` 边界以及真实沙盒 Pod 访问矩阵；完整 `64 MiB` 流式上传校验见 `make client-e2e`。
+   - 实际服务器上线后，使用真机完成真实公网 HTTPS/WSS 建连、iOS 前台 Wi-Fi ↔ 4G/5G 切网恢复、macOS 与 Web 同域登录，以及 Agent 项目文件 `50 MiB` 上传成功与超限拒收核验。
 
 ## 常见错误速查
 

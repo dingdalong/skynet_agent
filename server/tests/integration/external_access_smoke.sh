@@ -1,12 +1,12 @@
 #!/bin/sh
 set -eu
 
-# 独立隔离测试项目外网链路冒烟验收：
+# 独立隔离测试项目外网回源冒烟验收（明文回环模拟反代回源，真实公网 TLS/WSS 留待上线交付验证）：
 # 1) 验证 server/start.sh 对非法 LOCAL_ENTRY_CIDR / PUBLIC_ORIGIN / REAL_IP_HEADER 启动期 fail-closed；
 # 2) 使用带 skynet-agent 字样的外网域名（防项目名替换误改）在独立测试项目部署真实集群；
-# 3) 验证经 local-entry -> web-client -> 真实 Gateway 的 HTTPS 模拟登录返回 HttpOnly; SameSite=Strict; Secure Cookie、
-#    原生 Bearer 无 Origin 透传 + WSS 建连与真实帧双向收发（Ping/Pong + UserManagementSelfReq/Res）、
-#    Nginx /apps/ 64 MiB 请求体放行与 64 MiB+1 返 413 边界（Echo/Agent 完整流式落盘由 k8s-apps-e2e.mjs 覆盖）、
+# 3) 验证经 local-entry -> web-client -> 真实 Gateway 的模拟 HTTPS 回源登录返回 HttpOnly; SameSite=Strict; Secure Cookie、
+#    原生 Bearer 无 Origin 透传 + 明文 WS Upgrade（HTTP 101）及真实帧双向收发（Ping/Pong + UserManagementSelfReq/Res）、
+#    Nginx /apps/ 64 MiB 请求体放行至 Gateway 鉴权路由（精确 404）与 64 MiB+1 返 413 边界（完整 64 MiB Echo 流式上传与 SHA-256 由 k8s-apps-e2e.mjs 覆盖）、
 #    以及真实沙盒 Pod 访问外网域与主域返 403。
 
 server_root=$(CDPATH= cd -P "$(dirname "$0")/../.." && pwd)
@@ -84,10 +84,10 @@ if [ -z "$bootstrap_key" ]; then
     exit 1
 fi
 
-# 3. 经 local-entry (127.0.0.1:WEB_CLIENT_PORT) -> web-client -> 真实 Gateway 执行外网端到端验证：
+# 3. 经 local-entry (127.0.0.1:WEB_CLIENT_PORT) -> web-client -> 真实 Gateway 执行模拟 HTTPS 回源冒烟（不含公网 TLS）：
 #    - Web 首次超管注册与登录：校验 Set-Cookie 含 HttpOnly、SameSite=Strict、Secure；
-#    - 原生无 Origin Bearer 登录 + WS Upgrade 建连 + Ping/Pong 与 UserManagementSelfReq/Res 真实帧双向收发；
-#    - Nginx /apps/ 64 MiB 请求体放行与 64 MiB+1 返 413 边界（Echo/Agent 完整流式落盘由 k8s-apps-e2e.mjs 覆盖）；
+#    - 原生无 Origin Bearer 登录 + 明文 WS Upgrade（HTTP 101）+ Ping/Pong 与 UserManagementSelfReq/Res 真实帧双向收发；
+#    - Nginx /apps/ 64 MiB 请求体穿透至 Gateway 路由（精确返 404 JSON，非 401/403/413/5xx）与 64 MiB+1 返 413 边界；
 #    - 真实沙盒 Pod 直连 web-client Service：访问外网域与本机主域均返回 403、合法测试子域返 200。
 admin_pass=$(openssl rand -hex 16)
 EXT_WEB_PORT="$WEB_CLIENT_PORT" \
@@ -327,22 +327,29 @@ const resTypeHash = resFrame.payload.readUInt32BE(6 + resAppLen);
 assert.equal(resTypeHash, fnv1a32("skynet.agent.v1.UserManagementSelfRes"));
 const resProto = resFrame.payload.subarray(10 + resAppLen).toString("utf8");
 assert.ok(resProto.includes("super_admin"), `UserManagementSelfRes 应返回 super_admin 角色，实际=${resProto}`);
-console.log("[PASS] 原生端无 Origin Bearer 登录、WSS 建连与双向帧收发（Ping/Pong + UserManagementSelfReq/Res）通过");
+console.log("[PASS] 模拟 HTTPS 回源下原生端 Bearer 登录、明文 WS Upgrade(101)与双向帧收发（Ping/Pong + UserManagementSelfReq/Res）通过");
 
-// (c) 验证外网 Nginx /apps/ 通道请求体大小边界（本轻量冒烟不安装 Echo，Echo/Agent 完整流式落盘由 k8s-apps-e2e.mjs 覆盖）：
-//     - 精确 64 MiB 穿透 web-client Nginx 到达真实 Gateway 路由（绝不被 413 截断或 403 拒收；未安装 echo 时 Gateway 返 404）；
+// (c) 验证外网 Nginx /apps/ 通道请求体大小边界（不安装 Echo，完整 64 MiB Echo 上传与 SHA-256 校验在 k8s-apps-e2e.mjs）：
+//     - 精确 64 MiB 必须穿透 web-client Nginx 与 Gateway 鉴权并到达未安装应用查找，精确返回 Gateway JSON 404（绝不能误过 401/403/413/5xx）；
 //     - 64 MiB + 1 字节被 web-client Nginx 立即返回 413。
-const sendSizedProbe = (size) =>
+const sendSizedProbe = (size, timeoutMs = 15000) =>
     new Promise((resolve, reject) => {
         const chunk = Buffer.alloc(64 * 1024, 0x61);
         let remaining = size;
         let settled = false;
         let gotResponse = false;
+        let pumpTimer = null;
         const finish = (err, value) => {
             if (settled) return;
             settled = true;
-            if (err) reject(err);
-            else resolve(value);
+            clearTimeout(deadlineTimer);
+            if (pumpTimer) clearTimeout(pumpTimer);
+            if (err) {
+                r.destroy();
+                reject(err);
+            } else {
+                resolve(value);
+            }
         };
         const r = http.request(
             {
@@ -362,13 +369,19 @@ const sendSizedProbe = (size) =>
             },
             (res) => {
                 gotResponse = true;
+                if (pumpTimer) clearTimeout(pumpTimer);
                 const chunks = [];
                 res.on("data", (c) => chunks.push(c));
-                res.on("end", () =>
-                    finish(null, { status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") }),
-                );
+                res.on("end", () => {
+                    const out = { status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") };
+                    r.destroy();
+                    finish(null, out);
+                });
             },
         );
+        const deadlineTimer = setTimeout(() => {
+            finish(new Error(`请求体边界探测超时（size=${size}, timeoutMs=${timeoutMs}）`));
+        }, timeoutMs);
         r.on("error", (err) => {
             if (gotResponse && (err?.code === "EPIPE" || err?.code === "ECONNRESET")) return;
             finish(err);
@@ -388,14 +401,15 @@ const sendSizedProbe = (size) =>
             }
         };
         r.flushHeaders();
-        setTimeout(pump, 20);
+        pumpTimer = setTimeout(pump, 20);
     });
 const probe64m = await sendSizedProbe(64 * 1024 * 1024);
-assert.notEqual(probe64m.status, 413, `64 MiB 不应被 Nginx 413 拒收: ${probe64m.text}`);
-assert.notEqual(probe64m.status, 403, `64 MiB 不应被 403 拒收: ${probe64m.text}`);
+assert.equal(probe64m.status, 404, `64 MiB 必须穿过 Nginx 与 Gateway 鉴权到达未安装应用路由并精确返 404，实际=${probe64m.status} body=${probe64m.text}`);
+const probe64mJson = JSON.parse(probe64m.text);
+assert.equal(typeof probe64mJson.error, "string", `预期 Gateway JSON 错误体，实际=${probe64m.text}`);
 const probeOver64m = await sendSizedProbe(64 * 1024 * 1024 + 1);
 assert.equal(probeOver64m.status, 413, `超过 64 MiB 必须被 Nginx 拒收 413，实际=${probeOver64m.status}`);
-console.log(`[PASS] 外网 /apps/ 通道 64 MiB 请求未被 Nginx 截断（Gateway 返回 ${probe64m.status}），64 MiB + 1 被 Nginx 拒收 413`);
+console.log("[PASS] 外网 /apps/ 通道 64 MiB 边界验收通过（64 MiB 穿透 Nginx 到达 Gateway 路由返精确 404 JSON，64 MiB + 1 被 Nginx 拒收 413）");
 
 // (d) 等待平台自动编排的 Agent 沙盒 NetworkPolicy 就绪，使用真实沙盒标签 Pod 直连 web-client Service：
 //     验证访问外网域（带伪造 X-Forwarded-Proto: https）与本机主域均返回 403，仅合法测试子域返回 200。
