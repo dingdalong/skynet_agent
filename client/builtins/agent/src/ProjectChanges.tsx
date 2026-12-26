@@ -48,6 +48,30 @@ const STATUS_BADGE: Record<
     renamed: { label: "重命名", variant: "neutral" },
 };
 
+export function projectChangesDiffCacheKey(
+    viewSeq: number,
+    projectId: string,
+    baseId: string,
+    filePath: string,
+): string {
+    return `${viewSeq}\0${projectId}\0${baseId}\0${filePath}`;
+}
+
+export function formatChangesCountLabel(
+    summary: ProjectChangesResponse,
+): string {
+    const shown = summary.files.length;
+    if (summary.truncated) {
+        const fullTotal =
+            (summary.restored_count ?? 0) + (summary.deleted_count ?? 0);
+        if (fullTotal > shown) {
+            return `已展示 ${shown.toLocaleString("zh-CN")} / 共 ${fullTotal.toLocaleString("zh-CN")} 个文件`;
+        }
+        return `${shown.toLocaleString("zh-CN")}+ 个文件`;
+    }
+    return `${shown.toLocaleString("zh-CN")} 个文件`;
+}
+
 export interface ProjectChangesProps {
     projectId: string | null;
     online: boolean;
@@ -63,15 +87,28 @@ export function ProjectChanges({
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState("");
     const [summary, setSummary] = useState<ProjectChangesResponse | null>(null);
+    const [viewSeq, setViewSeq] = useState(0);
     const [expanded, setExpanded] = useState<Record<string, boolean>>({});
     const [diffs, setDiffs] = useState<Record<string, DiffCacheEntry>>({});
     const seqRef = useRef(0);
+    const lastProjectRef = useRef<string | null>(null);
+    const mountedRef = useRef(true);
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+            seqRef.current += 1;
+        };
+    }, []);
 
     const loadChanges = useCallback(
         async (targetProjectId: string, targetBase: string) => {
             const seq = ++seqRef.current;
             setLoading(true);
             setError("");
+            setExpanded({});
+            setDiffs({});
             try {
                 const payload = await http.request<ProjectChangesResponse>({
                     method: "GET",
@@ -80,8 +117,9 @@ export function ProjectChanges({
                         targetBase === "baseline" ? undefined : targetBase,
                     ),
                 });
-                if (seq !== seqRef.current) return;
+                if (!mountedRef.current || seq !== seqRef.current) return;
                 setSummary(payload);
+                setViewSeq(seq);
                 setDiffs({});
                 if (payload.files.length === 1) {
                     setExpanded({ [payload.files[0].path]: true });
@@ -89,7 +127,7 @@ export function ProjectChanges({
                     setExpanded({});
                 }
             } catch (err) {
-                if (seq !== seqRef.current) return;
+                if (!mountedRef.current || seq !== seqRef.current) return;
                 const message =
                     err instanceof AppHttpError
                         ? err.message
@@ -98,31 +136,73 @@ export function ProjectChanges({
                           : "读取项目改动汇总失败";
                 setError(message);
             } finally {
-                if (seq === seqRef.current) setLoading(false);
+                if (mountedRef.current && seq === seqRef.current)
+                    setLoading(false);
             }
         },
         [],
     );
 
     useEffect(() => {
-        setBaseId("baseline");
-        setSummary(null);
-        setExpanded({});
-        setDiffs({});
-        setError("");
-    }, [projectId]);
-
-    useEffect(() => {
-        if (!projectId || !online) return;
+        if (!projectId) {
+            lastProjectRef.current = null;
+            seqRef.current += 1;
+            setLoading(false);
+            setSummary(null);
+            setViewSeq(0);
+            setExpanded({});
+            setDiffs({});
+            setError("");
+            return;
+        }
+        if (lastProjectRef.current !== projectId) {
+            lastProjectRef.current = projectId;
+            seqRef.current += 1;
+            setLoading(false);
+            setSummary(null);
+            setViewSeq(0);
+            setExpanded({});
+            setDiffs({});
+            setError("");
+            if (baseId !== "baseline") {
+                setBaseId("baseline");
+                return;
+            }
+        }
+        if (!online) {
+            seqRef.current += 1;
+            setLoading(false);
+            setDiffs((prev) => {
+                let changed = false;
+                const next: Record<string, DiffCacheEntry> = {};
+                for (const [key, entry] of Object.entries(prev)) {
+                    if (entry.loading) {
+                        changed = true;
+                    } else {
+                        next[key] = entry;
+                    }
+                }
+                return changed ? next : prev;
+            });
+            return;
+        }
         void loadChanges(projectId, baseId);
     }, [projectId, online, baseId, refreshKey, loadChanges]);
 
     const loadFileDiff = useCallback(
         async (filePath: string) => {
-            if (!projectId || !online) return;
+            if (!projectId || !online || loading) return;
+            const requestSeq = seqRef.current;
+            if (viewSeq !== requestSeq) return;
+            const cacheKey = projectChangesDiffCacheKey(
+                requestSeq,
+                projectId,
+                baseId,
+                filePath,
+            );
             setDiffs((prev) => ({
                 ...prev,
-                [filePath]: { loading: true, error: "", data: null },
+                [cacheKey]: { loading: true, error: "", data: null },
             }));
             try {
                 const payload = await http.request<ProjectChangeDiffResponse>({
@@ -133,11 +213,15 @@ export function ProjectChanges({
                         baseId === "baseline" ? undefined : baseId,
                     ),
                 });
+                if (!mountedRef.current || requestSeq !== seqRef.current)
+                    return;
                 setDiffs((prev) => ({
                     ...prev,
-                    [filePath]: { loading: false, error: "", data: payload },
+                    [cacheKey]: { loading: false, error: "", data: payload },
                 }));
             } catch (err) {
+                if (!mountedRef.current || requestSeq !== seqRef.current)
+                    return;
                 const message =
                     err instanceof AppHttpError
                         ? err.message
@@ -146,20 +230,38 @@ export function ProjectChanges({
                           : "加载文件差异失败";
                 setDiffs((prev) => ({
                     ...prev,
-                    [filePath]: { loading: false, error: message, data: null },
+                    [cacheKey]: { loading: false, error: message, data: null },
                 }));
             }
         },
-        [projectId, online, baseId],
+        [projectId, online, baseId, loading, viewSeq],
     );
 
     useEffect(() => {
+        if (!projectId || !online || loading || viewSeq !== seqRef.current)
+            return;
         for (const [filePath, isOpen] of Object.entries(expanded)) {
-            if (isOpen && !diffs[filePath]) {
+            if (!isOpen) continue;
+            const cacheKey = projectChangesDiffCacheKey(
+                viewSeq,
+                projectId,
+                baseId,
+                filePath,
+            );
+            if (!diffs[cacheKey]) {
                 void loadFileDiff(filePath);
             }
         }
-    }, [expanded, diffs, loadFileDiff]);
+    }, [
+        expanded,
+        diffs,
+        loadFileDiff,
+        projectId,
+        online,
+        baseId,
+        loading,
+        viewSeq,
+    ]);
 
     const baseOptions = useMemo(() => {
         const list = [{ value: "baseline", label: "首次改动前（默认基线）" }];
@@ -210,7 +312,7 @@ export function ProjectChanges({
                         <>
                             <Badge
                                 variant="neutral"
-                                label={`${summary.files.length.toLocaleString("zh-CN")} 个文件`}
+                                label={formatChangesCountLabel(summary)}
                             />
                             {summary.total_additions > 0 && (
                                 <Badge
@@ -268,7 +370,13 @@ export function ProjectChanges({
                 <Banner
                     status="warning"
                     title="改动文件列表已截断"
-                    description="当前改动文件超过 500 个，仅展示前 500 项。"
+                    description={
+                        (summary.restored_count ?? 0) +
+                            (summary.deleted_count ?? 0) >
+                        summary.files.length
+                            ? `当前共有 ${((summary.restored_count ?? 0) + (summary.deleted_count ?? 0)).toLocaleString("zh-CN")} 个受控改动文件，仅展示前 ${summary.files.length.toLocaleString("zh-CN")} 项。`
+                            : "当前改动文件超过 500 个，仅展示前 500 项。"
+                    }
                 />
             )}
 
@@ -287,7 +395,17 @@ export function ProjectChanges({
                 <VStack gap={2} width="100%">
                     {summary.files.map((file) => {
                         const isOpen = Boolean(expanded[file.path]);
-                        const diffState = diffs[file.path];
+                        const diffCacheKey = projectId
+                            ? projectChangesDiffCacheKey(
+                                  viewSeq,
+                                  projectId,
+                                  baseId,
+                                  file.path,
+                              )
+                            : "";
+                        const diffState = diffCacheKey
+                            ? diffs[diffCacheKey]
+                            : undefined;
                         const badge =
                             STATUS_BADGE[file.status] ?? STATUS_BADGE.modified;
                         const applied =
@@ -397,6 +515,19 @@ export function ProjectChanges({
                                                     description={
                                                         diffState.error
                                                     }
+                                                    endContent={
+                                                        <Button
+                                                            label="重试"
+                                                            size="sm"
+                                                            variant="secondary"
+                                                            isDisabled={!online}
+                                                            onClick={() =>
+                                                                void loadFileDiff(
+                                                                    file.path,
+                                                                )
+                                                            }
+                                                        />
+                                                    }
                                                 />
                                             ) : diffState?.data?.binary ? (
                                                 <Text
@@ -421,6 +552,14 @@ export function ProjectChanges({
                                                         </Text>
                                                     )}
                                                 </>
+                                            ) : diffState?.data?.truncated ? (
+                                                <Text
+                                                    type="supporting"
+                                                    color="secondary"
+                                                >
+                                                    差异内容超过 128 KiB
+                                                    预览上限，首个变更块过大，无法在线展示。
+                                                </Text>
                                             ) : (
                                                 <Text
                                                     type="supporting"

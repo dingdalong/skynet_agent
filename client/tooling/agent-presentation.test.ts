@@ -7,6 +7,10 @@ import {
     canSubmitRollbackPreview,
     formatSkippedReasonLabel,
 } from "../builtins/agent/src/RollbackDialog";
+import {
+    formatChangesCountLabel,
+    projectChangesDiffCacheKey,
+} from "../builtins/agent/src/ProjectChanges";
 import { FilePreviewDialog } from "../builtins/agent/src/FilePreviewDialog";
 import { PlanBar } from "../builtins/agent/src/PlanBar";
 import { TaskPanel } from "../builtins/agent/src/TaskPanel";
@@ -3889,5 +3893,58 @@ describe("agent UI presentation helpers", () => {
         expect(sidebarSource).toContain(
             "[isCollapsed, online, runningOnly, trimmedQuery]",
         );
+    });
+
+    it("Task 4.1: ProjectChanges guards out-of-order diffs, avoids project-switch 404, formats truncated counts, and handles oversized first hunk + retry", () => {
+        // 1. 缓存键必须同时隔离 viewSeq / projectId / baseId / path，避免同名路径跨项目或跨基线混入旧内容
+        const k1 = projectChangesDiffCacheKey(1, "p1", "baseline", "src/a.ts");
+        const k2 = projectChangesDiffCacheKey(2, "p1", "baseline", "src/a.ts");
+        const k3 = projectChangesDiffCacheKey(1, "p2", "baseline", "src/a.ts");
+        const k4 = projectChangesDiffCacheKey(1, "p1", "cp-1", "src/a.ts");
+        expect(new Set([k1, k2, k3, k4]).size).toBe(4);
+
+        // 2. 顶部数量徽标在截断时展示完整受控文件总数，避免 500 截断造成误导
+        const baseSummary = {
+            project_id: "p1",
+            has_baseline: true,
+            base_checkpoint_id: "cp-1",
+            checkpoints: [],
+            files: Array.from({ length: 500 }, (_, idx) => ({
+                path: `f-${idx}.ts`,
+                status: "modified" as const,
+                additions: 1,
+                deletions: 0,
+                binary: false,
+            })),
+            total_additions: 500,
+            total_deletions: 0,
+            restored_count: 420,
+            deleted_count: 185,
+            truncated: true,
+        };
+        expect(formatChangesCountLabel(baseSummary)).toBe(
+            "已展示 500 / 共 605 个文件",
+        );
+        expect(
+            formatChangesCountLabel({
+                ...baseSummary,
+                files: baseSummary.files.slice(0, 3),
+                truncated: false,
+            }),
+        ).toBe("3 个文件");
+
+        // 3. 核验 ProjectChanges 源码具备 lastProjectRef 切项目复基线、seqRef/mountedRef 乱序与卸载守卫、首个 hunk 超 128 KiB 提示与重试入口
+        const changesSource = readFileSync(
+            new URL(
+                "../builtins/agent/src/ProjectChanges.tsx",
+                import.meta.url,
+            ),
+            "utf8",
+        );
+        expect(changesSource).toContain("lastProjectRef");
+        expect(changesSource).toContain("mountedRef");
+        expect(changesSource).toContain("requestSeq !== seqRef.current");
+        expect(changesSource).toContain("首个变更块过大");
+        expect(changesSource).toContain('label="重试"');
     });
 });
