@@ -194,12 +194,18 @@ function SessionGroups({
 
     const trimmedQuery = query.trim();
     const online = state.connection.status === "online";
-    const remoteSearchQuery = state.sessionSearch?.query ?? "";
+    const hasRemoteSearch = Boolean(state.sessionSearch?.query);
+    const searchInvalidationSeq = state.searchInvalidationSeq ?? 0;
+    const lastInvalidationSeqRef = useRef(searchInvalidationSeq);
+
+    useEffect(() => {
+        if (!trimmedQuery && hasRemoteSearch) {
+            void app.command("session.search", { query: "" });
+        }
+    }, [trimmedQuery, hasRemoteSearch]);
+
     useEffect(() => {
         if (isCollapsed || !online || runningOnly || !trimmedQuery) {
-            if (!trimmedQuery && remoteSearchQuery) {
-                void app.command("session.search", { query: "" });
-            }
             return;
         }
         const timer = window.setTimeout(() => {
@@ -209,7 +215,21 @@ function SessionGroups({
             });
         }, 300);
         return () => window.clearTimeout(timer);
-    }, [isCollapsed, online, runningOnly, remoteSearchQuery, trimmedQuery]);
+    }, [isCollapsed, online, runningOnly, trimmedQuery]);
+
+    useEffect(() => {
+        if (searchInvalidationSeq === lastInvalidationSeqRef.current) {
+            return;
+        }
+        lastInvalidationSeqRef.current = searchInvalidationSeq;
+        if (isCollapsed || !online || runningOnly || !trimmedQuery) {
+            return;
+        }
+        void app.command("session.search", {
+            query: trimmedQuery,
+            limit: 20,
+        });
+    }, [searchInvalidationSeq, isCollapsed, online, runningOnly, trimmedQuery]);
 
     const activeSearch =
         !isCollapsed &&
@@ -1000,7 +1020,7 @@ export function SessionDrawer({
                                             projectName,
                                         );
                                     }}
-                                    isCollapsed={false}
+                                    isCollapsed={!isOpen}
                                 />
                             </VStack>
                         </VStack>

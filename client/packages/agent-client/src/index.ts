@@ -135,6 +135,9 @@ export function initialAgentState(): AgentState {
         drafts: { "": "" },
         draftVersion: 0,
         chatAcceptedSeq: 0,
+        searchRequestSeq: 0,
+        activeSearchSeq: 0,
+        searchInvalidationSeq: 0,
         cancellingTasks: {},
         buffered: [],
         snapshotBuffer: null,
@@ -373,30 +376,45 @@ class Turn {
         if (next.length > 0) this.state.cancellingTasks![sessionId] = next;
         else delete this.state.cancellingTasks![sessionId];
     }
-    invalidateSearchHitForSession(sessionId: string) {
-        const search = this.state.sessionSearch;
-        if (!search || !search.hits.length) return;
-        const filtered = search.hits.filter(
-            (hit) => hit.session_id !== sessionId,
-        );
-        if (filtered.length !== search.hits.length) {
-            this.state.sessionSearch = { ...search, hits: filtered };
+    discardSearchRequests() {
+        const pending = this.state.connection.pending;
+        for (const [id, request] of Object.entries(pending)) {
+            if (request.name === "AgentSessionSearchReq") delete pending[id];
         }
+        const nextSeq = (this.state.searchRequestSeq ?? 0) + 1;
+        this.state.searchRequestSeq = nextSeq;
+        this.state.activeSearchSeq = nextSeq;
+    }
+    invalidateSearchForHistoryChange(sessionId?: string) {
+        this.discardSearchRequests();
+        const search = this.state.sessionSearch;
+        if (sessionId && search?.hits.length) {
+            const filtered = search.hits.filter(
+                (hit) => hit.session_id !== sessionId,
+            );
+            if (filtered.length !== search.hits.length) {
+                this.state.sessionSearch = { ...search, hits: filtered };
+            }
+        }
+        this.state.searchInvalidationSeq =
+            (this.state.searchInvalidationSeq ?? 0) + 1;
     }
     updateSession(
         chat: ChatSession,
         keepMessages = chat.session.id === this.state.selectedId,
-    ) {
+    ): boolean {
         const next = chat.session;
         if (!next.id) throw Error("服务器返回了无效会话");
         const existing = this.state.sessions[next.id];
         const old = existing?.session;
-        if (old && next.revision < old.revision) return;
+        if (old && next.revision < old.revision) return false;
         let rewoundTimeline = false;
+        let invalidatedSearch = false;
         if (!keepMessages) {
             if (old && next.revision > old.revision) {
-                // 跨端重发非选中会话时客户端无其消息明细，保守失效该会话的搜索命中。
-                this.invalidateSearchHitForSession(next.id);
+                // 跨端重发非选中会话时客户端无其消息明细，保守失效该会话的搜索命中与在途搜索。
+                this.invalidateSearchForHistoryChange(next.id);
+                invalidatedSearch = true;
             }
             next.messages = [];
         } else if (old?.messages.length) {
@@ -423,12 +441,13 @@ class Turn {
                 start >= previous &&
                 nextEnd <= prevEnd
             ) {
-                return;
+                return false;
             }
             rewoundTimeline = nextEnd < prevEnd || overlapIdChanged;
             if (rewoundTimeline) {
                 this.discardHistoryRequests();
-                this.invalidateSearchHitForSession(next.id);
+                this.invalidateSearchForHistoryChange(next.id);
+                invalidatedSearch = true;
             } else if (start > prevEnd) {
                 this.history();
             } else if (start > previous) {
@@ -478,6 +497,7 @@ class Turn {
             if (only.role === 2 && only.status === 4 && only.error?.retryable)
                 this.history(next.message_start);
         }
+        return invalidatedSearch;
     }
     snapshot(snapshot: AgentSnapshot, login: boolean) {
         if (
@@ -854,6 +874,97 @@ class Turn {
     rememberProject(id: string) {
         this.state.projectPreferences[projectPreferenceKey(this.state)] = id;
     }
+    /** 合并业务拒绝与传输失败中语义完全一致的加载态/错误态清理，保留快照、聊天、重发与回滚的差异路径。 */
+    handleCommonRequestFailure(
+        pending: PendingRequest,
+        message: string,
+    ): boolean {
+        if (pending.name === "AgentModelProviderFetchModelsReq") {
+            const remoteMap = (this.state.modelProvider.remoteModels ??= {});
+            const prev = remoteMap[pending.target];
+            remoteMap[pending.target] = {
+                status: "error",
+                models: prev?.models ?? [],
+                error: message,
+            };
+            return true;
+        }
+        if (
+            pending.name === "AgentModelProviderGetReq" ||
+            pending.name === "AgentModelProviderSetReq"
+        ) {
+            this.state.modelProvider.error = message;
+            this.state.modelProvider.notice = "";
+            if (pending.name === "AgentModelProviderGetReq") {
+                this.state.modelProvider.settings = null;
+                this.clearGlobalUsage();
+            }
+            return true;
+        }
+        if (pending.name === "AgentSessionSearchReq") {
+            if (
+                this.state.sessionSearch?.query === pending.text &&
+                pending.searchSeq === this.state.activeSearchSeq
+            ) {
+                this.state.sessionSearch = {
+                    query: pending.text,
+                    status: "error",
+                    hits: [],
+                    error: message,
+                };
+            }
+            return true;
+        }
+        if (pending.name === "AgentUsageSummaryReq") {
+            const current = this.state.usageStats ?? emptyUsageStats();
+            if (`${current.scope}:${current.range}` === pending.target) {
+                this.state.usageStats = {
+                    ...current,
+                    status: "error",
+                    error: message,
+                };
+            }
+            return true;
+        }
+        if (
+            pending.name === "AgentCustomSkillsListReq" ||
+            pending.name === "AgentCustomSkillSaveReq" ||
+            pending.name === "AgentCustomSkillDeleteReq"
+        ) {
+            const current = this.state.customSkills ?? emptyCustomSkills();
+            this.state.customSkills = {
+                ...current,
+                status:
+                    pending.name === "AgentCustomSkillsListReq"
+                        ? "error"
+                        : current.status,
+                saving: false,
+                error: message,
+                notice: "",
+            };
+            return true;
+        }
+        if (pending.name === "AgentStorageUsageReq") {
+            this.state.cloudStorage.usageError = message;
+            return true;
+        }
+        if (
+            pending.name === "AgentStoragePolicyGetReq" ||
+            pending.name === "AgentStoragePolicySetReq"
+        ) {
+            this.state.cloudStorage.adminError = message;
+            this.state.cloudStorage.policy = null;
+            return true;
+        }
+        if (pending.name === "AgentSessionHistoryReq") {
+            if (pending.target === this.state.selectedId) {
+                this.state.error = message;
+                if (!pending.before) this.state.buffered = [];
+            }
+            return true;
+        }
+        return false;
+    }
     response(pending: PendingRequest, packet: Omit<Packet, "id">) {
         if (
             packet.app !== "agent" ||
@@ -864,83 +975,7 @@ class Turn {
         if (packet.body.ret !== 1) {
             const error = packet.body.error as { message?: string } | null;
             const message = error?.message || "服务器拒绝了请求";
-            if (pending.name === "AgentModelProviderFetchModelsReq") {
-                const remoteMap = (this.state.modelProvider.remoteModels ??=
-                    {});
-                const prev = remoteMap[pending.target];
-                remoteMap[pending.target] = {
-                    status: "error",
-                    models: prev?.models ?? [],
-                    error: message,
-                };
-                return;
-            }
-            if (
-                pending.name === "AgentModelProviderGetReq" ||
-                pending.name === "AgentModelProviderSetReq"
-            ) {
-                this.state.modelProvider.error = message;
-                this.state.modelProvider.notice = "";
-                if (pending.name === "AgentModelProviderGetReq") {
-                    this.state.modelProvider.settings = null;
-                    this.clearGlobalUsage();
-                }
-                return;
-            }
-            if (pending.name === "AgentSessionSearchReq") {
-                if (this.state.sessionSearch?.query === pending.text) {
-                    this.state.sessionSearch = {
-                        query: pending.text,
-                        status: "error",
-                        hits: [],
-                        error: message,
-                    };
-                }
-                return;
-            }
-            if (pending.name === "AgentUsageSummaryReq") {
-                const current = this.state.usageStats ?? emptyUsageStats();
-                if (`${current.scope}:${current.range}` === pending.target) {
-                    this.state.usageStats = {
-                        ...current,
-                        status: "error",
-                        error: message,
-                    };
-                }
-                return;
-            }
-            if (
-                pending.name === "AgentCustomSkillsListReq" ||
-                pending.name === "AgentCustomSkillSaveReq" ||
-                pending.name === "AgentCustomSkillDeleteReq"
-            ) {
-                const current = this.state.customSkills ?? emptyCustomSkills();
-                this.state.customSkills = {
-                    ...current,
-                    status:
-                        pending.name === "AgentCustomSkillsListReq"
-                            ? "error"
-                            : current.status,
-                    saving: false,
-                    error: message,
-                    notice: "",
-                };
-                return;
-            }
-            if (pending.name === "AgentStorageUsageReq") {
-                this.state.cloudStorage.usageError = message;
-                return;
-            }
-            if (
-                [
-                    "AgentStoragePolicyGetReq",
-                    "AgentStoragePolicySetReq",
-                ].includes(pending.name)
-            ) {
-                this.state.cloudStorage.adminError = message;
-                this.state.cloudStorage.policy = null;
-                return;
-            }
+            if (this.handleCommonRequestFailure(pending, message)) return;
             if (pending.name === "AgentWorkspaceRollbackReq") {
                 const updated = packet.body.chat_session as
                     ChatSession | undefined;
@@ -967,17 +1002,7 @@ class Turn {
                 this.unavailable();
             else if (pending.name === "AgentSnapshotReq")
                 this.offline(message, !this.state.connection.gatewayOnline);
-            else if (
-                pending.name !== "AgentSessionHistoryReq" ||
-                pending.target === this.state.selectedId
-            ) {
-                this.state.error = message;
-                if (
-                    pending.name === "AgentSessionHistoryReq" &&
-                    !pending.before
-                )
-                    this.state.buffered = [];
-            }
+            else this.state.error = message;
             return;
         }
         switch (pending.name) {
@@ -1191,8 +1216,12 @@ class Turn {
                 const rewound = packet.body.chat_session as ChatSession;
                 const sid = rewound?.session?.id;
                 if (!sid) throw Error("服务器返回了无效会话");
-                this.invalidateSearchHitForSession(sid);
-                this.updateSession(rewound);
+                const prevRevision =
+                    this.state.sessions[sid]?.session.revision ?? -1;
+                const invalidated = this.updateSession(rewound);
+                if (!invalidated && rewound.session.revision !== prevRevision) {
+                    this.invalidateSearchForHistoryChange(sid);
+                }
                 this.state.chatAcceptedSeq =
                     (this.state.chatAcceptedSeq ?? 0) + 1;
                 this.state.error = "";
@@ -1262,7 +1291,10 @@ class Turn {
                 this.updateSession(packet.body.chat_session as ChatSession);
                 break;
             case "AgentSessionSearchReq": {
-                if (this.state.sessionSearch?.query === pending.text) {
+                if (
+                    this.state.sessionSearch?.query === pending.text &&
+                    pending.searchSeq === this.state.activeSearchSeq
+                ) {
                     this.state.sessionSearch = {
                         query: pending.text,
                         status: "ready",
@@ -1418,98 +1450,12 @@ class Turn {
                 this.state.notice =
                     "发送结果尚未确认。重连后请先查看会话；为避免重复执行，客户端不会自动重发。";
             }
-            if (pending.name === "AgentModelProviderFetchModelsReq") {
-                const remoteMap = (this.state.modelProvider.remoteModels ??=
-                    {});
-                const prev = remoteMap[pending.target];
-                remoteMap[pending.target] = {
-                    status: "error",
-                    models: prev?.models ?? [],
-                    error: message,
-                };
-                return;
-            }
-            if (
-                pending.name === "AgentModelProviderGetReq" ||
-                pending.name === "AgentModelProviderSetReq"
-            ) {
-                this.state.modelProvider.error = message;
-                this.state.modelProvider.notice = "";
-                if (pending.name === "AgentModelProviderGetReq") {
-                    this.state.modelProvider.settings = null;
-                    this.clearGlobalUsage();
-                }
-                return;
-            }
-            if (pending.name === "AgentSessionSearchReq") {
-                if (this.state.sessionSearch?.query === pending.text) {
-                    this.state.sessionSearch = {
-                        query: pending.text,
-                        status: "error",
-                        hits: [],
-                        error: message,
-                    };
-                }
-                return;
-            }
-            if (pending.name === "AgentUsageSummaryReq") {
-                const current = this.state.usageStats ?? emptyUsageStats();
-                if (`${current.scope}:${current.range}` === pending.target) {
-                    this.state.usageStats = {
-                        ...current,
-                        status: "error",
-                        error: message,
-                    };
-                }
-                return;
-            }
-            if (
-                pending.name === "AgentCustomSkillsListReq" ||
-                pending.name === "AgentCustomSkillSaveReq" ||
-                pending.name === "AgentCustomSkillDeleteReq"
-            ) {
-                const current = this.state.customSkills ?? emptyCustomSkills();
-                this.state.customSkills = {
-                    ...current,
-                    status:
-                        pending.name === "AgentCustomSkillsListReq"
-                            ? "error"
-                            : current.status,
-                    saving: false,
-                    error: message,
-                    notice: "",
-                };
-                return;
-            }
-            if (pending.name === "AgentStorageUsageReq") {
-                this.state.cloudStorage.usageError = message;
-                return;
-            }
-            if (
-                [
-                    "AgentStoragePolicyGetReq",
-                    "AgentStoragePolicySetReq",
-                ].includes(pending.name)
-            ) {
-                this.state.cloudStorage.adminError = message;
-                this.state.cloudStorage.policy = null;
-                return;
-            }
+            if (this.handleCommonRequestFailure(pending, message)) return;
             if (pending.name === "AgentSnapshotReq") {
                 this.offline(message, !connection.gatewayOnline);
                 return;
             }
-            if (
-                pending.name !== "AgentSessionHistoryReq" ||
-                pending.target === this.state.selectedId
-            ) {
-                this.state.error = message;
-                if (
-                    pending.name === "AgentSessionHistoryReq" &&
-                    !pending.before
-                )
-                    this.state.buffered = [];
-            }
+            this.state.error = message;
             return;
         }
         const value = (payload.value ?? {}) as {
@@ -1567,9 +1513,50 @@ export function startAgent(previous: AgentState): Transition<AgentState> {
     connection.status = "offline";
     turn.state.sessionSearch = emptySessionSearch();
     turn.state.usageStats = emptyUsageStats();
+    turn.state.customSkills = emptyCustomSkills();
     turn.state.cloudStorage = emptyStorage();
     turn.state.modelProvider = emptyModelProvider();
     return turn.finish();
+}
+
+function assertEditableSession(
+    state: AgentState,
+    sessionId: string,
+): ChatSession {
+    if (state.connection.status !== "online" || state.syncing)
+        throw Error("请等待连接和会话恢复");
+    if (!sessionId || !state.sessions[sessionId]) throw Error("会话不存在");
+    const session = state.sessions[sessionId];
+    if (session.read_only) throw Error("此会话仅可阅读，请另开会话");
+    if (session.needs_workspace)
+        throw Error("原项目目录不可用，请先重建项目目录");
+    if (session.session.run_id)
+        throw Error("当前会话有任务正在执行，请等待完成或停止后再操作");
+    if (
+        isSending(state, sessionId) ||
+        isForkingSession(state, sessionId) ||
+        isRewindingSession(state, sessionId) ||
+        isRollingBackWorkspace(state, sessionId)
+    )
+        throw Error("正在处理请求，请稍候");
+    return session;
+}
+
+function assertRewindModel(
+    state: AgentState,
+    session: ChatSession,
+    attachments: readonly ChatAttachment[],
+    imageUnsupportedMessage: string,
+) {
+    const modelId = session.model_id || state.defaultModelId;
+    const selectedModel = state.models.find((item) => item.id === modelId);
+    if (!state.models.length) throw Error("Agent 管理员尚未配置模型服务");
+    if (!selectedModel) throw Error("原模型不可用，请重新选择");
+    if (
+        attachments.some((item) => item.kind === "image") &&
+        !selectedModel.image_input
+    )
+        throw Error(imageUnsupportedMessage);
 }
 
 export function reduceAgent(
@@ -1711,6 +1698,8 @@ export function reduceAgent(
                     );
                 if (isForkingSession(state, sessionId))
                     throw Error("正在创建会话分支，请稍候");
+                if (isRollingBackWorkspace(state, sessionId))
+                    throw Error("正在回滚项目代码，请稍候");
                 if (!anchorMessageId) throw Error("缺少分叉锚点消息");
                 if (!mode) throw Error("无效的分叉模式");
                 state.error = "";
@@ -1726,28 +1715,10 @@ export function reduceAgent(
                 break;
             }
             case "message.edit_resend": {
-                if (state.connection.status !== "online" || state.syncing)
-                    throw Error("请等待连接和会话恢复");
                 const sessionId = String(body.session_id ?? "").trim();
                 const messageId = String(body.message_id ?? "").trim();
                 const text = typeof body.text === "string" ? body.text : "";
-                if (!sessionId || !state.sessions[sessionId])
-                    throw Error("会话不存在");
-                const session = state.sessions[sessionId];
-                if (session.read_only)
-                    throw Error("此会话仅可阅读，请另开会话");
-                if (session.needs_workspace)
-                    throw Error("原项目目录不可用，请先重建项目目录");
-                if (session.session.run_id)
-                    throw Error(
-                        "当前会话有任务正在执行，请等待完成或停止后再操作",
-                    );
-                if (
-                    isSending(state, sessionId) ||
-                    isForkingSession(state, sessionId) ||
-                    isRewindingSession(state, sessionId)
-                )
-                    throw Error("正在处理请求，请稍候");
+                const session = assertEditableSession(state, sessionId);
                 const targetMsg = session.session.messages.find(
                     (item) => item.id === messageId,
                 );
@@ -1759,20 +1730,12 @@ export function reduceAgent(
                     throw Error(`输入不能超过 ${limit} 字节`);
                 if (!text.trim() && attachments.length === 0)
                     throw Error("请输入消息内容");
-                const modelId = session.model_id || state.defaultModelId;
-                const selectedModel = state.models.find(
-                    (item) => item.id === modelId,
+                assertRewindModel(
+                    state,
+                    session,
+                    attachments,
+                    "当前所选模型不支持图片输入，请切换支持识图的模型后再重发",
                 );
-                if (!state.models.length)
-                    throw Error("Agent 管理员尚未配置模型服务");
-                if (!selectedModel) throw Error("原模型不可用，请重新选择");
-                if (
-                    attachments.some((item) => item.kind === "image") &&
-                    !selectedModel.image_input
-                )
-                    throw Error(
-                        "当前所选模型不支持图片输入，请切换支持识图的模型后再重发",
-                    );
                 state.error = "";
                 turn.request(
                     "AgentSessionRewindReq",
@@ -1787,27 +1750,9 @@ export function reduceAgent(
                 break;
             }
             case "message.regenerate": {
-                if (state.connection.status !== "online" || state.syncing)
-                    throw Error("请等待连接和会话恢复");
                 const sessionId = String(body.session_id ?? "").trim();
                 const messageId = String(body.message_id ?? "").trim();
-                if (!sessionId || !state.sessions[sessionId])
-                    throw Error("会话不存在");
-                const session = state.sessions[sessionId];
-                if (session.read_only)
-                    throw Error("此会话仅可阅读，请另开会话");
-                if (session.needs_workspace)
-                    throw Error("原项目目录不可用，请先重建项目目录");
-                if (session.session.run_id)
-                    throw Error(
-                        "当前会话有任务正在执行，请等待完成或停止后再操作",
-                    );
-                if (
-                    isSending(state, sessionId) ||
-                    isForkingSession(state, sessionId) ||
-                    isRewindingSession(state, sessionId)
-                )
-                    throw Error("正在处理请求，请稍候");
+                const session = assertEditableSession(state, sessionId);
                 const messages = session.session.messages;
                 const msgIndex = messages.findIndex(
                     (item) => item.id === messageId,
@@ -1824,22 +1769,12 @@ export function reduceAgent(
                     msgIndex > 0 && messages[msgIndex - 1]?.role === 1
                         ? messages[msgIndex - 1]
                         : undefined;
-                const modelId = session.model_id || state.defaultModelId;
-                const selectedModel = state.models.find(
-                    (item) => item.id === modelId,
+                assertRewindModel(
+                    state,
+                    session,
+                    pairedUser?.attachments ?? [],
+                    "当前所选模型不支持图片输入，请切换支持识图的模型后再重新生成",
                 );
-                if (!state.models.length)
-                    throw Error("Agent 管理员尚未配置模型服务");
-                if (!selectedModel) throw Error("原模型不可用，请重新选择");
-                if (
-                    (pairedUser?.attachments ?? []).some(
-                        (item) => item.kind === "image",
-                    ) &&
-                    !selectedModel.image_input
-                )
-                    throw Error(
-                        "当前所选模型不支持图片输入，请切换支持识图的模型后再重新生成",
-                    );
                 state.error = "";
                 turn.request(
                     "AgentSessionRewindReq",
@@ -1966,10 +1901,12 @@ export function reduceAgent(
             case "session.search": {
                 const query = String(body.query ?? "").trim();
                 if (!query) {
+                    turn.discardSearchRequests();
                     state.sessionSearch = emptySessionSearch();
                     break;
                 }
                 if (state.connection.status !== "online") {
+                    turn.discardSearchRequests();
                     state.sessionSearch = {
                         query,
                         status: "idle",
@@ -1985,9 +1922,9 @@ export function reduceAgent(
                     limitRaw <= 50
                         ? limitRaw
                         : 20;
-                const alreadyInFlight = Object.values(
+                const inFlightEntry = Object.values(
                     state.connection.pending,
-                ).some(
+                ).find(
                     (request) =>
                         request.name === "AgentSessionSearchReq" &&
                         request.text === query,
@@ -2001,13 +1938,20 @@ export function reduceAgent(
                             : [],
                     error: "",
                 };
-                if (!alreadyInFlight) {
-                    turn.request(
+                if (!inFlightEntry) {
+                    turn.discardSearchRequests();
+                    const searchSeq = (state.searchRequestSeq ?? 0) + 1;
+                    state.searchRequestSeq = searchSeq;
+                    state.activeSearchSeq = searchSeq;
+                    const effectId = turn.request(
                         "AgentSessionSearchReq",
                         { query, limit },
                         "",
                         query,
                     );
+                    state.connection.pending[effectId].searchSeq = searchSeq;
+                } else {
+                    state.activeSearchSeq = inFlightEntry.searchSeq;
                 }
                 break;
             }

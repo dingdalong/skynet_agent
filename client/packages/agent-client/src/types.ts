@@ -318,6 +318,7 @@ export interface PendingRequest {
     chain?: number;
     runId?: string;
     turnCount?: number;
+    searchSeq?: number;
 }
 export interface CancellingTaskEntry {
     taskId: string;
@@ -406,6 +407,9 @@ export interface AgentState {
     };
     filesRefreshSeq?: number;
     pendingRollbackFilesRefresh?: boolean;
+    searchRequestSeq?: number;
+    activeSearchSeq?: number;
+    searchInvalidationSeq?: number;
     buffered: import("./protocol").Packet[];
     snapshotBuffer?: SnapshotBuffer | null;
     syncing: boolean;

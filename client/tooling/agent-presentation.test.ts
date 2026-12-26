@@ -3872,4 +3872,22 @@ describe("agent UI presentation helpers", () => {
         expect(viewSource).toContain("从最后完整处分叉继续");
         expect(viewSource).toContain("buildContinueExecutionPrompt");
     });
+
+    it("Task 3.2: SessionDrawer binds isCollapsed to !isOpen and splits clear/debounce/invalidation search effects", () => {
+        const sidebarSource = readFileSync(
+            new URL(
+                "../builtins/agent/src/SessionSidebar.tsx",
+                import.meta.url,
+            ),
+            "utf8",
+        );
+        expect(sidebarSource).toContain("isCollapsed={!isOpen}");
+        expect(sidebarSource).not.toContain("isCollapsed={false}");
+        expect(sidebarSource).not.toContain("remoteSearchQuery");
+        expect(sidebarSource).toContain("searchInvalidationSeq");
+        expect(sidebarSource).toContain("lastInvalidationSeqRef");
+        expect(sidebarSource).toContain(
+            "[isCollapsed, online, runningOnly, trimmedQuery]",
+        );
+    });
 });

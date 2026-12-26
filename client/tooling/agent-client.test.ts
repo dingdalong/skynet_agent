@@ -3888,4 +3888,184 @@ describe("Agent actor", () => {
             [],
         );
     });
+
+    it("Task 3.2: resets customSkills on startAgent, blocks fork/edit/regenerate during rollback, merges failures, and guards same-query search across rewind", () => {
+        const client = new Client();
+        const s1: ChatSession = {
+            ...session(5, 2),
+            session: {
+                ...session(5, 2).session,
+                id: "s1",
+                revision: 5,
+                message_start: 0,
+                messages: [
+                    {
+                        id: "u1",
+                        role: 1,
+                        content: "旧提问",
+                        created_at: 1000,
+                        status: 2,
+                        run_id: "r1",
+                        error: null,
+                        ret: 1,
+                        tool_calls: [],
+                        reasoning: [],
+                        replies: [],
+                        checkpoint_id: "cp-1700000000000-abcd1234",
+                    },
+                    {
+                        id: "a1",
+                        role: 2,
+                        content: "旧回答",
+                        created_at: 1001,
+                        status: 2,
+                        run_id: "r1",
+                        error: null,
+                        ret: 1,
+                        tool_calls: [],
+                        reasoning: [],
+                        replies: [],
+                    },
+                ],
+            },
+        };
+        const s2: ChatSession = {
+            ...session(3, 0),
+            session: { ...session(3, 0).session, id: "s2", revision: 3 },
+        };
+        client.login([s1, s2]);
+        client.open(s1);
+
+        // 1. 回滚在途时，fork / edit_resend / regenerate 均被拦截
+        client.command("workspace.rollback", {
+            session_id: "s1",
+            checkpoint_id: "cp-1700000000000-abcd1234",
+            expected_tree_id: "a".repeat(40),
+        });
+        const rbReq = client.pending("AgentWorkspaceRollbackReq")!;
+        expect(rbReq).toBeTruthy();
+        expect(
+            client.command("session.fork", {
+                session_id: "s1",
+                anchor_message_id: "a1",
+                mode: "after",
+            }).state.error,
+        ).toBe("正在回滚项目代码，请稍候");
+        expect(
+            client.command("message.edit_resend", {
+                session_id: "s1",
+                message_id: "u1",
+                text: "改写",
+            }).state.error,
+        ).toBe("正在处理请求，请稍候");
+        expect(
+            client.command("message.regenerate", {
+                session_id: "s1",
+                message_id: "a1",
+            }).state.error,
+        ).toBe("正在处理请求，请稍候");
+        client.resource(
+            "AgentWorkspaceRollbackRes",
+            {
+                ret: 1,
+                chat_session: {
+                    ...s1,
+                    session: { ...s1.session, revision: 6 },
+                },
+                backup_checkpoint_id: "bak-1700000000002-11112222",
+                restored_count: 1,
+                deleted_count: 0,
+            },
+            rbReq,
+        );
+
+        // 2. 同词搜索在途时发生重发（本端或跨端）：旧搜索被撤、失效版本号递增、同词刷新不被去重吞掉、迟到旧响应不覆盖新结果
+        const prevInvalidSeq = client.state.searchInvalidationSeq ?? 0;
+        client.command("session.search", { query: "相同词", limit: 20 });
+        const staleSearchId = client.pending("AgentSessionSearchReq")!;
+        expect(staleSearchId).toBeTruthy();
+
+        // 模拟跨端更新非选中会话 s2（如另一端重发）：撤掉旧在途搜索并递增失效版本号
+        client.resource("AgentSessionUpdatedNtf", {
+            chat_session: {
+                ...s2,
+                session: { ...s2.session, revision: 4, messages: [] },
+            },
+        });
+        expect(client.state.connection.pending[staleSearchId]).toBeUndefined();
+        expect(client.state.searchInvalidationSeq).toBe(prevInvalidSeq + 1);
+
+        // 侧栏响应失效版本号对相同词刷新一次：不得被去重吞掉
+        client.command("session.search", { query: "相同词", limit: 20 });
+        const freshSearchId = client.pending("AgentSessionSearchReq")!;
+        expect(freshSearchId).toBeTruthy();
+        expect(freshSearchId).not.toBe(staleSearchId);
+
+        // 即使迟到的旧响应晚于新响应到达，也不得覆盖新结果
+        client.resource(
+            "AgentSessionSearchRes",
+            {
+                ret: 1,
+                hits: [
+                    {
+                        session_id: "s1",
+                        title: "测试",
+                        cloud_project: "演示",
+                        snippet: "最新有效结果",
+                        matched_at: 3000,
+                    },
+                ],
+            },
+            freshSearchId,
+        );
+        client.resource(
+            "AgentSessionSearchRes",
+            {
+                ret: 1,
+                hits: [
+                    {
+                        session_id: "s2",
+                        title: "作废",
+                        cloud_project: "演示",
+                        snippet: "已作废的旧结果",
+                        matched_at: 1000,
+                    },
+                ],
+            },
+            staleSearchId,
+        );
+        expect(client.state.sessionSearch?.hits).toHaveLength(1);
+        expect(client.state.sessionSearch?.hits[0].snippet).toBe(
+            "最新有效结果",
+        );
+
+        // 3. 统一业务错误与传输错误结束加载态（以技能与搜索为例），同时保留 AgentSnapshotReq(ret=4) unavailable 语义
+        client.command("skills.load");
+        const skillsReq1 = client.pending("AgentCustomSkillsListReq")!;
+        client.effect(skillsReq1, undefined, "网络超时");
+        expect(client.state.customSkills?.status).toBe("error");
+        expect(client.state.customSkills?.error).toBe("网络超时");
+
+        client.command("skills.load");
+        const skillsReq2 = client.pending("AgentCustomSkillsListReq")!;
+        client.resource(
+            "AgentCustomSkillsListRes",
+            { ret: 2, error: { message: "技能服务拒绝", retryable: false } },
+            skillsReq2,
+        );
+        expect(client.state.customSkills?.status).toBe("error");
+        expect(client.state.customSkills?.error).toBe("技能服务拒绝");
+
+        client.command("session.search", { query: "报错词", limit: 20 });
+        const searchErrReq = client.pending("AgentSessionSearchReq")!;
+        client.effect(searchErrReq, undefined, "连接断开");
+        expect(client.state.sessionSearch?.status).toBe("error");
+        expect(client.state.sessionSearch?.error).toBe("连接断开");
+
+        // 4. startAgent 必须重置 customSkills（避免重启后残留旧错误/加载态）
+        const restarted = startAgent(client.state);
+        expect(restarted.state.customSkills?.status).toBe("idle");
+        expect(restarted.state.customSkills?.error).toBe("");
+        expect(restarted.state.customSkills?.saving).toBe(false);
+    });
 });
