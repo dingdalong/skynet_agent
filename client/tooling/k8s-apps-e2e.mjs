@@ -1384,11 +1384,35 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
     };
     // 在 Agent Pod 内部起一个极薄回环假模型 HTTP 服务（127.0.0.1:19991），
     // 让 E2E 通过正式 platform_run_ai_review -> @ai_reviewer -> ReviewGitSource -> AiReview -> AppCatalog.save_ai_review 全链路确定性验证，无需任何测试后门 RPC。
-    let mockLlmReady = false;
-    const ensureMockLlmConfigured = async (mode = "pass") => {
-        const agentPod = await findAppPod("agent", "prod");
-        if (!mockLlmReady) {
-            const mockServerLua = String.raw`
+    // 按当前活跃 Agent Pod 的 metadata.uid 追踪假模型进程生命周期：Pod 删除重建或配置滚动更新后自动在新 Pod 内拉起并探测 /healthz 就绪。
+    let mockLlmPodUid = "";
+    let mockProviderConfigured = false;
+    const getReadyAgentPod = async () => {
+        const raw = JSON.parse(
+            (
+                await kctl(
+                    "-n",
+                    appsNs,
+                    "get",
+                    "pods",
+                    "-l",
+                    "skynet.io/role=app,skynet.io/app=agent",
+                    "-o",
+                    "json",
+                )
+            ).stdout,
+        );
+        const pod = (raw.items || []).find(
+            (p) =>
+                !p.metadata?.deletionTimestamp &&
+                p.status?.phase === "Running" &&
+                (p.status?.conditions || []).some(
+                    (c) => c.type === "Ready" && c.status === "True",
+                ),
+        );
+        return pod ? { name: pod.metadata.name, uid: pod.metadata.uid } : null;
+    };
+    const mockServerLua = String.raw`
 local skynet = require("skynet")
 local socket = require("skynet.socket")
 local httpd = require("http.httpd")
@@ -1411,8 +1435,15 @@ skynet.start(function()
     local listen_id = assert(socket.listen("127.0.0.1", 19991))
     socket.start(listen_id, function(id)
         socket.start(id)
-        local code, _url, _method, _header, body = httpd.read_request(sockethelper.readfunc(id), 8 * 1024 * 1024)
+        local code, url, _method, _header, body = httpd.read_request(sockethelper.readfunc(id), 8 * 1024 * 1024)
         if code == 200 then
+            if url == "/healthz" then
+                httpd.write_response(sockethelper.writefunc(id), 200, "ok", {
+                    ["content-type"] = "text/plain",
+                })
+                socket.close(id)
+                return
+            end
             local wf = io.open("/tmp/e2e_mock_llm_last.json", "wb")
             if wf then
                 wf:write(body or "")
@@ -1462,36 +1493,91 @@ skynet.start(function()
     end)
 end)
 `;
-            await kubectl(
-                [
-                    "-n",
-                    appsNs,
-                    "exec",
-                    "-i",
-                    agentPod,
-                    "--",
-                    "sh",
-                    "-eu",
-                    "-c",
-                    `
+    const mockLlmHealthProbeLua = String.raw`
+package.cpath = "../skynet_base/luaclib/?.so;" .. package.cpath
+local sock = require("posix.sys.socket")
+local poll = require("posix.poll")
+local unistd = require("posix.unistd")
+local fd = assert(sock.socket(sock.AF_INET, sock.SOCK_STREAM, 0))
+local ok = sock.connect(fd, { family = sock.AF_INET, addr = "127.0.0.1", port = 19991 })
+if not ok then unistd.close(fd); os.exit(1) end
+sock.send(fd, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+local ready = poll.poll({ [fd] = { events = { IN = true } } }, 1000)
+local resp = ready and ready > 0 and sock.recv(fd, 512) or ""
+unistd.close(fd)
+if type(resp) == "string" and resp:find("200", 1, true) then
+    print("READY")
+    os.exit(0)
+end
+os.exit(1)
+`;
+    const ensureMockLlmConfigured = async (mode = "pass") => {
+        const agentPod = await until(getReadyAgentPod, "就绪的 Agent Pod");
+        if (mockLlmPodUid !== agentPod.uid) {
+            const startProc = kctl(
+                "-n",
+                appsNs,
+                "exec",
+                "-i",
+                agentPod.name,
+                "--",
+                "sh",
+                "-eu",
+                "-c",
+                `
 cat > /tmp/e2e_mock_llm.lua
 cat > /tmp/e2e_mock_llm.cfg <<'EOF'
-root = "../skynet_base/3rd/skynet/"
 thread = 1
 harbor = 0
 start = "e2e_mock_llm"
-luaservice = "/tmp/?.lua;" .. root .. "service/?.lua"
-lualoader = root .. "lualib/loader.lua"
-lua_path = "../skynet_base/lualib/?.lua;" .. root .. "lualib/?.lua"
-lua_cpath = "../skynet_base/luaclib/?.so;" .. root .. "luaclib/?.so"
-cpath = root .. "cservice/?.so"
+include "/opt/skynet/server/platform_sdk/etc/config.path"
+luaservice = "/tmp/?.lua;" .. luaservice
 EOF
-nohup ../skynet_base/bin/skynet /tmp/e2e_mock_llm.cfg >/tmp/e2e_mock_llm.log 2>&1 </dev/null &
-sleep 1
+nohup ../skynet_base/3rd/skynet/skynet /tmp/e2e_mock_llm.cfg >/tmp/e2e_mock_llm.log 2>&1 </dev/null &
 `,
-                ],
-                { input: mockServerLua },
             );
+            startProc.child.stdin.end(mockServerLua);
+            await startProc;
+            try {
+                await until(
+                    async () => {
+                        try {
+                            const r = await kctl(
+                                "-n",
+                                appsNs,
+                                "exec",
+                                agentPod.name,
+                                "--",
+                                "../skynet_base/bin/lua",
+                                "-e",
+                                mockLlmHealthProbeLua,
+                            );
+                            return r.stdout.trim() === "READY";
+                        } catch {
+                            return false;
+                        }
+                    },
+                    `Agent Pod(${agentPod.name}) 回环假模型 /healthz 就绪`,
+                    15_000,
+                );
+            } catch (err) {
+                const logOut = await kctl(
+                    "-n",
+                    appsNs,
+                    "exec",
+                    agentPod.name,
+                    "--",
+                    "sh",
+                    "-c",
+                    "cat /tmp/e2e_mock_llm.log 2>&1 || true",
+                ).catch(() => ({ stdout: "" }));
+                throw Error(
+                    `${err.message}\n--- /tmp/e2e_mock_llm.log ---\n${logOut.stdout}`,
+                );
+            }
+            mockLlmPodUid = agentPod.uid;
+        }
+        if (!mockProviderConfigured) {
             const curProv = await admin.send("AgentModelProviderGetReq", {});
             assert.equal(curProv.ret, 1);
             const setProv = await admin.send("AgentModelProviderSetReq", {
@@ -1527,32 +1613,39 @@ sleep 1
                 1,
                 `配置 E2E 回环假模型失败: ${JSON.stringify(setProv)}`,
             );
-            mockLlmReady = true;
+            mockProviderConfigured = true;
         }
-        await kubectl([
+        await kctl(
             "-n",
             appsNs,
             "exec",
-            agentPod,
+            agentPod.name,
             "--",
             "sh",
             "-ec",
             `printf '%s' '${mode}' > /tmp/e2e_mock_llm_mode && rm -f /tmp/e2e_mock_llm_last.json`,
-        ]);
+        );
+        return agentPod;
     };
 
     const runAiReviewViaCenter = async (
         appId,
         { actor = devAlice, mode = "pass" } = {},
     ) => {
-        await ensureMockLlmConfigured(mode);
-        const res = await runReleaseOp({
-            op: "run_ai_review",
-            app_id: appId,
-            user_id: actor.userId,
-            username: actor.username,
-        });
-        const lastPrompt = await runReleaseOp({ op: "read_mock_llm_last" });
+        const agentPod = await ensureMockLlmConfigured(mode);
+        const res = await runReleaseOp(
+            {
+                op: "run_ai_review",
+                app_id: appId,
+                user_id: actor.userId,
+                username: actor.username,
+            },
+            { pod: agentPod.name },
+        );
+        const lastPrompt = await runReleaseOp(
+            { op: "read_mock_llm_last" },
+            { pod: agentPod.name },
+        );
         return { res, lastPrompt };
     };
 
@@ -1773,6 +1866,9 @@ sleep 1
     assert.equal(invalidRefRun.image_id, firstTestDeploy.image_id);
     assert.equal(invalidRefRun.commit_sha, firstTestDeploy.commit_sha);
     assert.equal(invalidRefPrompt.found, true);
+    const decodedPromptText = JSON.stringify(
+        JSON.parse(invalidRefPrompt.body || "{}"),
+    );
     for (const expectedPath of [
         "server/deploy.json",
         "server/VERSION",
@@ -1781,7 +1877,7 @@ sleep 1
         "L1: ",
     ]) {
         assert.ok(
-            (invalidRefPrompt.body || "").includes(expectedPath),
+            decodedPromptText.includes(expectedPath),
             `裸仓直读并送入模型的审查输入缺少 ${expectedPath}`,
         );
     }
@@ -1820,7 +1916,7 @@ sleep 1
     assert.match(wrongNameSubmit.error || "", /名称|一致/);
 
     // 带 exception_note 提交 failed 报告 → 验证幂等、冲突拒绝与目录协议透传
-    const failedNote = "场景 D 假模型超时例外说明";
+    const failedNote = "场景 D 假模型请求失败例外说明";
     const failedReqId = await submitRelease("echo", "Echo", {
         aiReview: null,
         exceptionNote: failedNote,
@@ -1864,7 +1960,7 @@ sleep 1
         (s) => s.app_id === "echo",
     );
     assert.equal(echoPendingView?.pending?.ai_review?.status, "failed");
-    assert.equal(echoPendingView?.pending?.ai_review?.error, "模型超时");
+    assert.equal(echoPendingView?.pending?.ai_review?.error, "模型请求失败");
     assert.equal(echoPendingView?.pending?.exception_note, failedNote);
 
     // 管理员不传 force_approve 批准 failed 申请必须被拒；驳回放行；带 force_approve=true 批准成功并记 override_risk
@@ -3701,6 +3797,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
                 echoWebTestBundle,
             );
             assert.equal(depTest.status, "running");
+            await ensureMockLlmConfigured("pass");
             const browserRun = await docker(
                 "run",
                 "--rm",

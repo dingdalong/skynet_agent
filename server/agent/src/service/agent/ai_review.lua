@@ -548,6 +548,7 @@ function AiReview.run(prepared, opts)
     local client = opts.llm_factory and opts.llm_factory(llm_cfg) or Base:new(llm_cfg, "ai_review")
     local owner = run.owner
     local callbacks = {
+        no_retry = type(run.wait_retry) ~= "function",
         on_text = function() end,
         on_rollback_partial = function() end,
         on_retry_notice = (owner and type(owner.set_status_notice) == "function")

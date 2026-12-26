@@ -1700,20 +1700,24 @@ function Center:platform_run_ai_review(_, caller_app_id, caller_key, args)
     return task.result
 end
 
-local function build_test_slot_view(slot_doc, test_app, ai_review_running, ai_review_error)
+local function build_test_slot_view(slot_doc, test_app, slot_target, running_task, ai_review_error)
     if type(slot_doc) ~= "table" then return nil end
+    local target = slot_target or {
+        image_id = slot_doc.image_id,
+        commit_sha = slot_doc.commit_sha,
+        reviewed_name = slot_doc.name,
+    }
+    local ai_review_running = same_review_target(running_task, target)
     local effective_review = slot_doc.ai_review
     if not ai_review_running
-        and type(ai_review_error) == "table"
-        and ai_review_error.image_id == slot_doc.image_id
-        and ai_review_error.commit_sha == slot_doc.commit_sha
+        and same_review_target(ai_review_error, target)
         and (type(effective_review) ~= "table" or effective_review.status ~= "completed") then
         effective_review = {
             status = "failed",
             error = ai_review_error.error,
             image_id = slot_doc.image_id,
             commit_sha = slot_doc.commit_sha,
-            reviewed_name = ai_review_error.reviewed_name or slot_doc.name,
+            reviewed_name = ai_review_error.reviewed_name,
             reviewed_at = ai_review_error.reviewed_at,
             review_mode = ai_review_error.review_mode,
             base_commit_sha = ai_review_error.base_commit_sha,
@@ -1731,7 +1735,7 @@ local function build_test_slot_view(slot_doc, test_app, ai_review_running, ai_re
         deploy = slot_doc.deploy,
         updated_by = slot_doc.updated_by,
         ai_review = effective_review,
-        ai_review_running = ai_review_running == true,
+        ai_review_running = ai_review_running,
     }
 end
 
@@ -1848,11 +1852,12 @@ function Center:_catalog_page(identity, after)
                             test_slot = build_test_slot_view(
                                 doc.test_slot,
                                 test_app,
-                                doc.test_slot ~= nil and same_review_target(self.ai_review_running[id], {
+                                doc.test_slot ~= nil and {
                                     image_id = doc.test_slot.image_id,
                                     commit_sha = doc.test_slot.commit_sha,
                                     reviewed_name = doc.test_slot.name or doc.name or id,
-                                }),
+                                } or nil,
+                                self.ai_review_running[id],
                                 self.ai_review_errors[id]
                             ),
                             test_quota = AppCatalog.effective_test_quota(doc),

@@ -1,3 +1,4 @@
+local cjson = require("cjson")
 local GiteaClient = require("gitea_client")
 
 describe("gitea_client 组织隔离、三类机器人归属核对、受保护 main 与下架清理", function()
@@ -214,7 +215,7 @@ describe("gitea_client 组织隔离、三类机器人归属核对、受保护 ma
                     local limit = tonumber(path:match("[?&]limit=(%d+)")) or 50
                     local start_idx = (page - 1) * limit + 1
                     local end_idx = math.min(#all, page * limit)
-                    local list = {}
+                    local list = setmetatable({}, cjson.array_mt)
                     for i = start_idx, end_idx do
                         list[#list + 1] = all[i].pkg
                     end
@@ -419,13 +420,17 @@ describe("gitea_client 组织隔离、三类机器人归属核对、受保护 ma
         }
 
         local malformed_mode = "non_json"
+        local strict_json = cjson.new()
+        strict_json.decode_array_with_array_mt(true)
         local bad_pkg_http = {
             request_json = function(req)
                 if req.method == "GET" and req.url:find("/api/v1/packages/", 1, true) then
                     if malformed_mode == "non_json" then
                         return true, { status = 200, body = "<html>proxy error</html>", json = nil }
+                    elseif malformed_mode == "empty_object" then
+                        return true, { status = 200, body = "{}", json = strict_json.decode("{}") }
                     end
-                    return true, { status = 200, body = '{"error":"bad"}', json = { error = "bad" } }
+                    return true, { status = 200, body = '{"error":"bad"}', json = strict_json.decode('{"error":"bad"}') }
                 end
                 return http.request_json(req)
             end,
@@ -443,6 +448,16 @@ describe("gitea_client 组织隔离、三类机器人归属核对、受保护 ma
         end, "非法列表结构")
         assert.is_table(state.packages["skynet-apps/badjson:v1"])
         assert.is_table(state.repos["skynet-apps/badjson"])
+        assert.is_table(state.users[git_repo.bot_username])
+
+        -- 空 JSON 对象 {} 不带 cjson.array_mt，绝不能被误判为空数组 [] 而继续删除仓库与机器人
+        malformed_mode = "empty_object"
+        assert.error_matches(function()
+            GiteaClient.remove_app_resources(cfg, git_repo, { http = bad_pkg_http })
+        end, "非法列表结构")
+        assert.is_table(state.packages["skynet-apps/badjson:v1"])
+        assert.is_table(state.repos["skynet-apps/badjson"])
+        assert.is_table(state.users[git_repo.bot_username])
     end)
 
     it("下架清理 OCI 镜像包时跨页扫描，短名应用不会被第 1 页同名片段包挤掉", function()

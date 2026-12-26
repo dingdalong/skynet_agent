@@ -591,6 +591,57 @@ describe("agent.llm.retry 三类分级退避重试", function()
         luassert.are.equal("completed", report.status)
         luassert.are.equal("pass", report.verdict)
         luassert.are.equal(2, calls)
+
+        -- 无 wait_retry 的后台轻量 run（如 @ai_reviewer 服务）遇到 HTTP 500 绝不能原地零延迟空转重试，必须单次失败立即返回
+        calls = 0
+        transport_handler = function(_, _, _, _, _, _, _, meta)
+            calls = calls + 1
+            meta.request_sent, meta.sent_at = true, now_ticks
+            return make_stream(500, { '{"error":{"message":"upstream down"}}' })
+        end
+        local bg_report, bg_cancel = AiReview.run({
+            app_id = "demo",
+            image_id = "registry.local/demo@sha256:" .. string.rep("a", 64),
+            reviewed_name = "演示",
+            app_meta = { app_id = "demo", name = "演示" },
+            files = { { path = "deploy.json", line_count = 1, content = 'L1: {}' } },
+            skipped_file_count = 0,
+        }, {
+            run = { id = "ai-reviewer-demo" },
+            templates = Prompts.load_templates(),
+            provider = {
+                revision = "rev-r",
+                default_model_id = "p1/m1",
+                permission_model_id = "",
+                providers = {
+                    {
+                        id = "p1",
+                        name = "P1",
+                        api_mode = "openai_responses",
+                        base_url = "https://api.example.com/v1",
+                        api_key = "k1",
+                        reasoning_efforts = {},
+                        models = { { id = "m1", name = "M1", image_input = false, context_window = 128000 } },
+                    },
+                },
+            },
+        })
+        luassert.is_nil(bg_cancel)
+        luassert.are.equal("failed", bg_report.status)
+        luassert.are.equal("模型请求失败", bg_report.error)
+        luassert.are.equal(1, calls)
+
+        -- 直接对 Base:stream 传入缺少 wait_retry 的轻量 run 且未传 no_retry，同样强制禁止零延迟空转重试
+        calls = 0
+        local bg_model = Base:new({ api_key = "secret", base_url = "https://api.example.com", model = "m1" }, "ai_review")
+        local bg_text, bg_err = bg_model:stream(
+            { { role = "user", content = "hi" } },
+            { on_text = function() end },
+            { id = "bg-no-wait" }
+        )
+        luassert.is_nil(bg_text)
+        luassert.are.equal("llm_http_500", bg_err.code)
+        luassert.are.equal(1, calls)
         review_scope:restore()
     end)
 

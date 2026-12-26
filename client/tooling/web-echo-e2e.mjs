@@ -240,7 +240,7 @@ await browserTest(async ({ url, context, page }) => {
         .first();
     await testScopeBtn.waitFor({ timeout: TEST_TIMEOUTS.ui });
     await testScopeBtn.click();
-    // 阶段 4：在隔离测试槽详情通过真实 Web 宿主桥点击「运行 AI 审查」，经 3 秒轮询展示服务端报告。
+    // 阶段 4：在隔离测试槽详情通过真实 Web 宿主桥点击「运行 AI 审查」，经 3 秒轮询展示服务端通过报告（含增量审查与模型信息）。
     const runAiReviewBtn = ac.getByRole("button", {
         name: "运行 AI 审查",
         exact: true,
@@ -248,11 +248,16 @@ await browserTest(async ({ url, context, page }) => {
     await runAiReviewBtn.waitFor({ timeout: TEST_TIMEOUTS.sync });
     await runAiReviewBtn.click();
     await ac
-        .getByText("模型服务未配置", { exact: false })
+        .getByText("假模型确定性审查通过", { exact: false })
         .first()
         .waitFor({ timeout: TEST_TIMEOUTS.sync });
     await ac
-        .getByRole("button", { name: "重新运行 AI 审查", exact: true })
+        .getByText("增量审查", { exact: true })
+        .first()
+        .waitFor({ timeout: TEST_TIMEOUTS.sync });
+    await ac
+        .getByText("模型：fake-review-model", { exact: true })
+        .first()
         .waitFor({ timeout: TEST_TIMEOUTS.sync });
     const openTestBtn = ac.getByRole("button", {
         name: "打开测试版",

@@ -291,7 +291,7 @@ function Base:stream(input, callbacks, run, options)
             call_err = err or Run.error("llm_request_failed", "LLM 请求失败")
         end
 
-        if no_retry then
+        if no_retry or type(run.wait_retry) ~= "function" then
             set_notice("")
             return nil, call_err
         end
@@ -341,7 +341,7 @@ function Base:stream(input, callbacks, run, options)
         end
         set_notice(Retry.format_notice(retry_attempt, delay_ms, reason_label))
 
-        local waited = type(run.wait_retry) == "function" and run:wait_retry(delay_ms) or true
+        local waited = run:wait_retry(delay_ms)
         if not waited or run.cancelled then
             set_notice("")
             return nil, Run.error("llm_cancelled", "用户已取消生成")

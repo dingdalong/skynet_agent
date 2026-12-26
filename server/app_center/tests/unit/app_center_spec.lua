@@ -3280,6 +3280,32 @@ describe("应用中心审批与写入边界", function()
         assert.are.equal("pass", res_b.ai_review.verdict)
         assert.are.equal("pass", docs.notes.test_slot.ai_review.verdict)
 
+        -- 7. 同 commit_sha + 同 image_id 仅改名后，旧名称在途审查失败写回被拒，新名称详情页绝不展示旧名称的审查失败信息
+        local sha_v6 = string.rep("6", 40)
+        local img_v6 = "gitea.local:3000/skynet-apps/notes@sha256:" .. string.rep("f", 64)
+        docs.notes.test_slot = {
+            name = "Notes",
+            commit_sha = sha_v6,
+            image = "gitea.local:3000/skynet-apps/notes:build-6",
+            image_id = img_v6,
+            version = "1.0.6",
+        }
+        center.documents.notes = table.deep_copy(docs.notes)
+        admin_users["u-dev"] = true
+        local rename_run = center:handle_request(admin_id, "AppCenterRunAiReviewReq", { app_id = "notes" })
+        assert.are.equal("reviewing", rename_run.status)
+
+        -- 保持 commit_sha 与 image_id 不变，仅把测试槽名称改为 NotesRenamed
+        docs.notes.test_slot.name = "NotesRenamed"
+        center.documents.notes = table.deep_copy(docs.notes)
+        forked[#forked]()
+        assert.is_nil(docs.notes.test_slot.ai_review)
+        assert.is_table(center.ai_review_errors.notes)
+        assert.are.equal("Notes", center.ai_review_errors.notes.reviewed_name)
+        local renamed_list = center:handle_request(admin_id, "AppCenterListReq", {})
+        assert.is_false(renamed_list.services[1].test_slot.ai_review_running)
+        assert.is_nil(renamed_list.services[1].test_slot.ai_review)
+
         -- 模拟 App Center 重启：全新实例 ai_review_running 为空，绝无残留“审查中”卡死态
         local restarted = Center:new()
         assert.same({}, restarted.ai_review_running)

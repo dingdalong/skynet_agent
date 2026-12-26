@@ -1,3 +1,4 @@
+local cjson = require("cjson")
 local crypto = require("helper.crypto")
 local HttpClient = require("helper.http_client")
 
@@ -600,9 +601,7 @@ function GiteaClient.remove_app_resources(cfg, git_repo, opts)
             assert(type(pkg_res.json) == "table",
                 "查询应用 OCI 镜像包返回非 JSON 响应，无法确认清空: " .. repo)
             local items = pkg_res.json
-            local key_count = 0
-            for _ in pairs(items) do key_count = key_count + 1 end
-            assert(key_count == #items,
+            assert(getmetatable(items) == cjson.array_mt,
                 "查询应用 OCI 镜像包返回非法列表结构，无法确认清空: " .. repo)
             if #items == 0 then
                 packages_drained = true
