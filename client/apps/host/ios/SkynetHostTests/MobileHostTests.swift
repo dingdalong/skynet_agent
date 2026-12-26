@@ -2155,8 +2155,13 @@ final class MobileHostTests: XCTestCase {
             """)
 
         if !isPad, let scene = hostWindow.windowScene {
+            let portraitWidth = Int(round(min(hostWindow.bounds.width, hostWindow.bounds.height)))
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
-            try await waitForWeb(web, "innerWidth > innerHeight")
+            try await eventually("Did not rotate to landscape", timeout: 8) {
+                hostWindow.bounds.width > hostWindow.bounds.height
+            }
+            await displayFrame()
+            try await waitForWeb(web, "innerWidth > \(portraitWidth) && innerWidth > innerHeight")
             let landCheck =
                 try await web.evaluateJavaScript(
                     """
@@ -2174,7 +2179,13 @@ final class MobileHostTests: XCTestCase {
             XCTAssertEqual(landCheck?["draft"] as? String, "往返保留草稿")
             await saveSettledSnap("4d-03-landscape")
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
-            try await waitForWeb(web, "innerHeight > innerWidth")
+            try await eventually("Did not rotate back to portrait", timeout: 8) {
+                hostWindow.bounds.height > hostWindow.bounds.width
+            }
+            await displayFrame()
+            // `input.focus()` above may keep the iOS software keyboard open in portrait,
+            // shrinking `WKWebView`'s `innerHeight` below `innerWidth` via `keyboardLayoutGuide`.
+            try await waitForWeb(web, "innerWidth > 0 && innerWidth <= \(portraitWidth) + 2")
         }
 
         // 3. Narrow Drawer -> open AgentSettings -> verify two-row header, initial focus on 返回对话 & aligned data-macos-group!

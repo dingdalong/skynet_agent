@@ -1,8 +1,9 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 import {
     checkReleaseReadiness,
@@ -15,6 +16,7 @@ import {
 } from "./store-assets.mjs";
 
 const clientDirRoot = fileURLToPath(new URL("../", import.meta.url));
+const execFileAsync = promisify(execFile);
 
 function makePng(width: number, height: number): Buffer {
     const buf = Buffer.alloc(29);
@@ -238,25 +240,30 @@ describe("store-assets image and manifest validation", () => {
             "tooling/client-toolchain.mjs",
         );
         try {
-            execFileSync(
-                "node",
-                [toolchain, "init", "demo-notes", "演示便签", srcDir],
-                { stdio: "pipe" },
-            );
+            await execFileAsync(process.execPath, [
+                toolchain,
+                "init",
+                "demo-notes",
+                "演示便签",
+                srcDir,
+            ]);
             // 常规 check 允许测试槽暂缺展示资料并给出提醒
-            const devOut = execFileSync("node", [toolchain, "check", srcDir], {
-                encoding: "utf8",
-            });
+            const { stdout: devOut } = await execFileAsync(
+                process.execPath,
+                [toolchain, "check", srcDir],
+                { encoding: "utf8" },
+            );
             expect(devOut).toContain("提示：当前尚未补齐正式上架必填资料");
 
             // --release 模式直接拦截缺项
-            expect(() =>
-                execFileSync(
-                    "node",
-                    [toolchain, "check", "--release", srcDir],
-                    { stdio: "pipe" },
-                ),
-            ).toThrow();
+            await expect(
+                execFileAsync(process.execPath, [
+                    toolchain,
+                    "check",
+                    "--release",
+                    srcDir,
+                ]),
+            ).rejects.toThrow();
 
             // 补齐 6 项正式资料后 --release 与 build 均通过，且未声明杂项不进入 .skapp
             await writeFile(
@@ -287,12 +294,18 @@ describe("store-assets image and manifest validation", () => {
                 `${JSON.stringify(manifest, null, 2)}\n`,
             );
 
-            execFileSync("node", [toolchain, "check", "--release", srcDir], {
-                stdio: "pipe",
-            });
-            execFileSync("node", [toolchain, "build", srcDir, outDir], {
-                stdio: "pipe",
-            });
+            await execFileAsync(process.execPath, [
+                toolchain,
+                "check",
+                "--release",
+                srcDir,
+            ]);
+            await execFileAsync(process.execPath, [
+                toolchain,
+                "build",
+                srcDir,
+                outDir,
+            ]);
             const packed = JSON.parse(
                 await readFile(path.join(outDir, "manifest.json"), "utf8"),
             );
@@ -304,5 +317,5 @@ describe("store-assets image and manifest validation", () => {
         } finally {
             await rm(work, { recursive: true, force: true });
         }
-    });
+    }, 30_000);
 });
