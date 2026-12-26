@@ -29,6 +29,7 @@ defaults.agent = {
     session_title_length = 24,
     llm = {
         request_timeout_ticks = 12000,
+        stream_idle_timeout_ms = 90000,
         default_context_window = 128000,
         max_concurrent_requests = 10,
         retry_base_delay_ms = 1000,

@@ -155,6 +155,14 @@ describe("agent.llm.retry 三类分级退避重试", function()
         partial_trunc._retry_meta = { request_sent = true, elapsed_after_send_ms = 1200, emitted_any = true }
         luassert.are.equal("paid", (Retry.classify(partial_trunc)))
 
+        local idle_no_emit = Run.error("llm_stream_idle_timeout", "idle")
+        idle_no_emit._retry_meta = { request_sent = true, elapsed_after_send_ms = 5000 }
+        luassert.are.equal("paid", (Retry.classify(idle_no_emit)))
+
+        local idle_partial = Run.error("llm_stream_idle_timeout", "idle")
+        idle_partial._retry_meta = { request_sent = true, elapsed_after_send_ms = 5000, emitted_any = true }
+        luassert.are.equal("paid", (Retry.classify(idle_partial)))
+
         -- 第 3 类：基本不花钱
         luassert.are.equal("free", (Retry.classify(Run.error("llm_dns_error", "dns"))))
         luassert.are.equal("free", (Retry.classify(Run.error("llm_connect_failed", "conn"))))
@@ -804,4 +812,209 @@ describe("agent.llm.retry 三类分级退避重试", function()
 
             purpose_scope:restore()
         end)
+
+    it("SSE 流式空闲看门狗：持续收包与心跳不误触发、无字节与吐字后假死均按 paid 撤回重试、取消及 0 关闭无泄漏", function()
+        local timers = {}
+        local function schedule_timer(ticks, fn)
+            timers[#timers + 1] = { at = now_ticks + ticks, fn = fn, fired = false }
+        end
+        local function advance_to(target_ticks)
+            while true do
+                local next_index, next_at
+                for i, t in ipairs(timers) do
+                    if not t.fired and t.at <= target_ticks and (not next_at or t.at < next_at) then
+                        next_index, next_at = i, t.at
+                    end
+                end
+                if not next_index then break end
+                local entry = timers[next_index]
+                entry.fired = true
+                now_ticks = entry.at
+                entry.fn()
+            end
+            now_ticks = math.max(now_ticks, target_ticks)
+        end
+
+        local idle_scope = Scope.new({
+            ["agent.llm.base"] = false,
+            ["agent.llm.registry"] = false,
+            ["agent.llm.adapters.openai_responses"] = false,
+            ["agent.llm.openai.client"] = false,
+            skynet = {
+                now = function() return now_ticks end,
+                timeout = schedule_timer,
+                sleep = function(ticks)
+                    waited_delays[#waited_delays + 1] = ticks * 10
+                    now_ticks = now_ticks + ticks
+                end,
+            },
+        })
+        local IdleBase = require("agent.llm.base")
+
+        -- 场景 1：持续收到 chunk 与 SSE 心跳注释，总耗时（1200 ticks）超过空闲阈值（500 ticks）但不超总超时 -> 成功，不每包建定时器
+        timers = {}
+        now_ticks = 0
+        transport_handler = function(_, _, _, _, _, _, _, meta)
+            meta.request_sent, meta.sent_at = true, now_ticks
+            local steps = {
+                { dt = 400, chunk = ": keep-alive\n\n" },
+                { dt = 400, chunk = sse_event({ type = "response.output_text.delta", delta = "前半" }) },
+                { dt = 400, chunk = completed_sse("后半") },
+            }
+            local idx, closed = 1, false
+            local stream = { status = 200, header = {}, close = function() closed = true end }
+            return setmetatable(stream, {
+                __call = function()
+                    if closed then return nil end
+                    local step = steps[idx]
+                    idx = idx + 1
+                    if not step then return nil end
+                    advance_to(now_ticks + step.dt)
+                    if closed then return nil end
+                    return step.chunk
+                end,
+            })
+        end
+        local m1 = IdleBase:new({
+            api_key = "secret",
+            base_url = "https://api.example.com",
+            model = "m1",
+            request_timeout_ticks = 12000,
+            stream_idle_timeout_ms = 5000, -- 500 ticks
+        }, "main")
+        local out1, err1 = m1:stream({ { role = "user", content = "hi" } }, { on_text = function() end }, Run:new())
+        luassert.is_nil(err1)
+        luassert.are.equal("前半后半", out1)
+        -- 1 个总超时 + 1 个初始空闲看门狗 + 1~2 次到期重排（绝非每 chunk 新建）
+        luassert.is_true(#timers <= 4)
+
+        -- 场景 2：200 响应头后零字节假死 -> 触发 llm_stream_idle_timeout 并自动 paid 重试 1 次成功
+        timers = {}
+        now_ticks = 0
+        local calls2 = 0
+        transport_handler = function(_, _, _, _, _, _, _, meta)
+            calls2 = calls2 + 1
+            meta.request_sent, meta.sent_at = true, now_ticks
+            if calls2 == 1 then
+                local closed = false
+                local stream = { status = 200, header = {}, close = function() closed = true end }
+                return setmetatable(stream, {
+                    __call = function()
+                        advance_to(now_ticks + 600)
+                        if closed then return nil end
+                        return nil
+                    end,
+                })
+            end
+            return make_stream(200, { completed_sse("空闲重试成功") })
+        end
+        local out2, err2 = m1:stream({ { role = "user", content = "hi" } }, {
+            on_text = function() end,
+            rand_fn = function() return 0.5 end,
+        }, Run:new())
+        luassert.is_nil(err2)
+        luassert.are.equal("空闲重试成功", out2)
+        luassert.are.equal(2, calls2)
+
+        -- 场景 3：已吐字后半路假死 -> 撤回半截输出后 paid 重试 1 次；若第 2 次仍假死则停止并报 llm_stream_idle_timeout
+        timers = {}
+        now_ticks = 0
+        local calls3, rollbacks3, ui_text3 = 0, 0, ""
+        transport_handler = function(_, _, _, _, _, _, _, meta)
+            calls3 = calls3 + 1
+            meta.request_sent, meta.sent_at = true, now_ticks
+            if calls3 == 1 then
+                local idx, closed = 1, false
+                local stream = { status = 200, header = {}, close = function() closed = true end }
+                return setmetatable(stream, {
+                    __call = function()
+                        if closed then return nil end
+                        if idx == 1 then
+                            idx = 2
+                            advance_to(now_ticks + 100)
+                            return sse_event({ type = "response.output_text.delta", delta = "半截内容" })
+                        end
+                        advance_to(now_ticks + 600)
+                        return nil
+                    end,
+                })
+            end
+            return make_stream(200, { completed_sse("干净重答") })
+        end
+        local out3, err3 = m1:stream({ { role = "user", content = "hi" } }, {
+            on_text = function(d) ui_text3 = ui_text3 .. d end,
+            on_rollback_partial = function()
+                rollbacks3 = rollbacks3 + 1
+                ui_text3 = ""
+            end,
+            rand_fn = function() return 0.5 end,
+        }, Run:new())
+        luassert.is_nil(err3)
+        luassert.are.equal("干净重答", out3)
+        luassert.are.equal("干净重答", ui_text3)
+        luassert.are.equal(1, rollbacks3)
+        luassert.are.equal(2, calls3)
+
+        -- 场景 4：取消请求时清理看门狗，推进时钟后不会触发空闲超时或二次关闭
+        timers = {}
+        now_ticks = 0
+        local close_count4 = 0
+        local run4 = Run:new()
+        transport_handler = function(_, _, _, _, _, _, _, meta)
+            meta.request_sent, meta.sent_at = true, now_ticks
+            local closed = false
+            local stream = {
+                status = 200,
+                header = {},
+                close = function()
+                    close_count4 = close_count4 + 1
+                    closed = true
+                end,
+            }
+            return setmetatable(stream, {
+                __call = function()
+                    run4:cancel()
+                    if closed then return nil end
+                    return nil
+                end,
+            })
+        end
+        local out4, err4 = m1:stream({ { role = "user", content = "hi" } }, { on_text = function() end }, run4)
+        luassert.is_nil(out4)
+        luassert.are.equal("llm_cancelled", err4.code)
+        advance_to(now_ticks + 5000)
+        luassert.are.equal(1, close_count4)
+
+        -- 场景 5：stream_idle_timeout_ms = 0 关闭空闲超时，长静默但未达总超时仍正常完成
+        timers = {}
+        now_ticks = 0
+        transport_handler = function(_, _, _, _, _, _, _, meta)
+            meta.request_sent, meta.sent_at = true, now_ticks
+            local idx, closed = 1, false
+            local stream = { status = 200, header = {}, close = function() closed = true end }
+            return setmetatable(stream, {
+                __call = function()
+                    if closed or idx > 1 then return nil end
+                    idx = 2
+                    advance_to(now_ticks + 10000) -- 100s > 90s 默认值，但 < 120s 总超时
+                    if closed then return nil end
+                    return completed_sse("关闭空闲超时成功")
+                end,
+            })
+        end
+        local m_off = IdleBase:new({
+            api_key = "secret",
+            base_url = "https://api.example.com",
+            model = "m1",
+            request_timeout_ticks = 12000,
+            stream_idle_timeout_ms = 0,
+        }, "main")
+        local out5, err5 = m_off:stream({ { role = "user", content = "hi" } }, { on_text = function() end }, Run:new())
+        luassert.is_nil(err5)
+        luassert.are.equal("关闭空闲超时成功", out5)
+        -- 仅有 1 个总超时定时器，无空闲看门狗定时器
+        luassert.are.equal(1, #timers)
+
+        idle_scope:restore()
+    end)
 end)

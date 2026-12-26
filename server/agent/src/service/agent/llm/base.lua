@@ -45,6 +45,7 @@ local log = require("log")
 ---@field context_window integer?
 ---@field reasoning_effort string?
 ---@field request_timeout_ticks integer?
+---@field stream_idle_timeout_ms integer?
 ---@field id string?
 
 ---@class llm.ReasoningBlock

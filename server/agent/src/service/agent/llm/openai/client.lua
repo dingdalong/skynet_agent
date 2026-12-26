@@ -22,6 +22,7 @@ local DEFAULT_LIST_MODELS_TIMEOUT_TICKS = 1000
 ---@field api_base string
 ---@field default_model string
 ---@field request_timeout_ticks integer
+---@field stream_idle_timeout_ticks integer
 ---@field current_request llm.Request?
 local Client = class()
 
@@ -39,6 +40,18 @@ function Client:ctor(config)
     self.api_base = base_url:gsub("/+$", "")
     self.default_model = model
     self.request_timeout_ticks = config.request_timeout_ticks or 12000
+    local idle_ms = config.stream_idle_timeout_ms
+    if idle_ms == nil then
+        local ok_cfg, loaded = pcall(require, "etc.cfg")
+        if ok_cfg and type(loaded) == "table" and type(loaded.agent) == "table"
+            and type(loaded.agent.llm) == "table"
+            and type(loaded.agent.llm.stream_idle_timeout_ms) == "number" then
+            idle_ms = loaded.agent.llm.stream_idle_timeout_ms
+        else
+            idle_ms = 90000
+        end
+    end
+    self.stream_idle_timeout_ticks = idle_ms > 0 and math.max(1, math.floor((idle_ms + 9) / 10)) or 0
     self.current_request = nil
 end
 
@@ -205,6 +218,31 @@ function Client:create_response(input, options, on_event, request)
     if status ~= 200 then
         meta.retry_after_ms = Retry.parse_retry_after_ms(stream.header)
     end
+    local idle_timed_out = false
+    local idle_ticks = self.stream_idle_timeout_ticks or 0
+    local last_activity_ticks = skynet.now()
+    local function arm_idle_watchdog(wait_ticks)
+        skynet.timeout(wait_ticks, function()
+            if finished or closed or timed_out or (request and request.cancelled) then
+                return
+            end
+            local elapsed = skynet.now() - last_activity_ticks
+            if elapsed >= idle_ticks then
+                idle_timed_out = true
+                pcall(stream.close, stream)
+                return
+            end
+            local next_wait = idle_ticks - elapsed
+            local until_deadline = deadline - skynet.now()
+            if next_wait > 0 and next_wait < until_deadline then
+                arm_idle_watchdog(next_wait)
+            end
+        end)
+    end
+    if status == 200 and on_event and idle_ticks > 0 and idle_ticks < remaining then
+        arm_idle_watchdog(idle_ticks)
+    end
+
     local response_body
     local in_callback = false
     local stream_ok, stream_error = xpcall(function()
@@ -227,6 +265,7 @@ function Client:create_response(input, options, on_event, request)
                     break
                 end
                 if chunk and chunk ~= "" then
+                    last_activity_ticks = skynet.now()
                     parser:feed(chunk)
                 end
             end
@@ -268,6 +307,9 @@ function Client:create_response(input, options, on_event, request)
     end
     if timed_out then
         return nil, with_meta(Run.error("llm_timeout", "LLM 请求超时")), finalize_meta()
+    end
+    if idle_timed_out then
+        return nil, with_meta(Run.error("llm_stream_idle_timeout", "LLM 流式响应空闲超时")), finalize_meta()
     end
     if not stream_ok then
         if in_callback then

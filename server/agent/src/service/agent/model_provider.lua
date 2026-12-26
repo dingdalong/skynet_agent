@@ -544,6 +544,7 @@ function Provider.resolve(config, composite_id, reasoning_effort)
             and model.context_window or llm_cfg.default_context_window,
         reasoning_effort = resolved_effort,
         request_timeout_ticks = llm_cfg.request_timeout_ticks,
+        stream_idle_timeout_ms = llm_cfg.stream_idle_timeout_ms,
     }
 end
 

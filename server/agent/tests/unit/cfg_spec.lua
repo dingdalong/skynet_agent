@@ -35,6 +35,7 @@ describe("agent 配置校验", function()
         assert.are.equal(3, cfg.agent.tasks.max_background_commands)
         assert.are.equal(20, cfg.agent.tasks.subagent_max_steps)
         assert.are.equal(128000, cfg.agent.llm.default_context_window)
+        assert.are.equal(90000, cfg.agent.llm.stream_idle_timeout_ms)
         assert.are.equal(10, cfg.agent.llm.max_concurrent_requests)
         assert.are.equal(1000, cfg.agent.llm.retry_base_delay_ms)
         assert.are.equal(60000, cfg.agent.llm.retry_max_delay_ms)
@@ -90,11 +91,24 @@ describe("agent 配置校验", function()
         assert.has_error(function()
             loader.build(common, { agent = { llm = { paid_failure_threshold_ms = 500 } } }, schema)
         end)
+        assert.has_error(function()
+            loader.build(common, { agent = { llm = { stream_idle_timeout_ms = 5000 } } }, schema)
+        end)
+        assert.has_error(function()
+            loader.build(common, { agent = { llm = { stream_idle_timeout_ms = 600001 } } }, schema)
+        end)
+        assert.has_error(function()
+            loader.build(common, { agent = { llm = { stream_idle_timeout_ms = -1 } } }, schema)
+        end)
+        local idle_off = loader.build(common, {
+            agent = { llm = { stream_idle_timeout_ms = 0 } },
+        }, schema)
+        assert.are.equal(0, idle_off.agent.llm.stream_idle_timeout_ms)
         local custom = loader.build(common, {
             application = { id = "custom-agent" },
             agent = {
                 tools = { sandbox_addr = "127.0.0.1:28091", sandbox_token = "tok-123" },
-                llm = { default_context_window = 200000, max_concurrent_requests = 24 },
+                llm = { default_context_window = 200000, max_concurrent_requests = 24, stream_idle_timeout_ms = 45000 },
             },
         }, schema)
         assert.are.equal("127.0.0.1:28091", custom.agent.tools.sandbox_addr)
@@ -102,5 +116,6 @@ describe("agent 配置校验", function()
         assert.are.equal("custom-agent", custom.agent.tools.app_id)
         assert.are.equal(200000, custom.agent.llm.default_context_window)
         assert.are.equal(24, custom.agent.llm.max_concurrent_requests)
+        assert.are.equal(45000, custom.agent.llm.stream_idle_timeout_ms)
     end)
 end)

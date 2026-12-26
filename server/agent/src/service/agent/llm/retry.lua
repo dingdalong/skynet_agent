@@ -188,6 +188,7 @@ function Retry.classify(err, cfg)
         or RATE_LIMIT_PROVIDER_CODES[err.provider_code] == true
     local is_transient_http = type(status) == "number" and RETRYABLE_HTTP_STATUS[status] == true
     local is_stream_io = code == "llm_timeout"
+        or code == "llm_stream_idle_timeout"
         or code == "llm_stream_truncated"
         or code == "llm_http_read_failed"
     local is_transient_event = (code == "llm_response_failed" or code == "llm_error_event")
@@ -209,8 +210,12 @@ function Retry.classify(err, cfg)
     local threshold_ms = resolved.paid_failure_threshold_ms or DEFAULT_CONFIG.paid_failure_threshold_ms
     local elapsed_ms = type(meta.elapsed_after_send_ms) == "number" and meta.elapsed_after_send_ms or 0
 
-    -- 请求体发出超过 30 秒才失败（含 llm_timeout、中转站 504 或断连）归入第 2 类，防反复烧钱。
-    if meta.request_sent ~= false and (elapsed_ms >= threshold_ms or code == "llm_timeout") then
+    -- 请求体发出超过 30 秒才失败（含 llm_timeout、流式空闲超时、中转站 504 或断连）归入第 2 类，防反复烧钱。
+    if meta.request_sent ~= false
+        and (elapsed_ms >= threshold_ms or code == "llm_timeout" or code == "llm_stream_idle_timeout") then
+        if code == "llm_stream_idle_timeout" then
+            return "paid", "模型流式响应空闲超时"
+        end
         if code == "llm_timeout" then
             return "paid", "模型响应超时"
         end
