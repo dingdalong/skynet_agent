@@ -1367,6 +1367,7 @@ function FilesHttp.read(service, stream_id)
     end
     if stream.kind == "session_export" then
         local Store = require("agent.persistence")
+        local RewindFilter = require("rewind_filter")
         local out = {}
         if not stream.header_sent then
             stream.header_sent = true
@@ -1376,14 +1377,39 @@ function FilesHttp.read(service, stream_id)
             end
             out[#out + 1] = "- 会话 ID：" .. stream.session_id .. "\n\n---\n\n"
         end
+        if stream.export_ranges == nil then
+            -- 先锁定当前最大物理序号 max_seq，再读重发记录并按 max_seq 裁剪，保证与并发重发无锁一致。
+            local ok_max, max_seq = pcall(Store.find_session_max_seq, stream.user_id, stream.session_id)
+            if not ok_max or type(max_seq) ~= "number" then
+                abort_stream(service, stream)
+                return { error = "读取会话历史失败" }
+            end
+            local ok_rw, rewinds = pcall(Store.find_session_rewinds, stream.user_id, stream.session_id)
+            if not ok_rw or type(rewinds) ~= "table" then
+                abort_stream(service, stream)
+                return { error = "读取会话历史失败" }
+            end
+            local ranges = RewindFilter.compute_ranges(rewinds, max_seq)
+            if not ranges then
+                ranges = max_seq > 0 and { { from = 1, to = max_seq } } or {}
+            end
+            stream.export_ranges = ranges
+            stream.range_index = 1
+            stream.after_seq = ranges[1] and (ranges[1].from - 1) or 0
+        end
         while true do
             if stream.aborted or not service.available then
                 abort_stream(service, stream)
                 return { error = "导出任务已中止" }
             end
+            local seg = stream.export_ranges[stream.range_index]
+            if not seg then
+                abort_stream(service, stream)
+                return { chunk = table.concat(out), eof = true }
+            end
             stream.last_active = skynet.now()
             local ok_rows, rows = pcall(Store.find_history_seq_page, stream.user_id, stream.session_id,
-                stream.after_seq, 64)
+                stream.after_seq, 64, seg.to)
             if not ok_rows or type(rows) ~= "table" then
                 abort_stream(service, stream)
                 return { error = "读取会话历史失败" }
@@ -1394,8 +1420,14 @@ function FilesHttp.read(service, stream_id)
                 end
                 append_export_row(stream, row, out)
             end
-            local eof = #rows < 64
-            if eof then
+            if #rows < 64 or stream.after_seq >= seg.to then
+                stream.range_index = stream.range_index + 1
+                local next_seg = stream.export_ranges[stream.range_index]
+                if next_seg then
+                    stream.after_seq = next_seg.from - 1
+                end
+            end
+            if not stream.export_ranges[stream.range_index] then
                 abort_stream(service, stream)
                 return { chunk = table.concat(out), eof = true }
             end

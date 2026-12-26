@@ -6,6 +6,7 @@ local enum = require("enum")
 local log = require("log")
 local Session = require("agent.session")
 local Run = require("agent.run")
+local RewindFilter = require("rewind_filter")
 local crypt = require("skynet.crypt")
 local Store = {}
 
@@ -116,17 +117,22 @@ function Store.search_history(user_id, query, limit)
     return result, nil
 end
 
----按严格递增 seq 分页读取指定会话的原始历史记录（供流式导出与分叉复用）。
+---按严格递增 seq 分页读取指定会话的原始历史记录（供流式导出、重发与分叉复用）。
 ---@param user_id string
 ---@param session_id string
 ---@param after_seq integer?
 ---@param limit integer?
+---@param max_seq integer?
 ---@return table[]
-function Store.find_history_seq_page(user_id, session_id, after_seq, limit)
+function Store.find_history_seq_page(user_id, session_id, after_seq, limit, max_seq)
+    local seq_filter = { ["$gt"] = math.tointeger(after_seq) or 0 }
+    if max_seq ~= nil and max_seq ~= math.huge then
+        seq_filter["$lte"] = math.tointeger(max_seq)
+    end
     local filter = {
         user_id = user_id,
         session_id = session_id,
-        seq = { ["$gt"] = math.tointeger(after_seq) or 0 },
+        seq = seq_filter,
     }
     local opts = {
         sort = { seq = 1 },
@@ -134,6 +140,39 @@ function Store.find_history_seq_page(user_id, session_id, after_seq, limit)
     }
     local rows = database("find", "history", filter, opts)
     return type(rows) == "table" and rows or {}
+end
+
+---读取单个会话的全部重发记账记录（走部分索引，无重发会话返回空列表）。
+---@param user_id string
+---@param session_id string
+---@return { seq: integer, rewind_to: integer }[]
+function Store.find_session_rewinds(user_id, session_id)
+    local rows = database("find", "history", {
+        user_id = user_id,
+        session_id = session_id,
+        rewind_to = { ["$exists"] = true },
+    }, {
+        projection = { seq = 1, rewind_to = 1, _id = 0 },
+        sort = { seq = 1 },
+    })
+    return type(rows) == "table" and rows or {}
+end
+
+---读取单个会话当前物理最大序号（供流式导出锁定一致快照上界）。
+---@param user_id string
+---@param session_id string
+---@return integer
+function Store.find_session_max_seq(user_id, session_id)
+    local rows = database("find", "history", {
+        user_id = user_id,
+        session_id = session_id,
+    }, {
+        projection = { seq = 1, _id = 0 },
+        sort = { seq = -1 },
+        limit = 1,
+    })
+    local first = type(rows) == "table" and rows[1] or nil
+    return first and math.tointeger(first.seq) or 0
 end
 
 ---@param kind string
@@ -166,7 +205,7 @@ local function save_session_meta(session, fields)
     end
 end
 
-function Store.append(session, kind, data)
+function Store.append(session, kind, data, doc_opts)
     if session.read_only or session.storage_failed then
         error(Run.error("session_readonly", "会话不可写"), 0)
     end
@@ -189,6 +228,12 @@ function Store.append(session, kind, data)
         created_at = created_at,
         payload = json.encode(stored_data),
     }
+    if kind == "ask" and type(doc_opts) == "table" and doc_opts.rewind_to ~= nil then
+        local rt = math.tointeger(doc_opts.rewind_to)
+        assert(rt and rt == doc_opts.rewind_to and rt >= 0 and rt < seq, "无效的 rewind_to 序号")
+        -- rewind_to 仅存事件文档顶层，绝不重复写入 payload 避免双源不一致。
+        doc.rewind_to = rt
+    end
     local search_text = extract_search_text(kind, data)
     if search_text then
         doc.search_text = search_text
@@ -816,9 +861,34 @@ local function apply(s, state, kind, d)
     end
 end
 
-local function restore_session(app, id, rows)
+local VALID_HISTORY_KINDS = {
+    ask = true,
+    model = true,
+    rollback = true,
+    fork_tasks = true,
+    response = true,
+    result = true,
+    compaction = true,
+    steer = true,
+    task_notification = true,
+    task_interruption = true,
+    task_event = true,
+    checkpoint = true,
+    plan = true,
+    finish = true,
+}
+
+---@param app agent.App
+---@param id string
+---@param effective_rows table[]
+---@param physical_seq integer
+---@param physical_errors table<integer, { reason: string, version: any, unsupported: boolean }>?
+---@param extra_read_only boolean?
+---@return agent.session.AgentSession
+local function replay_effective_rows(app, id, effective_rows, physical_seq, physical_errors, extra_read_only)
     local s = Session:new(app, "", id)
     s.updated_at = 0
+    s.sequence = physical_seq
     local state = {
         calls = {},
         results = {},
@@ -830,24 +900,21 @@ local function restore_session(app, id, rows)
         notified_tasks = {},
         settled_tasks = {},
     }
-    table.sort(rows, function(a, b)
-        return a.seq < b.seq or a.seq == b.seq and tostring(a._id) < tostring(b._id)
-    end)
-    for _, doc in ipairs(rows) do
-        local expected = s.owner.identity.user_id .. "/" .. id .. "/" .. doc.seq
-        local version = doc.schema_version
-        local gap = doc.seq ~= s.sequence + 1 or doc._id ~= expected
-        s.sequence = doc.seq
+    local user = s.owner.identity.user_id
+    for _, doc in ipairs(effective_rows) do
+        local expected = user .. "/" .. id .. "/" .. tostring(doc.seq)
+        local phys_err = physical_errors and physical_errors[doc.seq] or nil
         local ok = pcall(function()
+            assert(not phys_err, phys_err and phys_err.reason or "physical_error")
             assert(doc._id == expected and doc.seq > 0)
-            assert(version == 1
+            assert(doc.schema_version == 1
                 and (not doc.session_schema_version or doc.session_schema_version == 1))
             local d = json.decode(doc.payload)
             assert(type(d) == "table")
             apply(s, state, doc.kind, d)
         end)
-        if gap or not ok then
-            if not ok and doc.kind == "result" then
+        if not ok then
+            if not phys_err and doc.kind == "result" then
                 local decoded, result = pcall(json.decode, doc.payload)
                 local tool = decoded and type(result) == "table" and state.seen[result.id]
                 if tool then
@@ -857,19 +924,25 @@ local function restore_session(app, id, rows)
                 end
             end
             table.insert(s.messages, {
-                id = "gap-" .. doc.seq,
+                id = "gap-" .. tostring(doc.seq),
                 role = 2,
                 status = enum.message_status.unspecified,
                 content = "部分历史未能恢复",
                 created_at = s.updated_at,
             })
-            local reason = gap and "sequence" or doc.kind == "result" and "invalid_result" or "invalid_record"
+            local version = doc.schema_version
+            local reason = phys_err and phys_err.reason
+                or (doc.kind == "result" and "invalid_result" or "invalid_record")
             log.info("agent.persistence", "restore", "document=%s version=%s reason=%s",
                 expected, tostring(version), reason)
-            local unsupported = version and version ~= 1
-                or doc.session_schema_version and doc.session_schema_version ~= 1
+            local unsupported = (phys_err and phys_err.unsupported)
+                or (version and version ~= 1)
+                or (doc.session_schema_version and doc.session_schema_version ~= 1)
             warn(s, unsupported and "当前版本无法完整读取" or "部分历史未能恢复", true)
         end
+    end
+    if extra_read_only then
+        warn(s, "部分历史未能恢复", true)
     end
     settle(s, state)
     settle_tasks(s, state)
@@ -883,6 +956,80 @@ local function restore_session(app, id, rows)
         warn(s, "当前版本无法完整读取", true)
     end
     s.revision = s.sequence
+    return s
+end
+
+local function restore_session(app, id, rows)
+    table.sort(rows, function(a, b)
+        return a.seq < b.seq or a.seq == b.seq and tostring(a._id) < tostring(b._id)
+    end)
+    local user = app.identity.user_id
+    local expected_seq = 0
+    local max_seq = 0
+    local rewinds = {}
+    local physical_errors = {}
+    local any_physical_error = false
+    local any_unsupported = false
+
+    -- 第一遍：对全部物理记录先检查连续序号、物理主键、版本与顶层 rewind_to，不解析作废记录 payload。
+    for _, doc in ipairs(rows) do
+        local seq = doc.seq
+        local expected = user .. "/" .. id .. "/" .. tostring(seq)
+        local version = doc.schema_version
+        local gap = seq ~= expected_seq + 1 or doc._id ~= expected or seq <= 0
+        expected_seq = seq
+        if seq > max_seq then max_seq = seq end
+        local unsupported = (version ~= 1)
+            or (doc.session_schema_version ~= nil and doc.session_schema_version ~= 1)
+        local bad_rewind = false
+        if doc.rewind_to ~= nil then
+            local rt = math.tointeger(doc.rewind_to)
+            if doc.kind ~= "ask" or not rt or rt ~= doc.rewind_to or rt < 0 or rt >= seq then
+                bad_rewind = true
+            else
+                rewinds[#rewinds + 1] = { seq = seq, rewind_to = rt }
+            end
+        end
+        if gap or unsupported or bad_rewind then
+            any_physical_error = true
+            if unsupported then any_unsupported = true end
+            physical_errors[seq] = {
+                reason = gap and "sequence" or (bad_rewind and "invalid_rewind" or "unsupported_version"),
+                version = version,
+                unsupported = unsupported,
+            }
+        end
+    end
+
+    local ranges, range_err = RewindFilter.compute_ranges(rewinds, max_seq)
+    local rewind_corrupted = false
+    if not ranges then
+        rewind_corrupted = true
+        log.info("agent.persistence", "restore", "session=%s reason=invalid_rewind_ranges detail=%s",
+            tostring(id), tostring(range_err))
+        ranges = max_seq > 0 and { { from = 1, to = max_seq } } or {}
+    end
+
+    -- 第二遍：仅对有效区间内的记录执行 JSON 解码与回放；若作废区存在物理异常，仍标记会话只读防静默放过。
+    local effective_rows = {}
+    local effective_seqs = {}
+    for _, doc in ipairs(rows) do
+        if RewindFilter.is_effective(ranges, doc.seq) then
+            effective_rows[#effective_rows + 1] = doc
+            effective_seqs[doc.seq] = true
+        end
+    end
+
+    local s = replay_effective_rows(app, id, effective_rows, max_seq, physical_errors, rewind_corrupted)
+    if any_physical_error then
+        for seq, info in pairs(physical_errors) do
+            if not effective_seqs[seq] then
+                log.info("agent.persistence", "restore", "document=%s/%s/%s version=%s reason=%s",
+                    user, id, tostring(seq), tostring(info.version), info.reason)
+            end
+        end
+        warn(s, any_unsupported and "当前版本无法完整读取" or "部分历史未能恢复", true)
+    end
     return s
 end
 
@@ -983,8 +1130,24 @@ function Store.reload(app, old)
     end
     local restored = restore_session(app, old.id, valid)
     if damaged then warn(restored, "部分历史未能恢复", true) end
-    -- sessions 集合为标题、置顶、锁定、自动标题标记、分叉来源与最新时间的唯一真源，重放历史不得覆盖。
-    if old.has_session_meta or old.title_locked or old.title_auto_generated or old.pinned or old.forked_from then
+    -- 从 sessions 集合读取一次权威元数据（标题、置顶、锁定、自动标题标记、分叉来源等），避免用过期内存覆盖库中最新标题。
+    local meta_doc = database("find_one", "sessions", {
+        _id = user .. "/" .. old.id,
+        user_id = user,
+        session_id = old.id,
+    })
+    local has_valid_meta = type(meta_doc) == "table" and meta_doc.schema_version == 1
+    if has_valid_meta then
+        if type(meta_doc.title) == "string" and meta_doc.title ~= "" then
+            restored.title = meta_doc.title
+        end
+        restored.pinned = meta_doc.pinned == true
+        restored.title_locked = meta_doc.title_locked == true
+        restored.title_auto_generated = meta_doc.title_auto_generated == true
+        restored.forked_from = normalize_forked_from(meta_doc.forked_from)
+        restored.has_session_meta = true
+        restored.updated_at = math.max(tonumber(meta_doc.updated_at) or 0, restored.updated_at or 0)
+    elseif old.has_session_meta or old.title_locked or old.title_auto_generated or old.pinned or old.forked_from then
         if type(old.title) == "string" and old.title ~= "" then
             restored.title = old.title
         end
@@ -996,8 +1159,8 @@ function Store.reload(app, old)
         restored.updated_at = math.max(old.updated_at or 0, restored.updated_at or 0)
     end
     restored.revision = math.max(restored.revision, old.revision + 1)
-    -- 幂等回补完整 sessions 元数据，修复 history 已落库但元数据曾部分失败的会话。
-    if restored.cloud_project then
+    -- 仅当 sessions 元数据缺失时幂等回补，修复 history 已落库但元数据尚未建档的会话。
+    if not has_valid_meta and restored.cloud_project then
         local key = { _id = user .. "/" .. restored.id, user_id = user, session_id = restored.id }
         local healed, err = pcall(database, "store_fields", "sessions", key, session_meta_fields(restored))
         if healed then
@@ -1012,10 +1175,197 @@ end
 
 local FORK_COPY_BATCH_SIZE = 64
 
----扫描父会话原始 history 事件，校验完整轮次边界并定位精确截止序号 cutoff_seq。
----支持从压缩点之前的任意历史轮次分叉；禁止在未完成或工具缺结果的半截状态分叉。
+---@param user_id string
+---@param session_id string
+---@param opts { allow_valid_prefix?: boolean, action_label: string, match_ask: fun(d: table): boolean, stop_at_ask?: boolean, stop_after_target_turn?: boolean }
+---@return { turns: table[], target_index: integer?, ranges: table[] }? result
+---@return string? err_message
+local function scan_history_turns(user_id, session_id, opts)
+    local allow_valid_prefix = opts.allow_valid_prefix == true
+    local label = opts.action_label
+    local rewinds = Store.find_session_rewinds(user_id, session_id)
+    local ranges, range_err = RewindFilter.compute_ranges(rewinds)
+    if not ranges then
+        if not allow_valid_prefix then
+            return nil, "会话历史记录损坏，无法" .. label
+        end
+        -- 只读损坏会话中若重发记账在某个损坏点后出现异常，保留首个非法重发之前的有效区间前缀。
+        local sorted = {}
+        for _, item in ipairs(rewinds) do sorted[#sorted + 1] = item end
+        table.sort(sorted, function(a, b) return (tonumber(a.seq) or 0) < (tonumber(b.seq) or 0) end)
+        local prefix_rewinds = {}
+        local bound = nil
+        for _, item in ipairs(sorted) do
+            local candidate = {}
+            for i = 1, #prefix_rewinds do candidate[i] = prefix_rewinds[i] end
+            candidate[#candidate + 1] = item
+            local ok_ranges = RewindFilter.compute_ranges(candidate)
+            if ok_ranges then
+                prefix_rewinds = candidate
+            else
+                local bad_seq = math.tointeger(item.seq)
+                bound = bad_seq and math.max(0, bad_seq - 1) or 0
+                break
+            end
+        end
+        ranges = RewindFilter.compute_ranges(prefix_rewinds, bound) or {}
+    end
+
+    local workspace = require("agent.workspace")
+    local turns = {}
+    local current_turn = nil
+    local target_index = nil
+    local stopped_at_corruption = false
+    local done_early = false
+
+    local function fail_or_stop(msg)
+        if allow_valid_prefix then
+            stopped_at_corruption = true
+            return nil
+        end
+        return msg
+    end
+
+    for _, seg in ipairs(ranges) do
+        if stopped_at_corruption or done_early then break end
+        local expected_seq = seg.from
+        local after_seq = seg.from - 1
+        local seg_bound = seg.to ~= math.huge and seg.to or nil
+
+        while not stopped_at_corruption and not done_early do
+            if seg_bound and expected_seq > seg_bound then break end
+            local rows = Store.find_history_seq_page(user_id, session_id, after_seq, 128, seg_bound)
+            if #rows == 0 then
+                if seg_bound and expected_seq <= seg_bound then
+                    local err = fail_or_stop("会话历史不完整，无法" .. label)
+                    if err then return nil, err end
+                end
+                break
+            end
+            for _, row in ipairs(rows) do
+                local expected_id = user_id .. "/" .. session_id .. "/" .. tostring(expected_seq)
+                if math.tointeger(row.seq) ~= expected_seq or row._id ~= expected_id then
+                    local err = fail_or_stop("会话历史不完整，无法" .. label)
+                    if err then return nil, err end
+                    break
+                end
+                if row.schema_version ~= 1
+                    or (row.session_schema_version ~= nil and row.session_schema_version ~= 1) then
+                    local err = fail_or_stop("当前版本无法" .. label .. "该历史记录")
+                    if err then return nil, err end
+                    break
+                end
+                local kind = row.kind
+                if type(kind) ~= "string" or not VALID_HISTORY_KINDS[kind] then
+                    local err = fail_or_stop("会话历史记录损坏，无法" .. label)
+                    if err then return nil, err end
+                    break
+                end
+                if row.rewind_to ~= nil then
+                    local rt = math.tointeger(row.rewind_to)
+                    if kind ~= "ask" or not rt or rt ~= row.rewind_to or rt < 0 or rt >= expected_seq then
+                        local err = fail_or_stop("会话历史记录损坏，无法" .. label)
+                        if err then return nil, err end
+                        break
+                    end
+                end
+                local ok_decode, d = pcall(json.decode, row.payload)
+                if not ok_decode or type(d) ~= "table" then
+                    local err = fail_or_stop("会话历史记录损坏，无法" .. label)
+                    if err then return nil, err end
+                    break
+                end
+                if kind == "ask" then
+                    if type(d.text) ~= "string"
+                        or type(d.run) ~= "string" or d.run == ""
+                        or type(d.message) ~= "string" or d.message == ""
+                        or type(d.user_message) ~= "string" or d.user_message == ""
+                        or type(d.model_id) ~= "string"
+                        or d.cloud_project == nil or not workspace.valid_name(d.cloud_project) then
+                        local err = fail_or_stop("会话历史记录损坏，无法" .. label)
+                        if err then return nil, err end
+                        break
+                    end
+                    if target_index and opts.stop_after_target_turn then
+                        done_early = true
+                        break
+                    end
+                    current_turn = {
+                        index = #turns + 1,
+                        run_id = d.run,
+                        user_message = d.user_message,
+                        assistant_message = d.message,
+                        text = d.text,
+                        attachments = type(d.attachments) == "table" and d.attachments or nil,
+                        ask_seq = expected_seq,
+                        finish_seq = nil,
+                        finished = false,
+                        pending_calls = {},
+                        unsettled_tools = false,
+                    }
+                    turns[#turns + 1] = current_turn
+                    if opts.match_ask(d) then
+                        target_index = #turns
+                        if opts.stop_at_ask then
+                            done_early = true
+                            break
+                        end
+                    end
+                elseif kind == "response" then
+                    if current_turn and d.run == current_turn.run_id then
+                        if next(current_turn.pending_calls) ~= nil then
+                            current_turn.unsettled_tools = true
+                        end
+                        current_turn.pending_calls = {}
+                        if type(d.calls) == "table" then
+                            for _, call in ipairs(d.calls) do
+                                if type(call) == "table" and type(call.call_id) == "string" then
+                                    current_turn.pending_calls[call.call_id] = true
+                                end
+                            end
+                        end
+                    end
+                elseif kind == "result" then
+                    if current_turn and d.run == current_turn.run_id and type(d.id) == "string" then
+                        current_turn.pending_calls[d.id] = nil
+                    end
+                elseif kind == "compaction" or kind == "steer" or kind == "task_notification" then
+                    if current_turn and d.run == current_turn.run_id then
+                        if next(current_turn.pending_calls) ~= nil then
+                            current_turn.unsettled_tools = true
+                        end
+                        current_turn.pending_calls = {}
+                    end
+                elseif kind == "finish" then
+                    if current_turn and d.run == current_turn.run_id then
+                        if next(current_turn.pending_calls) ~= nil then
+                            current_turn.unsettled_tools = true
+                        end
+                        current_turn.finished = true
+                        current_turn.finish_seq = expected_seq
+                        if target_index == current_turn.index and opts.stop_after_target_turn then
+                            done_early = true
+                            break
+                        end
+                    end
+                end
+                after_seq = expected_seq
+                expected_seq = expected_seq + 1
+            end
+        end
+    end
+
+    return {
+        turns = turns,
+        target_index = target_index,
+        ranges = ranges,
+    }, nil
+end
+
+---扫描父会话有效 history 区间，校验完整轮次边界并定位精确截止序号 cutoff_seq。
+---支持从压缩点之前的任意有效历史轮次分叉；禁止在未完成、已作废或工具缺结果的半截状态分叉。
 ---当 opts.allow_valid_prefix == true（只读损坏会话）时，遇首个缺号/版本不兼容/损坏 payload 停止向后扫描，
----仅允许从损坏点之前的连续完整轮次分叉。
+---仅允许从损坏点之前的连续完整有效轮次分叉。
 ---@param user_id string
 ---@param session_id string
 ---@param anchor_message_id string
@@ -1024,102 +1374,24 @@ local FORK_COPY_BATCH_SIZE = 64
 ---@return integer? cutoff_seq
 ---@return string? err_message
 function Store.locate_fork_cutoff(user_id, session_id, anchor_message_id, mode, opts)
-    local allow_valid_prefix = type(opts) == "table" and opts.allow_valid_prefix == true
-    local after_seq = 0
-    local expected_seq = 1
-    local turns = {}
-    local current_turn = nil
-    local target_index = nil
-    local stopped_at_corruption = false
-
-    while not stopped_at_corruption do
-        local rows = Store.find_history_seq_page(user_id, session_id, after_seq, 128)
-        if #rows == 0 then break end
-        for _, row in ipairs(rows) do
-            local expected_id = user_id .. "/" .. session_id .. "/" .. tostring(expected_seq)
-            if math.tointeger(row.seq) ~= expected_seq or (row._id ~= nil and row._id ~= expected_id) then
-                if allow_valid_prefix then
-                    stopped_at_corruption = true
-                    break
-                end
-                return nil, "会话历史不完整，无法分叉"
-            end
-            if row.schema_version ~= 1
-                or (row.session_schema_version ~= nil and row.session_schema_version ~= 1) then
-                if allow_valid_prefix then
-                    stopped_at_corruption = true
-                    break
-                end
-                return nil, "当前版本无法分叉该历史记录"
-            end
-            local ok_decode, d = pcall(json.decode, row.payload)
-            if not ok_decode or type(d) ~= "table" then
-                if allow_valid_prefix then
-                    stopped_at_corruption = true
-                    break
-                end
-                return nil, "会话历史记录损坏，无法分叉"
-            end
-            local kind = row.kind
-            if kind == "ask" then
-                current_turn = {
-                    index = #turns + 1,
-                    run_id = d.run,
-                    user_message = d.user_message,
-                    assistant_message = d.message,
-                    ask_seq = expected_seq,
-                    finish_seq = nil,
-                    finished = false,
-                    pending_calls = {},
-                    unsettled_tools = false,
-                }
-                turns[#turns + 1] = current_turn
-                if d.user_message == anchor_message_id or d.message == anchor_message_id then
-                    target_index = #turns
-                end
-            elseif kind == "response" then
-                if current_turn and d.run == current_turn.run_id then
-                    if next(current_turn.pending_calls) ~= nil then
-                        current_turn.unsettled_tools = true
-                    end
-                    current_turn.pending_calls = {}
-                    if type(d.calls) == "table" then
-                        for _, call in ipairs(d.calls) do
-                            if type(call) == "table" and type(call.call_id) == "string" then
-                                current_turn.pending_calls[call.call_id] = true
-                            end
-                        end
-                    end
-                end
-            elseif kind == "result" then
-                if current_turn and d.run == current_turn.run_id and type(d.id) == "string" then
-                    current_turn.pending_calls[d.id] = nil
-                end
-            elseif kind == "compaction" or kind == "steer" or kind == "task_notification" then
-                if current_turn and d.run == current_turn.run_id then
-                    if next(current_turn.pending_calls) ~= nil then
-                        current_turn.unsettled_tools = true
-                    end
-                    current_turn.pending_calls = {}
-                end
-            elseif kind == "finish" then
-                if current_turn and d.run == current_turn.run_id then
-                    if next(current_turn.pending_calls) ~= nil then
-                        current_turn.unsettled_tools = true
-                    end
-                    current_turn.finished = true
-                    current_turn.finish_seq = expected_seq
-                end
-            end
-            after_seq = expected_seq
-            expected_seq = expected_seq + 1
-        end
+    local scanned, err = scan_history_turns(user_id, session_id, {
+        allow_valid_prefix = type(opts) == "table" and opts.allow_valid_prefix == true,
+        action_label = "分叉",
+        match_ask = function(d)
+            return d.user_message == anchor_message_id or d.message == anchor_message_id
+        end,
+        stop_at_ask = mode == "before",
+        stop_after_target_turn = mode == "after",
+    })
+    if not scanned then
+        return nil, err
     end
-
+    local target_index = scanned.target_index
     if not target_index then
         return nil, "未找到指定的消息，请刷新会话后重试"
     end
 
+    local turns = scanned.turns
     if mode == "before" then
         if target_index <= 1 then
             return nil, "该消息前没有历史轮次，请直接新建会话"
@@ -1129,7 +1401,8 @@ function Store.locate_fork_cutoff(user_id, session_id, anchor_message_id, mode, 
             return nil, "前序轮次未完整结束或工具结果未确认，无法从此处分叉"
         end
         local target_turn = turns[target_index]
-        local cutoff = target_turn.ask_seq - 1
+        -- 通过 rewind_filter 取目标 ask 之前最近一条有效事件序号，避免物理 ask_seq - 1 重新引入已作废历史。
+        local cutoff = RewindFilter.prev_effective_seq(scanned.ranges, target_turn.ask_seq)
         if cutoff < 1 then
             return nil, "该消息前没有历史轮次，请直接新建会话"
         end
@@ -1314,95 +1587,31 @@ function Store.fork_session(app, src_session_id, dst_session_id, cutoff_seq, met
     return result
 end
 
----定位原地编辑重发或重新生成对应的目标轮次，校验前序边界完整并返回截断序号与原轮提问信息。
+---定位原地编辑重发或重新生成对应的目标有效轮次，校验前序边界完整并返回保留序号、有效区间与原轮提问信息。
 ---@param user_id string
 ---@param session_id string
 ---@param anchor_message_id string
 ---@param mode "edit"|"regenerate"
----@return { keep_seq: integer, text: string, attachments: table[]? }? target
+---@return { keep_seq: integer, text: string, attachments: table[]?, ranges: table[] }? target
 ---@return string? err_message
 function Store.locate_rewind_target(user_id, session_id, anchor_message_id, mode)
-    local after_seq = 0
-    local expected_seq = 1
-    local turns = {}
-    local current_turn = nil
-    local target_index = nil
-
-    while true do
-        local rows = Store.find_history_seq_page(user_id, session_id, after_seq, 128)
-        if #rows == 0 then break end
-        for _, row in ipairs(rows) do
-            if math.tointeger(row.seq) ~= expected_seq then
-                return nil, "会话历史不完整，无法回退重发"
-            end
-            if row.schema_version ~= 1
-                or (row.session_schema_version ~= nil and row.session_schema_version ~= 1) then
-                return nil, "当前版本无法回退该历史记录"
-            end
-            local ok_decode, d = pcall(json.decode, row.payload)
-            if not ok_decode or type(d) ~= "table" then
-                return nil, "会话历史记录损坏，无法回退重发"
-            end
-            local kind = row.kind
-            if kind == "ask" then
-                current_turn = {
-                    index = #turns + 1,
-                    run_id = d.run,
-                    user_message = d.user_message,
-                    assistant_message = d.message,
-                    text = type(d.text) == "string" and d.text or "",
-                    attachments = type(d.attachments) == "table" and d.attachments or nil,
-                    ask_seq = expected_seq,
-                    finished = false,
-                    pending_calls = {},
-                    unsettled_tools = false,
-                }
-                turns[#turns + 1] = current_turn
-                if (mode == "edit" and d.user_message == anchor_message_id)
-                    or (mode == "regenerate" and d.message == anchor_message_id) then
-                    target_index = #turns
-                end
-            elseif kind == "response" then
-                if current_turn and d.run == current_turn.run_id then
-                    if next(current_turn.pending_calls) ~= nil then
-                        current_turn.unsettled_tools = true
-                    end
-                    current_turn.pending_calls = {}
-                    if type(d.calls) == "table" then
-                        for _, call in ipairs(d.calls) do
-                            if type(call) == "table" and type(call.call_id) == "string" then
-                                current_turn.pending_calls[call.call_id] = true
-                            end
-                        end
-                    end
-                end
-            elseif kind == "result" then
-                if current_turn and d.run == current_turn.run_id and type(d.id) == "string" then
-                    current_turn.pending_calls[d.id] = nil
-                end
-            elseif kind == "compaction" or kind == "steer" or kind == "task_notification" then
-                if current_turn and d.run == current_turn.run_id then
-                    if next(current_turn.pending_calls) ~= nil then
-                        current_turn.unsettled_tools = true
-                    end
-                    current_turn.pending_calls = {}
-                end
-            elseif kind == "finish" then
-                if current_turn and d.run == current_turn.run_id then
-                    if next(current_turn.pending_calls) ~= nil then
-                        current_turn.unsettled_tools = true
-                    end
-                    current_turn.finished = true
-                end
-            end
-            after_seq = expected_seq
-            expected_seq = expected_seq + 1
-        end
+    local scanned, err = scan_history_turns(user_id, session_id, {
+        allow_valid_prefix = false,
+        action_label = "回退重发",
+        match_ask = function(d)
+            return (mode == "edit" and d.user_message == anchor_message_id)
+                or (mode == "regenerate" and d.message == anchor_message_id)
+        end,
+        stop_at_ask = true,
+    })
+    if not scanned then
+        return nil, err
     end
-
+    local target_index = scanned.target_index
     if not target_index then
         return nil, mode == "edit" and "未找到要编辑的历史消息" or "未找到要重新生成的助手回复"
     end
+    local turns = scanned.turns
     local target_turn = turns[target_index]
     if target_index > 1 then
         local prev_turn = turns[target_index - 1]
@@ -1410,77 +1619,74 @@ function Store.locate_rewind_target(user_id, session_id, anchor_message_id, mode
             return nil, "前序轮次未完整结束或工具结果未确认，无法回退到此位置"
         end
     end
-    local keep_seq = math.max(0, target_turn.ask_seq - 1)
+    local keep_seq = RewindFilter.prev_effective_seq(scanned.ranges, target_turn.ask_seq)
     return {
         keep_seq = keep_seq,
         text = target_turn.text,
         attachments = target_turn.attachments,
+        ranges = scanned.ranges,
     }, nil
 end
 
----原地截断会话 seq > keep_seq 的历史事件并重建内存状态（保留会话 ID、当前模型与 sessions 权威元数据）。
+---在临时会话中仅回放 `<= keep_seq` 的有效前缀（不改动原会话与数据库），并将物理序号接在原会话末尾。
 ---@param app agent.App
----@param session agent.session.AgentSession
+---@param old agent.session.AgentSession
 ---@param keep_seq integer
-function Store.rewind_session(app, session, keep_seq)
+---@param ranges { from: integer, to: integer|number }[]
+---@return agent.session.AgentSession
+function Store.build_rewind_session(app, old, keep_seq, ranges)
     local user = app.identity.user_id
-    assert(math.type(keep_seq) == "integer" and keep_seq >= 0, "无效的截断序号")
+    assert(math.type(keep_seq) == "integer" and keep_seq >= 0, "无效的回退序号")
 
-    session.write_lock(function()
-        database("truncate_history", user, session.id, keep_seq)
-    end)
-
-    -- 关闭旧 Agent 与工具运行时，避免残留旧上下文缓存或浏览器状态。
-    session:close()
-    session.agent = nil
-    session.pending_delta = nil
-    session.recovery_notice = nil
-    session.read_only = false
-    session.storage_failed = false
-
-    local prev_revision = session.revision or 0
-    local current_model_id = session.model_id
-    local current_effort = session.reasoning_effort or ""
-
+    local temp
     if keep_seq == 0 then
-        session.sequence = 0
-        session.messages = {}
-        session.saved_context = {}
-        session.plan = {}
-        session.project_loaded = false
-        session.context_tokens = 0
-        if not session.title_locked then
-            session.title_auto_generated = false
-        end
+        temp = Session:new(app, old.model_id, old.id, old.cloud_project, old.reasoning_effort or "")
+        temp.project_id = old.project_id
+        temp.messages = {}
+        temp.saved_context = {}
+        temp.plan = {}
+        temp.project_loaded = false
+        temp.context_tokens = 0
     else
-        local valid, after_seq = {}, 0
-        while true do
-            local rows = Store.find_history_seq_page(user, session.id, after_seq, 128)
-            if #rows == 0 then break end
-            for _, row in ipairs(rows) do
-                valid[#valid + 1] = row
-                after_seq = row.seq
+        local prefix_ranges = RewindFilter.clip_ranges(ranges, keep_seq)
+        local effective_rows = {}
+        for _, seg in ipairs(prefix_ranges) do
+            local expected_seq = seg.from
+            local after_seq = seg.from - 1
+            while expected_seq <= seg.to do
+                local rows = Store.find_history_seq_page(user, old.id, after_seq, 128, seg.to)
+                assert(#rows > 0, "回退前缀历史记录不完整")
+                for _, row in ipairs(rows) do
+                    local expected_id = user .. "/" .. old.id .. "/" .. tostring(expected_seq)
+                    assert(math.tointeger(row.seq) == expected_seq and row._id == expected_id,
+                        "回退前缀历史序号不连续")
+                    effective_rows[#effective_rows + 1] = row
+                    after_seq = expected_seq
+                    expected_seq = expected_seq + 1
+                end
             end
         end
-        assert(#valid == keep_seq, "截断后历史记录数量不完整")
-        local restored = restore_session(app, session.id, valid)
-        assert(not restored.read_only, "截断后的历史未能完整恢复")
-        session.sequence = restored.sequence
-        session.messages = restored.messages
-        session.saved_context = restored.saved_context
-        session.plan = restored.plan
-        session.project_loaded = restored.project_loaded
-        session.context_tokens = restored.context_tokens or 0
-        -- 保持用户在当前会话最新选择的模型与思考深度，不因回退而倒退为旧轮模型。
-        session.model_id = current_model_id
-        session.reasoning_effort = current_effort
+        temp = replay_effective_rows(app, old.id, effective_rows, old.sequence)
+        assert(not temp.read_only, "回退前缀历史未能完整恢复")
     end
 
-    session.revision = prev_revision + 1
-    session.write_lock(function()
-        save_session_meta(session, session_meta_fields(session))
-    end)
-    session.has_session_meta = true
+    -- 物理序号必须严格接在原会话物理末尾，避免后续 append_once 撞主键。
+    temp.sequence = old.sequence
+    -- 回放后先覆写为当前会话模型与思考深度再打开 Agent，防止早期已下线旧模型导致误报不可用。
+    temp.model_id = old.model_id
+    temp.reasoning_effort = old.reasoning_effort or ""
+    temp.cloud_project = old.cloud_project
+    temp.project_id = old.project_id or temp.project_id
+    temp.title = old.title
+    temp.pinned = old.pinned == true
+    temp.title_locked = old.title_locked == true
+    temp.title_auto_generated = keep_seq == 0 and not old.title_locked and false or (old.title_auto_generated == true)
+    temp.forked_from = normalize_forked_from(old.forked_from)
+    temp.has_session_meta = old.has_session_meta == true
+    temp.write_lock = old.write_lock
+    temp.updated_at = math.max(old.updated_at or 0, temp.updated_at or 0)
+    temp.revision = math.max(old.sequence, old.revision)
+    return temp
 end
 
 return Store

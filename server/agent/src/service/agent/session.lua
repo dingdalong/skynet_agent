@@ -456,11 +456,11 @@ function AgentSession:open_agent()
     end
 end
 
-function AgentSession:record(kind, data)
+function AgentSession:record(kind, data, doc_opts)
     if type(data.tool) == "table" then
         data.tool = table.copy(data.tool)
     end
-    return self.write_lock(require("agent.persistence").append, self, kind, data)
+    return self.write_lock(require("agent.persistence").append, self, kind, data, doc_opts)
 end
 
 ---@param text any
@@ -468,6 +468,7 @@ end
 ---@return boolean
 function AgentSession.valid_text(text, allow_empty)
     if type(text) ~= "string" then return false end
+    if text:find("%z") then return false end
     if text == "" then return allow_empty == true end
     return #text <= config.max_message_length and utf8.len(text) ~= nil
 end
@@ -1036,43 +1037,21 @@ function AgentSession:set_waiting_summary(run, summary)
     self:_publish()
 end
 
+---准备新一轮提问（校验模型、项目工作区、文本与附件，并打开真实 Agent；纯内存/只读检查，不写数据库）。
 ---@param args table
----@return table
-function AgentSession:send_message(args)
-    if self.read_only or self.storage_failed then return failure(error_code.fail, "历史不完整，请另开会话") end
-    if self.run then
-        if self.run.cancelled then
-            return failure(error_code.server_busy, "正在停止当前任务，请稍候", true)
-        end
-        if self.run.finalizing then
-            return failure(error_code.server_busy, "当前任务正在收尾，请稍候重新发送", true)
-        end
-        if self.run.pending_question then
-            return failure(error_code.server_busy, "请先回答上方问题，或停止当前任务", false)
-        end
-        if type(args.attachment_paths) == "table" and #args.attachment_paths > 0 then
-            return failure(error_code.invalid_param, "运行中插话暂不支持携带图片或文件，请发送纯文本或等待当前任务完成后再发")
-        end
-        local text = args.text
-        if not self.valid_text(text) then
-            return failure(error_code.invalid_param, "消息格式无效或内容过长")
-        end
-        local ok, err = self.run:enqueue_steer({
-            id = make_id("steer"),
-            text = text,
-            created_at = now_ms(),
-            position = 0,
-        })
-        if not ok then
-            return failure(error_code.server_busy, err or "排队插话已达上限，请等待当前步骤完成", true)
-        end
-        self:_publish()
-        return { ret = error_code.succ, chat_session = self:snapshot() }
-    end
+---@return { text: string, attachments: table[]? }? prepared
+---@return table? err_response
+function AgentSession:_prepare_turn(args)
     local provider = self.owner.model_provider
-    if not provider then return failure(error_code.fail, "Agent 管理员尚未配置模型服务") end
+    if not provider then return nil, failure(error_code.fail, "Agent 管理员尚未配置模型服务") end
     if not Provider.contains(provider, self.model_id) then
-        return failure(error_code.invalid_param, "原模型不可用，请重新选择")
+        return nil, failure(error_code.invalid_param, "原模型不可用，请重新选择")
+    end
+    local text = args.text or ""
+    local attachment_paths = type(args.attachment_paths) == "table" and args.attachment_paths or {}
+    local has_attachments = #attachment_paths > 0
+    if not self.valid_text(text, has_attachments) then
+        return nil, failure(error_code.invalid_param, "消息格式无效或内容过长")
     end
     if self.agent and self.provider_revision ~= provider.revision then
         local effort = self:effective_reasoning_effort()
@@ -1087,35 +1066,41 @@ function AgentSession:send_message(args)
         self.needs_workspace = not pcall(require("agent.projects").cloud, self.owner, self.cloud_project,
             self.project_id)
     end
-    if self.needs_workspace or not self.agent and not pcall(self.open_agent, self) then
-        return failure(error_code.fail, "请检查模型、恢复原项目目录或新建会话")
-    end
-    local text = args.text or ""
-    local attachment_paths = type(args.attachment_paths) == "table" and args.attachment_paths or {}
-    local has_attachments = #attachment_paths > 0
-    if not self.valid_text(text, has_attachments) then
-        return failure(error_code.invalid_param, "消息格式无效或内容过长")
+    if self.needs_workspace or (not self.agent and not pcall(self.open_agent, self)) then
+        return nil, failure(error_code.fail, "请检查模型、恢复原项目目录或新建会话")
     end
     local attachments = nil
     if has_attachments then
         local ok_proj, project_root = pcall(require("agent.projects").cloud, self.owner, self.cloud_project,
             self.project_id)
         if not ok_proj then
-            return failure(error_code.fail, "原项目目录不可用，请恢复原目录或新建会话")
+            return nil, failure(error_code.fail, "原项目目录不可用，请恢复原目录或新建会话")
         end
         local inspected, count_or_err = require("agent.files_http").inspect_chat_attachments(project_root,
             attachment_paths)
         if not inspected then
-            return failure(error_code.invalid_param, tostring(count_or_err or "附件校验失败"))
+            return nil, failure(error_code.invalid_param, tostring(count_or_err or "附件校验失败"))
         end
         if count_or_err > 0 then
             local resolved = Provider.resolve(provider, self.model_id)
             if resolved.image_input ~= true then
-                return failure(error_code.invalid_param, "当前所选模型不支持图片输入，请切换支持识图的模型或移除图片附件")
+                return nil, failure(error_code.invalid_param, "当前所选模型不支持图片输入，请切换支持识图的模型或移除图片附件")
             end
         end
         attachments = inspected
     end
+    return { text = text, attachments = attachments }, nil
+end
+
+---持久化单条 ask 事件并启动一次生成任务（普通发送与追加式重发共用）。
+---@param prepared { text: string, attachments: table[]? }
+---@param opts { rewind_to?: integer, on_committed?: fun() }?
+---@return table? response
+---@return boolean committed
+function AgentSession:_persist_and_start_turn(prepared, opts)
+    local text = prepared.text
+    local attachments = prepared.attachments
+    local is_first_effective_turn = (#self.messages == 0)
     local run = Run:new()
     ---@cast run agent.Run
     run.id = make_id("run")
@@ -1150,8 +1135,9 @@ function AgentSession:send_message(args)
     run.assistant.run_id = run.id
     run.assistant.error = nil
     run.assistant.ret = nil
-    if self.sequence == 0 and not self.title_locked then
+    if is_first_effective_turn and not self.title_locked then
         self.title = session_title(text, attachments)
+        self.title_auto_generated = false
     end
     if is_plan_finished(self.plan) then
         self.plan = {}
@@ -1159,6 +1145,8 @@ function AgentSession:send_message(args)
     self.updated_at = now_ms()
     self.run = run
     self.pending_runs[run] = true
+    local doc_opts = (type(opts) == "table" and opts.rewind_to ~= nil)
+        and { rewind_to = opts.rewind_to } or nil
     local saved, save_error = pcall(self.record, self, "ask", {
         run = run.id,
         message = run.message_id,
@@ -1170,12 +1158,15 @@ function AgentSession:send_message(args)
         cloud_project = self.cloud_project,
         project_id = self.project_id,
         attachments = attachments,
-    })
+    }, doc_opts)
     if not saved then
         run:log_failure("save_question", save_error)
         self.run = nil
         self.pending_runs[run] = nil
-        return failure(error_code.call_fail, "提问未确认，请重新同步会话", true)
+        return failure(error_code.call_fail, "提问未确认，请重新同步会话", true), false
+    end
+    if type(opts) == "table" and type(opts.on_committed) == "function" then
+        opts.on_committed()
     end
     if self.agent then
         run.context_tokens = self.agent:estimate_context_tokens(nil, text)
@@ -1183,6 +1174,48 @@ function AgentSession:send_message(args)
     self:_publish()
     local response = { ret = error_code.succ, chat_session = self:snapshot() }
     skynet.fork(function() self:_run_request(run, text, attachments) end)
+    return response, true
+end
+
+---@param args table
+---@return table
+function AgentSession:send_message(args)
+    if self.read_only or self.storage_failed then return failure(error_code.fail, "历史不完整，请另开会话") end
+    if self._rolling_back then
+        return failure(error_code.server_busy, "正在回滚项目代码，请稍候", true)
+    end
+    if self.run then
+        if self.run.cancelled then
+            return failure(error_code.server_busy, "正在停止当前任务，请稍候", true)
+        end
+        if self.run.finalizing then
+            return failure(error_code.server_busy, "当前任务正在收尾，请稍候重新发送", true)
+        end
+        if self.run.pending_question then
+            return failure(error_code.server_busy, "请先回答上方问题，或停止当前任务", false)
+        end
+        if type(args.attachment_paths) == "table" and #args.attachment_paths > 0 then
+            return failure(error_code.invalid_param, "运行中插话暂不支持携带图片或文件，请发送纯文本或等待当前任务完成后再发")
+        end
+        local text = args.text
+        if not self.valid_text(text) then
+            return failure(error_code.invalid_param, "消息格式无效或内容过长")
+        end
+        local ok, err = self.run:enqueue_steer({
+            id = make_id("steer"),
+            text = text,
+            created_at = now_ms(),
+            position = 0,
+        })
+        if not ok then
+            return failure(error_code.server_busy, err or "排队插话已达上限，请等待当前步骤完成", true)
+        end
+        self:_publish()
+        return { ret = error_code.succ, chat_session = self:snapshot() }
+    end
+    local prepared, prep_err = self:_prepare_turn(args)
+    if not prepared then return prep_err end
+    local response = self:_persist_and_start_turn(prepared)
     return response
 end
 
@@ -1246,6 +1279,12 @@ function AgentSession:ensure_turn_checkpoint(run)
         )
         return false, "原项目目录不可用，无法建立代码保护快照；请检查项目是否存在后重试", false
     end
+
+    self._rolling_back = true
+    local _rb_guard <close> = setmetatable({}, {
+        __close = function() self._rolling_back = nil end,
+    })
+    local _ = _rb_guard
 
     local Workspace = require("agent.workspace")
     local GitCheckpoint = require("agent.git_checkpoint")
@@ -1334,6 +1373,12 @@ function AgentSession:rollback_workspace(checkpoint_id, expected_tree_id, rollba
             return failure(error_code.server_busy, "当前项目有任务正在执行，请先停止或等待完成后再回滚代码", true)
         end
     end
+
+    self._rolling_back = true
+    local _rb_guard <close> = setmetatable({}, {
+        __close = function() self._rolling_back = nil end,
+    })
+    local _ = _rb_guard
 
     local Workspace = require("agent.workspace")
     local repo_dir = Workspace.checkpoint_repo(config.tools.workspace_root, self.owner.identity.user_id, item
@@ -1756,7 +1801,7 @@ function AgentSession:edit_steer(args)
     return { ret = error_code.succ, chat_session = self:snapshot() }
 end
 
----原地回退到指定消息所在轮次之前（丢弃该轮及之后的所有消息），并在当前会话立即重发。
+---追加式重发：在临时会话回放有效前缀并校验就绪后，向 history 末尾原子追加单条带顶层 rewind_to 的 ask 事件。
 ---@param args table
 ---@return table
 function AgentSession:rewind_and_resend(args)
@@ -1765,6 +1810,9 @@ function AgentSession:rewind_and_resend(args)
     end
     if self.needs_workspace then
         return failure(error_code.fail, "原项目目录不可用，请先重建项目目录")
+    end
+    if self._rolling_back then
+        return failure(error_code.server_busy, "正在回滚项目代码，请稍候", true)
     end
     if self.run then
         return failure(error_code.server_busy, "当前会话有任务正在执行，请等待完成或停止后再操作", true)
@@ -1802,7 +1850,6 @@ function AgentSession:rewind_and_resend(args)
         return failure(error_code.invalid_param, loc_err or "无法回退到此消息")
     end
 
-    -- 全部校验在截断数据库之前完成，校验不通过时绝不丢失原历史。
     local next_text = mode == "edit" and (args.text or "") or (target.text or "")
     local attachment_paths = {}
     if type(target.attachments) == "table" then
@@ -1816,39 +1863,38 @@ function AgentSession:rewind_and_resend(args)
     if not self.valid_text(next_text, has_attachments) then
         return failure(error_code.invalid_param, "消息格式无效或内容过长")
     end
-    if has_attachments then
-        local ok_proj, project_root = pcall(require("agent.projects").cloud, self.owner, self.cloud_project,
-            self.project_id)
-        if not ok_proj then
-            return failure(error_code.fail, "原项目目录不可用，请恢复原目录或新建会话")
-        end
-        local inspected, img_count_or_err = require("agent.files_http").inspect_chat_attachments(
-            project_root,
-            attachment_paths
-        )
-        if not inspected then
-            return failure(error_code.invalid_param, tostring(img_count_or_err or "原消息附件已不可用，无法重发"))
-        end
-        if img_count_or_err > 0 then
-            local resolved = Provider.resolve(provider, self.model_id)
-            if resolved.image_input ~= true then
-                return failure(error_code.invalid_param, "当前所选模型不支持图片输入，请切换支持识图的模型后再重发")
-            end
-        end
-    end
 
-    local ok_rewind, rewind_err = pcall(Store.rewind_session, self.owner, self, target.keep_seq)
-    if not ok_rewind then
-        log.failure("agent.session", "rewind_session session=" .. self.id, rewind_err)
-        pcall(Store.reload, self.owner, self)
-        return failure(error_code.call_fail, "回退会话历史未确认，请重新同步", true)
+    -- 仅在临时会话中回放有效前缀并真实打开项目与 Agent，任何准备失败直接丢弃，原会话与历史零改动。
+    local ok_build, temp = pcall(Store.build_rewind_session, self.owner, self, target.keep_seq, target.ranges)
+    if not ok_build or not temp then
+        log.failure("agent.session", "rewind build_session session=" .. self.id, temp)
+        return failure(error_code.call_fail, "重建会话上下文失败，请稍后重试", true)
     end
-    -- 先推送截断后的会话快照，令所有在线客户端彻底丢弃被截断的后续旧消息，再发起新轮次。
-    self:_publish()
-    return self:send_message({
+    local prepared, prep_err = temp:_prepare_turn({
         text = next_text,
         attachment_paths = has_attachments and attachment_paths or nil,
     })
+    if not prepared then
+        pcall(temp.close, temp)
+        return prep_err
+    end
+
+    local response, committed = temp:_persist_and_start_turn(prepared, {
+        rewind_to = target.keep_seq,
+        on_committed = function()
+            temp.revision = math.max(temp.sequence - 1, self.revision)
+            self.owner.sessions[self.id] = temp
+            pcall(self.close, self)
+        end,
+    })
+    if not committed then
+        pcall(temp.close, temp)
+        self.storage_failed = true
+        self.recovery_notice = "数据库写入未确认，请重新同步"
+        self:_publish()
+        return response
+    end
+    return response
 end
 
 ---@param args table

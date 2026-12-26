@@ -217,6 +217,10 @@ describe("任务 1.2 会话管理、自动标题、锁外检索与流式导出",
                             },
                         }
                     end
+                    if cmd == "find_one" and a1 == "sessions" then
+                        local doc = db_sessions[a2._id]
+                        return error_code.succ, doc and table.deep_copy(doc) or nil
+                    end
                     if cmd == "find" and a1 == "sessions" then
                         local out = {}
                         for _, doc in pairs(db_sessions) do
@@ -226,14 +230,23 @@ describe("任务 1.2 会话管理、自动标题、锁外检索与流式导出",
                     end
                     if cmd == "find" and a1 == "history" then
                         local out = {}
-                        local gt_seq = type(a2.seq) == "table" and a2.seq["$gt"] or 0
+                        local gt_seq = type(a2.seq) == "table" and a2.seq["$gt"] or nil
+                        local lte_seq = type(a2.seq) == "table" and a2.seq["$lte"] or nil
+                        local need_rewind = type(a2.rewind_to) == "table" and a2.rewind_to["$exists"] == true
                         for _, doc in ipairs(db_history) do
-                            if doc.user_id == a2.user_id and doc.session_id == a2.session_id and doc.seq > gt_seq then
+                            if doc.user_id == a2.user_id and doc.session_id == a2.session_id
+                                and (not gt_seq or doc.seq > gt_seq)
+                                and (not lte_seq or doc.seq <= lte_seq)
+                                and (not need_rewind or doc.rewind_to ~= nil) then
                                 out[#out + 1] = table.deep_copy(doc)
                             end
                         end
-                        table.sort(out, function(x, y) return x.seq < y.seq end)
-                        local limit = type(a3) == "table" and a3.limit or 64
+                        local desc = type(a3) == "table" and type(a3.sort) == "table" and a3.sort.seq == -1
+                        table.sort(out, function(x, y)
+                            if desc then return x.seq > y.seq end
+                            return x.seq < y.seq
+                        end)
+                        local limit = type(a3) == "table" and a3.limit or 10000
                         while #out > limit do table.remove(out) end
                         return error_code.succ, out
                     end
@@ -500,9 +513,47 @@ describe("任务 1.2 会话管理、自动标题、锁外检索与流式导出",
         luassert.is_not_nil(md:find("# 第一句提问", 1, true))
         luassert.is_not_nil(md:find("第一句提问", 1, true))
         luassert.is_not_nil(md:find("收到：第一句提问", 1, true))
+
+        -- 写入一条带 rewind_to=0 的新首轮与一轮并发追加：导出跳过作废记录，且锁定 max_seq 不受导出中途并发重发影响
+        env.db_history[#env.db_history + 1] = {
+            _id = "u-alice/" .. sid .. "/4",
+            user_id = "u-alice",
+            session_id = sid,
+            seq = 4,
+            schema_version = 1,
+            kind = "ask",
+            rewind_to = 0,
+            created_at = 1700000010000,
+            payload = cjson.encode({
+                run = "r-new",
+                message = "a-new",
+                user_message = "u-new",
+                text = "重发后的有效提问",
+                model_id = "p1/m1",
+                cloud_project = "演示项目",
+                time = 1700000010000,
+            }),
+        }
+        local open2 = env.service:handle_http_open(
+            { source = 10 },
+            { username = "alice", user_id = "u-alice" },
+            "stream-export-rw",
+            { method = "GET", path = "/sessions/export", query = "session_id=" .. sid, content_length = 0 }
+        )
+        luassert.are.equal(200, open2.status)
+        local chunks2 = {}
+        while true do
+            local r = env.service:handle_http_read({ source = 10 }, "stream-export-rw")
+            luassert.is_nil(r.error)
+            if r.chunk then chunks2[#chunks2 + 1] = r.chunk end
+            if r.eof then break end
+        end
+        local md2 = table.concat(chunks2)
+        luassert.is_not_nil(md2:find("重发后的有效提问", 1, true))
+        luassert.is_nil(md2:find("收到：第一句提问", 1, true))
     end)
 
-    it("Database:search_history 按 created_at 倒序去重并安全转义正则元字符与多字节 UTF-8 片段", function()
+    it("Database:search_history 走部分索引一次查重发、只按 created_at 排序、作废不占 500 预算且不吞同会话有效命中", function()
         local db_scope = Scope.new({
             database = false,
             ["database.base"] = {
@@ -522,21 +573,48 @@ describe("任务 1.2 会话管理、自动标题、锁外检索与流式导出",
         local ok, err = pcall(function()
             local Database = require("database")
             local db_obj = Database:new()
-            local captured_filter
-            local history_rows = {
-                { session_id = "s2", created_at = 3000, search_text = "前面很多中文内容关于 foo.bar[1] 的修复说明在这里" },
-                { session_id = "s2", created_at = 2500, search_text = "同会话更早一条 foo.bar[1] 应被去重" },
-                { session_id = "s1", created_at = 1000, search_text = "另一个会话 foo.bar[1] 记录" },
+            local captured_filter, captured_sort, captured_limit, captured_session_filter
+            local rewind_query_count = 0
+            -- 构造 500 条已作废的最新命中 + 第 501 条仍有效的更早命中（同会话 s2），以及 s1 的有效命中
+            local rewind_rows = {
+                { session_id = "s2", seq = 600, rewind_to = 1 },
+            }
+            local history_rows = {}
+            for i = 501, 2, -1 do
+                history_rows[#history_rows + 1] = {
+                    session_id = "s2",
+                    seq = i,
+                    created_at = 10000 + i,
+                    search_text = "已作废的 foo.bar[1] 内容 #" .. i,
+                }
+            end
+            history_rows[#history_rows + 1] = {
+                session_id = "s2",
+                seq = 1,
+                created_at = 3000,
+                search_text = "前面很多中文内容关于 foo.bar[1] 的有效修复说明在这里",
+            }
+            history_rows[#history_rows + 1] = {
+                session_id = "s1",
+                seq = 1,
+                created_at = 1000,
+                search_text = "另一个会话 foo.bar[1] 记录",
             }
             local session_rows = {
-                { session_id = "s2", title = "会话二", cloud_project = "项目B" },
-                { session_id = "s1", title = "会话一", cloud_project = "项目A" },
+                { _id = "u-alice/s2", session_id = "s2", title = "会话二", cloud_project = "项目B" },
+                { _id = "u-alice/s1", session_id = "s1", title = "会话一", cloud_project = "项目A" },
             }
-            local function make_cursor(rows)
+            local function make_cursor(rows, capture_sort_limit)
                 local idx = 0
                 local cur = {
-                    sort = function(self) return self end,
-                    limit = function(self) return self end,
+                    sort = function(self, s)
+                        if capture_sort_limit then captured_sort = s end
+                        return self
+                    end,
+                    limit = function(self, n)
+                        if capture_sort_limit then captured_limit = n end
+                        return self
+                    end,
                     hasNext = function() return idx < #rows end,
                     next = function()
                         idx = idx + 1
@@ -549,24 +627,37 @@ describe("任务 1.2 会话管理、自动标题、锁外检索与流式导出",
             db_obj.db = {
                 history = {
                     find = function(_, filter)
+                        if type(filter.rewind_to) == "table" and filter.rewind_to["$exists"] == true then
+                            rewind_query_count = rewind_query_count + 1
+                            return make_cursor(rewind_rows, false)
+                        end
                         captured_filter = filter
-                        return make_cursor(history_rows)
+                        return make_cursor(history_rows, true)
                     end,
                 },
                 sessions = {
-                    find = function()
-                        return make_cursor(session_rows)
+                    find = function(_, filter)
+                        captured_session_filter = filter
+                        return make_cursor(session_rows, false)
                     end,
                 },
             }
             local hits = db_obj:search_history(nil, "u-alice", "foo.bar[1]", 10)
+            luassert.are.equal(1, rewind_query_count)
             luassert.are.equal("u-alice", captured_filter.user_id)
             luassert.are.equal("foo\\.bar\\[1\\]", captured_filter.search_text["$regex"])
+            -- 只按 created_at 倒序，不带 seq 避免全量归并排序溢盘；安全阀 5000
+            luassert.are.same({ "created_at", -1 }, captured_sort)
+            luassert.are.equal(5000, captured_limit)
+            -- sessions 回查走 _id.$in 主键索引
+            luassert.are.same({ "u-alice/s2", "u-alice/s1" }, captured_session_filter._id["$in"])
+            -- 500 条作废记录不占预算也不置 seen，成功搜出第 501 条有效记录和 s1
             luassert.are.equal(2, #hits)
             luassert.are.equal("s2", hits[1].session_id)
             luassert.are.equal("会话二", hits[1].title)
             luassert.are.equal(3000, hits[1].matched_at)
-            luassert.is_not_nil(hits[1].snippet:find("foo.bar[1]", 1, true))
+            luassert.is_not_nil(hits[1].snippet:find("有效修复说明", 1, true))
+            luassert.is_nil(hits[1].snippet:find("已作废", 1, true))
             luassert.is_not_nil(utf8.len(hits[1].snippet))
             luassert.are.equal("s1", hits[2].session_id)
             luassert.are.equal("会话一", hits[2].title)

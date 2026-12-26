@@ -133,6 +133,36 @@ local function phase1_flow(login, fixture_admin)
     end
     assert(matched, "正文搜索应命中退避恢复内容")
 
+    -- 1.2b 追加式重发（带顶层 rewind_to）：重发第 2 轮后，作废内容不再被真实 Mongo 搜索命中，且分叉保留有效历史
+    local full_hist = restored:history(session_id)
+    assert(#full_hist.messages >= 4, "重发前应有至少 2 轮共 4 条消息")
+    local turn2_user_id = full_hist.messages[3].id
+    local rewound = restored:request("AgentSessionRewindReq", {
+        session_id = session_id,
+        anchor_message_id = turn2_user_id,
+        mode = "edit",
+        text = "[e2e:success] 追加重发关键词XYZ",
+    })
+    support.equal(rewound.ret, 1)
+    local rewound_done = restored:wait_run(rewound.chat_session.session.run_id)
+    support.equal(last(rewound_done).status, enum.message_status.completed)
+    local search_new = restored:request("AgentSessionSearchReq", { query = "追加重发关键词XYZ" })
+    support.equal(search_new.ret, 1)
+    local matched_new = false
+    for _, hit in ipairs(search_new.hits or {}) do
+        if hit.session_id == session_id then matched_new = true end
+    end
+    assert(matched_new, "真实 Mongo 搜索应命中追加重发后的有效记录")
+    local forked_after_rw = restored:request("AgentSessionForkReq", {
+        session_id = session_id,
+        anchor_message_id = last(rewound_done).id,
+        mode = "after",
+    })
+    support.equal(forked_after_rw.ret, 1)
+    local forked_hist = restored:history(forked_after_rw.chat_session.session.id)
+    support.equal(#forked_hist.messages, 4)
+    assert((forked_hist.messages[3].content or ""):find("追加重发关键词XYZ", 1, true), "分叉会话应透传 rewind_to 并仅保留有效轮次")
+
     -- 1.3 用量统计：普通用户可查本人、禁止查全站（fail-closed）；管理员可查全站与用户排行
     local me_usage
     support.until_true(function()

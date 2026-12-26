@@ -366,6 +366,10 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
                                 },
                             }
                         end
+                        if cmd == "find_one" and a1 == "sessions" then
+                            local doc = db_sessions[a2._id]
+                            return error_code.succ, doc and table.deep_copy(doc) or nil
+                        end
                         if cmd == "find" and a1 == "sessions" then
                             local out = {}
                             for _, doc in pairs(db_sessions) do
@@ -374,16 +378,25 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
                             return error_code.succ, out
                         end
                         if cmd == "find" and a1 == "history" then
+                            if opts.on_history_find then opts.on_history_find(a2, a3) end
                             local out = {}
-                            local gt_seq = type(a2.seq) == "table" and a2.seq["$gt"] or 0
+                            local gt_seq = type(a2.seq) == "table" and a2.seq["$gt"] or nil
+                            local lte_seq = type(a2.seq) == "table" and a2.seq["$lte"] or nil
+                            local need_rewind = type(a2.rewind_to) == "table" and a2.rewind_to["$exists"] == true
                             for _, doc in ipairs(db_history) do
                                 if doc.user_id == a2.user_id and doc.session_id == a2.session_id
-                                    and doc.seq > gt_seq then
+                                    and (not gt_seq or doc.seq > gt_seq)
+                                    and (not lte_seq or doc.seq <= lte_seq)
+                                    and (not need_rewind or doc.rewind_to ~= nil) then
                                     out[#out + 1] = table.deep_copy(doc)
                                 end
                             end
-                            table.sort(out, function(x, y) return x.seq < y.seq end)
-                            local limit = type(a3) == "table" and a3.limit or 64
+                            local desc = type(a3) == "table" and type(a3.sort) == "table" and a3.sort.seq == -1
+                            table.sort(out, function(x, y)
+                                if desc then return x.seq > y.seq end
+                                return x.seq < y.seq
+                            end)
+                            local limit = type(a3) == "table" and a3.limit or 10000
                             while #out > limit do table.remove(out) end
                             return error_code.succ, out
                         end
@@ -397,6 +410,18 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
                             return error_code.succ, { rows = out }
                         end
                         if cmd == "append_once" and a1 == "history" then
+                            if opts.fail_append_once and opts.fail_append_once(a2) then
+                                return error_code.call_fail, nil
+                            end
+                            for _, existing in ipairs(db_history) do
+                                if existing._id == a2._id then
+                                    -- 模拟唯一主键：同内容幂等成功，冲突拒绝
+                                    if existing.payload == a2.payload and existing.rewind_to == a2.rewind_to then
+                                        return error_code.succ, 1
+                                    end
+                                    return error_code.call_fail, nil
+                                end
+                            end
                             db_history[#db_history + 1] = table.deep_copy(a2)
                             return error_code.succ, 1
                         end
@@ -432,19 +457,10 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
                             db_sessions[user_id .. "/" .. sid] = nil
                             return error_code.succ, 1
                         end
-                        if cmd == "truncate_history" then
-                            local user_id, sid, keep_seq = a1, a2, a3
-                            local removed = 0
-                            for i = #db_history, 1, -1 do
-                                if db_history[i].user_id == user_id and db_history[i].session_id == sid
-                                    and db_history[i].seq > keep_seq then
-                                    table.remove(db_history, i)
-                                    removed = removed + 1
-                                end
-                            end
-                            return error_code.succ, removed
-                        end
                         if cmd == "store_fields" and a1 == "sessions" then
+                            if opts.fail_store_meta and opts.fail_store_meta(a2, a3) then
+                                return error_code.call_fail, nil
+                            end
                             local existing = db_sessions[a2._id]
                             if not existing then
                                 if type(a4) == "table" and a4.upsert == false then
@@ -847,7 +863,8 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
             luassert.are.equal(history_before_invalid, #env.db_history)
             luassert.are.equal(6, #s.messages)
 
-            -- 原地编辑第 2 轮并重发：丢弃原第 2、3 轮，在同会话保留第 1 轮未压缩上下文并发送新第 2 轮
+            -- 原地编辑第 2 轮并重发：只追加顶层 rewind_to 的 ask，保留物理旧记录，内存会话切至有效前缀+新第 2 轮
+            local seq_before_edit = s.sequence
             local edit_res = env.req("AgentSessionRewindReq", {
                 session_id = sid,
                 anchor_message_id = u2_id,
@@ -859,6 +876,19 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
             luassert.is_true(edit_res.chat_session.session.revision > rev_before)
             luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
 
+            s = env.service.users.alice.sessions[sid]
+            luassert.is_true(s.sequence > seq_before_edit)
+            -- 核对新 ask 顶层带 rewind_to 且 payload 内不重复存 rewind_to
+            local found_rewind_doc = false
+            for _, doc in ipairs(env.db_history) do
+                if doc.session_id == sid and doc.seq == seq_before_edit + 1 then
+                    found_rewind_doc = true
+                    luassert.are.equal("ask", doc.kind)
+                    luassert.are.equal(3, doc.rewind_to)
+                    luassert.is_nil(cjson.decode(doc.payload).rewind_to)
+                end
+            end
+            luassert.is_true(found_rewind_doc)
             luassert.are.equal(4, #s.messages)
             luassert.are.equal("第一轮提问", s.messages[1].content)
             luassert.are.equal("第二轮修改后提问", s.messages[3].content)
@@ -879,9 +909,35 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
             luassert.are.equal(error_code.succ, regen_res.ret)
             luassert.are.equal(sid, regen_res.chat_session.session.id)
             luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+            s = env.service.users.alice.sessions[sid]
             luassert.are.equal(4, #s.messages)
             luassert.are.equal("第二轮修改后提问", s.messages[3].content)
             luassert.are.equal("答复#5：第二轮修改后提问", s.messages[4].content)
+
+            -- 连续两次重发同一轮后再从该轮之前分叉：绝不能用物理 ask.seq - 1 重新引入已作废历史
+            local u2_latest_id = s.messages[3].id
+            local fork_before_double = env.req("AgentSessionForkReq", {
+                session_id = sid,
+                anchor_message_id = u2_latest_id,
+                mode = "before",
+            })
+            luassert.are.equal(error_code.succ, fork_before_double.ret)
+            local fb_id = fork_before_double.chat_session.session.id
+            local fb_session = env.service.users.alice.sessions[fb_id]
+            luassert.are.equal(2, #fb_session.messages)
+            luassert.are.equal("第一轮提问", fb_session.messages[1].content)
+
+            -- 重发后再从有效第 2 轮后分叉（透传顶层 rewind_to），且子会话独立再重发互不影响
+            local fork_after_rw = env.req("AgentSessionForkReq", {
+                session_id = sid,
+                anchor_message_id = s.messages[4].id,
+                mode = "after",
+            })
+            luassert.are.equal(error_code.succ, fork_after_rw.ret)
+            local fa_id = fork_after_rw.chat_session.session.id
+            local fa_session = env.service.users.alice.sessions[fa_id]
+            luassert.are.equal(4, #fa_session.messages)
+            luassert.are.equal("答复#5：第二轮修改后提问", fa_session.messages[4].content)
 
             -- 重启后重放验证历史中只剩新第 1、2 轮（原第 2/3 轮彻底消失）
             env.service.users.alice = nil
@@ -890,7 +946,7 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
             luassert.are.equal(4, #hist.chat_session.session.messages)
             luassert.are.equal("答复#5：第二轮修改后提问", hist.chat_session.session.messages[4].content)
 
-            -- 首轮编辑重发：keep_seq = 0 清空全部旧 history 并在同一会话重新开始
+            -- 首轮编辑重发：keep_seq = 0 追加带 rewind_to=0 的新 ask，重置标题与自动标题标记，物理 sequence 递增不撞主键
             local first_edit = env.req("AgentSessionRewindReq", {
                 session_id = sid,
                 anchor_message_id = u1_id,
@@ -899,11 +955,32 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
             })
             luassert.are.equal(error_code.succ, first_edit.ret)
             luassert.are.equal(sid, first_edit.chat_session.session.id)
+            luassert.are.equal("全新第一轮提问", first_edit.chat_session.session.title)
             luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
             local s_after = env.service.users.alice.sessions[sid]
             luassert.are.equal(2, #s_after.messages)
             luassert.are.equal("全新第一轮提问", s_after.messages[1].content)
             luassert.are.equal("答复#6：全新第一轮提问", s_after.messages[2].content)
+            -- 首轮重发后经 Store.reload 仍保留新标题，不被旧内存覆盖
+            require("agent.persistence").reload(env.service.users.alice, s_after)
+            local s_reloaded = env.service.users.alice.sessions[sid]
+            luassert.are.equal("全新第一轮提问", s_reloaded.title)
+            luassert.are.equal(2, #s_reloaded.messages)
+            -- 首轮重发后续聊再重发第 2 轮，确认物理 sequence 严格递增不撞主键
+            local cont_r2 = env.req("AgentChatReq", { session_id = sid, text = "首轮重发后续聊" })
+            luassert.are.equal(error_code.succ, cont_r2.ret)
+            luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+            local s_r2 = env.service.users.alice.sessions[sid]
+            luassert.are.equal(4, #s_r2.messages)
+            local rw_r2 = env.req("AgentSessionRewindReq", {
+                session_id = sid,
+                anchor_message_id = s_r2.messages[3].id,
+                mode = "edit",
+                text = "续聊第二轮再改",
+            })
+            luassert.are.equal(error_code.succ, rw_r2.ret)
+            luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+            luassert.are.equal("续聊第二轮再改", env.service.users.alice.sessions[sid].messages[3].content)
         end)
 
         it("父会话早期轮次为已下线旧模型且已切至新模型时，分叉与重启重放均继承当前可用模型且不报不可用", function()
@@ -1259,6 +1336,7 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
                 })
                 luassert.are.equal(error_code.succ, rw_res.ret)
                 luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+                parent = env.service.users.alice.sessions[parent_id]
                 local t1_after_rewind = parent:find_task_state("sub-1-dead0001")
                 luassert.is_not_nil(t1_after_rewind)
                 luassert.are.equal(1, t1_after_rewind.turn_count)
@@ -1355,6 +1433,253 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
                 mode = "after",
             })
             luassert.are.equal(error_code.fail, sf_fork.ret)
+        end)
+
+        it("追加式重发覆盖准备失败零破坏、\\0 拒绝、旧模型换新、写库/元数据失败恢复、跳过作废解码与跨页早停", function()
+            local RewindFilter = require("rewind_filter")
+            -- 1. rewind_filter 核心区间、前驱与非法 rewind_to 拦截
+            local r_double = assert(RewindFilter.compute_ranges({
+                { seq = 7,  rewind_to = 3 },
+                { seq = 10, rewind_to = 3 },
+            }, 12))
+            luassert.are.same({ { from = 1, to = 3 }, { from = 10, to = 12 } }, r_double)
+            luassert.are.equal(3, RewindFilter.prev_effective_seq(r_double, 10))
+            luassert.is_false(RewindFilter.is_effective(r_double, 7))
+            luassert.is_true(RewindFilter.is_effective(r_double, 10))
+            local r_bad, r_err = RewindFilter.compute_ranges({
+                { seq = 7,  rewind_to = 3 },
+                { seq = 10, rewind_to = 5 },
+            }, 12)
+            luassert.is_nil(r_bad)
+            luassert.is_truthy(r_err)
+
+            -- 2. 准备失败（项目目录突然不可用）、含 \0 文本、前轮已下线旧模型且当前会话已切新模型
+            local fail_append = false
+            local fail_meta = false
+            local find_calls = 0
+            local llm_calls = 0
+            local env = setup_service({
+                start_time = 1700000500,
+                fail_append_once = function(doc) return fail_append and doc.kind == "ask" end,
+                fail_store_meta = function() return fail_meta end,
+                on_history_find = function(filter)
+                    if not (type(filter.rewind_to) == "table" and filter.rewind_to["$exists"]) then
+                        find_calls = find_calls + 1
+                    end
+                end,
+                chat_handler = function(_, text, on_delta, run)
+                    llm_calls = llm_calls + 1
+                    local reply = "R" .. llm_calls .. ":" .. text
+                    on_delta(reply, "1:0:0:text")
+                    run.owner:record("response", {
+                        run = run.id,
+                        text = reply,
+                        calls = {},
+                        items = {
+                            { role = "user",      content = text,  source = "user" },
+                            { role = "assistant", content = reply, source = "model" },
+                        },
+                    })
+                    return reply
+                end,
+            })
+            env.req("AgentSnapshotReq")
+            local r1 = env.req("AgentChatReq", { cloud_project = "分叉项目", text = "首轮问题" })
+            local sid = r1.chat_session.session.id
+            luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+            env.req("AgentChatReq", { session_id = sid, text = "二轮问题" })
+            luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+            local s0 = env.service.users.alice.sessions[sid]
+            local u1_id = s0.messages[1].id
+            local u2_id = s0.messages[3].id
+            local llm_before = llm_calls
+            local hist_before = #env.db_history
+
+            -- 2a. 含 \0 文本被直接拒绝
+            local nul_res = env.req("AgentSessionRewindReq", {
+                session_id = sid,
+                anchor_message_id = u2_id,
+                mode = "edit",
+                text = "\0bad",
+            })
+            luassert.are.equal(error_code.invalid_param, nul_res.ret)
+            luassert.are.equal(hist_before, #env.db_history)
+            luassert.are.equal(llm_before, llm_calls)
+
+            -- 2b. 纯文本重发时项目目录突然不可用：原历史完整可读，0 次模型调用，项目恢复后可继续聊天
+            local ws_mod = require("agent.workspace")
+            local orig_existing = ws_mod.existing
+            ws_mod.existing = function() error("项目目录暂不可用", 0) end
+            local no_proj = env.req("AgentSessionRewindReq", {
+                session_id = sid,
+                anchor_message_id = u2_id,
+                mode = "edit",
+                text = "目录不可用重发",
+            })
+            ws_mod.existing = orig_existing
+            luassert.are.equal(error_code.fail, no_proj.ret)
+            luassert.are.equal(hist_before, #env.db_history)
+            luassert.are.equal(llm_before, llm_calls)
+            luassert.are.equal(4, #env.service.users.alice.sessions[sid].messages)
+            -- 恢复目录后继续聊仍正常
+            local resume_chat = env.req("AgentChatReq", { session_id = sid, text = "恢复后第三轮" })
+            luassert.are.equal(error_code.succ, resume_chat.ret)
+            luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+
+            -- 2c. 第 1 轮历史记录着已下线旧模型 "legacy-dead"，当前会话模型是可用 "p1/m1"，重发第 2 轮应成功
+            for _, doc in ipairs(env.db_history) do
+                if doc.session_id == sid and doc.seq == 1 then
+                    local d = cjson.decode(doc.payload)
+                    d.model_id = "legacy-dead"
+                    doc.payload = cjson.encode(d)
+                end
+            end
+            local ok_old_model = env.req("AgentSessionRewindReq", {
+                session_id = sid,
+                anchor_message_id = u2_id,
+                mode = "edit",
+                text = "旧轮下线模型后重发二轮",
+            })
+            luassert.are.equal(error_code.succ, ok_old_model.ret)
+            luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+            luassert.are.equal("旧轮下线模型后重发二轮", env.service.users.alice.sessions[sid].messages[3].content)
+
+            -- 2d. append_once 写入失败：原历史不变，0 次模型调用，重新加载后恢复可写
+            local llm_before_fail = llm_calls
+            local hist_before_fail = #env.db_history
+            local cur_u2_id = env.service.users.alice.sessions[sid].messages[3].id
+            fail_append = true
+            local append_err = env.req("AgentSessionRewindReq", {
+                session_id = sid,
+                anchor_message_id = cur_u2_id,
+                mode = "edit",
+                text = "写失败重发",
+            })
+            fail_append = false
+            luassert.are.equal(error_code.call_fail, append_err.ret)
+            luassert.are.equal(hist_before_fail, #env.db_history)
+            luassert.are.equal(llm_before_fail, llm_calls)
+            luassert.is_true(env.service.users.alice.sessions[sid].storage_failed)
+            -- 触发重载恢复可写，历史完整保留
+            local reloaded_hist = env.req("AgentSessionHistoryReq", { session_id = sid, before = 0 })
+            luassert.are.equal(error_code.succ, reloaded_hist.ret)
+            luassert.is_false(reloaded_hist.chat_session.read_only)
+            luassert.are.equal("旧轮下线模型后重发二轮", reloaded_hist.chat_session.session.messages[3].content)
+
+            -- 2e. 写入 ask 成功但 sessions 元数据写失败：Store.reload 后历史正确（新首轮出现为服务中断），标题停留旧值但可手动改名
+            local old_title = env.db_sessions["u-alice/" .. sid].title
+            fail_meta = true
+            local meta_err = env.req("AgentSessionRewindReq", {
+                session_id = sid,
+                anchor_message_id = u1_id,
+                mode = "edit",
+                text = "元数据失败后的新首轮",
+            })
+            fail_meta = false
+            luassert.are.equal(error_code.call_fail, meta_err.ret)
+            require("agent.persistence").reload(env.service.users.alice, env.service.users.alice.sessions[sid])
+            local after_meta_reload = env.service.users.alice.sessions[sid]
+            luassert.is_false(after_meta_reload.read_only)
+            luassert.are.equal(2, #after_meta_reload.messages)
+            luassert.are.equal("元数据失败后的新首轮", after_meta_reload.messages[1].content)
+            luassert.are.equal(enum.message_status.failed, after_meta_reload.messages[2].status)
+            luassert.are.equal(old_title, after_meta_reload.title)
+            local rename_res = env.req("AgentSessionUpdateReq", { session_id = sid, title = "手动修正标题" })
+            luassert.are.equal(error_code.succ, rename_res.ret)
+            luassert.are.equal("手动修正标题", rename_res.chat_session.session.title)
+
+            -- 3. restore_session 对已作废记录不执行 JSON 解码（即使作废区 payload 改为非 JSON，只要物理序号/_id/版本合法就不解码不报错）
+            for _, doc in ipairs(env.db_history) do
+                if doc.session_id == sid and doc.seq <= 6 then
+                    doc.payload = "{not_json_voided_payload"
+                end
+            end
+            env.service.users.alice = nil
+            env.req("AgentSnapshotReq")
+            local after_void_skip = env.req("AgentSessionHistoryReq", { session_id = sid, before = 0 })
+            luassert.are.equal(error_code.succ, after_void_skip.ret)
+            luassert.is_false(after_void_skip.chat_session.read_only)
+            luassert.are.equal(2, #after_void_skip.chat_session.session.messages)
+            luassert.are.equal("元数据失败后的新首轮", after_void_skip.chat_session.session.messages[1].content)
+
+            -- 4. 跨 128 条分页边界早停验证（模拟 200 轮=600 条物理记录，定位第 1 轮只扫首页 1 次 find，不扫后缀）
+            local big_sid = "sess-big-1000"
+            for t = 1, 200 do
+                local base_seq = (t - 1) * 3
+                env.db_history[#env.db_history + 1] = {
+                    _id = "u-alice/" .. big_sid .. "/" .. (base_seq + 1),
+                    user_id = "u-alice",
+                    session_id = big_sid,
+                    seq = base_seq + 1,
+                    schema_version = 1,
+                    kind = "ask",
+                    created_at = 1700001000000 + t,
+                    payload = cjson.encode({
+                        run = "r-" .. t,
+                        message = "a-" .. t,
+                        user_message = "u-" .. t,
+                        text = "问" .. t,
+                        model_id = "p1/m1",
+                        cloud_project = "分叉项目",
+                    }),
+                }
+                env.db_history[#env.db_history + 1] = {
+                    _id = "u-alice/" .. big_sid .. "/" .. (base_seq + 2),
+                    user_id = "u-alice",
+                    session_id = big_sid,
+                    seq = base_seq + 2,
+                    schema_version = 1,
+                    kind = "response",
+                    created_at = 1700001000000 + t,
+                    payload = cjson.encode({
+                        run = "r-" .. t,
+                        text = "答" .. t,
+                        calls = {},
+                        items = {
+                            { role = "user", content = "问" .. t, source = "user" },
+                            { role = "assistant", content = "答" .. t, source = "model" },
+                        },
+                    }),
+                }
+                env.db_history[#env.db_history + 1] = {
+                    _id = "u-alice/" .. big_sid .. "/" .. (base_seq + 3),
+                    user_id = "u-alice",
+                    session_id = big_sid,
+                    seq = base_seq + 3,
+                    schema_version = 1,
+                    kind = "finish",
+                    created_at = 1700001000000 + t,
+                    payload = cjson.encode({
+                        run = "r-" .. t,
+                        status = enum.message_status.completed,
+                        content = "答" .. t,
+                    }),
+                }
+            end
+            find_calls = 0
+            local Store = require("agent.persistence")
+            local early_target, early_err = Store.locate_rewind_target("u-alice", big_sid, "u-2", "edit")
+            luassert.is_nil(early_err)
+            luassert.are.equal(3, early_target.keep_seq)
+            luassert.are.equal(1, find_calls)
+            -- 跨页扫描第 180 轮同样准确
+            local late_cutoff, late_err = Store.locate_fork_cutoff("u-alice", big_sid, "a-180", "after")
+            luassert.is_nil(late_err)
+            luassert.are.equal(540, late_cutoff)
+            -- 未知 kind 与缺必填字段的 ask 均被统一扫描器拒绝
+            local bad_sid = "sess-bad-kind"
+            env.db_history[#env.db_history + 1] = {
+                _id = "u-alice/" .. bad_sid .. "/1",
+                user_id = "u-alice",
+                session_id = bad_sid,
+                seq = 1,
+                schema_version = 1,
+                kind = "unknown_event",
+                payload = "{}",
+            }
+            local bad_t, bad_e = Store.locate_rewind_target("u-alice", bad_sid, "u-1", "edit")
+            luassert.is_nil(bad_t)
+            luassert.is_truthy(bad_e)
         end)
     end)
 end)

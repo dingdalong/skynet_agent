@@ -669,6 +669,9 @@ describe("Agent 应用服务、会话与持久化", function()
         })
         local healed_meta
         require("rpc").call_timeout = function(_, _, command, collection, _, fields)
+            if command == "find_one" and collection == "sessions" then
+                return error_code.succ, nil
+            end
             if command == "store_fields" and collection == "sessions" then
                 healed_meta = fields
                 return error_code.succ, 1
@@ -706,6 +709,7 @@ describe("Agent 应用服务、会话与持久化", function()
         -- 首轮仅写入 ask 即崩溃恢复时，project_loaded 保持 false，避免后续永久漏读 AGENTS.md。
         local ask_only = { rows[1] }
         require("rpc").call_timeout = function(_, _, command, collection)
+            if command == "find_one" and collection == "sessions" then return error_code.succ, nil end
             if command == "store_fields" and collection == "sessions" then return error_code.succ, 1 end
             assert.are.equal("find_page", command)
             return error_code.succ, { rows = ask_only }
@@ -1112,6 +1116,7 @@ describe("Agent 应用服务、会话与持久化", function()
         })
 
         require("rpc").call_timeout = function(_, _, command, collection)
+            if command == "find_one" and collection == "sessions" then return error_code.succ, nil end
             if command == "store_fields" and collection == "sessions" then return error_code.succ, 1 end
             assert.are.equal("find_page", command)
             return error_code.succ, { rows = rows }
@@ -1218,6 +1223,7 @@ describe("Agent 应用服务、会话与持久化", function()
         })
         append("finish", "r2", { status = enum.message_status.failed, content = "", error = { message = "网络错误" } })
         require("rpc").call_timeout = function(_, _, command, collection)
+            if command == "find_one" and collection == "sessions" then return error_code.succ, nil end
             if command == "store_fields" and collection == "sessions" then return error_code.succ, 1 end
             assert.are.equal("find_page", command)
             return error_code.succ, { rows = rows }

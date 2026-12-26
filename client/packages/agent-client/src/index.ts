@@ -172,6 +172,13 @@ class Turn {
             this.state.notice =
                 "回滚结果尚未确认，正在刷新会话并在完成后同步文件列表；为避免重复操作，客户端不会自动重试。";
         } else if (
+            pendingRequests.some(
+                (request) => request.name === "AgentSessionRewindReq",
+            )
+        ) {
+            this.state.notice =
+                "重发结果尚未确认，请先查看服务器恢复的会话，避免重复重发。";
+        } else if (
             pendingRequests.some((request) => request.name === "AgentChatReq")
         )
             this.state.notice =
@@ -210,6 +217,13 @@ class Turn {
             this.state.pendingRollbackFilesRefresh = true;
             this.state.notice =
                 "回滚结果尚未确认。重连后将刷新会话并在完成后同步文件列表；为避免重复操作，客户端不会自动重试。";
+        } else if (
+            pendingRequests.some(
+                (request) => request.name === "AgentSessionRewindReq",
+            )
+        ) {
+            this.state.notice =
+                "重发结果尚未确认。重连后请先查看会话；为避免重复执行，客户端不会自动重发。";
         } else if (
             pendingRequests.some((request) => request.name === "AgentChatReq")
         )
@@ -353,6 +367,16 @@ class Turn {
         if (next.length > 0) this.state.cancellingTasks![sessionId] = next;
         else delete this.state.cancellingTasks![sessionId];
     }
+    invalidateSearchHitForSession(sessionId: string) {
+        const search = this.state.sessionSearch;
+        if (!search || !search.hits.length) return;
+        const filtered = search.hits.filter(
+            (hit) => hit.session_id !== sessionId,
+        );
+        if (filtered.length !== search.hits.length) {
+            this.state.sessionSearch = { ...search, hits: filtered };
+        }
+    }
     updateSession(
         chat: ChatSession,
         keepMessages = chat.session.id === this.state.selectedId,
@@ -362,12 +386,44 @@ class Turn {
         const existing = this.state.sessions[next.id];
         const old = existing?.session;
         if (old && next.revision < old.revision) return;
+        let rewoundTimeline = false;
         if (!keepMessages) {
+            if (old && next.revision > old.revision) {
+                // 跨端重发非选中会话时客户端无其消息明细，保守失效该会话的搜索命中。
+                this.invalidateSearchHitForSession(next.id);
+            }
             next.messages = [];
         } else if (old?.messages.length) {
             const start = next.message_start ?? 0;
             const previous = old.message_start ?? 0;
-            if (start > previous + old.messages.length) {
+            const prevEnd = previous + old.messages.length;
+            const nextEnd = start + next.messages.length;
+            const overlapStart = Math.max(previous, start);
+            const overlapEnd = Math.min(prevEnd, nextEnd);
+            let overlapIdChanged = false;
+            for (let i = overlapStart; i < overlapEnd; i++) {
+                if (
+                    old.messages[i - previous]?.id !==
+                    next.messages[i - start]?.id
+                ) {
+                    overlapIdChanged = true;
+                    break;
+                }
+            }
+            // 同 revision 幂等合并（如 UpdatedNtf 与 RewindRes 乱序到达）：保留已补页消息且不清在途分页。
+            if (
+                next.revision === old.revision &&
+                !overlapIdChanged &&
+                start >= previous &&
+                nextEnd <= prevEnd
+            ) {
+                return;
+            }
+            rewoundTimeline = nextEnd < prevEnd || overlapIdChanged;
+            if (rewoundTimeline) {
+                this.discardHistoryRequests();
+                this.invalidateSearchHitForSession(next.id);
+            } else if (start > prevEnd) {
                 this.history();
             } else if (start > previous) {
                 next.messages = [
@@ -396,6 +452,14 @@ class Turn {
         }
         this.state.sessions[next.id] = chat;
         if (
+            keepMessages &&
+            rewoundTimeline &&
+            (next.message_start ?? 0) > 0 &&
+            this.state.connection.status === "online" &&
+            Object.keys(this.state.connection.pending).length < 16
+        ) {
+            this.history(next.message_start);
+        } else if (
             keepMessages &&
             this.state.connection.status === "online" &&
             next.messages.length === 1 &&
@@ -1087,21 +1151,8 @@ class Turn {
                 const rewound = packet.body.chat_session as ChatSession;
                 const sid = rewound?.session?.id;
                 if (!sid) throw Error("服务器返回了无效会话");
-                const existing = this.state.sessions[sid];
-                const missedTruncateNtf =
-                    existing &&
-                    rewound.session.revision > existing.session.revision + 1;
-                if (missedTruncateNtf) {
-                    existing.session.messages = [];
-                }
+                this.invalidateSearchHitForSession(sid);
                 this.updateSession(rewound);
-                if (
-                    missedTruncateNtf &&
-                    sid === this.state.selectedId &&
-                    (rewound.session.message_start ?? 0) > 0
-                ) {
-                    this.history(rewound.session.message_start);
-                }
                 this.state.chatAcceptedSeq =
                     (this.state.chatAcceptedSeq ?? 0) + 1;
                 this.state.error = "";
@@ -1295,6 +1346,10 @@ class Turn {
                 }
                 return;
             }
+            if (pending.name === "AgentSessionRewindReq") {
+                this.state.notice =
+                    "重发结果尚未确认。请先查看服务器恢复的会话；为避免重复执行，客户端不会自动重发。";
+            }
             if (pending.name === "AgentChatReq") {
                 this.state.notice =
                     "发送结果尚未确认。重连后请先查看会话；为避免重复执行，客户端不会自动重发。";
@@ -1427,6 +1482,12 @@ export function startAgent(previous: AgentState): Transition<AgentState> {
         turn.state.pendingRollbackFilesRefresh = true;
         turn.state.notice =
             "上次回滚结果尚未确认，恢复连接后将先同步会话再刷新文件列表，不会自动重试。";
+    } else if (
+        pendingRequests.some(
+            (request) => request.name === "AgentSessionRewindReq",
+        )
+    ) {
+        turn.state.notice = "上次重发的结果未确认，请先查看服务器恢复的会话。";
     } else if (
         pendingRequests.some((request) => request.name === "AgentChatReq")
     )

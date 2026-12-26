@@ -2941,6 +2941,278 @@ describe("Agent actor", () => {
         expect(Object.keys(restarted.state.connection.pending)).toEqual([]);
     });
 
+    it("handles AgentSessionRewindReq same-revision out-of-order updates, stale history pagination drop, streaming pagination, timeout notice, and cross-device search hit invalidation", () => {
+        const makeMsg = (id: string, role: 1 | 2, content: string) => ({
+            id,
+            role,
+            content,
+            created_at: 1,
+            status: 2,
+            run_id: "",
+            error: null,
+            ret: 0,
+            tool_calls: [],
+            reasoning: [],
+            replies: [],
+        });
+        const s1: ChatSession = {
+            ...session(5, 2),
+            session: {
+                ...session(5, 2).session,
+                id: "s1",
+                revision: 5,
+                message_start: 2,
+                messages: [
+                    makeMsg("u2", 1, "旧问题2"),
+                    makeMsg("a2", 2, "旧回答2"),
+                    makeMsg("u3", 1, "旧问题3"),
+                    makeMsg("a3", 2, "旧回答3"),
+                ],
+            },
+        };
+        const s2: ChatSession = {
+            ...session(3, 2),
+            session: { ...session(3, 2).session, id: "s2", revision: 3 },
+        };
+        const client = new Client();
+        client.login([s1, s2]);
+        client.open(s1);
+
+        // 1. 先加载搜索结果，命中 s1 和 s2
+        client.command("session.search", { query: "旧问题" });
+        const searchReqId = client.pending("AgentSessionSearchReq")!;
+        client.resource(
+            "AgentSessionSearchRes",
+            {
+                ret: 1,
+                hits: [
+                    {
+                        session_id: "s1",
+                        title: "测试",
+                        cloud_project: "演示",
+                        snippet: "旧问题2",
+                        matched_at: 100,
+                    },
+                    {
+                        session_id: "s2",
+                        title: "测试2",
+                        cloud_project: "演示",
+                        snippet: "旧问题",
+                        matched_at: 90,
+                    },
+                ],
+            },
+            searchReqId,
+        );
+        expect(client.state.sessionSearch?.hits).toHaveLength(2);
+
+        // 2. 跨端更新非选中会话 s2（如另一端重发）：保守失效 s2 的搜索命中，保留 s1
+        client.resource("AgentSessionUpdatedNtf", {
+            chat_session: {
+                ...s2,
+                session: { ...s2.session, revision: 4, messages: [] },
+            },
+        });
+        expect(
+            client.state.sessionSearch?.hits.map((h) => h.session_id),
+        ).toEqual(["s1"]);
+
+        // 3. 在途向上翻页期间，发起编辑重发；UpdatedNtf(rev 10) 先于 RewindRes(rev 10) 到达
+        client.command("history.load", { target: "s1" });
+        const oldPageReq = client.pending("AgentSessionHistoryReq")!;
+        expect(oldPageReq).toBeTruthy();
+
+        client.command("message.edit_resend", {
+            session_id: "s1",
+            message_id: "u2",
+            text: "新问题2",
+        });
+        const rewindReqId = client.pending("AgentSessionRewindReq")!;
+        expect(rewindReqId).toBeTruthy();
+
+        const rewoundSnap: ChatSession = {
+            ...s1,
+            session: {
+                ...s1.session,
+                revision: 10,
+                run_id: "r-new",
+                message_start: 2,
+                messages: [
+                    makeMsg("u2-new", 1, "新问题2"),
+                    { ...makeMsg("a2-new", 2, ""), status: 1, run_id: "r-new" },
+                ],
+            },
+        };
+        // UpdatedNtf 先到：丢弃旧分页请求 oldPageReq，失效 s1 搜索命中，并自动发新 history(before=2)
+        client.resource("AgentSessionUpdatedNtf", {
+            chat_session: rewoundSnap,
+        });
+        expect(client.state.connection.pending[oldPageReq]).toBeUndefined();
+        expect(client.state.sessionSearch?.hits).toEqual([]);
+        const freshPageReq = client.pending("AgentSessionHistoryReq")!;
+        expect(freshPageReq).toBeTruthy();
+        expect(freshPageReq).not.toBe(oldPageReq);
+
+        // 新分页先返回，补全 [u1, a1]
+        client.resource(
+            "AgentSessionHistoryRes",
+            {
+                ret: 1,
+                chat_session: {
+                    ...rewoundSnap,
+                    session: {
+                        ...rewoundSnap.session,
+                        message_start: 0,
+                        messages: [
+                            makeMsg("u1", 1, "问题1"),
+                            makeMsg("a1", 2, "回答1"),
+                        ],
+                    },
+                },
+            },
+            freshPageReq,
+        );
+        expect(client.state.sessions.s1.session.message_start).toBe(0);
+        expect(
+            client.state.sessions.s1.session.messages.map((m) => m.id),
+        ).toEqual(["u1", "a1", "u2-new", "a2-new"]);
+
+        // 随后同 revision=10 的 RewindRes 到达：幂等保留已补全的 [u1, a1, u2-new, a2-new] 且不重拉分页
+        client.resource(
+            "AgentSessionRewindRes",
+            { ret: 1, chat_session: rewoundSnap },
+            rewindReqId,
+        );
+        expect(client.state.sessions.s1.session.message_start).toBe(0);
+        expect(
+            client.state.sessions.s1.session.messages.map((m) => m.id),
+        ).toEqual(["u1", "a1", "u2-new", "a2-new"]);
+        expect(client.pending("AgentSessionHistoryReq")).toBeUndefined();
+
+        // 迟到的旧分页 oldPageReq 已被清除，到达时静默忽略
+        client.resource(
+            "AgentSessionHistoryRes",
+            {
+                ret: 1,
+                chat_session: {
+                    ...s1,
+                    session: {
+                        ...s1.session,
+                        message_start: 0,
+                        messages: [
+                            makeMsg("stale-u1", 1, "过期"),
+                            makeMsg("stale-a1", 2, "过期"),
+                        ],
+                    },
+                },
+            },
+            oldPageReq,
+        );
+        expect(client.state.sessions.s1.session.messages[0].id).toBe("u1");
+
+        // 4. 流式递增 revision 时不误伤正常向上翻页
+        const streamTail: ChatSession = {
+            ...rewoundSnap,
+            session: {
+                ...rewoundSnap.session,
+                revision: 11,
+                message_start: 2,
+                messages: [
+                    makeMsg("u2-new", 1, "新问题2"),
+                    {
+                        ...makeMsg("a2-new", 2, "流式内容"),
+                        status: 1,
+                        run_id: "r-new",
+                    },
+                ],
+            },
+        };
+        // 模拟会话当前只有 message_start=2，发起向上翻页，流式推进 revision=12 后分页仍正常合并
+        client.state.sessions.s1 = {
+            ...streamTail,
+            session: { ...streamTail.session },
+        };
+        client.command("history.load", { target: "s1" });
+        const streamPageReq = client.pending("AgentSessionHistoryReq")!;
+        expect(streamPageReq).toBeTruthy();
+        client.resource("AgentSessionUpdatedNtf", {
+            chat_session: {
+                ...streamTail,
+                session: {
+                    ...streamTail.session,
+                    revision: 12,
+                    messages: [
+                        makeMsg("u2-new", 1, "新问题2"),
+                        {
+                            ...makeMsg("a2-new", 2, "流式内容更多"),
+                            status: 1,
+                            run_id: "r-new",
+                        },
+                    ],
+                },
+            },
+        });
+        expect(client.state.connection.pending[streamPageReq]).toBeTruthy();
+        client.resource(
+            "AgentSessionHistoryRes",
+            {
+                ret: 1,
+                chat_session: {
+                    ...streamTail,
+                    session: {
+                        ...streamTail.session,
+                        revision: 12,
+                        message_start: 0,
+                        messages: [
+                            makeMsg("u1", 1, "问题1"),
+                            makeMsg("a1", 2, "回答1"),
+                        ],
+                    },
+                },
+            },
+            streamPageReq,
+        );
+        expect(client.state.sessions.s1.session.message_start).toBe(0);
+        expect(
+            client.state.sessions.s1.session.messages.map((m) => m.id),
+        ).toEqual(["u1", "a1", "u2-new", "a2-new"]);
+
+        // 5. AgentSessionRewindReq 超时与重启均提示未确认且绝不自动重发
+        client.resource("AgentSessionUpdatedNtf", {
+            chat_session: {
+                ...streamTail,
+                session: {
+                    ...streamTail.session,
+                    revision: 13,
+                    run_id: "",
+                    messages: [
+                        makeMsg("u2-new", 1, "新问题2"),
+                        makeMsg("a2-new", 2, "完成"),
+                    ],
+                },
+            },
+        });
+        client.command("message.edit_resend", {
+            session_id: "s1",
+            message_id: "u2-new",
+            text: "超时测试",
+        });
+        const timeoutRewindReq = client.pending("AgentSessionRewindReq")!;
+        client.effect(timeoutRewindReq, undefined, "timeout");
+        expect(client.state.notice).toContain("重发结果尚未确认");
+        expect(client.pending("AgentSessionRewindReq")).toBeUndefined();
+
+        client.command("message.edit_resend", {
+            session_id: "s1",
+            message_id: "u2-new",
+            text: "重启测试",
+        });
+        expect(client.pending("AgentSessionRewindReq")).toBeTruthy();
+        const afterRestart = startAgent(client.state);
+        expect(afterRestart.state.notice).toContain("上次重发的结果未确认");
+        expect(Object.keys(afterRestart.state.connection.pending)).toEqual([]);
+    });
+
     it("reduces AgentTaskUpdatedNtf, tracks active_tasks & waiting_summary, dispatches AgentTaskCancelReq, and round-trips subagent_model_id / max_concurrent_requests", () => {
         const s1 = session(1, 1);
         const client = new Client();

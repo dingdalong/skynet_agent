@@ -1,8 +1,10 @@
 local bson = require("bson")
 local class = require("class")
 local Base = require("database.base")
+local RewindFilter = require("rewind_filter")
 
 local SEARCH_SCAN_LIMIT = 500
+local SEARCH_RAW_SCAN_LIMIT = 5000
 local SEARCH_SNIPPET_BEFORE_CHARS = 24
 local SEARCH_SNIPPET_AFTER_CHARS = 64
 
@@ -13,7 +15,6 @@ Database.commands = setmetatable({
     append_once = true,
     delete_session = true,
     clone_history = true,
-    truncate_history = true,
     search_history = true,
     inc_usage = true,
     query_usage = true,
@@ -76,6 +77,11 @@ function Database:init()
         { key = bson.encode_order("user_id", 1, "session_id", 1, "_id", 1), name = "user_session_id" },
         { key = bson.encode_order("user_id", 1, "session_id", 1, "seq", 1), name = "user_session_seq" },
         { key = bson.encode_order("user_id", 1, "created_at", -1),          name = "user_created_at_desc" },
+        {
+            key = bson.encode_order("user_id", 1, "session_id", 1, "seq", 1, "rewind_to", 1),
+            name = "user_session_rewind_seq",
+            partialFilterExpression = { rewind_to = { ["$exists"] = true } },
+        },
     }, "writeConcern", { w = 1, j = true })
     assert(history.ok == 1 and not history.writeConcernError, "无法创建会话历史索引")
     self:ensure_collection(self.db, "settings")
@@ -154,6 +160,9 @@ function Database:clone_history(_, user_id, src_session_id, dst_session_id, from
         if row.search_text ~= nil then
             copy.search_text = row.search_text
         end
+        if row.rewind_to ~= nil then
+            copy.rewind_to = row.rewind_to
+        end
         assert(self:append_once(nil, "history", copy) == 1, "复制历史事件写入未确认")
         expected = expected + 1
         copied = copied + 1
@@ -162,28 +171,8 @@ function Database:clone_history(_, user_id, src_session_id, dst_session_id, from
     return copied
 end
 
----原地截断指定会话 seq > keep_seq 的历史事件（供编辑重发与重新生成丢弃后续记录使用）。
----@param _ base.CommandContext
----@param user_id string
----@param session_id string
----@param keep_seq integer 保留的最大序号（0 表示清空该会话全部 history）
----@return integer
-function Database:truncate_history(_, user_id, session_id, keep_seq)
-    assert(type(user_id) == "string" and user_id ~= "", "用户标识无效")
-    assert(type(session_id) == "string" and session_id ~= "", "会话标识无效")
-    keep_seq = math.tointeger(keep_seq)
-    assert(keep_seq and keep_seq >= 0, "截断序号无效")
-    return self:write("delete", "history", "deletes", {
-        q = {
-            user_id = user_id,
-            session_id = session_id,
-            seq = { ["$gt"] = keep_seq },
-        },
-        limit = 0,
-    })
-end
-
----按 created_at 倒序检索当前用户的会话历史正文，并按 session_id 去重合并会话元数据。
+---按 created_at 倒序检索当前用户的有效会话历史正文（通过部分索引 1 次查出重发记录，跳过作废序号且不计预算），
+---并按 session_id 去重合并会话元数据。
 ---@param _ base.CommandContext
 ---@param user_id string
 ---@param query string
@@ -195,39 +184,76 @@ function Database:search_history(_, user_id, query, limit)
     local trimmed = query:match("^%s*(.-)%s*$")
     if trimmed == "" or #trimmed > 256 or not utf8.len(trimmed) then return {} end
     local cap = math.min(math.max(math.tointeger(limit) or 20, 1), 50)
+
+    local history_col = self.get_collection(self.db, "history")
+    local rewind_rows = self.collect(history_col:find({
+        user_id = user_id,
+        rewind_to = { ["$exists"] = true },
+    }, { session_id = 1, seq = 1, rewind_to = 1, _id = 0 }))
+    local rewinds_by_session = {}
+    for _, row in ipairs(rewind_rows) do
+        local sid = type(row.session_id) == "string" and row.session_id or nil
+        if sid then
+            local list = rewinds_by_session[sid]
+            if not list then
+                list = {}
+                rewinds_by_session[sid] = list
+            end
+            list[#list + 1] = { seq = row.seq, rewind_to = row.rewind_to }
+        end
+    end
+    local ranges_by_session = {}
+    for sid, list in pairs(rewinds_by_session) do
+        local ranges = RewindFilter.compute_ranges(list)
+        if ranges then
+            ranges_by_session[sid] = ranges
+        end
+    end
+
     local pattern = escape_regex(trimmed)
     local filter = {
         user_id = user_id,
         search_text = { ["$regex"] = pattern, ["$options"] = "i" },
     }
-    local projection = { session_id = 1, created_at = 1, search_text = 1, _id = 0 }
-    local cursor = self.get_collection(self.db, "history")
+    local projection = { session_id = 1, seq = 1, created_at = 1, search_text = 1, _id = 0 }
+    -- 只按 created_at 倒序排序，直接复用 user_created_at_desc 索引零排序流式读取，并以 limit(5000) 作为总扫描安全阀。
+    local cursor = history_col
         :find(filter, projection)
-        :sort(bson.encode_order("created_at", -1, "seq", -1))
-        :limit(SEARCH_SCAN_LIMIT)
+        :sort(bson.encode_order("created_at", -1))
+        :limit(SEARCH_RAW_SCAN_LIMIT)
     local _guard <close> = setmetatable({ cursor = cursor }, CURSOR_GUARD_MT)
     local _ = _guard
 
-    local raw_hits, seen, matched_ids = {}, {}, {}
+    local raw_hits, seen, matched_meta_ids = {}, {}, {}
+    local valid_scanned = 0
     while cursor:hasNext() do
         local row = cursor:next()
         local sid = type(row.session_id) == "string" and row.session_id or nil
-        if sid and not seen[sid] then
-            seen[sid] = true
-            matched_ids[#matched_ids + 1] = sid
-            raw_hits[#raw_hits + 1] = {
-                session_id = sid,
-                matched_at = math.tointeger(row.created_at) or 0,
-                snippet = make_snippet(type(row.search_text) == "string" and row.search_text or "", trimmed),
-            }
-            if #raw_hits >= cap then break end
+        local seq = math.tointeger(row.seq)
+        if sid then
+            local ranges = ranges_by_session[sid]
+            local effective = (not ranges) or (seq ~= nil and RewindFilter.is_effective(ranges, seq))
+            if effective then
+                valid_scanned = valid_scanned + 1
+                if not seen[sid] then
+                    seen[sid] = true
+                    matched_meta_ids[#matched_meta_ids + 1] = user_id .. "/" .. sid
+                    raw_hits[#raw_hits + 1] = {
+                        session_id = sid,
+                        matched_at = math.tointeger(row.created_at) or 0,
+                        snippet = make_snippet(type(row.search_text) == "string" and row.search_text or "", trimmed),
+                    }
+                    if #raw_hits >= cap then break end
+                end
+                if valid_scanned >= SEARCH_SCAN_LIMIT then break end
+            end
         end
     end
     if #raw_hits == 0 then return {} end
 
     local meta_rows = self.collect(self.get_collection(self.db, "sessions"):find({
+        _id = { ["$in"] = matched_meta_ids },
         user_id = user_id,
-        session_id = { ["$in"] = matched_ids },
     }, { session_id = 1, title = 1, cloud_project = 1, _id = 0 }))
     local meta_by_id = {}
     for _, row in ipairs(meta_rows) do
