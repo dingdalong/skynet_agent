@@ -430,19 +430,25 @@ class Turn {
         let rewoundTimeline = false;
         let invalidatedSearch = false;
         if (!keepMessages) {
-            if (hasMessages && old && next.revision > old.revision && prevSig) {
-                const prevLastIndex = prevSig.end - 1;
-                const shrunk = nextEnd < prevSig.end;
-                const prevLastInWindow =
-                    prevLastIndex >= nextStart && prevLastIndex < nextEnd;
-                const tailReplaced =
-                    prevLastInWindow &&
-                    prevSig.lastId !== "" &&
-                    next.messages[prevLastIndex - nextStart]?.id !==
-                        prevSig.lastId;
-                if (shrunk || tailReplaced) {
+            if (hasMessages && old && next.revision > old.revision) {
+                if (!prevSig) {
+                    // 登录后尚未见过该会话的消息明细，首次收到更新保守失效一次搜索（每会话最多一次）。
                     this.invalidateSearchForHistoryChange(next.id);
                     invalidatedSearch = true;
+                } else {
+                    const prevLastIndex = prevSig.end - 1;
+                    const shrunk = nextEnd < prevSig.end;
+                    const prevLastInWindow =
+                        prevLastIndex >= nextStart && prevLastIndex < nextEnd;
+                    const tailReplaced =
+                        prevLastInWindow &&
+                        prevSig.lastId !== "" &&
+                        next.messages[prevLastIndex - nextStart]?.id !==
+                            prevSig.lastId;
+                    if (shrunk || tailReplaced) {
+                        this.invalidateSearchForHistoryChange(next.id);
+                        invalidatedSearch = true;
+                    }
                 }
             }
             if (hasMessages) {
@@ -1016,10 +1022,16 @@ class Turn {
     requestRollbackResync(attempt: number) {
         const connection = this.state.connection;
         if (connection.status !== "online" || !connection.gatewayOnline) return;
-        const snapshotInFlight = Object.values(connection.pending).some(
+        const inFlightSnapshot = Object.values(connection.pending).find(
             (request) => request.name === "AgentSnapshotReq",
         );
-        if (snapshotInFlight) return;
+        if (inFlightSnapshot) {
+            this.state.syncing = true;
+            inFlightSnapshot.rollbackResync = true;
+            inFlightSnapshot.rollbackResyncAttempt =
+                inFlightSnapshot.rollbackResyncAttempt ?? attempt;
+            return;
+        }
         if (Object.keys(connection.pending).length < 16) {
             this.state.syncing = true;
             const effectId = this.request("AgentSnapshotReq", {});

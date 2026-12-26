@@ -533,7 +533,7 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
         local repo = Workspace.checkpoint_repo(tmp_root, "alice", key)
         write_text(proj .. "/alpha_long_filename_1234567890.txt", "hello\n")
 
-        -- 1. 扫描清单触顶 max_list_bytes 必须显式失败，返回 checkpoint_list_too_large 并给出可操作提示与高频目录名
+        -- 1. 扫描清单触顶 max_list_bytes 必须显式失败，返回 checkpoint_list_too_large 并给出准确目录提示
         write_text(proj .. "/.venv/lib/a.py", "a\n")
         write_text(proj .. "/.venv/lib/b.py", "b\n")
         write_text(proj .. "/.venv/lib/c.py", "c\n")
@@ -545,8 +545,44 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
         luassert.is_true(Run.is_error(err_trunc))
         luassert.are.equal("checkpoint_list_too_large", err_trunc.code)
         luassert.is_truthy(tostring(err_trunc):find("截断", 1, true))
-        luassert.is_truthy(tostring(err_trunc):find(".venv", 1, true))
-        luassert.is_truthy(tostring(err_trunc):find(".gitignore", 1, true))
+        luassert.is_truthy(tostring(err_trunc):find(".venv/", 1, true))
+        luassert.is_truthy(tostring(err_trunc):find("将 .venv/ 加入 .gitignore", 1, true))
+
+        -- 1a2. 嵌套依赖目录（server/.venv/）必须提示完整子路径 server/.venv/，绝不能误导用户忽略整个 server/ 源码目录
+        local key_nested = string.rep("8", 31) .. "a"
+        local proj_nested = Workspace.create(tmp_root, "alice", key_nested)
+        local repo_nested = Workspace.checkpoint_repo(tmp_root, "alice", key_nested)
+        write_text(proj_nested .. "/server/app.lua", "return 1\n")
+        write_text(proj_nested .. "/server/.venv/lib/p1.py", "1\n")
+        write_text(proj_nested .. "/server/.venv/lib/p2.py", "2\n")
+        write_text(proj_nested .. "/server/.venv/lib/p3.py", "3\n")
+        local ok_nt, err_nt = pcall(GitCheckpoint.create, proj_nested, repo_nested, "cp-1000000000001-ntrn0001", {
+            skynet = false,
+            max_list_bytes = 64,
+        })
+        luassert.is_false(ok_nt)
+        luassert.is_true(Run.is_error(err_nt))
+        luassert.are.equal("checkpoint_list_too_large", err_nt.code)
+        luassert.is_truthy(tostring(err_nt):find("将 server/.venv/ 加入 .gitignore", 1, true))
+        luassert.is_nil(tostring(err_nt):find("将 server 加入 .gitignore", 1, true))
+
+        -- 1a3. 未知普通目录（server/custom_dump/）仅说明文件集中位置，绝不建议直接将其加入 .gitignore
+        local key_unk = string.rep("8", 31) .. "b"
+        local proj_unk = Workspace.create(tmp_root, "alice", key_unk)
+        local repo_unk = Workspace.checkpoint_repo(tmp_root, "alice", key_unk)
+        write_text(proj_unk .. "/server/custom_dump/f1.dat", "1\n")
+        write_text(proj_unk .. "/server/custom_dump/f2.dat", "2\n")
+        write_text(proj_unk .. "/server/custom_dump/f3.dat", "3\n")
+        local ok_uk, err_uk = pcall(GitCheckpoint.create, proj_unk, repo_unk, "cp-1000000000001-ukrn0001", {
+            skynet = false,
+            max_list_bytes = 64,
+        })
+        luassert.is_false(ok_uk)
+        luassert.is_true(Run.is_error(err_uk))
+        luassert.are.equal("checkpoint_list_too_large", err_uk.code)
+        luassert.is_truthy(tostring(err_uk):find("server/custom_dump/", 1, true))
+        luassert.is_nil(tostring(err_uk):find("将 server/custom_dump/ 加入 .gitignore", 1, true))
+        luassert.is_nil(tostring(err_uk):find("将 server 加入 .gitignore", 1, true))
 
         -- 1b. 磁盘空间不足返回 checkpoint_no_space 结构化错误与清理指引
         local nospace_scope = Scope.new({

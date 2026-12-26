@@ -3135,6 +3135,41 @@ describe("Agent actor", () => {
         expect(client.state.pendingRollbackFilesRefresh).toBe(false);
         expect(client.state.filesRefreshSeq).toBe(5);
 
+        // 5c. 回滚超时瞬间若已有另一个 AgentSnapshotReq 在途，也必须将其标记为 rollbackResync，防止其超时把页面打进 error
+        client.command("workspace.rollback", {
+            session_id: "s1",
+            checkpoint_id: "cp-2",
+            expected_tree_id: treeId,
+        });
+        const rbWithPreSnapId = client.pending("AgentWorkspaceRollbackReq")!;
+        expect(rbWithPreSnapId).toBeTruthy();
+        // 触发一个普通在途快照请求（如目录变更通知引发刷新）
+        client.resource("AgentProjectsChangedNtf", {});
+        const existingSnapId = client.pending("AgentSnapshotReq")!;
+        expect(existingSnapId).toBeTruthy();
+        // 此时回滚超时：复用在途快照并为其补标 rollbackResync
+        client.effect(rbWithPreSnapId, undefined, "gateway request timeout");
+        expect(
+            client.state.connection.pending[existingSnapId]?.rollbackResync,
+        ).toBe(true);
+        // 该在途快照随后超时：页面仍保持 online 并排程延迟重试，不会掉进 error
+        client.effect(existingSnapId, undefined, "gateway request timeout");
+        expect(client.state.connection.status).toBe("online");
+        expect(client.state.syncing).toBe(true);
+        const timerAfterExisting = client.pending("RollbackResyncTimer")!;
+        expect(timerAfterExisting).toBeTruthy();
+        client.effect(timerAfterExisting, {});
+        const recoveredSnapId = client.pending("AgentSnapshotReq")!;
+        expect(recoveredSnapId).toBeTruthy();
+        client.resource(
+            "AgentSnapshotRes",
+            { ret: 1, snapshot: client.snapshot([writableS1, idleS2]) },
+            recoveredSnapId,
+        );
+        expect(client.state.connection.status).toBe("online");
+        expect(client.state.syncing).toBe(false);
+        expect(client.state.filesRefreshSeq).toBe(6);
+
         // 6. 断连/重启时仍在途的回滚：标未确认并记住 pendingRollbackFilesRefresh，不自动重发
         client.open(writableS1);
         client.command("workspace.rollback", {
@@ -3214,8 +3249,9 @@ describe("Agent actor", () => {
         );
         expect(client.state.sessionSearch?.hits).toHaveLength(2);
 
-        // 2. 非选中会话 s2 正常推进与空摘要更新不得误伤搜索结果；仅当总数减少或原末尾 ID 变化（跨端重发）时才失效 s2 命中
+        // 2. 登录后尚未收到过消息的后台会话 s2 若被跨端重发，首次更新保守失效一次搜索（每会话最多 1 次）；建立签名后正常推进与空摘要均不再误伤
         const prevInvalidSeq = client.state.searchInvalidationSeq ?? 0;
+        // 首次收到 s2 带消息更新（无旧尾部签名）：保守作废 s2 的旧搜索命中并记录尾部签名
         client.resource("AgentSessionUpdatedNtf", {
             chat_session: {
                 ...s2,
@@ -3230,7 +3266,38 @@ describe("Agent actor", () => {
                 },
             },
         });
-        // 连续流式更新、追加新轮次与空摘要更新均不失效搜索
+        expect(client.state.searchInvalidationSeq).toBe(prevInvalidSeq + 1);
+        expect(
+            client.state.sessionSearch?.hits.map((h) => h.session_id),
+        ).toEqual(["s1"]);
+
+        // 重新搜索得到 s1 与 s2 命中，随后连续流式更新、追加新轮次与空摘要更新均不再失效搜索
+        client.command("session.search", { query: "旧问题" });
+        const searchReqId2 = client.pending("AgentSessionSearchReq")!;
+        client.resource(
+            "AgentSessionSearchRes",
+            {
+                ret: 1,
+                hits: [
+                    {
+                        session_id: "s1",
+                        title: "测试",
+                        cloud_project: "演示",
+                        snippet: "旧问题2",
+                        matched_at: 100,
+                    },
+                    {
+                        session_id: "s2",
+                        title: "测试2",
+                        cloud_project: "演示",
+                        snippet: "后台问题1",
+                        matched_at: 95,
+                    },
+                ],
+            },
+            searchReqId2,
+        );
+        const seqAfterBaseline = client.state.searchInvalidationSeq ?? 0;
         client.resource("AgentSessionUpdatedNtf", {
             chat_session: {
                 ...s2,
@@ -3265,7 +3332,7 @@ describe("Agent actor", () => {
                 session: { ...s2.session, revision: 7, messages: [] },
             },
         });
-        expect(client.state.searchInvalidationSeq ?? 0).toBe(prevInvalidSeq);
+        expect(client.state.searchInvalidationSeq ?? 0).toBe(seqAfterBaseline);
         expect(
             client.state.sessionSearch?.hits.map((h) => h.session_id),
         ).toEqual(["s1", "s2"]);
@@ -3288,7 +3355,7 @@ describe("Agent actor", () => {
         expect(
             client.state.sessionSearch?.hits.map((h) => h.session_id),
         ).toEqual(["s1"]);
-        expect(client.state.searchInvalidationSeq).toBe(prevInvalidSeq + 1);
+        expect(client.state.searchInvalidationSeq).toBe(seqAfterBaseline + 1);
 
         // 3. 在途向上翻页期间，发起编辑重发；UpdatedNtf(rev 10) 先于 RewindRes(rev 10) 到达
         client.command("history.load", { target: "s1" });

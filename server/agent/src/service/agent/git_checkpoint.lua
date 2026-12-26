@@ -338,38 +338,110 @@ end
 
 local TRUNCATED_MARKER = "Git 输出超过上限，已截断"
 
+local KNOWN_IGNORE_DIR_NAMES = {
+    [".venv"] = true,
+    ["venv"] = true,
+    ["__pycache__"] = true,
+    [".pytest_cache"] = true,
+    [".mypy_cache"] = true,
+    [".ruff_cache"] = true,
+    [".tox"] = true,
+    [".nox"] = true,
+    ["target"] = true,
+    ["dist"] = true,
+    [".next"] = true,
+    [".nuxt"] = true,
+    [".svelte-kit"] = true,
+    [".turbo"] = true,
+    [".parcel-cache"] = true,
+    [".cache"] = true,
+    [".gradle"] = true,
+    ["coverage"] = true,
+    ["Pods"] = true,
+    ["DerivedData"] = true,
+    [".terraform"] = true,
+    [".dart_tool"] = true,
+    [".zig-cache"] = true,
+    ["zig-out"] = true,
+    ["bazel-out"] = true,
+    ["bazel-bin"] = true,
+}
+
+local MAX_OVERFLOW_DIR_DEPTH = 4
+local MAX_OVERFLOW_PATH_LEN = 160
+
 ---@param nul_output string?
----@return string?
-local function detect_dominant_dir(nul_output)
-    if type(nul_output) ~= "string" or nul_output == "" then return nil end
-    local counts = {}
+---@return string? dir_path
+---@return boolean is_known_ignorable
+local function detect_overflow_dir(nul_output)
+    if type(nul_output) ~= "string" or nul_output == "" then return nil, false end
+    local has_nul = nul_output:find("\0", 1, true) ~= nil
+    local known_counts = {}
+    local prefix_counts = {}
+    local prefix_depth = {}
     local total = 0
     local pos = 1
     local len = #nul_output
     while pos <= len do
         local nul = nul_output:find("\0", pos, true)
+        -- 截断输出末尾最后一个未以 \0 结束的残片不计入统计，避免半截目录名干扰判断。
+        if not nul and has_nul then break end
         local item = nul and nul_output:sub(pos, nul - 1) or nul_output:sub(pos)
         if item ~= "" then
             total = total + 1
-            local top = item:match("^([^/]+)/")
-            if top and #top <= 64 and top:match("^[%w%.%-%_]+$") then
-                counts[top] = (counts[top] or 0) + 1
+            local dir_part = item:match("^(.+)/[^/]+$")
+            if dir_part then
+                local prefix = ""
+                local depth = 0
+                local matched_known = false
+                for seg in dir_part:gmatch("[^/]+") do
+                    if #seg > 64 or not seg:match("^[%w%.%-%_]+$") then
+                        break
+                    end
+                    depth = depth + 1
+                    prefix = prefix == "" and (seg .. "/") or (prefix .. seg .. "/")
+                    if #prefix > MAX_OVERFLOW_PATH_LEN then
+                        break
+                    end
+                    if not matched_known and KNOWN_IGNORE_DIR_NAMES[seg] then
+                        known_counts[prefix] = (known_counts[prefix] or 0) + 1
+                        matched_known = true
+                    end
+                    if depth <= MAX_OVERFLOW_DIR_DEPTH then
+                        prefix_counts[prefix] = (prefix_counts[prefix] or 0) + 1
+                        prefix_depth[prefix] = depth
+                    end
+                end
             end
         end
         if not nul then break end
         pos = nul + 1
     end
-    if total == 0 then return nil end
-    local best_dir, best_count = nil, 0
-    for dir, count in pairs(counts) do
-        if count > best_count or (count == best_count and (not best_dir or dir < best_dir)) then
-            best_dir, best_count = dir, count
+    if total == 0 then return nil, false end
+
+    local best_known, best_known_count = nil, 0
+    for dir, count in pairs(known_counts) do
+        if count > best_known_count or (count == best_known_count and (not best_known or dir < best_known)) then
+            best_known, best_known_count = dir, count
         end
     end
-    if best_dir and best_count * 2 >= total then
-        return best_dir
+    if best_known and best_known_count * 2 >= total then
+        return best_known, true
     end
-    return nil
+
+    -- 未识别为已知依赖/构建目录时，挑选仍占多数的最深目录用于说明位置，绝不建议用户直接忽略源码目录。
+    local best_dir, best_depth, best_count = nil, 0, 0
+    for dir, count in pairs(prefix_counts) do
+        if count * 2 >= total then
+            local d = prefix_depth[dir] or 0
+            if d > best_depth
+                or (d == best_depth and count > best_count)
+                or (d == best_depth and count == best_count and (not best_dir or dir < best_dir)) then
+                best_dir, best_depth, best_count = dir, d, count
+            end
+        end
+    end
+    return best_dir, false
 end
 
 ---@param detail string?
@@ -394,16 +466,21 @@ local function check_git_ok(ok, timed_out, context, detail, stdout)
         error(Run.error("checkpoint_timeout", "快照未完成，已保存部分进度，可直接重试"), 0)
     end
     if detail == TRUNCATED_MARKER then
-        local dominant = detect_dominant_dir(stdout)
+        local dir_path, is_known = detect_overflow_dir(stdout)
         local msg
-        if dominant then
+        if dir_path and is_known then
             msg = string.format(
                 "项目内未忽略文件过多（快照清单已截断，超过上限，主要集中在 %s 目录），已阻止修改文件；请在文件面板将 %s 加入 .gitignore 或清理该目录后重试",
-                dominant,
-                dominant
+                dir_path,
+                dir_path
+            )
+        elseif dir_path then
+            msg = string.format(
+                "项目内未忽略文件过多（快照清单已截断，超过上限，文件主要集中在 %s 目录），已阻止修改文件；请先在文件面板检查并清理无用文件，或将依赖与构建产物目录加入 .gitignore 后重试",
+                dir_path
             )
         else
-            msg = "项目内未忽略文件过多（快照清单已截断，超过上限），已阻止修改文件；请在文件面板将 .venv、target、dist 等依赖或构建目录加入 .gitignore 或清理后再重试"
+            msg = "项目内未忽略文件过多（快照清单已截断，超过上限），已阻止修改文件；请先在文件面板清理无用文件，或将 .venv、target、dist 等依赖与构建产物目录加入 .gitignore 后重试"
         end
         error(Run.error("checkpoint_list_too_large", msg), 0)
     end
