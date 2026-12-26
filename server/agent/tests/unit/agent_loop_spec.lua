@@ -680,8 +680,6 @@ describe("Agent 工具循环检查点", function()
         local cancel_during_record = false
         local record_calls = 0
         local publish_calls = 0
-        local active_sess = nil
-        local rolling_back_during_create = false
 
         local sess_scope = Scope.new({
             skynet = { now = function() return 100 end, fork = function(fn) fn() end },
@@ -698,11 +696,15 @@ describe("Agent 工具循环检查点", function()
             },
             ["agent.git_checkpoint"] = {
                 create = function(_, _)
-                    if active_sess and active_sess._rolling_back then
-                        rolling_back_during_create = true
-                    end
                     if git_behavior == "timeout" then
                         error(Run.error("checkpoint_timeout", "快照未完成，已保存部分进度，可直接重试"), 0)
+                    elseif git_behavior == "list_too_large" then
+                        error(Run.error(
+                            "checkpoint_list_too_large",
+                            "项目内未忽略文件过多（快照清单已截断，超过上限，主要集中在 .venv 目录），已阻止修改文件；请在文件面板将 .venv 加入 .gitignore 或清理该目录后重试"
+                        ), 0)
+                    elseif git_behavior == "no_space" then
+                        error("/secret/host/tmp/ps: No space left on device")
                     elseif git_behavior == "error" then
                         error("git failed in /secret/host/repo/path")
                     end
@@ -747,7 +749,6 @@ describe("Agent 工具循环检查点", function()
                         publish_calls = publish_calls + 1
                     end,
                 }, { __index = Sess })
-                active_sess = s
                 return s, r
             end
 
@@ -768,6 +769,22 @@ describe("Agent 工具循环检查点", function()
             assert.is_false(ok2)
             assert.is_false(sf2)
             assert.matches("快照未完成，已保存部分进度，可直接重试", msg2)
+
+            -- 2b2. 文件清单超限：返回具体原因与 .gitignore 解决指引
+            git_behavior = "list_too_large"
+            local ok2l, msg2l, sf2l = s1:ensure_turn_checkpoint(r1)
+            assert.is_false(ok2l)
+            assert.is_false(sf2l)
+            assert.is_truthy(msg2l:find(".venv", 1, true))
+            assert.is_truthy(msg2l:find(".gitignore", 1, true))
+
+            -- 2b3. 磁盘空间不足：脱敏宿主机路径并返回清理指引
+            git_behavior = "no_space"
+            local ok2s, msg2s, sf2s = s1:ensure_turn_checkpoint(r1)
+            assert.is_false(ok2s)
+            assert.is_false(sf2s)
+            assert.is_nil(msg2s:find("/secret/host", 1, true))
+            assert.is_truthy(msg2s:find("存储空间不足", 1, true))
 
             -- 2c. Git 异常：脱敏、不泄宿主机路径
             git_behavior = "error"
@@ -917,8 +934,6 @@ describe("Agent 工具循环检查点", function()
             assert.are.equal("session_readonly", res_db.err.code)
             assert.are.equal(0, res_db.exec_hits)
             assert.is_true(res_db.sess.storage_failed)
-
-            assert.is_false(rolling_back_during_create)
             local _ = publish_calls
         end)
         sess_scope:restore()

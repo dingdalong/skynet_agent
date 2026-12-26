@@ -66,7 +66,6 @@ local MESSAGE_OVERHEAD = 6
 ---@field project_loaded boolean 会话是否已完成过首轮项目规则加载
 ---@field saved_context llm.Message[]
 ---@field storage_failed boolean
----@field _rolling_back boolean
 local AgentSession = class()
 
 local function make_id(prefix)
@@ -298,7 +297,6 @@ function AgentSession:ctor(owner, model_id, existing_id, cloud_project, reasonin
     self.project_loaded = false
     self.saved_context = {}
     self.storage_failed = false
-    self._rolling_back = false
     self.title = "新的会话"
     self.pinned = false
     self.title_locked = false
@@ -1187,9 +1185,6 @@ end
 ---@return table
 function AgentSession:send_message(args)
     if self.read_only or self.storage_failed then return failure(error_code.fail, "历史不完整，请另开会话") end
-    if self._rolling_back then
-        return failure(error_code.server_busy, "正在回滚项目代码，请稍候", true)
-    end
     if self.run then
         if self.run.cancelled then
             return failure(error_code.server_busy, "正在停止当前任务，请稍候", true)
@@ -1292,13 +1287,26 @@ function AgentSession:ensure_turn_checkpoint(run)
         .storage_key)
     local ok_cp, cp = pcall(GitCheckpoint.create, project_root, repo_dir)
     if not ok_cp or type(cp) ~= "table" or not cp.checkpoint_id then
-        if not ok_cp and Run.is_error(cp) and cp.code == "checkpoint_timeout" then
+        if not ok_cp and Run.is_error(cp)
+            and (cp.code == "checkpoint_timeout"
+                or cp.code == "checkpoint_list_too_large"
+                or cp.code == "checkpoint_no_space") then
             log.failure(
                 "agent.git_checkpoint",
-                "create_timeout session=" .. tostring(self.id) .. " project=" .. tostring(item.id or ""),
+                "create_" .. tostring(cp.code) .. " session=" .. tostring(self.id) .. " project=" .. tostring(item.id or ""),
                 cp.code
             )
-            return false, "快照未完成，已保存部分进度，可直接重试", false
+            return false, cp.message, false
+        end
+        local raw_text = type(cp) == "string" and cp:lower() or ""
+        if raw_text:find("no space left on device", 1, true)
+            or raw_text:find("disk quota exceeded", 1, true) then
+            log.failure(
+                "agent.git_checkpoint",
+                "create_no_space session=" .. tostring(self.id) .. " project=" .. tostring(item.id or ""),
+                Run.reason(cp)
+            )
+            return false, "项目存储空间不足，无法建立代码保护快照，已阻止修改文件；请先在文件面板清理大文件或无用目录后重试", false
         end
         log.failure(
             "agent.git_checkpoint",
@@ -1378,12 +1386,6 @@ function AgentSession:rollback_workspace(checkpoint_id, expected_tree_id, rollba
         return failure(error_code.server_busy, "应用服务已下线", true)
     end
 
-    self._rolling_back = true
-    local _rb_guard <close> = setmetatable({}, {
-        __close = function() self._rolling_back = false end,
-    })
-    local _ = _rb_guard
-
     local Workspace = require("agent.workspace")
     local repo_dir = Workspace.checkpoint_repo(config.tools.workspace_root, self.owner.identity.user_id, item
         .storage_key)
@@ -1394,15 +1396,54 @@ function AgentSession:rollback_workspace(checkpoint_id, expected_tree_id, rollba
     local ok_rb, res = pcall(GitCheckpoint.rollback, project_root, repo_dir, checkpoint_id, rb_opts)
     if not ok_rb then
         log.failure("agent.git_checkpoint", "rollback session=" .. self.id .. " cp=" .. checkpoint_id, Run.reason(res))
-        if Run.is_error(res) and res.code == "checkpoint_timeout" then
-            return failure(error_code.call_fail, "快照未完成，已保存部分进度，可直接重试", true)
+        if Run.is_error(res)
+            and (res.code == "checkpoint_timeout"
+                or res.code == "checkpoint_list_too_large"
+                or res.code == "checkpoint_no_space") then
+            return failure(error_code.call_fail, res.message, res.code == "checkpoint_timeout")
+        end
+        local raw_text = type(res) == "string" and res:lower() or ""
+        if raw_text:find("no space left on device", 1, true)
+            or raw_text:find("disk quota exceeded", 1, true) then
+            return failure(error_code.call_fail, "项目存储空间不足，无法执行代码回滚；请先在文件面板清理大文件或无用目录后重试", false)
         end
         return failure(error_code.call_fail, "回滚代码失败，请稍后重试", true)
     end
     if not res or res.ok ~= true then
         local out = failure(error_code.fail, (type(res) == "table" and res.error) or "目标检查点不存在或已过期")
-        if type(res) == "table" and type(res.backup_checkpoint_id) == "string" and res.backup_checkpoint_id ~= "" then
-            out.backup_checkpoint_id = res.backup_checkpoint_id
+        local backup_id = type(res) == "table" and type(res.backup_checkpoint_id) == "string"
+            and res.backup_checkpoint_id or ""
+        if backup_id ~= "" then
+            out.backup_checkpoint_id = backup_id
+        end
+        if type(res) == "table" and (res.partial == true or backup_id ~= "") then
+            local now = now_ms()
+            local partial_note = string.format(
+                "用户尝试将项目工作区代码回滚到检查点 %s，但执行中途受阻或状态校验未通过，工作区文件可能已部分变更（回滚前已自动保存备份检查点 %s）。继续操作前请重新核对当前工作区实际文件。",
+                checkpoint_id,
+                backup_id
+            )
+            local saved, save_err = pcall(self.record, self, "rollback", {
+                checkpoint_id = checkpoint_id,
+                backup_checkpoint_id = backup_id,
+                restored_count = 0,
+                deleted_count = 0,
+                partial = true,
+                time = now,
+            })
+            local env_item = { role = "developer", source = "environment", content = partial_note }
+            if self.agent and type(self.agent.messages) == "table" then
+                self.agent.messages[#self.agent.messages + 1] = env_item
+            end
+            self.saved_context[#self.saved_context + 1] = table.copy(env_item)
+            if saved then
+                self.updated_at = now
+            else
+                log.failure("agent.git_checkpoint", "record_partial_rollback session=" .. self.id .. " bak=" .. backup_id,
+                    Run.reason(save_err))
+            end
+            self:_publish()
+            out.chat_session = self:snapshot()
         end
         return out
     end
@@ -1844,9 +1885,6 @@ function AgentSession:rewind_and_resend(args)
     end
     if self.needs_workspace then
         return failure(error_code.fail, "原项目目录不可用，请先重建项目目录")
-    end
-    if self._rolling_back then
-        return failure(error_code.server_busy, "正在回滚项目代码，请稍候", true)
     end
     if self.run then
         return failure(error_code.server_busy, "当前会话有任务正在执行，请等待完成或停止后再操作", true)

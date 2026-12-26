@@ -75,6 +75,9 @@ function emptyStorage(): CloudStorage {
     };
 }
 
+const ROLLBACK_RESYNC_DELAY_MS = 3000;
+const MAX_ROLLBACK_RESYNC_RETRIES = 6;
+
 function emptySessionSearch(): SessionSearchState {
     return {
         query: "",
@@ -138,6 +141,7 @@ export function initialAgentState(): AgentState {
         searchRequestSeq: 0,
         activeSearchSeq: 0,
         searchInvalidationSeq: 0,
+        sessionTailSignatures: {},
         cancellingTasks: {},
         buffered: [],
         snapshotBuffer: null,
@@ -408,20 +412,47 @@ class Turn {
         const existing = this.state.sessions[next.id];
         const old = existing?.session;
         if (old && next.revision < old.revision) return false;
+        const hasMessages = next.messages.length > 0;
+        const nextStart = next.message_start ?? 0;
+        const nextEnd = nextStart + next.messages.length;
+        const nextLastId = hasMessages
+            ? (next.messages[next.messages.length - 1]?.id ?? "")
+            : "";
+        const signatures = (this.state.sessionTailSignatures ??= {});
+        const prevSig =
+            signatures[next.id] ??
+            (old?.messages.length
+                ? {
+                      end: (old.message_start ?? 0) + old.messages.length,
+                      lastId: old.messages[old.messages.length - 1]?.id ?? "",
+                  }
+                : undefined);
         let rewoundTimeline = false;
         let invalidatedSearch = false;
         if (!keepMessages) {
-            if (old && next.revision > old.revision) {
-                // 跨端重发非选中会话时客户端无其消息明细，保守失效该会话的搜索命中与在途搜索。
-                this.invalidateSearchForHistoryChange(next.id);
-                invalidatedSearch = true;
+            if (hasMessages && old && next.revision > old.revision && prevSig) {
+                const prevLastIndex = prevSig.end - 1;
+                const shrunk = nextEnd < prevSig.end;
+                const prevLastInWindow =
+                    prevLastIndex >= nextStart && prevLastIndex < nextEnd;
+                const tailReplaced =
+                    prevLastInWindow &&
+                    prevSig.lastId !== "" &&
+                    next.messages[prevLastIndex - nextStart]?.id !==
+                        prevSig.lastId;
+                if (shrunk || tailReplaced) {
+                    this.invalidateSearchForHistoryChange(next.id);
+                    invalidatedSearch = true;
+                }
+            }
+            if (hasMessages) {
+                signatures[next.id] = { end: nextEnd, lastId: nextLastId };
             }
             next.messages = [];
         } else if (old?.messages.length) {
-            const start = next.message_start ?? 0;
+            const start = nextStart;
             const previous = old.message_start ?? 0;
             const prevEnd = previous + old.messages.length;
-            const nextEnd = start + next.messages.length;
             const overlapStart = Math.max(previous, start);
             const overlapEnd = Math.min(prevEnd, nextEnd);
             let overlapIdChanged = false;
@@ -457,6 +488,9 @@ class Turn {
                 ];
                 next.message_start = previous;
             }
+        }
+        if (keepMessages && hasMessages) {
+            signatures[next.id] = { end: nextEnd, lastId: nextLastId };
         }
         if (this.state.cancellingTasks?.[next.id]?.length) {
             if (!next.run_id || (old?.run_id && old.run_id !== next.run_id)) {
@@ -533,6 +567,12 @@ class Turn {
         for (const id of Object.keys(this.state.drafts)) {
             if (id && !this.state.sessions[id]) delete this.state.drafts[id];
         }
+        if (this.state.sessionTailSignatures) {
+            for (const id of Object.keys(this.state.sessionTailSignatures)) {
+                if (!this.state.sessions[id])
+                    delete this.state.sessionTailSignatures[id];
+            }
+        }
         this.state.models = snapshot.models;
         this.state.defaultModelId = snapshot.default_model_id;
         this.state.subagentModelId = snapshot.subagent_model_id ?? "";
@@ -566,6 +606,13 @@ class Turn {
             this.state.error = "";
         }
         this.state.syncing = false;
+        for (const [id, request] of Object.entries(
+            this.state.connection.pending,
+        )) {
+            if (request.name === "RollbackResyncTimer") {
+                delete this.state.connection.pending[id];
+            }
+        }
         if (this.state.pendingRollbackFilesRefresh) {
             this.state.pendingRollbackFilesRefresh = false;
             this.state.filesRefreshSeq = (this.state.filesRefreshSeq ?? 0) + 1;
@@ -580,6 +627,7 @@ class Turn {
         this.state.connection.pending = {};
         this.state.cancellingTasks = {};
         this.state.sessions = {};
+        this.state.sessionTailSignatures = {};
         this.state.selectedId = "";
         this.state.subagentModelId = "";
         this.state.projects = [];
@@ -965,6 +1013,90 @@ class Turn {
         }
         return false;
     }
+    requestRollbackResync(attempt: number) {
+        const connection = this.state.connection;
+        if (connection.status !== "online" || !connection.gatewayOnline) return;
+        const snapshotInFlight = Object.values(connection.pending).some(
+            (request) => request.name === "AgentSnapshotReq",
+        );
+        if (snapshotInFlight) return;
+        if (Object.keys(connection.pending).length < 16) {
+            this.state.syncing = true;
+            const effectId = this.request("AgentSnapshotReq", {});
+            connection.pending[effectId].rollbackResync = true;
+            connection.pending[effectId].rollbackResyncAttempt = attempt;
+        } else {
+            this.scheduleRollbackResyncRetry(attempt);
+        }
+    }
+    scheduleRollbackResyncRetry(nextAttempt: number) {
+        const { connection } = this.state;
+        for (const [id, request] of Object.entries(connection.pending)) {
+            if (request.name === "RollbackResyncTimer") {
+                delete connection.pending[id];
+            }
+        }
+        const seq = ++this.state.sequence;
+        const effectId = `tm:${connection.epoch}:${seq}`;
+        connection.pending[effectId] = {
+            name: "RollbackResyncTimer",
+            target: "",
+            text: "",
+            draftVersion: this.state.draftVersion,
+            rollbackResync: true,
+            rollbackResyncAttempt: nextAttempt,
+        };
+        this.effects.push({
+            id: effectId,
+            kind: "timer.wait",
+            input: {
+                key: "rollback-resync",
+                milliseconds: ROLLBACK_RESYNC_DELAY_MS,
+            },
+        });
+    }
+    handleRollbackResyncFailure(pending: PendingRequest, message: string) {
+        const attempt = pending.rollbackResyncAttempt ?? 0;
+        this.state.pendingRollbackFilesRefresh = true;
+        if (attempt < MAX_ROLLBACK_RESYNC_RETRIES) {
+            this.state.syncing = true;
+            this.state.notice =
+                "回滚仍在执行中，正在等待服务端完成后自动同步会话与文件列表…";
+            this.state.error = "";
+            this.scheduleRollbackResyncRetry(attempt + 1);
+            return;
+        }
+        this.state.syncing = false;
+        this.state.notice =
+            "同步回滚结果多次超时，页面已保持在线；请稍后手动重连或刷新核查文件状态。";
+        this.state.error = message;
+    }
+    handleRollbackUnconfirmed(pending: PendingRequest, message: string) {
+        const connection = this.state.connection;
+        const notice =
+            "回滚结果尚未确认，正在刷新会话状态并在完成后同步文件列表；为避免重复操作，客户端不会自动重试。";
+        this.state.notice = notice;
+        this.state.pendingRollbackFilesRefresh = true;
+        const nextSeq = (this.state.lastRollbackError?.seq ?? 0) + 1;
+        this.state.lastRollbackError = {
+            seq: nextSeq,
+            sessionId: pending.target,
+            checkpointId: pending.text,
+            message: `${message}（结果尚未确认，等待同步完成后请核查文件状态）`,
+            backupCheckpointId: "",
+            partialOrUnconfirmed: true,
+        };
+        this.state.error = message;
+        // 快照请求与回滚共用服务端用户串行锁，等快照返回后再在 snapshot() 中递增 filesRefreshSeq。
+        if (connection.status === "online") {
+            const hasTimer = Object.values(connection.pending).some(
+                (request) => request.name === "RollbackResyncTimer",
+            );
+            if (!hasTimer) {
+                this.requestRollbackResync(0);
+            }
+        }
+    }
     response(pending: PendingRequest, packet: Omit<Packet, "id">) {
         if (
             packet.app !== "agent" ||
@@ -976,16 +1108,30 @@ class Turn {
             const error = packet.body.error as { message?: string } | null;
             const message = error?.message || "服务器拒绝了请求";
             if (this.handleCommonRequestFailure(pending, message)) return;
+            if (packet.name === "RoutingError") {
+                if (pending.name === "AgentWorkspaceRollbackReq") {
+                    this.handleRollbackUnconfirmed(pending, message);
+                    return;
+                }
+                if (pending.name === "AgentSessionRewindReq") {
+                    this.state.notice =
+                        "重发结果尚未确认。请先查看服务器恢复的会话；为避免重复执行，客户端不会自动重发。";
+                    this.state.error = message;
+                    return;
+                }
+            }
             if (pending.name === "AgentWorkspaceRollbackReq") {
                 const updated = packet.body.chat_session as
                     ChatSession | undefined;
                 if (updated?.session?.id) {
                     this.updateSession(updated);
-                    // 磁盘已回滚但落库未确认时同步触发文件与改动面板刷新。
+                }
+                const backupId = String(packet.body.backup_checkpoint_id ?? "");
+                if (backupId || updated?.session?.id) {
+                    // 磁盘已回滚或部分变更（已有备份检查点）时同步触发文件与改动面板刷新。
                     this.state.filesRefreshSeq =
                         (this.state.filesRefreshSeq ?? 0) + 1;
                 }
-                const backupId = String(packet.body.backup_checkpoint_id ?? "");
                 const nextSeq = (this.state.lastRollbackError?.seq ?? 0) + 1;
                 this.state.lastRollbackError = {
                     seq: nextSeq,
@@ -993,13 +1139,22 @@ class Turn {
                     checkpointId: pending.text,
                     message,
                     backupCheckpointId: backupId,
-                    partialOrUnconfirmed: Boolean(backupId || updated),
+                    partialOrUnconfirmed: Boolean(
+                        backupId || updated?.session?.id,
+                    ),
                 };
                 this.state.error = message;
                 return;
             }
             if (pending.name === "AgentSnapshotReq" && packet.body.ret === 4)
                 this.unavailable();
+            else if (
+                pending.name === "AgentSnapshotReq" &&
+                pending.rollbackResync &&
+                this.state.connection.status === "online" &&
+                this.state.connection.gatewayOnline
+            )
+                this.handleRollbackResyncFailure(pending, message);
             else if (pending.name === "AgentSnapshotReq")
                 this.offline(message, !this.state.connection.gatewayOnline);
             else this.state.error = message;
@@ -1103,7 +1258,7 @@ class Turn {
                         throw Error("服务器快照分页游标无效");
                     this.state.snapshotBuffer = buffer;
                     if (!buffer.login) this.state.syncing = true;
-                    this.request(
+                    const nextEffectId = this.request(
                         "AgentSnapshotReq",
                         { cursor: nextCursor },
                         pending.target,
@@ -1113,6 +1268,15 @@ class Turn {
                         nextPage,
                         chain,
                     );
+                    if (pending.rollbackResync) {
+                        const nextPending =
+                            this.state.connection.pending[nextEffectId];
+                        if (nextPending) {
+                            nextPending.rollbackResync = true;
+                            nextPending.rollbackResyncAttempt =
+                                pending.rollbackResyncAttempt;
+                        }
+                    }
                     break;
                 }
                 this.state.snapshotBuffer = null;
@@ -1409,37 +1573,21 @@ class Turn {
         const pending = connection.pending[id];
         if (!pending) return;
         delete connection.pending[id];
+        if (pending.name === "RollbackResyncTimer") {
+            if (payload.error) return;
+            if (
+                connection.status === "online" &&
+                connection.gatewayOnline &&
+                this.state.pendingRollbackFilesRefresh
+            ) {
+                this.requestRollbackResync(pending.rollbackResyncAttempt ?? 1);
+            }
+            return;
+        }
         if (payload.error) {
             const message = String(payload.error);
             if (pending.name === "AgentWorkspaceRollbackReq") {
-                const notice =
-                    "回滚结果尚未确认，正在刷新会话状态并在完成后同步文件列表；为避免重复操作，客户端不会自动重试。";
-                this.state.notice = notice;
-                this.state.pendingRollbackFilesRefresh = true;
-                const nextSeq = (this.state.lastRollbackError?.seq ?? 0) + 1;
-                this.state.lastRollbackError = {
-                    seq: nextSeq,
-                    sessionId: pending.target,
-                    checkpointId: pending.text,
-                    message: `${message}（结果尚未确认，等待同步完成后请核查文件状态）`,
-                    backupCheckpointId: "",
-                    partialOrUnconfirmed: true,
-                };
-                this.state.error = message;
-                // 快照请求与回滚共用服务端用户串行锁，等快照返回后再在 snapshot() 中递增 filesRefreshSeq。
-                if (connection.status === "online") {
-                    const snapshotInFlight = Object.values(
-                        connection.pending,
-                    ).some((request) => request.name === "AgentSnapshotReq");
-                    if (!snapshotInFlight) {
-                        if (Object.keys(connection.pending).length < 16) {
-                            this.state.syncing = true;
-                            this.request("AgentSnapshotReq", {});
-                        } else {
-                            this.restoreSnapshot();
-                        }
-                    }
-                }
+                this.handleRollbackUnconfirmed(pending, message);
                 return;
             }
             if (pending.name === "AgentSessionRewindReq") {
@@ -1452,6 +1600,14 @@ class Turn {
             }
             if (this.handleCommonRequestFailure(pending, message)) return;
             if (pending.name === "AgentSnapshotReq") {
+                if (
+                    pending.rollbackResync &&
+                    connection.status === "online" &&
+                    connection.gatewayOnline
+                ) {
+                    this.handleRollbackResyncFailure(pending, message);
+                    return;
+                }
                 this.offline(message, !connection.gatewayOnline);
                 return;
             }

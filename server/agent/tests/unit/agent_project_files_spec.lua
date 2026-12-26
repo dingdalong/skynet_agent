@@ -463,7 +463,9 @@ describe("Agent 项目文件管理与增量 .tar.gz 导出", function()
         })
         local ok_test, test_err = pcall(function()
             local Session = require("agent.session")
+            local recorded = {}
             local function make_sess()
+                recorded = {}
                 return setmetatable({
                     id = "s-rb",
                     read_only = false,
@@ -472,13 +474,15 @@ describe("Agent 项目文件管理与增量 .tar.gz 导出", function()
                     cloud_project = "demo",
                     project_id = "p-rb",
                     saved_context = {},
+                    agent = { messages = {} },
                     owner = { identity = { user_id = "alice" }, sessions = {} },
-                    record = function(self_s)
+                    record = function(self_s, kind, data)
                         if record_fail then
                             self_s.storage_failed = true
                             self_s.recovery_notice = "数据库写入未确认，请重新同步"
                             error(Run.error("db_write_unconfirmed", "数据库写入未确认"), 0)
                         end
+                        recorded[#recorded + 1] = { kind = kind, data = data }
                     end,
                     snapshot = function(self_s)
                         return { read_only = self_s.storage_failed, recovery_notice = self_s.recovery_notice }
@@ -489,12 +493,24 @@ describe("Agent 项目文件管理与增量 .tar.gz 导出", function()
                 }, { __index = Session })
             end
 
-            -- 1. checkout 部分失败时返回 backup_checkpoint_id
+            -- 1. checkout 部分失败时写入部分回滚环境说明、发布更新并返回 chat_session 与 backup_checkpoint_id
             rb_mode = "partial"
             local s1 = make_sess()
+            local prev_published = published
             local r1 = s1:rollback_workspace("cp-1")
             assert.are.equal(error_code.fail, r1.ret)
             assert.are.equal("bak-partial-1", r1.backup_checkpoint_id)
+            assert.is_table(r1.chat_session)
+            assert.are.equal(prev_published + 1, published)
+            assert.are.equal(1, #recorded)
+            assert.are.equal("rollback", recorded[1].kind)
+            assert.is_true(recorded[1].data.partial)
+            assert.are.equal("bak-partial-1", recorded[1].data.backup_checkpoint_id)
+            assert.are.equal(1, #s1.saved_context)
+            assert.is_truthy(s1.saved_context[1].content:find("可能已部分变更", 1, true))
+            assert.is_truthy(s1.saved_context[1].content:find("bak-partial-1", 1, true))
+            assert.are.equal(1, #s1.agent.messages)
+            assert.is_truthy(s1.agent.messages[1].content:find("重新核对当前工作区实际文件", 1, true))
 
             -- 2. 文件已恢复但回滚事件落库未确认：返回 call_fail + backup_checkpoint_id + 计数 + 只读快照
             rb_mode = "ok"

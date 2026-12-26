@@ -548,16 +548,26 @@ local function apply(s, state, kind, d)
         local restored_count = math.max(0, math.floor(tonumber(d.restored_count) or 0))
         local deleted_count = math.max(0, math.floor(tonumber(d.deleted_count) or 0))
         local backup_id = type(d.backup_checkpoint_id) == "string" and d.backup_checkpoint_id or ""
-        table.insert(s.saved_context, {
-            role = "developer",
-            source = "environment",
+        local content
+        if d.partial == true then
+            content = string.format(
+                "用户尝试将项目工作区代码回滚到检查点 %s，但执行中途受阻或状态校验未通过，工作区文件可能已部分变更（回滚前已自动保存备份检查点 %s）。继续操作前请重新核对当前工作区实际文件。",
+                d.checkpoint_id,
+                backup_id
+            )
+        else
             content = string.format(
                 "用户已将项目工作区代码回滚到检查点 %s（还原 %d 个文件、清理 %d 个新增文件；回滚前已自动保存备份检查点 %s）。继续操作前请重新核对当前工作区实际文件。",
                 d.checkpoint_id,
                 restored_count,
                 deleted_count,
                 backup_id
-            ),
+            )
+        end
+        table.insert(s.saved_context, {
+            role = "developer",
+            source = "environment",
+            content = content,
         })
         s.updated_at = math.tointeger(d.time) or s.updated_at
     elseif kind == "fork_tasks" then
@@ -938,8 +948,23 @@ local function replay_effective_rows(app, id, effective_rows, physical_seq, phys
     for _, doc in ipairs(effective_rows) do
         local expected = user .. "/" .. id .. "/" .. tostring(doc.seq)
         local phys_err = physical_errors and physical_errors[doc.seq] or nil
+        local emitted_gap = false
+        if phys_err and phys_err.seq_gap and not phys_err.row_invalid then
+            -- 单纯序号缺失仅说明前面少了记录，本条记录本身完好，先留痕并置只读后照常回放。
+            table.insert(s.messages, {
+                id = "gap-" .. tostring(doc.seq),
+                role = 2,
+                status = enum.message_status.unspecified,
+                content = "部分历史未能恢复",
+                created_at = s.updated_at,
+            })
+            log.info("agent.persistence", "restore", "document=%s version=%s reason=sequence",
+                expected, tostring(doc.schema_version))
+            warn(s, "部分历史未能恢复", true)
+            emitted_gap = true
+        end
         local ok = pcall(function()
-            assert(not phys_err, phys_err and phys_err.reason or "physical_error")
+            assert(not (phys_err and phys_err.row_invalid), phys_err and phys_err.reason or "physical_error")
             assert(doc._id == expected and doc.seq > 0)
             assert(doc.schema_version == 1
                 and (not doc.session_schema_version or doc.session_schema_version == 1))
@@ -948,7 +973,7 @@ local function replay_effective_rows(app, id, effective_rows, physical_seq, phys
             apply(s, state, doc.kind, d)
         end)
         if not ok then
-            if not phys_err and doc.kind == "result" then
+            if not (phys_err and phys_err.row_invalid) and doc.kind == "result" then
                 local decoded, result = pcall(json.decode, doc.payload)
                 local tool = decoded and type(result) == "table" and state.seen[result.id]
                 if tool then
@@ -958,14 +983,14 @@ local function replay_effective_rows(app, id, effective_rows, physical_seq, phys
                 end
             end
             table.insert(s.messages, {
-                id = "gap-" .. tostring(doc.seq),
+                id = emitted_gap and ("gap-" .. tostring(doc.seq) .. "-invalid") or ("gap-" .. tostring(doc.seq)),
                 role = 2,
                 status = enum.message_status.unspecified,
                 content = "部分历史未能恢复",
                 created_at = s.updated_at,
             })
             local version = doc.schema_version
-            local reason = phys_err and phys_err.reason
+            local reason = (phys_err and phys_err.row_invalid and phys_err.reason)
                 or (doc.kind == "result" and "invalid_result" or "invalid_record")
             log.info("agent.persistence", "restore", "document=%s version=%s reason=%s",
                 expected, tostring(version), reason)
@@ -1010,7 +1035,8 @@ local function restore_session(app, id, rows)
         local seq = doc.seq
         local expected = user .. "/" .. id .. "/" .. tostring(seq)
         local version = doc.schema_version
-        local gap = seq ~= expected_seq + 1 or doc._id ~= expected or seq <= 0
+        local seq_gap = seq ~= expected_seq + 1
+        local bad_id = doc._id ~= expected or seq <= 0
         expected_seq = seq
         if seq > max_seq then max_seq = seq end
         local unsupported = (version ~= 1)
@@ -1024,13 +1050,24 @@ local function restore_session(app, id, rows)
                 rewinds[#rewinds + 1] = { seq = seq, rewind_to = rt }
             end
         end
-        if gap or unsupported or bad_rewind then
+        if seq_gap or bad_id or unsupported or bad_rewind then
             any_physical_error = true
             if unsupported then any_unsupported = true end
+            local row_invalid = bad_id or unsupported or bad_rewind
+            local reason
+            if bad_id or seq_gap then
+                reason = "sequence"
+            elseif bad_rewind then
+                reason = "invalid_rewind"
+            else
+                reason = "unsupported_version"
+            end
             physical_errors[seq] = {
-                reason = gap and "sequence" or (bad_rewind and "invalid_rewind" or "unsupported_version"),
+                reason = reason,
                 version = version,
                 unsupported = unsupported,
+                seq_gap = seq_gap,
+                row_invalid = row_invalid,
             }
         end
     end
@@ -1193,8 +1230,23 @@ function Store.reload(app, old)
         restored.updated_at = math.max(old.updated_at or 0, restored.updated_at or 0)
     end
     restored.revision = math.max(restored.revision, old.revision + 1)
-    -- 仅当 sessions 元数据缺失时幂等回补，修复 history 已落库但元数据尚未建档的会话。
-    if not has_valid_meta and restored.cloud_project then
+    -- 元数据缺失，或历史回放出的时间、模型、项目等摘要字段比库里更新时幂等回补；标题以库中记录为准。
+    local meta_drifted = not has_valid_meta
+    if not meta_drifted then
+        local db_updated_at = tonumber(meta_doc.updated_at) or 0
+        local db_model_id = type(meta_doc.model_id) == "string" and meta_doc.model_id or ""
+        local db_reasoning = type(meta_doc.reasoning_effort) == "string" and meta_doc.reasoning_effort or ""
+        local db_context_tokens = math.max(0, math.floor(tonumber(meta_doc.context_tokens) or 0))
+        local db_title = type(meta_doc.title) == "string" and meta_doc.title or ""
+        meta_drifted = (db_updated_at ~= (restored.updated_at or 0))
+            or (db_model_id ~= (restored.model_id or ""))
+            or (db_reasoning ~= (restored.reasoning_effort or ""))
+            or (db_context_tokens ~= (restored.context_tokens or 0))
+            or (meta_doc.cloud_project ~= restored.cloud_project)
+            or (meta_doc.project_id ~= restored.project_id)
+            or (db_title == "" and restored.title ~= "")
+    end
+    if meta_drifted and restored.cloud_project then
         local key = { _id = user .. "/" .. restored.id, user_id = user, session_id = restored.id }
         local healed, err = pcall(database, "store_fields", "sessions", key, session_meta_fields(restored))
         if healed then

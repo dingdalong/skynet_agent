@@ -3019,11 +3019,66 @@ describe("Agent actor", () => {
             partialOrUnconfirmed: true,
         });
 
+        // 4b. 回滚部分完成（即使响应仅携带 backup_checkpoint_id 未携带 chat_session）也必须刷新文件与改动页
+        const partialS1: ChatSession = {
+            ...nextS1,
+            read_only: false,
+            session: { ...nextS1.session, revision: 4 },
+        };
+        client.resource("AgentSessionUpdatedNtf", { chat_session: partialS1 });
+        client.command("workspace.rollback", {
+            session_id: "s1",
+            checkpoint_id: "cp-1",
+            expected_tree_id: treeId,
+        });
+        const partialReqId = client.pending("AgentWorkspaceRollbackReq")!;
+        expect(partialReqId).toBeTruthy();
+        client.resource(
+            "AgentWorkspaceRollbackRes",
+            {
+                ret: 2,
+                error: { message: "回滚被未备份文件冲突阻止或执行中断" },
+                backup_checkpoint_id: "bak-partial-only-1",
+            },
+            partialReqId,
+        );
+        expect(client.state.filesRefreshSeq).toBe(3);
+        expect(client.state.lastRollbackError).toMatchObject({
+            sessionId: "s1",
+            checkpointId: "cp-1",
+            backupCheckpointId: "bak-partial-only-1",
+            partialOrUnconfirmed: true,
+        });
+
+        // 4c. 网关报错（RoutingError，如回滚途中 Agent 重启）：按“结果未确认”处理并同步快照后再刷新文件
+        client.command("workspace.rollback", {
+            session_id: "s1",
+            checkpoint_id: "cp-2",
+            expected_tree_id: treeId,
+        });
+        const routingErrReqId = client.pending("AgentWorkspaceRollbackReq")!;
+        expect(routingErrReqId).toBeTruthy();
+        client.routingError(routingErrReqId, 4, "应用服务已下线");
+        expect(client.pending("AgentWorkspaceRollbackReq")).toBeUndefined();
+        expect(client.state.pendingRollbackFilesRefresh).toBe(true);
+        expect(client.state.filesRefreshSeq).toBe(3);
+        expect(client.state.notice).toContain("回滚结果尚未确认");
+        expect(client.state.lastRollbackError?.partialOrUnconfirmed).toBe(true);
+        const routingSnapId = client.pending("AgentSnapshotReq")!;
+        expect(routingSnapId).toBeTruthy();
+        client.resource(
+            "AgentSnapshotRes",
+            { ret: 1, snapshot: client.snapshot([partialS1, idleS2]) },
+            routingSnapId,
+        );
+        expect(client.state.pendingRollbackFilesRefresh).toBe(false);
+        expect(client.state.filesRefreshSeq).toBe(4);
+
         // 5. 网关超时/传输失败：先发 AgentSnapshotReq，不提前递增 filesRefreshSeq；等快照返回后再递增，且绝不自动重发回滚
         const writableS1: ChatSession = {
             ...nextS1,
             read_only: false,
-            session: { ...nextS1.session, revision: 4 },
+            session: { ...nextS1.session, revision: 5 },
         };
         client.resource("AgentSessionUpdatedNtf", { chat_session: writableS1 });
         client.command("workspace.rollback", {
@@ -3036,19 +3091,49 @@ describe("Agent actor", () => {
         client.effect(timeoutReqId, undefined, "gateway request timeout");
         expect(client.pending("AgentWorkspaceRollbackReq")).toBeUndefined();
         expect(client.state.pendingRollbackFilesRefresh).toBe(true);
-        expect(client.state.filesRefreshSeq).toBe(2);
+        expect(client.state.filesRefreshSeq).toBe(4);
         expect(client.state.notice).toContain("回滚结果尚未确认");
         expect(client.state.lastRollbackError?.partialOrUnconfirmed).toBe(true);
 
         const snapReqId = client.pending("AgentSnapshotReq");
         expect(snapReqId).toBeTruthy();
+        // 5b. 若回滚总耗时超 30 秒，补发的快照也超时：页面保持 online 不进入 error，发 timer.wait 延迟重试，成功后刷新文件
+        client.effect(snapReqId!, undefined, "gateway request timeout");
+        expect(client.state.connection.status).toBe("online");
+        expect(client.state.syncing).toBe(true);
+        expect(client.state.pendingRollbackFilesRefresh).toBe(true);
+        expect(client.state.filesRefreshSeq).toBe(4);
+        const timerId = client.pending("RollbackResyncTimer")!;
+        expect(timerId).toBeTruthy();
+        expect(
+            (client.last.effects ?? []).some(
+                (eff) =>
+                    eff.id === timerId &&
+                    eff.kind === "timer.wait" &&
+                    eff.input.key === "rollback-resync",
+            ),
+        ).toBe(true);
+        // 定时器触发：重发 AgentSnapshotReq；再次返回 RoutingError(非 ret=4) 也保持 online 并继续重试
+        client.effect(timerId, {});
+        const retrySnapId1 = client.pending("AgentSnapshotReq")!;
+        expect(retrySnapId1).toBeTruthy();
+        client.routingError(retrySnapId1, 2, "网关等待后端超时");
+        expect(client.state.connection.status).toBe("online");
+        expect(client.state.syncing).toBe(true);
+        const timerId2 = client.pending("RollbackResyncTimer")!;
+        expect(timerId2).toBeTruthy();
+        client.effect(timerId2, {});
+        const retrySnapId2 = client.pending("AgentSnapshotReq")!;
+        expect(retrySnapId2).toBeTruthy();
         client.resource(
             "AgentSnapshotRes",
             { ret: 1, snapshot: client.snapshot([writableS1, idleS2]) },
-            snapReqId,
+            retrySnapId2,
         );
+        expect(client.state.connection.status).toBe("online");
+        expect(client.state.syncing).toBe(false);
         expect(client.state.pendingRollbackFilesRefresh).toBe(false);
-        expect(client.state.filesRefreshSeq).toBe(3);
+        expect(client.state.filesRefreshSeq).toBe(5);
 
         // 6. 断连/重启时仍在途的回滚：标未确认并记住 pendingRollbackFilesRefresh，不自动重发
         client.open(writableS1);
@@ -3129,16 +3214,81 @@ describe("Agent actor", () => {
         );
         expect(client.state.sessionSearch?.hits).toHaveLength(2);
 
-        // 2. 跨端更新非选中会话 s2（如另一端重发）：保守失效 s2 的搜索命中，保留 s1
+        // 2. 非选中会话 s2 正常推进与空摘要更新不得误伤搜索结果；仅当总数减少或原末尾 ID 变化（跨端重发）时才失效 s2 命中
+        const prevInvalidSeq = client.state.searchInvalidationSeq ?? 0;
         client.resource("AgentSessionUpdatedNtf", {
             chat_session: {
                 ...s2,
-                session: { ...s2.session, revision: 4, messages: [] },
+                session: {
+                    ...s2.session,
+                    revision: 4,
+                    message_start: 0,
+                    messages: [
+                        makeMsg("s2-u1", 1, "后台问题1"),
+                        makeMsg("s2-a1", 2, "后台回答1"),
+                    ],
+                },
+            },
+        });
+        // 连续流式更新、追加新轮次与空摘要更新均不失效搜索
+        client.resource("AgentSessionUpdatedNtf", {
+            chat_session: {
+                ...s2,
+                session: {
+                    ...s2.session,
+                    revision: 5,
+                    message_start: 0,
+                    messages: [
+                        makeMsg("s2-u1", 1, "后台问题1"),
+                        makeMsg("s2-a1", 2, "后台回答1-流式追加"),
+                    ],
+                },
+            },
+        });
+        client.resource("AgentSessionUpdatedNtf", {
+            chat_session: {
+                ...s2,
+                session: {
+                    ...s2.session,
+                    revision: 6,
+                    message_start: 1,
+                    messages: [
+                        makeMsg("s2-a1", 2, "后台回答1-完成"),
+                        makeMsg("s2-u2", 1, "后台问题2"),
+                    ],
+                },
+            },
+        });
+        client.resource("AgentSessionUpdatedNtf", {
+            chat_session: {
+                ...s2,
+                session: { ...s2.session, revision: 7, messages: [] },
+            },
+        });
+        expect(client.state.searchInvalidationSeq ?? 0).toBe(prevInvalidSeq);
+        expect(
+            client.state.sessionSearch?.hits.map((h) => h.session_id),
+        ).toEqual(["s1", "s2"]);
+
+        // 模拟跨端重发 s2（消息总数从 3 缩减为 2）：失效 s2 的搜索命中，保留 s1
+        client.resource("AgentSessionUpdatedNtf", {
+            chat_session: {
+                ...s2,
+                session: {
+                    ...s2.session,
+                    revision: 8,
+                    message_start: 0,
+                    messages: [
+                        makeMsg("s2-u1", 1, "后台问题1"),
+                        makeMsg("s2-u2-new", 1, "重发问题2"),
+                    ],
+                },
             },
         });
         expect(
             client.state.sessionSearch?.hits.map((h) => h.session_id),
         ).toEqual(["s1"]);
+        expect(client.state.searchInvalidationSeq).toBe(prevInvalidSeq + 1);
 
         // 3. 在途向上翻页期间，发起编辑重发；UpdatedNtf(rev 10) 先于 RewindRes(rev 10) 到达
         client.command("history.load", { target: "s1" });
@@ -3323,6 +3473,19 @@ describe("Agent actor", () => {
         const timeoutRewindReq = client.pending("AgentSessionRewindReq")!;
         client.effect(timeoutRewindReq, undefined, "timeout");
         expect(client.state.notice).toContain("重发结果尚未确认");
+        expect(client.pending("AgentSessionRewindReq")).toBeUndefined();
+
+        // 网关报错（RoutingError，如重发途中 Agent 重启）：同样按“结果未确认”处理且不自动重发
+        client.command("message.edit_resend", {
+            session_id: "s1",
+            message_id: "u2-new",
+            text: "网关报错测试",
+        });
+        const routingRewindReq = client.pending("AgentSessionRewindReq")!;
+        expect(routingRewindReq).toBeTruthy();
+        client.routingError(routingRewindReq, 4, "应用服务已下线");
+        expect(client.state.notice).toContain("重发结果尚未确认");
+        expect(client.state.error).toContain("应用服务已下线");
         expect(client.pending("AgentSessionRewindReq")).toBeUndefined();
 
         client.command("message.edit_resend", {
@@ -3979,17 +4142,77 @@ describe("Agent actor", () => {
             rbReq,
         );
 
-        // 2. 同词搜索在途时发生重发（本端或跨端）：旧搜索被撤、失效版本号递增、同词刷新不被去重吞掉、迟到旧响应不覆盖新结果
+        // 2. 后台会话正常流式推进 20 次不得打断在途搜索；仅跨端重发（长度缩减或原末尾 ID 替换）才撤旧搜索并递增失效号
+        const mkBgMsg = (id: string, role: 1 | 2, content: string) => ({
+            id,
+            role,
+            content,
+            created_at: 1,
+            status: 2,
+            run_id: "",
+            error: null,
+            tool_calls: [],
+            attachments: [],
+        });
+        // 先建立 s2 初始尾部签名（total = 2, lastId = "bg-a1"）
+        client.resource("AgentSessionUpdatedNtf", {
+            chat_session: {
+                ...s2,
+                session: {
+                    ...s2.session,
+                    revision: 4,
+                    message_start: 0,
+                    messages: [
+                        mkBgMsg("bg-u1", 1, "后台提问1"),
+                        mkBgMsg("bg-a1", 2, "后台回复1"),
+                    ],
+                },
+            },
+        });
         const prevInvalidSeq = client.state.searchInvalidationSeq ?? 0;
         client.command("session.search", { query: "相同词", limit: 20 });
         const staleSearchId = client.pending("AgentSessionSearchReq")!;
         expect(staleSearchId).toBeTruthy();
 
-        // 模拟跨端更新非选中会话 s2（如另一端重发）：撤掉旧在途搜索并递增失效版本号
+        // 后台会话连续 20 次正常流式/追加更新：在途搜索保持存活且失效号不变
+        for (let step = 1; step <= 20; step++) {
+            client.resource("AgentSessionUpdatedNtf", {
+                chat_session: {
+                    ...s2,
+                    session: {
+                        ...s2.session,
+                        revision: 4 + step,
+                        message_start: step >= 10 ? 1 : 0,
+                        messages:
+                            step >= 10
+                                ? [
+                                      mkBgMsg("bg-a1", 2, "后台回复1"),
+                                      mkBgMsg("bg-u2", 1, `流式阶段${step}`),
+                                  ]
+                                : [
+                                      mkBgMsg("bg-u1", 1, "后台提问1"),
+                                      mkBgMsg("bg-a1", 2, `后台回复1-${step}`),
+                                  ],
+                    },
+                },
+            });
+        }
+        expect(client.state.connection.pending[staleSearchId]).toBeTruthy();
+        expect(client.state.searchInvalidationSeq ?? 0).toBe(prevInvalidSeq);
+
+        // 模拟跨端重发 s2（原位置 index=2 的 bg-u2 被替换为 bg-u2-rewound）：撤掉旧在途搜索并递增失效版本号
         client.resource("AgentSessionUpdatedNtf", {
             chat_session: {
                 ...s2,
-                session: { ...s2.session, revision: 4, messages: [] },
+                session: {
+                    ...s2.session,
+                    revision: 25,
+                    message_start: 1,
+                    messages: [
+                        mkBgMsg("bg-a1", 2, "后台回复1"),
+                        mkBgMsg("bg-u2-rewound", 1, "跨端重发新提问"),
+                    ],
+                },
             },
         });
         expect(client.state.connection.pending[staleSearchId]).toBeUndefined();
@@ -4072,7 +4295,7 @@ describe("Agent actor", () => {
         const prevRbErrSeq = client.state.lastRollbackError?.seq ?? 0;
         const peerRunning: ChatSession = {
             ...s2,
-            session: { ...s2.session, revision: 5, run_id: "r-peer" },
+            session: { ...s2.session, revision: 26, run_id: "r-peer" },
         };
         client.resource("AgentSessionUpdatedNtf", {
             chat_session: peerRunning,

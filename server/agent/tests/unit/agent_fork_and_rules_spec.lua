@@ -1572,8 +1572,10 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
             luassert.is_false(reloaded_hist.chat_session.read_only)
             luassert.are.equal("旧轮下线模型后重发二轮", reloaded_hist.chat_session.session.messages[3].content)
 
-            -- 2e. 写入 ask 成功但 sessions 元数据写失败：Store.reload 后历史正确（新首轮出现为服务中断），标题停留旧值但可手动改名
+            -- 2e. 写入 ask 成功但 sessions 元数据写失败：Store.reload 后历史正确，标题停留旧值，同时自愈库中过期的 updated_at/model_id
             local old_title = env.db_sessions["u-alice/" .. sid].title
+            env.db_sessions["u-alice/" .. sid].updated_at = 1
+            env.db_sessions["u-alice/" .. sid].model_id = "stale-model"
             fail_meta = true
             local meta_err = env.req("AgentSessionRewindReq", {
                 session_id = sid,
@@ -1590,9 +1592,141 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
             luassert.are.equal("元数据失败后的新首轮", after_meta_reload.messages[1].content)
             luassert.are.equal(enum.message_status.failed, after_meta_reload.messages[2].status)
             luassert.are.equal(old_title, after_meta_reload.title)
+            luassert.are.equal(old_title, env.db_sessions["u-alice/" .. sid].title)
+            luassert.are.equal(after_meta_reload.updated_at, env.db_sessions["u-alice/" .. sid].updated_at)
+            luassert.are.equal(after_meta_reload.model_id, env.db_sessions["u-alice/" .. sid].model_id)
             local rename_res = env.req("AgentSessionUpdateReq", { session_id = sid, title = "手动修正标题" })
             luassert.are.equal(error_code.succ, rename_res.ret)
             luassert.are.equal("手动修正标题", rename_res.chat_session.session.title)
+
+            -- 2f. 单纯缺号时保留后续完好轮次（3 轮对话删掉第 2 轮提问前的 seq=3 记录，第 2/3 轮问答仍完整保留），且部分回滚记录重启后正确回放到 saved_context
+            local gap_sid = "sess-gap-keep-turn"
+            env.db_sessions["u-alice/" .. gap_sid] = {
+                _id = "u-alice/" .. gap_sid,
+                user_id = "u-alice",
+                session_id = gap_sid,
+                schema_version = 1,
+                title = "缺号测试",
+                cloud_project = "分叉项目",
+                model_id = "p1/m1",
+                updated_at = 5000,
+            }
+            local function add_gap_row(seq, kind, payload)
+                env.db_history[#env.db_history + 1] = {
+                    _id = "u-alice/" .. gap_sid .. "/" .. tostring(seq),
+                    user_id = "u-alice",
+                    session_id = gap_sid,
+                    seq = seq,
+                    schema_version = 1,
+                    kind = kind,
+                    created_at = 1000 + seq,
+                    payload = cjson.encode(payload),
+                }
+            end
+            add_gap_row(1, "ask", {
+                run = "r1",
+                user_message = "u1",
+                message = "a1",
+                text = "第一轮提问",
+                cloud_project = "分叉项目",
+                model_id = "p1/m1",
+                time = 1001,
+            })
+            add_gap_row(2, "response", {
+                run = "r1",
+                text = "第一轮回答",
+                calls = {},
+                items = {
+                    { role = "user", content = "第一轮提问", source = "user" },
+                    { role = "assistant", content = "第一轮回答", source = "model" },
+                },
+            })
+            -- 故意缺失 seq = 3（第 1 轮 finish、第 2 轮提问前的那条记录），第 2/3 轮均完好
+            add_gap_row(4, "ask", {
+                run = "r2",
+                user_message = "u2",
+                message = "a2",
+                text = "第二轮提问",
+                cloud_project = "分叉项目",
+                model_id = "p1/m1",
+                time = 1004,
+            })
+            add_gap_row(5, "response", {
+                run = "r2",
+                text = "第二轮回答",
+                calls = {},
+                items = {
+                    { role = "user", content = "第二轮提问", source = "user" },
+                    { role = "assistant", content = "第二轮回答", source = "model" },
+                },
+            })
+            add_gap_row(6, "finish", {
+                run = "r2",
+                status = enum.message_status.completed,
+                content = "第二轮回答",
+            })
+            add_gap_row(7, "rollback", {
+                checkpoint_id = "cp-gap-1",
+                backup_checkpoint_id = "bak-gap-partial-1",
+                restored_count = 0,
+                deleted_count = 0,
+                partial = true,
+                time = 1007,
+            })
+            add_gap_row(8, "ask", {
+                run = "r3",
+                user_message = "u3",
+                message = "a3",
+                text = "第三轮提问",
+                cloud_project = "分叉项目",
+                model_id = "p1/m1",
+                time = 1008,
+            })
+            add_gap_row(9, "response", {
+                run = "r3",
+                text = "第三轮回答",
+                calls = {},
+                items = {
+                    { role = "user", content = "第三轮提问", source = "user" },
+                    { role = "assistant", content = "第三轮回答", source = "model" },
+                },
+            })
+            add_gap_row(10, "finish", {
+                run = "r3",
+                status = enum.message_status.completed,
+                content = "第三轮回答",
+            })
+            env.service.users.alice = nil
+            env.req("AgentSnapshotReq")
+            local gap_hist = env.req("AgentSessionHistoryReq", { session_id = gap_sid, before = 0 })
+            luassert.are.equal(error_code.succ, gap_hist.ret)
+            luassert.is_true(gap_hist.chat_session.read_only)
+            local contents = {}
+            local gap_count = 0
+            for _, m in ipairs(gap_hist.chat_session.session.messages) do
+                contents[#contents + 1] = m.content
+                if m.content == "部分历史未能恢复" then gap_count = gap_count + 1 end
+            end
+            luassert.are.equal(1, gap_count)
+            luassert.are.same({
+                "第一轮提问",
+                "第一轮回答",
+                "部分历史未能恢复",
+                "第二轮提问",
+                "第二轮回答",
+                "第三轮提问",
+                "第三轮回答",
+            }, contents)
+            local gap_sess = env.service.users.alice.sessions[gap_sid]
+            local found_partial_note = false
+            for _, item in ipairs(gap_sess.saved_context) do
+                if type(item.content) == "string"
+                    and item.content:find("可能已部分变更", 1, true)
+                    and item.content:find("bak-gap-partial-1", 1, true) then
+                    found_partial_note = true
+                end
+            end
+            luassert.is_true(found_partial_note)
 
             -- 3. restore_session 对已作废记录不执行 JSON 解码（即使作废区 payload 改为非 JSON，只要物理序号/_id/版本合法就不解码不报错）
             for _, doc in ipairs(env.db_history) do
@@ -1751,7 +1885,6 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
             GitCheckpoint.rollback = orig_rb
             luassert.are.equal(error_code.server_busy, rb_res.ret)
             luassert.is_false(rb_called)
-            luassert.is_false(session._rolling_back)
         end)
     end)
 end)

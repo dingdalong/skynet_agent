@@ -319,11 +319,17 @@ export interface PendingRequest {
     runId?: string;
     turnCount?: number;
     searchSeq?: number;
+    rollbackResync?: boolean;
+    rollbackResyncAttempt?: number;
 }
 export interface CancellingTaskEntry {
     taskId: string;
     runId: string;
     turnCount: number;
+}
+export interface SessionTailSignature {
+    end: number;
+    lastId: string;
 }
 export interface CloudStorageUsage {
     used_bytes: number;
@@ -410,6 +416,7 @@ export interface AgentState {
     searchRequestSeq?: number;
     activeSearchSeq?: number;
     searchInvalidationSeq?: number;
+    sessionTailSignatures?: Record<string, SessionTailSignature>;
     buffered: import("./protocol").Packet[];
     snapshotBuffer?: SnapshotBuffer | null;
     syncing: boolean;

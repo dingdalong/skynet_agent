@@ -390,10 +390,14 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
         write_text(proj .. "/a.txt", "v2\n")
         GitCheckpoint.create(proj, repo, "cp-1000000000002-lock0002", prune_opts)
 
-        -- 模拟强杀在影子库遗留全部三类锁文件
+        -- 模拟强杀在影子库遗留三类共享锁、baseline.lock 以及 tmp/ 下的旧文件与导出子目录
+        pcall(os.remove, repo .. "/refs/checkpoints/baseline")
         write_text(repo .. "/index.lock", "stale-index-lock")
         write_text(repo .. "/HEAD.lock", "stale-head-lock")
         write_text(repo .. "/packed-refs.lock", "stale-packed-refs-lock")
+        write_text(repo .. "/refs/checkpoints/baseline.lock", "stale-baseline-lock")
+        write_text(repo .. "/tmp/snap.index.stale1", "stale-tmp-file")
+        write_text(repo .. "/tmp/gi.stale1/sub/.gitignore", "*.log\n")
 
         write_text(proj .. "/a.txt", "v3\n")
         local cp3 = GitCheckpoint.create(proj, repo, "cp-1000000000003-lock0003", prune_opts)
@@ -401,6 +405,12 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
         luassert.is_nil(lfs.symlinkattributes(repo .. "/index.lock"))
         luassert.is_nil(lfs.symlinkattributes(repo .. "/HEAD.lock"))
         luassert.is_nil(lfs.symlinkattributes(repo .. "/packed-refs.lock"))
+        luassert.is_nil(lfs.symlinkattributes(repo .. "/refs/checkpoints/baseline.lock"))
+        luassert.is_nil(lfs.symlinkattributes(repo .. "/tmp/snap.index.stale1"))
+        luassert.is_nil(lfs.symlinkattributes(repo .. "/tmp/gi.stale1"))
+        -- 清理 baseline.lock 后，缺失的默认基线已成功补建（gc 后会被打包进 packed-refs，用默认基线 list_changes 验证）
+        local base_diff = GitCheckpoint.list_changes(proj, repo, "", prune_opts)
+        luassert.is_true(base_diff.has_baseline)
         -- 不再写入共享主索引文件
         luassert.is_nil(lfs.symlinkattributes(repo .. "/index"))
         -- 最旧检查点已被正常淘汰（说明 packed-refs.lock 未阻塞 prune 与 gc）
@@ -523,13 +533,55 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
         local repo = Workspace.checkpoint_repo(tmp_root, "alice", key)
         write_text(proj .. "/alpha_long_filename_1234567890.txt", "hello\n")
 
-        -- 1. 扫描清单触顶 max_list_bytes 必须显式失败
+        -- 1. 扫描清单触顶 max_list_bytes 必须显式失败，返回 checkpoint_list_too_large 并给出可操作提示与高频目录名
+        write_text(proj .. "/.venv/lib/a.py", "a\n")
+        write_text(proj .. "/.venv/lib/b.py", "b\n")
+        write_text(proj .. "/.venv/lib/c.py", "c\n")
         local ok_trunc, err_trunc = pcall(GitCheckpoint.create, proj, repo, "cp-1000000000001-trun0001", {
             skynet = false,
-            max_list_bytes = 16,
+            max_list_bytes = 32,
         })
         luassert.is_false(ok_trunc)
+        luassert.is_true(Run.is_error(err_trunc))
+        luassert.are.equal("checkpoint_list_too_large", err_trunc.code)
         luassert.is_truthy(tostring(err_trunc):find("截断", 1, true))
+        luassert.is_truthy(tostring(err_trunc):find(".venv", 1, true))
+        luassert.is_truthy(tostring(err_trunc):find(".gitignore", 1, true))
+
+        -- 1b. 磁盘空间不足返回 checkpoint_no_space 结构化错误与清理指引
+        local nospace_scope = Scope.new({
+            ["helper.process_runner"] = {
+                exec_binary = function(_, argv)
+                    for _, arg in ipairs(argv) do
+                        if arg == "add" then
+                            return false, "", "fatal: unable to write new index file: No space left on device", 128, false
+                        end
+                    end
+                    return process_runner.exec_binary(GitCheckpoint.GIT_SANDBOX_PATH, argv, {
+                        cwd = proj,
+                        env = {
+                            GIT_DIR = repo,
+                            GIT_WORK_TREE = proj,
+                            GIT_CONFIG_NOSYSTEM = "1",
+                            GIT_CONFIG_GLOBAL = "/dev/null",
+                            TMPDIR = repo .. "/tmp",
+                            HOME = repo .. "/tmp",
+                        },
+                    })
+                end,
+            },
+            ["agent.git_checkpoint"] = false,
+            log = { info = function() end, failure = function() end },
+        })
+        local ok_ns, err_ns = pcall(function()
+            local GC = require("agent.git_checkpoint")
+            return GC.create(proj, repo, "cp-1000000000001-nosp0001", { skynet = false })
+        end)
+        nospace_scope:restore()
+        luassert.is_false(ok_ns)
+        luassert.is_true(Run.is_error(err_ns))
+        luassert.are.equal("checkpoint_no_space", err_ns.code)
+        luassert.is_truthy(tostring(err_ns):find("存储空间不足", 1, true))
 
         -- 2. 超时必须返回 checkpoint_timeout 结构化错误
         local timeout_scope = Scope.new({

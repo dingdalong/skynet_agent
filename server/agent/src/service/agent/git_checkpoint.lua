@@ -204,12 +204,30 @@ local function rewrite_gitignore_lines(dir, content, out)
     end
 end
 
----清理强杀遗留在影子库中的共享锁文件（须在 repo_lock 内调用）。
+---清理强杀遗留在影子库中的共享锁文件与临时目录残留（须在 repo_lock 内调用）。
 ---@param repo_dir string
 local function cleanup_stale_locks(repo_dir)
     pcall(os.remove, repo_dir .. "/index.lock")
     pcall(os.remove, repo_dir .. "/HEAD.lock")
     pcall(os.remove, repo_dir .. "/packed-refs.lock")
+    local cp_refs_dir = repo_dir .. "/refs/checkpoints"
+    local ok_refs, iter_refs, refs_dir_obj = pcall(lfs.dir, cp_refs_dir)
+    if ok_refs then
+        for name in iter_refs, refs_dir_obj do
+            if name:sub(-5) == ".lock" then
+                pcall(os.remove, cp_refs_dir .. "/" .. name)
+            end
+        end
+    end
+    local tmp_dir = repo_dir .. "/tmp"
+    local ok_tmp, iter_tmp, tmp_dir_obj = pcall(lfs.dir, tmp_dir)
+    if ok_tmp then
+        for name in iter_tmp, tmp_dir_obj do
+            if name ~= "." and name ~= ".." then
+                remove_tree(tmp_dir .. "/" .. name)
+            end
+        end
+    end
 end
 
 ---@param abs_path string
@@ -318,14 +336,82 @@ local function split_nul_paths(raw)
     return items
 end
 
+local TRUNCATED_MARKER = "Git 输出超过上限，已截断"
+
+---@param nul_output string?
+---@return string?
+local function detect_dominant_dir(nul_output)
+    if type(nul_output) ~= "string" or nul_output == "" then return nil end
+    local counts = {}
+    local total = 0
+    local pos = 1
+    local len = #nul_output
+    while pos <= len do
+        local nul = nul_output:find("\0", pos, true)
+        local item = nul and nul_output:sub(pos, nul - 1) or nul_output:sub(pos)
+        if item ~= "" then
+            total = total + 1
+            local top = item:match("^([^/]+)/")
+            if top and #top <= 64 and top:match("^[%w%.%-%_]+$") then
+                counts[top] = (counts[top] or 0) + 1
+            end
+        end
+        if not nul then break end
+        pos = nul + 1
+    end
+    if total == 0 then return nil end
+    local best_dir, best_count = nil, 0
+    for dir, count in pairs(counts) do
+        if count > best_count or (count == best_count and (not best_dir or dir < best_dir)) then
+            best_dir, best_count = dir, count
+        end
+    end
+    if best_dir and best_count * 2 >= total then
+        return best_dir
+    end
+    return nil
+end
+
+---@param detail string?
+---@return boolean
+local function is_no_space_error(detail)
+    if type(detail) ~= "string" or detail == "" then return false end
+    local lower = detail:lower()
+    return lower:find("no space left on device", 1, true) ~= nil
+        or lower:find("disk quota exceeded", 1, true) ~= nil
+        or lower:find("enospc", 1, true) ~= nil
+        or lower:find("edquot", 1, true) ~= nil
+end
+
 ---@param ok boolean
 ---@param timed_out boolean?
 ---@param context string
 ---@param detail string?
-local function check_git_ok(ok, timed_out, context, detail)
+---@param stdout string?
+local function check_git_ok(ok, timed_out, context, detail, stdout)
     if ok then return end
     if timed_out then
         error(Run.error("checkpoint_timeout", "快照未完成，已保存部分进度，可直接重试"), 0)
+    end
+    if detail == TRUNCATED_MARKER then
+        local dominant = detect_dominant_dir(stdout)
+        local msg
+        if dominant then
+            msg = string.format(
+                "项目内未忽略文件过多（快照清单已截断，超过上限，主要集中在 %s 目录），已阻止修改文件；请在文件面板将 %s 加入 .gitignore 或清理该目录后重试",
+                dominant,
+                dominant
+            )
+        else
+            msg = "项目内未忽略文件过多（快照清单已截断，超过上限），已阻止修改文件；请在文件面板将 .venv、target、dist 等依赖或构建目录加入 .gitignore 或清理后再重试"
+        end
+        error(Run.error("checkpoint_list_too_large", msg), 0)
+    end
+    if is_no_space_error(detail) then
+        error(Run.error(
+            "checkpoint_no_space",
+            "项目存储空间不足，无法建立代码保护快照，已阻止修改文件；请先在文件面板清理大文件或无用目录后重试"
+        ), 0)
     end
     error(context .. ": " .. tostring(detail or ""), 0)
 end
@@ -395,7 +481,7 @@ local function run_git(project_root, repo_dir, git_args, opts)
     stdout = stdout or ""
     stderr = stderr or ""
     if ok and opts.check_truncation and #stdout >= max_bytes then
-        return false, stdout, "Git 输出超过上限，已截断", code or -1, false
+        return false, stdout, TRUNCATED_MARKER, code or -1, false
     end
     return ok, stdout, stderr, code or -1, timed_out == true
 end
@@ -504,7 +590,7 @@ local function collect_untracked_excludes(project_root, repo_dir, index_file, op
         skynet = opts and opts.skynet,
         launcher = opts and opts.launcher,
     })
-    check_git_ok(ok_ls, ls_timeout, "扫描项目文件清单失败", ls_err)
+    check_git_ok(ok_ls, ls_timeout, "扫描项目文件清单失败", ls_err, ls_out)
 
     local excludes = {}
     local dir_cache = {}
@@ -683,7 +769,7 @@ local function snapshot_against_target(project_root, repo_dir, target_commit, in
             launcher = opts and opts.launcher,
         }
     )
-    check_git_ok(ok_cached, to_cached, "读取目标检查点路径清单失败", err_cached)
+    check_git_ok(ok_cached, to_cached, "读取目标检查点路径清单失败", err_cached, cached_out)
     local cached_paths = split_nul_paths(cached_out)
 
     -- 2. 批量导出并转写目标检查点各级 .gitignore，通过 core.excludesFile 叠加保护 .env 等文件。
