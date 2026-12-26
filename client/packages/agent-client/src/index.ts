@@ -573,28 +573,50 @@ class Turn {
         this.state.cloudStorage = emptyStorage();
         this.state.modelProvider = emptyModelProvider();
     }
+    clearGlobalUsage() {
+        const pending = this.state.connection.pending;
+        for (const [id, request] of Object.entries(pending)) {
+            if (
+                request.name === "AgentUsageSummaryReq" &&
+                request.target.startsWith("all:")
+            ) {
+                delete pending[id];
+            }
+        }
+        if (this.state.usageStats?.scope === "all") {
+            const range = this.state.usageStats.range;
+            this.state.usageStats = {
+                ...emptyUsageStats(),
+                scope: "me",
+                range,
+            };
+        }
+    }
     notification(packet: Packet) {
         const connection = this.state.connection;
         if (packet.name === "UserManagementChangedNtf") {
             if (connection.status === "online") {
-                delete connection.pending[
-                    Object.keys(connection.pending).find(
-                        (id) =>
-                            connection.pending[id].name ===
-                            "AgentStoragePolicyGetReq",
-                    ) ?? ""
-                ];
+                const adminRequests = new Set([
+                    "AgentStoragePolicyGetReq",
+                    "AgentStoragePolicySetReq",
+                    "AgentModelProviderGetReq",
+                    "AgentModelProviderSetReq",
+                    "AgentModelProviderFetchModelsReq",
+                ]);
                 for (const [id, request] of Object.entries(
                     connection.pending,
                 )) {
-                    if (request.name === "AgentModelProviderGetReq")
+                    if (adminRequests.has(request.name)) {
                         delete connection.pending[id];
+                    }
                 }
+                this.clearGlobalUsage();
                 this.state.modelProvider = emptyModelProvider();
                 if (Object.keys(connection.pending).length < 16)
                     this.onlineRequest("AgentModelProviderGetReq");
                 this.state.cloudStorage.policy = null;
                 this.state.cloudStorage.notice = "";
+                this.state.cloudStorage.adminError = "";
                 if (Object.keys(connection.pending).length < 16)
                     this.onlineRequest("AgentStoragePolicyGetReq");
             }
@@ -859,8 +881,10 @@ class Turn {
             ) {
                 this.state.modelProvider.error = message;
                 this.state.modelProvider.notice = "";
-                if (pending.name === "AgentModelProviderGetReq")
+                if (pending.name === "AgentModelProviderGetReq") {
                     this.state.modelProvider.settings = null;
+                    this.clearGlobalUsage();
+                }
                 return;
             }
             if (pending.name === "AgentSessionSearchReq") {
@@ -967,6 +991,9 @@ class Turn {
                     (packet.body.model_provider as AgentModelProvider | null) ??
                     null;
                 this.state.modelProvider.error = "";
+                if (!this.state.modelProvider.settings) {
+                    this.clearGlobalUsage();
+                }
                 break;
             case "AgentModelProviderSetReq":
                 this.state.modelProvider.notice = "模型服务已更新";
@@ -1408,8 +1435,10 @@ class Turn {
             ) {
                 this.state.modelProvider.error = message;
                 this.state.modelProvider.notice = "";
-                if (pending.name === "AgentModelProviderGetReq")
+                if (pending.name === "AgentModelProviderGetReq") {
                     this.state.modelProvider.settings = null;
+                    this.clearGlobalUsage();
+                }
                 return;
             }
             if (pending.name === "AgentSessionSearchReq") {
@@ -2040,6 +2069,9 @@ export function reduceAgent(
                 const prev = state.usageStats ?? emptyUsageStats();
                 const rawScope = String(body.scope ?? prev.scope);
                 const scope: UsageScope = rawScope === "all" ? "all" : "me";
+                if (scope === "all" && !state.modelProvider.settings) {
+                    throw Error("需要 Agent 管理员权限");
+                }
                 const rawRange = String(body.range ?? prev.range);
                 const range: UsageRange =
                     rawRange === "today" ||

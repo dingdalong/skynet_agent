@@ -457,7 +457,7 @@ export function AgentSettings({
                                         send={send}
                                     />
                                 )}
-                                {adminError && (
+                                {hasModelConfig && adminError && (
                                     <Banner
                                         status="error"
                                         title="管理员操作未完成"

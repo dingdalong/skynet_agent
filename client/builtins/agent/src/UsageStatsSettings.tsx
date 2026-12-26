@@ -125,11 +125,18 @@ export function UsageStatsSettings({
     const stats = state.usageStats;
     const scope: UsageScope = isAdmin && stats?.scope === "all" ? "all" : "me";
     const range: UsageRange = stats?.range ?? "7d";
-    const loading = stats?.status === "loading";
+    const matchesCurrentView = Boolean(
+        stats && stats.scope === scope && stats.range === range,
+    );
+    const displayStats = matchesCurrentView ? stats : undefined;
+    const loading = Boolean(
+        displayStats?.status === "loading" ||
+        (online && (!stats || !matchesCurrentView)),
+    );
 
     useEffect(() => {
         if (!online) return;
-        if (!stats || stats.status === "idle") {
+        if (!stats || stats.status === "idle" || stats.scope !== scope) {
             void send("usage.load", { scope, range });
         }
     }, [online, range, scope, send, stats]);
@@ -144,7 +151,7 @@ export function UsageStatsSettings({
         void send("usage.load", { scope, range: nextRange });
     };
 
-    const total = stats?.total;
+    const total = displayStats?.total;
     const hasData = Boolean(total && total.requests > 0);
 
     return (
@@ -215,11 +222,11 @@ export function UsageStatsSettings({
                     </Text>
                 )}
 
-                {stats?.error && (
+                {displayStats?.error && (
                     <Banner
                         status="error"
                         title="无法加载用量统计"
-                        description={stats.error}
+                        description={displayStats.error}
                         data-selectable="true"
                     />
                 )}
@@ -228,7 +235,7 @@ export function UsageStatsSettings({
                     <Text color="secondary">正在汇总 Token 用量…</Text>
                 )}
 
-                {online && total && (
+                {online && displayStats && total && (
                     <VStack gap={4} width="100%">
                         <HStack gap={2} wrap="wrap" width="100%">
                             <MetricCard
@@ -271,7 +278,7 @@ export function UsageStatsSettings({
                             </Text>
                         ) : (
                             <>
-                                {stats.by_model.length > 0 && (
+                                {displayStats.by_model.length > 0 && (
                                     <VStack gap={2} width="100%">
                                         <Divider variant="subtle" />
                                         <Text
@@ -287,26 +294,30 @@ export function UsageStatsSettings({
                                             edge="flush"
                                             density="compact"
                                         >
-                                            {stats.by_model.map((item) => (
-                                                <ListItem
-                                                    key={item.key}
-                                                    label={
-                                                        <Text maxLines={1}>
-                                                            {item.label}
-                                                        </Text>
-                                                    }
-                                                    endContent={
-                                                        <UsageRowSummary
-                                                            usage={item.usage}
-                                                        />
-                                                    }
-                                                />
-                                            ))}
+                                            {displayStats.by_model.map(
+                                                (item) => (
+                                                    <ListItem
+                                                        key={item.key}
+                                                        label={
+                                                            <Text maxLines={1}>
+                                                                {item.label}
+                                                            </Text>
+                                                        }
+                                                        endContent={
+                                                            <UsageRowSummary
+                                                                usage={
+                                                                    item.usage
+                                                                }
+                                                            />
+                                                        }
+                                                    />
+                                                ),
+                                            )}
                                         </List>
                                     </VStack>
                                 )}
 
-                                {stats.by_purpose.length > 0 && (
+                                {displayStats.by_purpose.length > 0 && (
                                     <VStack gap={2} width="100%">
                                         <Divider variant="subtle" />
                                         <Text
@@ -322,29 +333,33 @@ export function UsageStatsSettings({
                                             edge="flush"
                                             density="compact"
                                         >
-                                            {stats.by_purpose.map((item) => (
-                                                <ListItem
-                                                    key={item.key}
-                                                    label={
-                                                        <Text maxLines={1}>
-                                                            {formatUsagePurposeLabel(
-                                                                item,
-                                                            )}
-                                                        </Text>
-                                                    }
-                                                    endContent={
-                                                        <UsageRowSummary
-                                                            usage={item.usage}
-                                                        />
-                                                    }
-                                                />
-                                            ))}
+                                            {displayStats.by_purpose.map(
+                                                (item) => (
+                                                    <ListItem
+                                                        key={item.key}
+                                                        label={
+                                                            <Text maxLines={1}>
+                                                                {formatUsagePurposeLabel(
+                                                                    item,
+                                                                )}
+                                                            </Text>
+                                                        }
+                                                        endContent={
+                                                            <UsageRowSummary
+                                                                usage={
+                                                                    item.usage
+                                                                }
+                                                            />
+                                                        }
+                                                    />
+                                                ),
+                                            )}
                                         </List>
                                     </VStack>
                                 )}
 
                                 {scope === "all" &&
-                                    stats.by_user.length > 0 && (
+                                    displayStats.by_user.length > 0 && (
                                         <VStack gap={2} width="100%">
                                             <Divider variant="subtle" />
                                             <Text
@@ -360,23 +375,29 @@ export function UsageStatsSettings({
                                                 edge="flush"
                                                 density="compact"
                                             >
-                                                {stats.by_user.map((item) => (
-                                                    <ListItem
-                                                        key={item.user_id}
-                                                        label={
-                                                            <Text maxLines={1}>
-                                                                {item.username}
-                                                            </Text>
-                                                        }
-                                                        endContent={
-                                                            <UsageRowSummary
-                                                                usage={
-                                                                    item.usage
-                                                                }
-                                                            />
-                                                        }
-                                                    />
-                                                ))}
+                                                {displayStats.by_user.map(
+                                                    (item) => (
+                                                        <ListItem
+                                                            key={item.user_id}
+                                                            label={
+                                                                <Text
+                                                                    maxLines={1}
+                                                                >
+                                                                    {
+                                                                        item.username
+                                                                    }
+                                                                </Text>
+                                                            }
+                                                            endContent={
+                                                                <UsageRowSummary
+                                                                    usage={
+                                                                        item.usage
+                                                                    }
+                                                                />
+                                                            }
+                                                        />
+                                                    ),
+                                                )}
                                             </List>
                                         </VStack>
                                     )}

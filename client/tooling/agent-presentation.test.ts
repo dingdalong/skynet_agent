@@ -3277,6 +3277,98 @@ describe("agent UI presentation helpers", () => {
         );
         expect(usageHtml).toContain("子智能体");
 
+        // 失权瞬间即使 state.usageStats 残留 scope="all"，非管理员视图绝不渲染全站汇总数值或他人用户名
+        const revokedUsageHtml = renderToStaticMarkup(
+            createElement(UsageStatsSettings, {
+                state: {
+                    version: 1,
+                    sequence: 0,
+                    configuration: {
+                        url: "",
+                        username: "alice",
+                        userId: "u1",
+                        enabled: true,
+                    },
+                    connection: {
+                        status: "online",
+                        epoch: 1,
+                        gatewayOnline: true,
+                        pending: {},
+                    },
+                    sessions: {},
+                    models: [],
+                    defaultModelId: "",
+                    defaultReasoningEffort: "",
+                    defaultContextWindow: 128000,
+                    maxMessageLength: 20000,
+                    selectedId: "",
+                    drafts: {},
+                    draftVersion: 0,
+                    buffered: [],
+                    syncing: false,
+                    error: "",
+                    notice: "",
+                    projects: [],
+                    projectPreferences: {},
+                    cloudStorage: {
+                        usage: null,
+                        policy: null,
+                        usageError: "",
+                        adminError: "",
+                        notice: "",
+                    },
+                    modelProvider: {
+                        settings: null,
+                        error: "",
+                        notice: "",
+                    },
+                    usageStats: {
+                        scope: "all",
+                        range: "7d",
+                        status: "ready",
+                        total: {
+                            input_tokens: 987654,
+                            cached_tokens: 12345,
+                            output_tokens: 54321,
+                            requests: 777,
+                        },
+                        by_model: [
+                            {
+                                key: "p1/secret-m",
+                                label: "机密模型",
+                                usage: {
+                                    input_tokens: 987654,
+                                    cached_tokens: 12345,
+                                    output_tokens: 54321,
+                                    requests: 777,
+                                },
+                            },
+                        ],
+                        by_purpose: [],
+                        by_user: [
+                            {
+                                user_id: "u2",
+                                username: "bob-secret",
+                                usage: {
+                                    input_tokens: 987654,
+                                    cached_tokens: 12345,
+                                    output_tokens: 54321,
+                                    requests: 777,
+                                },
+                            },
+                        ],
+                        error: "",
+                    },
+                },
+                send: async () => {},
+                isAdmin: false,
+            }),
+        );
+        expect(revokedUsageHtml).toContain("个人视角");
+        expect(revokedUsageHtml).not.toContain("bob-secret");
+        expect(revokedUsageHtml).not.toContain("机密模型");
+        expect(revokedUsageHtml).not.toContain("777");
+
         // TaskPanel + MessageRow 协作任务卡片渲染、合并与防抖动锚定校验
         const taskMsg = makeMessage({
             status: 1,

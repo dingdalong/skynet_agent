@@ -2373,7 +2373,20 @@ describe("Agent actor", () => {
             requests: 2,
         });
 
-        // 先查 me/7d，未返回前切换为 all/30d，迟到的 me/7d 响应不得覆盖 all/30d
+        // 先以管理员身份加载模型配置，再查 me/7d 与 all/30d，迟到的 me/7d 响应不得覆盖 all/30d
+        client.command("model_provider.load");
+        client.resource(
+            "AgentModelProviderGetRes",
+            {
+                ret: 1,
+                model_provider: {
+                    revision: "rev-admin",
+                    default_model_id: "p1/m1",
+                    providers: [],
+                },
+            },
+            client.pending("AgentModelProviderGetReq")!,
+        );
         client.command("usage.load", { scope: "me", range: "7d" });
         const firstReq = client.pending("AgentUsageSummaryReq")!;
         client.command("usage.load", { scope: "all", range: "30d" });
@@ -2454,6 +2467,116 @@ describe("Agent actor", () => {
             firstReq,
         );
         expect(client.state.usageStats?.total?.input_tokens).toBe(9000);
+
+        // 失权/权限变化：立即清除全站用量、管理员报错以及所有管理员在途请求，迟到响应不得回填
+        client.state.cloudStorage.policy = {
+            limit_mib: 5120,
+            default_limit_mib: 5120,
+            overridden: false,
+        };
+        client.command("usage.load", { scope: "all", range: "7d" });
+        const inFlightAllUsage = client.pending("AgentUsageSummaryReq")!;
+        client.command("model_provider.fetchModels", {
+            provider_id: "p1",
+            api_mode: "openai_responses",
+            base_url: "https://api.example.com/v1",
+        });
+        const inFlightFetchModels = client.pending(
+            "AgentModelProviderFetchModelsReq",
+        )!;
+        client.command("storage.limit.set", { limit_mib: 2048 });
+        const inFlightPolicySet = client.pending("AgentStoragePolicySetReq")!;
+        client.state.cloudStorage.adminError = "保存配额失败";
+        expect(inFlightAllUsage).toBeTruthy();
+        expect(inFlightFetchModels).toBeTruthy();
+        expect(inFlightPolicySet).toBeTruthy();
+
+        client.resource("UserManagementChangedNtf", {});
+        expect(client.state.usageStats?.scope).toBe("me");
+        expect(client.state.usageStats?.total).toBeNull();
+        expect(client.state.usageStats?.by_user).toEqual([]);
+        expect(client.state.usageStats?.by_model).toEqual([]);
+        expect(client.state.usageStats?.by_purpose).toEqual([]);
+        expect(client.state.cloudStorage.adminError).toBe("");
+        expect(
+            client.state.connection.pending[inFlightAllUsage],
+        ).toBeUndefined();
+        expect(
+            client.state.connection.pending[inFlightFetchModels],
+        ).toBeUndefined();
+        expect(
+            client.state.connection.pending[inFlightPolicySet],
+        ).toBeUndefined();
+
+        // 迟到的旧全站成功与管理员失败响应均被彻底忽略
+        client.resource(
+            "AgentUsageSummaryRes",
+            {
+                ret: 1,
+                total: {
+                    input_tokens: 99999,
+                    cached_tokens: 0,
+                    output_tokens: 1,
+                    requests: 1,
+                },
+                by_user: [
+                    {
+                        user_id: "u2",
+                        username: "bob",
+                        usage: {
+                            input_tokens: 99999,
+                            cached_tokens: 0,
+                            output_tokens: 1,
+                            requests: 1,
+                        },
+                    },
+                ],
+            },
+            inFlightAllUsage,
+        );
+        expect(client.state.usageStats?.total).toBeNull();
+        expect(client.state.usageStats?.by_user).toEqual([]);
+        client.resource(
+            "AgentStoragePolicySetRes",
+            { ret: 2, error: { message: "迟到管理员错误" } },
+            inFlightPolicySet,
+        );
+        expect(client.state.cloudStorage.adminError).toBe("");
+
+        // 失权后非管理员尝试直接请求 scope=all 被客户端拒绝
+        client.resource(
+            "AgentModelProviderGetRes",
+            { ret: 1 },
+            client.pending("AgentModelProviderGetReq")!,
+        );
+        client.command("usage.load", { scope: "all", range: "7d" });
+        expect(client.state.error).toContain("管理员权限");
+        expect(client.pending("AgentUsageSummaryReq")).toBeUndefined();
+
+        // 重新授权后可重新查询全站用量，若后续刷新返回空配置或失败也会再次清除全站状态
+        client.command("model_provider.load");
+        client.resource(
+            "AgentModelProviderGetRes",
+            {
+                ret: 1,
+                model_provider: {
+                    revision: "rev-admin-2",
+                    default_model_id: "p1/m1",
+                    providers: [],
+                },
+            },
+            client.pending("AgentModelProviderGetReq")!,
+        );
+        client.command("usage.load", { scope: "all", range: "7d" });
+        expect(client.pending("AgentUsageSummaryReq")).toBeTruthy();
+        client.command("model_provider.load");
+        client.resource(
+            "AgentModelProviderGetRes",
+            { ret: 1 },
+            client.pending("AgentModelProviderGetReq")!,
+        );
+        expect(client.state.usageStats?.scope).toBe("me");
+        expect(client.pending("AgentUsageSummaryReq")).toBeUndefined();
     });
 
     it("supports session fork, edit-resend (branch & first-turn new session), regenerate, and pending steer edit/cancel", () => {
