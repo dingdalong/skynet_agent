@@ -42,4 +42,4 @@ python3 .agents/skills/skynet-platform-sdk/scripts/check_platform_sdk.py
 python3 .agents/skills/skynet-platform-sdk/scripts/check_platform_sdk.py --audit
 ```
 
-常规模式自动检查：① `platform_sdk` 资产文档覆盖；② 仓库核心规范（根/服务端/客户端 `AGENTS.md`、`README.md`、`编码与协作规范.md`、`隐式约定.md`、`LESSONS.md`）、`platform_sdk` 文档与 `docs/**/*.md` 的 LF 末尾单换行、链接、锚点及禁止硬编码源码行号；③ 完整剥离 Lua 字符串/块注释后拦截平台层与业务节点的 `socket.bind`，以及除精确白名单（`platform/config.lua` 的 `skynet.getenv`、`helper/process_runner.lua` 的 `os.getenv`）外所有平台与业务 `src/` 中的 `os.getenv` / `skynet.getenv`。
+常规模式自动检查：① `platform_sdk` 资产文档覆盖；② 根文档（`AGENTS.md`、`README.md`、`编码与协作规范.md`、`隐式约定.md`、`LESSONS.md`）、服务端规范（`server/AGENTS.md`、`server/编码与协作规范.md`、`server/隐式约定.md`）、`client/AGENTS.md`、`platform_sdk` 文档与 `docs/**/*.md` 的 LF 末尾单换行、链接、锚点及禁止硬编码源码行号；③ 完整剥离 Lua 字符串/块注释后拦截平台层与业务节点的 `socket.bind`，以及除精确白名单（`platform/config.lua` 的 `skynet.getenv`、`helper/process_runner.lua` 的 `os.getenv`）外所有平台与业务 `src/` 中的 `os.getenv` / `skynet.getenv`。
