@@ -1,0 +1,354 @@
+#!/bin/sh
+set -eu
+
+# 独立隔离测试项目外网链路冒烟验收：
+# 1) 验证 server/start.sh 对非法 LOCAL_ENTRY_CIDR / PUBLIC_ORIGIN / REAL_IP_HEADER 启动期 fail-closed；
+# 2) 使用带 skynet-agent 字样的外网域名（防项目名替换误改）在独立测试项目部署真实集群；
+# 3) 验证经 local-entry -> web-client -> 真实 Gateway 的 HTTPS 模拟登录返回 HttpOnly; SameSite=Strict; Secure Cookie、
+#    原生 Bearer 无 Origin 透传 + WSS 建连、Echo 64 MiB 流式上传、以及真实沙盒 Pod 访问外网域与主域返 403。
+
+server_root=$(CDPATH= cd -P "$(dirname "$0")/../.." && pwd)
+repo_root=$(CDPATH= cd -P "$server_root/.." && pwd)
+cd "$repo_root"
+
+kctl() {
+    if [ -n "${KUBE_CONTEXT:-}" ]; then
+        kubectl --context "$KUBE_CONTEXT" "$@"
+    else
+        kubectl "$@"
+    fi
+}
+
+# 1. start.sh 启动期参数校验负测（无需触碰集群）。
+assert_start_rejected() {
+    label=$1
+    shift
+    if env IGNORE_DEPLOY_ENV=1 "$@" sh "$server_root/start.sh" >/dev/null 2>&1; then
+        echo "预期 start.sh 拒绝非法配置（${label}），但实际未失败" >&2
+        exit 1
+    fi
+}
+assert_start_rejected "wide LOCAL_ENTRY_CIDR" LOCAL_ENTRY_CIDR="10.42.0.0/16"
+assert_start_rejected "http PUBLIC_ORIGIN" PUBLIC_ORIGIN="http://skynet.example.com"
+assert_start_rejected "path PUBLIC_ORIGIN" PUBLIC_ORIGIN="https://skynet.example.com/bad"
+assert_start_rejected "unsupported REAL_IP_HEADER" PUBLIC_ORIGIN="https://skynet.example.com" REAL_IP_HEADER="X-Real-IP"
+echo "[PASS] start.sh 外网参数 fail-closed 校验通过"
+
+# 2. 分配独立测试项目与空闲端口。
+export IGNORE_DEPLOY_ENV=1
+export APP_PROJECT="skynet-test-ext-$(date +%s)-$$"
+export CORE_NAMESPACE="${APP_PROJECT}-core"
+export APPS_NAMESPACE="${APP_PROJECT}-apps"
+export REGISTRY="${REGISTRY:-registry.skynet-registry.svc:15000}"
+export LOCAL_REGISTRY_PUSH="${LOCAL_REGISTRY_PUSH:-127.0.0.1:15000}"
+export AGENT_PUSH_IMAGE="${LOCAL_REGISTRY_PUSH}/${APP_PROJECT}-agent:test"
+export PUBLIC_ORIGIN="https://skynet-agent.example.com"
+export REAL_IP_HEADER="CF-Connecting-IP"
+
+cleanup() {
+    result=$?
+    trap - EXIT
+    sh "$server_root/tests/integration/clean_test_projects.sh" "$APP_PROJECT" >/dev/null 2>&1 || true
+    exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+ports=$(node -e '
+const { createServer } = require("node:net");
+const servers = [createServer(), createServer(), createServer()];
+Promise.all(servers.map((s) => new Promise((r) => s.listen(0, "127.0.0.1", () => r(s.address().port)))))
+    .then((ps) => { console.log(ps.join(" ")); servers.forEach((s) => s.close()); });
+')
+set -- $ports
+export GATEWAY_PORT=$1
+export WEB_CLIENT_PORT=$2
+export GITEA_REGISTRY_ENTRY_PORT=$3
+
+sh "$server_root/start.sh"
+
+# 确认 PUBLIC_ORIGIN 未被通用 skynet-agent -> APP_PROJECT 替换误改。
+actual_po=$(kctl -n "$CORE_NAMESPACE" get deploy/web-client -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="PUBLIC_ORIGIN")].value}')
+if [ "$actual_po" != "$PUBLIC_ORIGIN" ]; then
+    echo "PUBLIC_ORIGIN 被误改: expected=${PUBLIC_ORIGIN} actual=${actual_po}" >&2
+    exit 1
+fi
+echo "[PASS] PUBLIC_ORIGIN 在改名测试项目中保持完整（${actual_po}）"
+
+bootstrap_key=$(kctl -n "$CORE_NAMESPACE" logs deploy/gateway | sed -n 's/.*首次超管注册 key=\([0-9a-f]*\).*/\1/p' | tail -n 1)
+if [ -z "$bootstrap_key" ]; then
+    echo "未在 gateway 日志中找到首次超管注册 key" >&2
+    exit 1
+fi
+
+# 3. 经 local-entry (127.0.0.1:WEB_CLIENT_PORT) -> web-client -> 真实 Gateway 执行外网端到端验证：
+#    - Web 首次超管注册与登录：校验 Set-Cookie 含 HttpOnly、SameSite=Strict、Secure；
+#    - 原生无 Origin Bearer 登录 + WS Upgrade 建连；
+#    - 真实沙盒 Pod 直连 web-client Service：访问外网域与本机主域均返回 403；
+#    - Echo 64 MiB 流式 HTTP 上传通过外网入口。
+admin_pass=$(openssl rand -hex 16)
+EXT_WEB_PORT="$WEB_CLIENT_PORT" \
+EXT_BOOTSTRAP_KEY="$bootstrap_key" \
+EXT_ADMIN_PASS="$admin_pass" \
+EXT_CORE_NS="$CORE_NAMESPACE" \
+EXT_APPS_NS="$APPS_NAMESPACE" \
+EXT_PUBLIC_HOST="skynet-agent.example.com" \
+node --input-type=module - <<'NODE'
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import http from "node:http";
+
+const webPort = Number(process.env.EXT_WEB_PORT);
+const bootstrapKey = process.env.EXT_BOOTSTRAP_KEY;
+const adminPass = process.env.EXT_ADMIN_PASS;
+const coreNs = process.env.EXT_CORE_NS;
+const appsNs = process.env.EXT_APPS_NS;
+const publicHost = process.env.EXT_PUBLIC_HOST;
+
+const kctlRun = (args, input) => {
+    const full = process.env.KUBE_CONTEXT ? ["--context", process.env.KUBE_CONTEXT, ...args] : args;
+    return execFileSync("kubectl", full, { input, encoding: "utf8" });
+};
+
+function req({ path, method = "GET", headers = {}, body = "" }) {
+    return new Promise((resolve, reject) => {
+        const h = { ...headers };
+        if (body && !h["Content-Length"]) h["Content-Length"] = String(Buffer.byteLength(body));
+        const r = http.request({ host: "127.0.0.1", port: webPort, path, method, headers: h }, (res) => {
+            const chunks = [];
+            res.on("data", (c) => chunks.push(c));
+            res.on("end", () => {
+                const text = Buffer.concat(chunks).toString("utf8");
+                let json = null;
+                try { json = text ? JSON.parse(text) : null; } catch {}
+                resolve({ status: res.statusCode ?? 0, headers: res.headers, text, json });
+            });
+        });
+        r.on("error", reject);
+        if (body) r.write(body);
+        r.end();
+    });
+}
+
+// (a) Web 首次超管注册 -> 校验真实 Gateway 返回的 Secure Cookie。
+const reg = await req({
+    path: "/auth/register",
+    method: "POST",
+    headers: {
+        Host: publicHost,
+        Origin: `https://${publicHost}`,
+        "X-Forwarded-Proto": "https",
+        "CF-Connecting-IP": "198.51.100.88",
+        "X-Skynet-Auth": "1",
+        "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+        username: "ext-admin",
+        password: adminPass,
+        bootstrap_key: bootstrapKey,
+        remember_me: true,
+    }),
+});
+assert.equal(reg.status, 200, `注册失败: ${reg.text}`);
+assert.equal(reg.json?.ok, true, `注册未通过: ${reg.text}`);
+const setCookie = String((Array.isArray(reg.headers["set-cookie"]) ? reg.headers["set-cookie"][0] : reg.headers["set-cookie"]) ?? "");
+assert.ok(setCookie.includes("skynet_session_v1="), `缺少会话 Cookie: ${setCookie}`);
+assert.ok(setCookie.includes("HttpOnly"), `缺少 HttpOnly: ${setCookie}`);
+assert.ok(setCookie.includes("SameSite=Strict"), `缺少 SameSite=Strict: ${setCookie}`);
+assert.ok(setCookie.includes("Secure"), `外网 HTTPS 必须签发 Secure Cookie: ${setCookie}`);
+console.log("[PASS] 真实 Gateway 外网 HTTPS 登录签发 HttpOnly; SameSite=Strict; Secure Cookie");
+
+// (b) 原生无 Origin Bearer 登录 + WS Upgrade 建连。
+const nativeLogin = await req({
+    path: "/auth/login",
+    method: "POST",
+    headers: {
+        Host: publicHost,
+        "X-Forwarded-Proto": "https",
+        "CF-Connecting-IP": "198.51.100.89",
+        "X-Skynet-Auth": "1",
+        "X-Skynet-Auth-Mode": "bearer",
+        "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ username: "ext-admin", password: adminPass, remember_me: true }),
+});
+assert.equal(nativeLogin.status, 200, `原生登录失败: ${nativeLogin.text}`);
+assert.equal(typeof nativeLogin.json?.token, "string");
+const bearer = nativeLogin.json.token;
+
+const wsSocket = await new Promise((resolve, reject) => {
+    const upgradeReq = http.request({
+        host: "127.0.0.1",
+        port: webPort,
+        path: "/agent",
+        method: "GET",
+        headers: {
+            Host: publicHost,
+            "X-Forwarded-Proto": "https",
+            "CF-Connecting-IP": "198.51.100.89",
+            Authorization: `Bearer ${bearer}`,
+            Upgrade: "websocket",
+            Connection: "Upgrade",
+            "Sec-WebSocket-Key": randomBytes(16).toString("base64"),
+            "Sec-WebSocket-Version": "13",
+        },
+    });
+    upgradeReq.once("upgrade", (res, socket) => {
+        assert.equal(res.statusCode, 101);
+        resolve(socket);
+    });
+    upgradeReq.once("response", (res) => {
+        res.resume();
+        reject(new Error(`WS Upgrade 失败: HTTP ${res.statusCode}`));
+    });
+    upgradeReq.once("error", reject);
+    upgradeReq.end();
+});
+console.log("[PASS] 原生端无 Origin Bearer 登录与 WSS 建连通过（HTTP 101）");
+
+// (c) 验证外网 /apps/ 64 MiB 通道边界：
+//     - 精确 64 MiB 到达 Gateway 路由（绝不应被 web-client Nginx 413 截断或 403 拒收；未安装 echo 时 Gateway 提前返 404/503 并关闭连接）；
+//     - 64 MiB + 1 字节被 web-client Nginx 立即返回 413。
+const sendSizedProbe = (size) =>
+    new Promise((resolve, reject) => {
+        const body = Buffer.alloc(size, 0x61);
+        let settled = false;
+        const finish = (err, value) => {
+            if (settled) return;
+            settled = true;
+            if (err) reject(err);
+            else resolve(value);
+        };
+        const r = http.request(
+            {
+                host: "127.0.0.1",
+                port: webPort,
+                path: "/apps/echo/upload-probe",
+                method: "POST",
+                headers: {
+                    Host: publicHost,
+                    "X-Forwarded-Proto": "https",
+                    "CF-Connecting-IP": "198.51.100.89",
+                    "X-Skynet-Auth": "1",
+                    Authorization: `Bearer ${bearer}`,
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": String(body.length),
+                },
+            },
+            (res) => {
+                const chunks = [];
+                res.on("data", (c) => chunks.push(c));
+                res.on("end", () =>
+                    finish(null, { status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") }),
+                );
+            },
+        );
+        r.on("error", (err) => {
+            // Gateway 提前拒收 404/503 或 Nginx 提前拒收 413 并关闭连接时，写侧可能触发 EPIPE/ECONNRESET，等待 response 事件即可。
+            if (err?.code === "EPIPE" || err?.code === "ECONNRESET") return;
+            finish(err);
+        });
+        r.end(body);
+    });
+const probe64m = await sendSizedProbe(64 * 1024 * 1024);
+assert.notEqual(probe64m.status, 413, `64 MiB 不应被 Nginx 413 拒收: ${probe64m.text}`);
+assert.notEqual(probe64m.status, 403, `64 MiB 不应被 403 拒收: ${probe64m.text}`);
+const probeOver64m = await sendSizedProbe(64 * 1024 * 1024 + 1);
+assert.equal(probeOver64m.status, 413, `超过 64 MiB 必须被 Nginx 拒收 413，实际=${probeOver64m.status}`);
+console.log(`[PASS] 外网 /apps/ 通道 64 MiB 请求未被 Nginx 截断（Gateway 返回 ${probe64m.status}），64 MiB + 1 被 Nginx 拒收 413`);
+
+// (d) 等待平台自动编排的 Agent 沙盒 NetworkPolicy 就绪，使用真实沙盒标签 Pod 直连 web-client Service：
+//     验证访问外网域（带伪造 X-Forwarded-Proto: https）与本机主域均返回 403，仅合法测试子域返回 200。
+let sbLabels = null;
+for (let i = 0; i < 60; i++) {
+    try {
+        const list = JSON.parse(kctlRun(["-n", appsNs, "get", "networkpolicy", "-o", "json"]));
+        const match = (list.items ?? []).find(
+            (np) => np.spec?.podSelector?.matchLabels?.["skynet.io/role"] === "sandbox",
+        );
+        if (match?.spec?.podSelector?.matchLabels) {
+            sbLabels = match.spec.podSelector.matchLabels;
+            break;
+        }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 1000));
+}
+assert.ok(sbLabels, "等待 Agent 沙盒 NetworkPolicy 就绪超时");
+const webClientImg = kctlRun([
+    "-n",
+    coreNs,
+    "get",
+    "deploy/web-client",
+    "-o",
+    "jsonpath={.spec.template.spec.containers[0].image}",
+]).trim();
+assert.ok(webClientImg, "找不到 web-client 镜像用于沙盒矩阵探针");
+const probePod = "sb-ext-matrix-probe";
+try {
+    kctlRun(
+        ["-n", appsNs, "apply", "-f", "-"],
+        JSON.stringify({
+            apiVersion: "v1",
+            kind: "Pod",
+            metadata: { name: probePod, labels: sbLabels },
+            spec: {
+                restartPolicy: "Never",
+                automountServiceAccountToken: false,
+                securityContext: { runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532 },
+                containers: [
+                    {
+                        name: "probe",
+                        image: webClientImg,
+                        command: ["/bin/sh", "-c", "sleep 60"],
+                        securityContext: {
+                            readOnlyRootFilesystem: true,
+                            allowPrivilegeEscalation: false,
+                            capabilities: { drop: ["ALL"] },
+                        },
+                    },
+                ],
+            },
+        }),
+    );
+    kctlRun(["-n", appsNs, "wait", "--for=condition=Ready", `pod/${probePod}`, "--timeout=60s"]);
+    const probeStatus = (host, extraHeaders = []) => {
+        const out = kctlRun([
+            "-n",
+            appsNs,
+            "exec",
+            probePod,
+            "--",
+            "curl",
+            "-sS",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "--max-time",
+            "10",
+            "-H",
+            `Host: ${host}`,
+            ...extraHeaders.flatMap((h) => ["-H", h]),
+            `http://web-client.${coreNs}.svc.cluster.local:${webPort}/`,
+        ]).trim();
+        assert.match(out, /^\d{3}$/, `无法解析 HTTP 状态码（host=${host}）: ${out}`);
+        return Number(out);
+    };
+    const publicStatus = probeStatus(publicHost, ["X-Forwarded-Proto: https", "CF-Connecting-IP: 198.51.100.9"]);
+    const mainStatus = probeStatus(`skynet-${webPort}.localhost:${webPort}`);
+    const testStatus = probeStatus(`skynet-test-0123456789ab-${webPort}.localhost:${webPort}`);
+    assert.equal(publicStatus, 403, `沙盒 Pod 冒充外网域必须返 403，实际=${publicStatus}`);
+    assert.equal(mainStatus, 403, `沙盒 Pod 访问本机主域必须返 403，实际=${mainStatus}`);
+    assert.equal(testStatus, 200, `沙盒 Pod 访问测试子域应返 200，实际=${testStatus}`);
+    console.log("[PASS] 真实 K8s 沙盒 Pod 访问矩阵验证通过（外网域 403 / 主域 403 / 测试子域 200）");
+} finally {
+    try {
+        kctlRun(["-n", appsNs, "delete", "pod", probePod, "--ignore-not-found", "--wait=false"]);
+    } catch {}
+    wsSocket.destroy();
+}
+NODE
+
+echo "external_access_smoke 全部通过"

@@ -64,7 +64,9 @@ COPY --from=web-package /opt/skynet/client/dist/web /web
 
 FROM nginx:1.27.5-alpine AS web
 COPY --from=web-package /opt/skynet/client/dist/web /usr/share/nginx/html
+COPY client/apps/host/web/nginx/15-skynet-access.sh /docker-entrypoint.d/15-skynet-access.sh
 COPY client/apps/host/web/nginx/default.conf.template /etc/nginx/templates/default.conf.template
+RUN chmod 0755 /docker-entrypoint.d/15-skynet-access.sh
 
 FROM client-node AS kubectl
 ARG TARGETARCH

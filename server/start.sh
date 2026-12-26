@@ -39,10 +39,100 @@ gateway_port="${GATEWAY_PORT:-18787}"
 web_port="${WEB_CLIENT_PORT:-18788}"
 gitea_registry_port="${GITEA_REGISTRY_ENTRY_PORT:-18790}"
 entry_cidr="${LOCAL_ENTRY_CIDR:-10.42.0.1/32}"
+public_origin="${PUBLIC_ORIGIN:-}"
+real_ip_header="${REAL_IP_HEADER:-X-Forwarded-For}"
 skip_build="${SKIP_BUILD:-0}"
 agent_push="${AGENT_PUSH_IMAGE:-${push_registry}/${project}-agent:local}"
 agent_ref="${AGENT_REF:-${registry}/${agent_push#${push_registry}/}}"
 overlay_dir="deploy/k8s/overlays/${deploy_mode}"
+
+validate_ipv4_host_cidr() {
+    val=$1
+    case "$val" in
+        */*) ;;
+        *) return 1 ;;
+    esac
+    [ "${val#*/}" = "32" ] || return 1
+    ip=${val%/*}
+    case "$ip" in
+        *[!0-9.]*|""|.*|*.|*..*) return 1 ;;
+    esac
+    old_ifs=$IFS
+    IFS=.
+    set -- $ip
+    IFS=$old_ifs
+    [ "$#" -eq 4 ] || return 1
+    for oct in "$@"; do
+        case "$oct" in
+            ""|0[0-9]*) return 1 ;;
+        esac
+        [ "$oct" -ge 0 ] && [ "$oct" -le 255 ] || return 1
+    done
+    return 0
+}
+
+validate_public_origin() {
+    val=$1
+    case "$val" in
+        https://*) ;;
+        *) return 1 ;;
+    esac
+    auth=${val#https://}
+    case "$auth" in
+        ""|*[[:space:]]*|*/*|*\?*|*\#*|*@*|*\**|*\[*|*\]*|*:*:*) return 1 ;;
+    esac
+    case "$auth" in
+        *:*)
+            host=${auth%:*}
+            port=${auth#*:}
+            case "$port" in
+                ""|0*|*[!0-9]*) return 1 ;;
+            esac
+            [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+            ;;
+        *)
+            host=$auth
+            ;;
+    esac
+    [ -n "$host" ] && [ "${#host}" -le 253 ] || return 1
+    case "$host" in
+        *[!A-Za-z0-9.-]*|.*|*.|*..*) return 1 ;;
+    esac
+    old_ifs=$IFS
+    IFS=.
+    set -- $host
+    IFS=$old_ifs
+    for label in "$@"; do
+        [ -n "$label" ] && [ "${#label}" -le 63 ] || return 1
+        case "$label" in
+            -*|*-) return 1 ;;
+        esac
+    done
+    lower_host=$(printf '%s' "$host" | tr 'A-Z' 'a-z')
+    case "$lower_host" in
+        localhost|*.localhost|127.0.0.1) return 1 ;;
+    esac
+    return 0
+}
+
+if ! validate_ipv4_host_cidr "$entry_cidr"; then
+    echo "LOCAL_ENTRY_CIDR 必须为精确 IPv4 /32（当前=${entry_cidr}）" >&2
+    exit 1
+fi
+
+if [ -n "$public_origin" ]; then
+    if ! validate_public_origin "$public_origin"; then
+        echo "PUBLIC_ORIGIN 必须为精确 https://<host>[:<port>] 且不可为回环域名（当前=${public_origin}）" >&2
+        exit 1
+    fi
+    case "$real_ip_header" in
+        X-Forwarded-For|CF-Connecting-IP) ;;
+        *)
+            echo "REAL_IP_HEADER 仅支持 X-Forwarded-For 或 CF-Connecting-IP（当前=${real_ip_header}）" >&2
+            exit 1
+            ;;
+    esac
+fi
 
 kctl() {
     if [ -n "${KUBE_CONTEXT:-}" ]; then
@@ -231,7 +321,20 @@ rendered=$(kubectl kustomize "$overlay_dir" | sed \
     -e "s#127\.0\.0\.1:18790#127.0.0.1:${gitea_registry_port}#g" \
     -e "s#18788#${web_port}#g" \
     -e "s#10\.43\.0\.10#${dns_resolver}#g" \
-    -e "s#10\.42\.0\.1/32#${entry_cidr}#g")
+    -e "s#10\.42\.0\.1/32#${entry_cidr}#g" | awk -v po="$public_origin" -v rh="$real_ip_header" '
+    {
+        if (prev == "PUBLIC_ORIGIN") {
+            sub(/value: ""/, "value: \"" po "\"")
+            prev = ""
+        } else if (prev == "REAL_IP_HEADER") {
+            sub(/value: X-Forwarded-For/, "value: \"" rh "\"")
+            prev = ""
+        }
+        if ($0 ~ /- name: PUBLIC_ORIGIN$/) prev = "PUBLIC_ORIGIN"
+        else if ($0 ~ /- name: REAL_IP_HEADER$/) prev = "REAL_IP_HEADER"
+        print
+    }
+')
 
 printf '%s\n' "$rendered" | kctl apply -f - >/dev/null
 

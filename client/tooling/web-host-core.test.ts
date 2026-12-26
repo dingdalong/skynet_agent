@@ -117,6 +117,7 @@ async function harness(
         auth = defaultAuth(),
         factoryOverride,
         fetcher,
+        serverUrl = url,
     }: {
         entry?: Partial<AppEntry>;
         records?: Map<string, unknown>;
@@ -124,6 +125,7 @@ async function harness(
         auth?: AuthClient;
         factoryOverride?: () => WebSocket;
         fetcher?: typeof fetch;
+        serverUrl?: string;
     } = {},
 ) {
     const path = process.env.SKYNET_WORKSPACE_WASM;
@@ -159,7 +161,7 @@ async function harness(
     const logs: Array<{ event: string; detail: Record<string, string> }> = [];
     const network = gateway(catalog);
     const host = new HostCore(
-        url,
+        serverUrl,
         new Map([[app.id, app]]),
         store,
         engine,
@@ -181,7 +183,7 @@ async function harness(
     );
     const open = async () => {
         await host.command("login", {
-            url,
+            url: serverUrl,
             username: "fixture",
             password: "fixture-password",
         });
@@ -1020,6 +1022,30 @@ describe("browser host apps.openTest and test_scope", () => {
             }),
         ).rejects.toThrow("没有该宿主权限");
         denied.host.gateway.close();
+
+        // 外网单域名部署下，远程客户端直接拒绝 apps.openTest 且不向服务端发送 AppCenterOpenTestReq。
+        const remoteRequestsBefore = openTestRequests.length;
+        const remote = await harness(
+            async (input) => ({ state: input.state ?? {} }),
+            {
+                entry: {
+                    id: "app-center",
+                    name: "应用中心",
+                    permissions: ["host.apps", "gateway"],
+                },
+                factoryOverride,
+                serverUrl: "https://skynet.example.com",
+            },
+        );
+        await remote.open();
+        await expect(
+            remote.host.appRequest("app-center", "apps.openTest", {
+                appId: "notes",
+                asAdmin: true,
+            }),
+        ).rejects.toThrow("外网单域名部署");
+        expect(openTestRequests).toHaveLength(remoteRequestsBefore);
+        remote.host.gateway.close();
     });
 
     it("redeems test ticket, skips role fetch, auto-installs target test app, and enters test_expired on rejection", async () => {

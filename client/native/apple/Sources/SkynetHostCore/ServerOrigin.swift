@@ -21,6 +21,12 @@ enum ServerOrigin {
         loopbackHosts.contains(bareHost(host))
     }
 
+    static func isLoopbackOrigin(_ origin: String) -> Bool {
+        guard let host = URL(string: origin)?.host else { return false }
+        let bare = bareHost(host)
+        return loopbackHosts.contains(bare) || bare.hasSuffix(".localhost")
+    }
+
     static func isSecure(_ origin: String) -> Bool {
         origin.hasPrefix("https://")
     }

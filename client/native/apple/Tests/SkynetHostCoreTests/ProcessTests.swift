@@ -1040,6 +1040,21 @@ final class ProcessTests: XCTestCase {
             XCTAssertEqual((error as? HostError)?.code, "app")
         }
         XCTAssertEqual(openedURLs.count, 2)
+
+        // 外网单域名连接拒绝打开独立测试版，本机回环与 *.localhost 均放行。
+        XCTAssertTrue(ServerOrigin.isLoopbackOrigin("http://127.0.0.1:18787"))
+        XCTAssertTrue(ServerOrigin.isLoopbackOrigin("http://localhost:18788"))
+        XCTAssertTrue(ServerOrigin.isLoopbackOrigin("http://[::1]:18787"))
+        XCTAssertTrue(ServerOrigin.isLoopbackOrigin("http://skynet-18788.localhost:18788"))
+        XCTAssertFalse(ServerOrigin.isLoopbackOrigin("https://skynet.example.com"))
+        XCTAssertFalse(ServerOrigin.isLoopbackOrigin("https://skynet.example.com:8443"))
+        XCTAssertNoThrow(try HostCore.ensureOpenTestOriginAllowed("http://127.0.0.1:18787"))
+        XCTAssertNoThrow(try HostCore.ensureOpenTestOriginAllowed("http://skynet-18788.localhost:18788"))
+        XCTAssertThrowsError(try HostCore.ensureOpenTestOriginAllowed("https://skynet.example.com")) {
+            error in
+            XCTAssertEqual((error as? HostError)?.code, "capability")
+            XCTAssertTrue(String(describing: error).contains("外网单域名部署"))
+        }
     }
 
     func testLogoutRevokesAppAccessAndRequiresNewGatewayIdentity() throws {

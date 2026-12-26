@@ -17,6 +17,7 @@ daily_project=$(sh "$server_root/deploy/project-name.sh")
 model_settings=$(sh "$server_root/tests/integration/daily_model_provider.sh" "$daily_project")
 daily_provider() { printf '%s\n' "$model_settings"; }
 
+export IGNORE_DEPLOY_ENV=1
 export APP_PROJECT="skynet-test-live-$(date +%s)-$$"
 export CORE_NAMESPACE="${APP_PROJECT}-core"
 export APPS_NAMESPACE="${APP_PROJECT}-apps"

@@ -164,6 +164,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
     const sessions = new Map();
     const savedChats = new Map();
     const requests = [];
+    const forwardedRequests = [];
     let sharedCalendarVersion = 0;
     const webkitSteps = [];
     let storagePolicy = {
@@ -338,6 +339,24 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
     httpServer.on("request", async (req, res) => {
         const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
         const path = parsedUrl.pathname;
+        if (!path.startsWith("/fixture/")) {
+            forwardedRequests.push({
+                method: req.method ?? "GET",
+                path,
+                host: req.headers.host ?? "",
+                xForwardedProto: req.headers["x-forwarded-proto"] ?? "",
+                origin: req.headers.origin ?? "",
+                isUpgrade: false,
+                hasAuthorization: typeof req.headers.authorization === "string",
+            });
+        }
+        if (path === "/fixture/forwarded" && req.method === "GET") {
+            sendJson(res, 200, {
+                count: forwardedRequests.length,
+                items: forwardedRequests,
+            });
+            return;
+        }
         if (path === "/fixture/advance" && req.method === "POST") {
             const step = webkitSteps.shift();
             if (!step) {
@@ -888,6 +907,15 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
 
     httpServer.on("upgrade", (request, socket, head) => {
         const path = (request.url ?? "").split("?")[0];
+        forwardedRequests.push({
+            method: request.method ?? "GET",
+            path,
+            host: request.headers.host ?? "",
+            xForwardedProto: request.headers["x-forwarded-proto"] ?? "",
+            origin: request.headers.origin ?? "",
+            isUpgrade: true,
+            hasAuthorization: typeof request.headers.authorization === "string",
+        });
         if (path === "/agent") {
             const bearerMatch =
                 typeof request.headers.authorization === "string"
@@ -2139,6 +2167,7 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
     return {
         port: httpServer.address().port,
         requests,
+        forwardedRequests,
         agentHttpLog,
         advanceCalendar: () => {
             sharedCalendarVersion = 1;

@@ -104,6 +104,22 @@ function isTestSubdomainUrl(url: string): boolean {
     }
 }
 
+function isLoopbackOrigin(url: string): boolean {
+    try {
+        const host = new URL(url).hostname
+            .toLowerCase()
+            .replace(/^\[|\]$/g, "");
+        return (
+            host === "127.0.0.1" ||
+            host === "localhost" ||
+            host === "::1" ||
+            host.endsWith(".localhost")
+        );
+    } catch {
+        return false;
+    }
+}
+
 type InstallOperation = {
     appId: string;
     account: { key: string; generation: number };
@@ -1243,6 +1259,11 @@ export class HostCore {
                     typeof input.asAdmin !== "boolean"
                 )
                     throw new HostError("app", "asAdmin 必须是布尔值");
+                if (!isLoopbackOrigin(this.gateway.url))
+                    throw new HostError(
+                        "capability",
+                        "外网单域名部署暂不支持在远程浏览器打开独立测试版（Agent 集群内浏览器自测仍正常可用）",
+                    );
                 const asAdmin = input.asAdmin ?? true;
                 const res = await this.gateway.request("AppCenterOpenTestReq", {
                     app_id: target,

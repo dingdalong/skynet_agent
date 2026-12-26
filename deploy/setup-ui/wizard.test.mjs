@@ -105,6 +105,20 @@ test("validateSetupInput 强校验 external-local 必填稳定 CIDR、禁止 mon
     assert.equal(parsedEnv.DEPLOY_MODE, "external-local");
     assert.equal(parsedEnv.MONGO_EGRESS_CIDRS, "10.0.0.10/32");
     assert.equal(parsedEnv.GITEA_EGRESS_CIDRS, "10.0.0.20/32");
+
+    // 重跑向导保存其他参数时，必须无损保留已有的 PUBLIC_ORIGIN / REAL_IP_HEADER / LOCAL_ENTRY_CIDR，且不保留未知字段。
+    const preservedText = renderDeployEnv(localCfg, {
+        PUBLIC_ORIGIN: "https://skynet.example.com:8443",
+        REAL_IP_HEADER: "CF-Connecting-IP",
+        LOCAL_ENTRY_CIDR: "10.42.0.1/32",
+        UNRELATED_SECRET: "should-not-persist",
+    });
+    const parsedPreserved = parseDeployEnv(preservedText);
+    assert.equal(parsedPreserved.DEPLOY_MODE, "local");
+    assert.equal(parsedPreserved.PUBLIC_ORIGIN, "https://skynet.example.com:8443");
+    assert.equal(parsedPreserved.REAL_IP_HEADER, "CF-Connecting-IP");
+    assert.equal(parsedPreserved.LOCAL_ENTRY_CIDR, "10.42.0.1/32");
+    assert.equal(parsedPreserved.UNRELATED_SECRET, undefined);
 });
 
 test("evaluateRerunGuard 首次空库放行，已初始化重跑拦截空库、拦截改 Registry/Org 并强制确认差异", () => {
@@ -684,6 +698,39 @@ test("首次本地安装中途失败遗留 .deploy.env 时重跑可按首次安�
         });
         assert.equal(blockedPvcRegChange.allowed, false);
         assert.equal(blockedPvcRegChange.code, "GITEA_IDENTITY_LOCKED");
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test("createK8sAdapter.writeDeployEnv 覆写 .deploy.env 时无损保留已有外网参数", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "skynet-wizard-preserve-"));
+    const envPath = path.join(tmpDir, ".deploy.env");
+    try {
+        fs.writeFileSync(
+            envPath,
+            [
+                "DEPLOY_MODE=local",
+                "PUBLIC_ORIGIN=https://skynet.example.com",
+                "REAL_IP_HEADER=CF-Connecting-IP",
+                "LOCAL_ENTRY_CIDR=10.42.0.1/32",
+                "",
+            ].join("\n"),
+            "utf8",
+        );
+        const adapter = createK8sAdapter({ deployEnvFile: envPath });
+        const target = validateSetupInput({
+            deployMode: "local",
+            gatewayPort: 18787,
+            webClientPort: 18788,
+            giteaRegistryEntryPort: 18791,
+        });
+        adapter.writeDeployEnv(target);
+        const saved = parseDeployEnv(fs.readFileSync(envPath, "utf8"));
+        assert.equal(saved.GITEA_REGISTRY_ENTRY_PORT, "18791");
+        assert.equal(saved.PUBLIC_ORIGIN, "https://skynet.example.com");
+        assert.equal(saved.REAL_IP_HEADER, "CF-Connecting-IP");
+        assert.equal(saved.LOCAL_ENTRY_CIDR, "10.42.0.1/32");
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }

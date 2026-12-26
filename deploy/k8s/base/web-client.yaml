@@ -52,6 +52,12 @@ spec:
               value: gateway.skynet-agent-core.svc.cluster.local:18787
             - name: DNS_RESOLVER
               value: 10.43.0.10
+            - name: LOCAL_ENTRY_CIDR
+              value: 10.42.0.1/32
+            - name: PUBLIC_ORIGIN
+              value: ""
+            - name: REAL_IP_HEADER
+              value: X-Forwarded-For
             - name: NGINX_ENVSUBST_FILTER
               value: "^(WEB_LISTEN_HOST|WEB_CLIENT_PORT|GATEWAY_UPSTREAM|DNS_RESOLVER)$"
           readinessProbe:

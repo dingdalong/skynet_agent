@@ -77,6 +77,7 @@ const brPushTag = `${pushRegistry}/${project}-agent-browser:local`;
 
 const environment = {
     ...process.env,
+    IGNORE_DEPLOY_ENV: "1",
     APP_PROJECT: project,
     CORE_NAMESPACE: coreNs,
     APPS_NAMESPACE: appsNs,
@@ -2974,6 +2975,62 @@ io.write(table.concat(out))
     );
     console.log(
         "浏览器沙盒 internalTargets=platform_web 单源下发、放行测试子域并阻断主域验证通过",
+    );
+
+    // 4.5c 校验 web-client Nginx 入口端访问矩阵：真实沙盒 Pod 绕过 proxy.mjs 直连 web-client Service 时，
+    // 必须拒绝本机主域（403），仅放行合法独立测试子域（200）。
+    const sbWebMatrix = JSON.parse(
+        (
+            await kctl(
+                "-n",
+                appsNs,
+                "exec",
+                sbPod,
+                "-c",
+                "runner",
+                "--",
+                "python3",
+                "-c",
+                `
+import http.client, json, sys
+target = sys.argv[1]
+hosts = json.loads(sys.argv[2])
+out = {}
+for label, host in hosts.items():
+    conn = http.client.HTTPConnection(target, timeout=5)
+    conn.request("GET", "/", headers={"Host": host})
+    resp = conn.getresponse()
+    resp.read()
+    out[label] = resp.status
+    conn.close()
+print(json.dumps(out))
+`,
+                `web-client.${coreNs}.svc.cluster.local:${webPort}`,
+                JSON.stringify({
+                    mainLocalhost: `skynet-${webPort}.localhost:${webPort}`,
+                    mainLoopback: `127.0.0.1:${webPort}`,
+                    testSubdomain: `skynet-test-${echoHash}-${webPort}.localhost:${webPort}`,
+                }),
+            )
+        ).stdout.trim(),
+    );
+    assert.equal(
+        sbWebMatrix.mainLocalhost,
+        403,
+        `沙盒 Pod 直连 web-client 本机主域必须被拒绝: ${JSON.stringify(sbWebMatrix)}`,
+    );
+    assert.equal(
+        sbWebMatrix.mainLoopback,
+        403,
+        `沙盒 Pod 直连 web-client 回环地址必须被拒绝: ${JSON.stringify(sbWebMatrix)}`,
+    );
+    assert.equal(
+        sbWebMatrix.testSubdomain,
+        200,
+        `沙盒 Pod 直连 web-client 合法测试子域应放行: ${JSON.stringify(sbWebMatrix)}`,
+    );
+    console.log(
+        "web-client 入口访问矩阵（真实沙盒 Pod 拒访本机主域、仅放行测试子域）验证通过",
     );
 
     // 4.6 沙盒同 Pod 内实测 Landlock ABI 6 拦截信号与抽象 Unix Socket

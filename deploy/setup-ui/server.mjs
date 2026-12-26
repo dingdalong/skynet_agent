@@ -694,7 +694,10 @@ DOCKER_CONFIG="$AUTH_DIR" crane delete --insecure "${probeImage}" >/dev/null 2>&
     };
 
     const writeDeployEnv = (target) => {
-        const content = renderDeployEnv(target);
+        const existingEnv = fs.existsSync(envFilePath)
+            ? parseDeployEnv(fs.readFileSync(envFilePath, "utf8"))
+            : {};
+        const content = renderDeployEnv(target, existingEnv);
         fs.mkdirSync(path.dirname(envFilePath), { recursive: true });
         fs.writeFileSync(envFilePath, content, { mode: 0o600 });
         return envFilePath;

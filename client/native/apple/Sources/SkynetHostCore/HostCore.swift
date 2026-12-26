@@ -694,6 +694,15 @@ public final class HostCore {
         queue.async { completion(self.appCatalog.entries[appId]) }
     }
 
+    static func ensureOpenTestOriginAllowed(_ origin: String?) throws {
+        if let origin, !ServerOrigin.isLoopbackOrigin(origin) {
+            throw failure(
+                "capability",
+                "外网单域名部署暂不支持在远程浏览器打开独立测试版（Agent 集群内浏览器自测仍正常可用）"
+            )
+        }
+    }
+
     private static func optionalBool(_ value: Any?, field: String, code: String) throws -> Bool {
         guard let value else { return true }
         guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
@@ -1121,6 +1130,7 @@ public final class HostCore {
                             throw failure("app", "应用 ID 无效")
                         }
                         let asAdmin = try Self.optionalBool(input["asAdmin"], field: "asAdmin", code: "app")
+                        try Self.ensureOpenTestOriginAllowed(self.gateway.user?["url"] as? String)
                         self.gateway.request(
                             "AppCenterOpenTestReq",
                             input: ["app_id": target, "as_admin": asAdmin]

@@ -77,24 +77,50 @@ case "${1:-}" in
         test_image_build
         test_project="skynet-test-web-$(date +%s)-$$"
         ctr="${test_project}-web-client"
+        ctr_xff="${test_project}-web-ext-xff"
+        ctr_cf="${test_project}-web-ext-cf"
         cleanup() {
             result=$?
             trap - EXIT
-            docker rm -fv "$ctr" >/dev/null 2>&1 || true
+            docker rm -fv "$ctr" "$ctr_xff" "$ctr_cf" >/dev/null 2>&1 || true
             exit "$result"
         }
         trap cleanup EXIT
         trap 'exit 130' INT
         trap 'exit 143' TERM
         sh deploy/docker-build.sh --load -f client/Dockerfile --target web -t "$web_image" . >/dev/null
+
+        # 校验 web-client 外网参数启动期 fail-closed：非法 PUBLIC_ORIGIN / REAL_IP_HEADER / 非 /32 LOCAL_ENTRY_CIDR 均须非零退出。
+        assert_web_config_rejected() {
+            label=$1
+            shift
+            if docker run --rm --label "io.skynet.test-project=$test_project" \
+                -e "WEB_LISTEN_HOST=127.0.0.1" \
+                -e "WEB_CLIENT_PORT=18788" \
+                -e "GATEWAY_UPSTREAM=127.0.0.1:18787" \
+                -e "DNS_RESOLVER=127.0.0.11" \
+                -e 'NGINX_ENVSUBST_FILTER=^(WEB_LISTEN_HOST|WEB_CLIENT_PORT|GATEWAY_UPSTREAM|DNS_RESOLVER)$' \
+                "$@" \
+                "$web_image" nginx -t >/dev/null 2>&1; then
+                echo "预期 web-client 拒绝非法配置（${label}），但实际启动成功" >&2
+                exit 1
+            fi
+        }
+        assert_web_config_rejected "http scheme" -e "PUBLIC_ORIGIN=http://skynet.example.com"
+        assert_web_config_rejected "path in origin" -e "PUBLIC_ORIGIN=https://skynet.example.com/sub"
+        assert_web_config_rejected "wildcard host" -e "PUBLIC_ORIGIN=https://*.example.com"
+        assert_web_config_rejected "loopback origin" -e "PUBLIC_ORIGIN=https://localhost:8443"
+        assert_web_config_rejected "unsupported REAL_IP_HEADER" -e "PUBLIC_ORIGIN=https://skynet.example.com" -e "REAL_IP_HEADER=X-Real-IP"
+        assert_web_config_rejected "wide LOCAL_ENTRY_CIDR" -e "LOCAL_ENTRY_CIDR=10.42.0.0/16"
+
         ports=$(docker run --rm --label "io.skynet.test-project=$test_project" --network host "$test_image" node -e '
           const {createServer}=require("node:net");
-          const servers=[createServer(),createServer()];
+          const servers=[createServer(),createServer(),createServer(),createServer()];
           Promise.all(servers.map(s=>new Promise(resolve=>s.listen(0,"127.0.0.1",()=>resolve(s.address().port)))))
             .then(ports=>{console.log(ports.join(" "));servers.forEach(s=>s.close());});
         ')
         set -- $ports
-        web_port=$1; gw_port=$2
+        web_port=$1; gw_port=$2; ext_xff_port=$3; ext_cf_port=$4
         docker run -d --name "$ctr" --label "io.skynet.test-project=$test_project" --network host \
             -e "WEB_LISTEN_HOST=127.0.0.1" \
             -e "WEB_CLIENT_PORT=$web_port" \
@@ -109,6 +135,39 @@ case "${1:-}" in
         export SKYNET_WEB_ADDRESS="http://127.0.0.1:$web_port"
         export SKYNET_WEB_GATEWAY_PORT="$gw_port"
         run_browser web-browser-test.mjs --label "io.skynet.test-project=$test_project"
+
+        # 启动两套外网模式容器（XFF + 非标端口 :8443；CF-Connecting-IP + 大小写/:443 规范化），执行外网入口自动化验收。
+        docker run -d --name "$ctr_xff" --label "io.skynet.test-project=$test_project" --network host \
+            -e "WEB_LISTEN_HOST=0.0.0.0" \
+            -e "WEB_CLIENT_PORT=$ext_xff_port" \
+            -e "GATEWAY_UPSTREAM=127.0.0.1:$gw_port" \
+            -e "DNS_RESOLVER=127.0.0.11" \
+            -e "LOCAL_ENTRY_CIDR=127.0.0.1/32" \
+            -e "PUBLIC_ORIGIN=https://skynet.example.com:8443" \
+            -e "REAL_IP_HEADER=X-Forwarded-For" \
+            -e 'NGINX_ENVSUBST_FILTER=^(WEB_LISTEN_HOST|WEB_CLIENT_PORT|GATEWAY_UPSTREAM|DNS_RESOLVER)$' \
+            "$web_image" >/dev/null
+        docker run -d --name "$ctr_cf" --label "io.skynet.test-project=$test_project" --network host \
+            -e "WEB_LISTEN_HOST=0.0.0.0" \
+            -e "WEB_CLIENT_PORT=$ext_cf_port" \
+            -e "GATEWAY_UPSTREAM=127.0.0.1:$gw_port" \
+            -e "DNS_RESOLVER=127.0.0.11" \
+            -e "LOCAL_ENTRY_CIDR=127.0.0.1/32" \
+            -e "PUBLIC_ORIGIN=https://Example.com:443" \
+            -e "REAL_IP_HEADER=CF-Connecting-IP" \
+            -e 'NGINX_ENVSUBST_FILTER=^(WEB_LISTEN_HOST|WEB_CLIENT_PORT|GATEWAY_UPSTREAM|DNS_RESOLVER)$' \
+            "$web_image" >/dev/null
+        for c_pair in "${ctr_xff}:${ext_xff_port}" "${ctr_cf}:${ext_cf_port}"; do
+            c_name=${c_pair%:*}
+            c_port=${c_pair#*:}
+            for _ in $(seq 1 40); do
+                if docker exec "$c_name" nc -z 127.0.0.1 "$c_port" 2>/dev/null; then break; fi
+                sleep 0.1
+            done
+        done
+        run_browser web-external-access-test.mjs --label "io.skynet.test-project=$test_project" \
+            -e "SKYNET_EXT_XFF_PORT=$ext_xff_port" \
+            -e "SKYNET_EXT_CF_PORT=$ext_cf_port"
         ;;
     test-live)
         make -C server dev-image

@@ -1,3 +1,5 @@
+include /etc/nginx/conf.d/skynet-access-http.inc;
+
 map $http_host $web_entry_port {
     ~:(?<entry_port>[0-9]+)$ $entry_port;
     default 80;
@@ -30,6 +32,19 @@ map "$valid_test_host:$uri" $test_auth_ok {
     "1:/auth/logout" 1;
 }
 
+# 入口访问矩阵：非 local-entry 来源（如集群内沙盒 Pod）仅允许独立测试子域，一律拒绝本机主域与外网域。
+map "$from_local_entry:$loopback_host:$valid_test_host:$is_public_host" $host_allowed {
+    default 0;
+    "~^.:.:1:0$" 1;
+    "1:1:0:0" 1;
+    "1:0:0:1" 1;
+}
+
+map "$is_public_host:$public_proto_ok" $public_https_bad {
+    default 0;
+    "1:0" 1;
+}
+
 map $http_upgrade $agent_connection {
     default upgrade;
     "" close;
@@ -47,9 +62,22 @@ map $uri $web_allow_origin {
     default "";
 }
 
-# Web 入口的频率保护（本机入口由 local-entry 仅监听 127.0.0.1 转发；对外按客户端 IP 限流由外部反向代理/Ingress 承担）。
-limit_req_zone $binary_remote_addr zone=skynet_auth:10m rate=10r/s;
-limit_req_zone $binary_remote_addr zone=skynet_ws:10m rate=10r/s;
+# IPv4 按单地址、IPv6 按 /64 前缀归并限流，防止单户宽带轮换 IPv6 地址绕过限流。
+map $binary_remote_addr $ip_key {
+    default $binary_remote_addr;
+    "~(?s)^(.{8}).{8}$" $1;
+}
+
+# 外网域密码登录与注册叠加严格限流（12r/m），防止单 IP 打爆 Gateway 全局密码派生配额；本机模式不触发。
+map "$is_public_host:$uri" $password_key {
+    default "";
+    "1:/auth/login" $ip_key;
+    "1:/auth/register" $ip_key;
+}
+
+limit_req_zone $ip_key zone=skynet_auth:10m rate=10r/s;
+limit_req_zone $ip_key zone=skynet_ws:10m rate=10r/s;
+limit_req_zone $password_key zone=skynet_password:10m rate=12r/m;
 
 server {
     listen ${WEB_LISTEN_HOST}:${WEB_CLIENT_PORT};
@@ -59,9 +87,23 @@ server {
     resolver ${DNS_RESOLVER} valid=10s ipv6=off;
     set $gateway_upstream "${GATEWAY_UPSTREAM}";
 
-    if ($loopback_host = 0) { return 403; }
+    include /etc/nginx/conf.d/skynet-access-server.inc;
 
-    set $web_csp "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws://$http_host; worker-src 'self' blob:; frame-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'";
+    if ($host_allowed = 0) { return 403; }
+    if ($public_https_bad = 1) { return 403; }
+
+    set $expected_origin "$scheme://$http_host";
+    set $upstream_host $http_host;
+    set $upstream_proto $scheme;
+    set $ws_connect_url "ws://$http_host";
+    if ($is_public_host = 1) {
+        set $expected_origin $public_origin;
+        set $upstream_host $public_authority;
+        set $upstream_proto "https";
+        set $ws_connect_url "wss://$public_authority";
+    }
+
+    set $web_csp "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' $ws_connect_url; worker-src 'self' blob:; frame-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'";
     set $web_xfo "DENY";
     if ($uri = "/catalog-frame.html") {
         set $web_csp "default-src 'none'; script-src 'self' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; frame-ancestors 'self'";
@@ -77,6 +119,9 @@ server {
     add_header Content-Security-Policy $web_csp always;
 
     location = / {
+        if ($is_public_host = 1) {
+            rewrite ^ /index.html break;
+        }
         if ($valid_test_host = 1) {
             rewrite ^ /index.html break;
         }
@@ -90,18 +135,23 @@ server {
     location ^~ /auth/ {
         set $auth_ok 0;
         if ($host = "skynet-${web_entry_port}.localhost") { set $auth_ok 1; }
+        if ($is_public_host = 1) { set $auth_ok 1; }
         if ($uri = "/auth/test-ticket") { set $auth_ok 0; }
         if ($test_auth_ok = 1) { set $auth_ok 1; }
         if ($auth_ok = 0) { return 403; }
         if ($request_method != POST) { return 405; }
-        if ($http_origin != "$scheme://$http_host") { return 403; }
+        set $auth_origin_bad 0;
+        if ($http_origin != "") { set $auth_origin_bad 1; }
+        if ($http_origin = $expected_origin) { set $auth_origin_bad 0; }
+        if ($auth_origin_bad = 1) { return 403; }
+        limit_req zone=skynet_password burst=6 nodelay;
         limit_req zone=skynet_auth burst=30 nodelay;
         limit_req_status 429;
         proxy_pass http://$gateway_upstream;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
-        proxy_set_header Host $http_host;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Host $upstream_host;
+        proxy_set_header X-Forwarded-Proto $upstream_proto;
         proxy_buffering off;
     }
 
@@ -109,16 +159,20 @@ server {
         set $ws_host_ok 0;
         if ($host = "skynet-${web_entry_port}.localhost") { set $ws_host_ok 1; }
         if ($valid_test_host = 1) { set $ws_host_ok 1; }
+        if ($is_public_host = 1) { set $ws_host_ok 1; }
         if ($ws_host_ok = 0) { return 403; }
-        if ($http_origin != "$scheme://$http_host") { return 403; }
+        set $ws_origin_bad 0;
+        if ($http_origin != "") { set $ws_origin_bad 1; }
+        if ($http_origin = $expected_origin) { set $ws_origin_bad 0; }
+        if ($ws_origin_bad = 1) { return 403; }
         limit_req zone=skynet_ws burst=30 nodelay;
         limit_req_status 429;
         proxy_pass http://$gateway_upstream;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $agent_connection;
-        proxy_set_header Host $http_host;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Host $upstream_host;
+        proxy_set_header X-Forwarded-Proto $upstream_proto;
         proxy_read_timeout 86400s;
         proxy_buffering off;
     }
@@ -127,6 +181,7 @@ server {
         set $apps_host_ok 0;
         if ($host = "skynet-${web_entry_port}.localhost") { set $apps_host_ok 1; }
         if ($valid_test_host = 1) { set $apps_host_ok 1; }
+        if ($is_public_host = 1) { set $apps_host_ok 1; }
         if ($apps_host_ok = 0) { return 403; }
         set $apps_method_ok 0;
         if ($request_method = GET) { set $apps_method_ok 1; }
@@ -136,7 +191,7 @@ server {
         if ($apps_method_ok = 0) { return 405; }
         set $apps_origin_bad 0;
         if ($http_origin != "") { set $apps_origin_bad 1; }
-        if ($http_origin = "$scheme://$http_host") { set $apps_origin_bad 0; }
+        if ($http_origin = $expected_origin) { set $apps_origin_bad 0; }
         if ($apps_origin_bad = 1) { return 403; }
         if ($http_transfer_encoding !~* "^(|identity)$") { return 411; }
         # /apps/ 隐藏上游 Set-Cookie 及安全头后统一单次补发，防止第三方应用覆写 Cookie/CSP 并避免头重复。
@@ -152,8 +207,8 @@ server {
         client_max_body_size 64m;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
-        proxy_set_header Host $http_host;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Host $upstream_host;
+        proxy_set_header X-Forwarded-Proto $upstream_proto;
         proxy_request_buffering off;
         proxy_buffering off;
         proxy_read_timeout 300s;

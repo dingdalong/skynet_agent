@@ -613,10 +613,17 @@ export function parseDeployEnv(text) {
     return out;
 }
 
+export const PRESERVED_EXTERNAL_ENV_KEYS = [
+    "PUBLIC_ORIGIN",
+    "REAL_IP_HEADER",
+    "LOCAL_ENTRY_CIDR",
+];
+
 /**
  * 渲染 server/.deploy.env（仅存非机密部署拓扑与端口，绝不落盘密码或 Token）。
+ * 重跑向导时无损保留已有的外网入口参数（PUBLIC_ORIGIN / REAL_IP_HEADER / LOCAL_ENTRY_CIDR）。
  */
-export function renderDeployEnv(target) {
+export function renderDeployEnv(target, preservedEnv = {}) {
     const lines = [
         "# 由 ./server/setup-ui.sh 自动生成（请勿提交至 Git；机密凭据仅存入 K8s Secret）",
         `DEPLOY_MODE=${target.deployMode}`,
@@ -628,6 +635,17 @@ export function renderDeployEnv(target) {
     } else {
         lines.push(`MONGO_EGRESS_CIDRS=${target.mongo.egressCidrs.join(",")}`);
         lines.push(`GITEA_EGRESS_CIDRS=${target.gitea.egressCidrs.join(",")}`);
+    }
+    if (preservedEnv && typeof preservedEnv === "object") {
+        for (const key of PRESERVED_EXTERNAL_ENV_KEYS) {
+            const raw = preservedEnv[key];
+            if (typeof raw === "string") {
+                const value = raw.trim();
+                if (value && !/[\r\n]/.test(value)) {
+                    lines.push(`${key}=${value}`);
+                }
+            }
+        }
     }
     return `${lines.join("\n")}\n`;
 }
