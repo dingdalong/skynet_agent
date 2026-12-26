@@ -419,4 +419,97 @@ describe("Agent 项目文件管理与增量 .tar.gz 导出", function()
         local after_abort = service:handle_http_read(endpoint_ctx, "ar-abort")
         assert.is_not_nil(after_abort.error)
     end)
+
+    it("回滚落库未确认时如实返回失败、备份检查点 ID 与只读状态，部分失败亦保留备份 ID", function()
+        local error_code = require("error_code")
+        local Run = require("agent.run")
+        local rb_mode = "ok"
+        local record_fail = false
+        local published = 0
+
+        local rb_scope = Scope.new({
+            skynet = { now = function() return 100 end, fork = function(fn) fn() end },
+            ["skynet.crypt"] = {
+                randomkey = function() return "12345678" end,
+                hexencode = function() return "0123456789abcdef" end,
+            },
+            ["etc.cfg"] = { agent = { tools = { workspace_root = "/tmp/ws" } } },
+            ["agent.session"] = false,
+            ["agent.projects"] = {
+                cloud = function()
+                    return "/tmp/ws/proj", { id = "p-rb", cloud_project = "demo", storage_key = string.rep("a", 32) }
+                end,
+            },
+            ["agent.git_checkpoint"] = {
+                valid_id = function() return true end,
+                rollback = function()
+                    if rb_mode == "partial" then
+                        return {
+                            ok = false,
+                            partial = true,
+                            backup_checkpoint_id = "bak-partial-1",
+                            error = "回滚被未备份文件冲突阻止或执行中断",
+                        }
+                    end
+                    return {
+                        ok = true,
+                        backup_checkpoint_id = "bak-ok-1",
+                        restored_count = 3,
+                        deleted_count = 1,
+                    }
+                end,
+            },
+            log = { info = function() end, failure = function() end },
+        })
+        local ok_test, test_err = pcall(function()
+            local Session = require("agent.session")
+            local function make_sess()
+                return setmetatable({
+                    id = "s-rb",
+                    read_only = false,
+                    storage_failed = false,
+                    needs_workspace = false,
+                    cloud_project = "demo",
+                    project_id = "p-rb",
+                    saved_context = {},
+                    owner = { identity = { user_id = "alice" }, sessions = {} },
+                    record = function(self_s)
+                        if record_fail then
+                            self_s.storage_failed = true
+                            self_s.recovery_notice = "数据库写入未确认，请重新同步"
+                            error(Run.error("db_write_unconfirmed", "数据库写入未确认"), 0)
+                        end
+                    end,
+                    snapshot = function(self_s)
+                        return { read_only = self_s.storage_failed, recovery_notice = self_s.recovery_notice }
+                    end,
+                    _publish = function()
+                        published = published + 1
+                    end,
+                }, { __index = Session })
+            end
+
+            -- 1. checkout 部分失败时返回 backup_checkpoint_id
+            rb_mode = "partial"
+            local s1 = make_sess()
+            local r1 = s1:rollback_workspace("cp-1")
+            assert.are.equal(error_code.fail, r1.ret)
+            assert.are.equal("bak-partial-1", r1.backup_checkpoint_id)
+
+            -- 2. 文件已恢复但回滚事件落库未确认：返回 call_fail + backup_checkpoint_id + 计数 + 只读快照
+            rb_mode = "ok"
+            record_fail = true
+            local s2 = make_sess()
+            local r2 = s2:rollback_workspace("cp-1")
+            assert.are.equal(error_code.call_fail, r2.ret)
+            assert.are.equal("bak-ok-1", r2.backup_checkpoint_id)
+            assert.are.equal(3, r2.restored_count)
+            assert.are.equal(1, r2.deleted_count)
+            assert.is_true(s2.storage_failed)
+            assert.is_true(r2.chat_session.read_only)
+            assert.is_true(published >= 1)
+        end)
+        rb_scope:restore()
+        assert(ok_test, test_err)
+    end)
 end)

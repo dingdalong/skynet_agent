@@ -1299,8 +1299,10 @@ end
 
 ---将当前会话所属项目工作区一键回滚到指定检查点（自动先拍回滚前备份快照并向模型上下文追加环境事实提醒）。
 ---@param checkpoint_id string
+---@param expected_tree_id string?
+---@param rollback_opts table?
 ---@return table
-function AgentSession:rollback_workspace(checkpoint_id)
+function AgentSession:rollback_workspace(checkpoint_id, expected_tree_id, rollback_opts)
     if self.read_only or self.storage_failed then
         return failure(error_code.fail, "历史不完整，请另开会话")
     end
@@ -1330,13 +1332,24 @@ function AgentSession:rollback_workspace(checkpoint_id)
     local Workspace = require("agent.workspace")
     local repo_dir = Workspace.checkpoint_repo(config.tools.workspace_root, self.owner.identity.user_id, item
         .storage_key)
-    local ok_rb, res = pcall(GitCheckpoint.rollback, project_root, repo_dir, checkpoint_id)
+    local rb_opts = type(rollback_opts) == "table" and table.copy(rollback_opts) or {}
+    if expected_tree_id ~= nil then
+        rb_opts.expected_tree_id = expected_tree_id
+    end
+    local ok_rb, res = pcall(GitCheckpoint.rollback, project_root, repo_dir, checkpoint_id, rb_opts)
     if not ok_rb then
-        log.failure("agent.git_checkpoint", "rollback session=" .. self.id .. " cp=" .. checkpoint_id, res)
+        log.failure("agent.git_checkpoint", "rollback session=" .. self.id .. " cp=" .. checkpoint_id, Run.reason(res))
+        if Run.is_error(res) and res.code == "checkpoint_timeout" then
+            return failure(error_code.call_fail, "快照未完成，已保存部分进度，可直接重试", true)
+        end
         return failure(error_code.call_fail, "回滚代码失败，请稍后重试", true)
     end
     if not res or res.ok ~= true then
-        return failure(error_code.fail, (type(res) == "table" and res.error) or "目标检查点不存在或已过期")
+        local out = failure(error_code.fail, (type(res) == "table" and res.error) or "目标检查点不存在或已过期")
+        if type(res) == "table" and type(res.backup_checkpoint_id) == "string" and res.backup_checkpoint_id ~= "" then
+            out.backup_checkpoint_id = res.backup_checkpoint_id
+        end
+        return out
     end
 
     local now = now_ms()
@@ -1358,7 +1371,22 @@ function AgentSession:rollback_workspace(checkpoint_id)
         time = now,
     })
     if not saved then
-        log.failure("agent.git_checkpoint", "record_rollback session=" .. self.id, save_err)
+        log.failure("agent.git_checkpoint", "record_rollback session=" .. self.id .. " bak=" .. backup_id,
+            Run.reason(save_err))
+        self:_publish()
+        local out = failure(
+            error_code.call_fail,
+            string.format(
+                "工作区代码已回滚，但回滚记录写入数据库未确认，请重新同步后再操作（备份检查点：%s）",
+                backup_id
+            ),
+            false
+        )
+        out.chat_session = self:snapshot()
+        out.backup_checkpoint_id = backup_id
+        out.restored_count = restored_count
+        out.deleted_count = deleted_count
+        return out
     end
     local env_item = { role = "developer", source = "environment", content = note }
     if self.agent and type(self.agent.messages) == "table" then

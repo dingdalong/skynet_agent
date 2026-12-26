@@ -195,6 +195,12 @@ function Projects.finish(app)
         end
         if project.storage_key then
             release_container(app, project)
+            local repo_dir = workspace.checkpoint_repo(
+                config.tools.workspace_root,
+                app.identity.user_id,
+                project.storage_key
+            )
+            require("agent.git_checkpoint").remove_repo(repo_dir)
             workspace.remove(config.tools.workspace_root, app.identity.user_id, project.storage_key)
         end
         catalog.records[project_key(project.cloud_project)] = nil

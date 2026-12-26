@@ -209,6 +209,7 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
         local old_rb = GitCheckpoint.rollback(proj, repo, cp1.checkpoint_id, prune_opts)
         luassert.is_false(old_rb.ok)
         luassert.is_truthy(old_rb.error:find("不存在或已过期", 1, true))
+        write_text(proj .. "/main.lua", "v6-dirty\n")
         local latest_rb = GitCheckpoint.rollback(proj, repo, "cp-1000000000006-0006aaaa", prune_opts)
         luassert.is_true(latest_rb.ok)
     end)
@@ -500,5 +501,287 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
         luassert.is_true(Run.is_error(err_to))
         luassert.are.equal("checkpoint_timeout", err_to.code)
         luassert.is_truthy(err_to.message:find("快照未完成，已保存部分进度，可直接重试", 1, true))
+    end)
+
+    it("根目录与多级子目录 .gitignore（含 app/[id]、BOM、尾斜杠 dist/ 与父子取反）在连续回滚与撤回中完整保护 .env", function()
+        local key = string.rep("1", 31) .. "a"
+        local proj = Workspace.create(tmp_root, "alice", key)
+        local repo = Workspace.checkpoint_repo(tmp_root, "alice", key)
+
+        write_text(proj .. "/main.txt", "v1\n")
+        local cp1 = GitCheckpoint.create(proj, repo, "cp-1000000000001-ign00001", opts)
+
+        -- 检查点之后新增根目录（带 UTF-8 BOM）和多级子目录 .gitignore（含 Next.js 方括号目录、尾斜杠 dist/、父子取反）
+        write_text(proj .. "/.gitignore", "\239\187\191.env\r\n*.secret\r\n")
+        write_text(proj .. "/.env", "ROOT_ENV=1\n")
+        write_text(proj .. "/root.secret", "ROOT_SECRET=1\n")
+        write_text(proj .. "/backend/.gitignore", "dist/\n.env\n!keep.secret\n")
+        write_text(proj .. "/backend/.env", "BACKEND_ENV=2\n")
+        write_text(proj .. "/backend/dist/bundle.js", "DIST_BUILD\n")
+        write_text(proj .. "/backend/deep/dist/chunk.js", "DEEP_DIST\n")
+        write_text(proj .. "/backend/keep.secret", "KEEP_TRACKED=1\n")
+        write_text(proj .. "/app/[id]/.gitignore", ".env\n*.tmp\n")
+        write_text(proj .. "/app/[id]/.env", "ROUTE_ENV=3\n")
+        write_text(proj .. "/app/[id]/cache.tmp", "ROUTE_TMP=4\n")
+        write_text(proj .. "/app/[id]/page.tsx", "export default 1;\n")
+        write_text(proj .. "/main.txt", "v2\n")
+
+        -- 1. 回滚到 cp1：.gitignore 文件被移除，但所有被忽略的 .env 与 dist 保留在磁盘上
+        local rb1 = GitCheckpoint.rollback(proj, repo, cp1.checkpoint_id, opts)
+        luassert.is_true(rb1.ok, tostring(rb1.error))
+        luassert.are.equal("v1\n", read_text(proj .. "/main.txt"))
+        luassert.is_nil(lfs.symlinkattributes(proj .. "/.gitignore"))
+        luassert.is_nil(lfs.symlinkattributes(proj .. "/backend/.gitignore"))
+        luassert.is_nil(lfs.symlinkattributes(proj .. "/app/[id]/.gitignore"))
+        luassert.are.equal("ROOT_ENV=1\n", read_text(proj .. "/.env"))
+        luassert.are.equal("ROOT_SECRET=1\n", read_text(proj .. "/root.secret"))
+        luassert.are.equal("BACKEND_ENV=2\n", read_text(proj .. "/backend/.env"))
+        luassert.are.equal("DIST_BUILD\n", read_text(proj .. "/backend/dist/bundle.js"))
+        luassert.are.equal("DEEP_DIST\n", read_text(proj .. "/backend/deep/dist/chunk.js"))
+        luassert.are.equal("ROUTE_ENV=3\n", read_text(proj .. "/app/[id]/.env"))
+        luassert.are.equal("ROUTE_TMP=4\n", read_text(proj .. "/app/[id]/cache.tmp"))
+        -- 被父子取反放行的 keep.secret 属受控新增，已随回滚清理
+        luassert.is_nil(lfs.symlinkattributes(proj .. "/backend/keep.secret"))
+
+        -- 2. 撤回回滚（回滚到 bak1）：目标树多级 .gitignore 经 checkout-index + core.excludesFile 生效，.env 等绝不被误删
+        local undo = GitCheckpoint.rollback(proj, repo, rb1.backup_checkpoint_id, opts)
+        luassert.is_true(undo.ok, tostring(undo.error))
+        luassert.are.equal("v2\n", read_text(proj .. "/main.txt"))
+        luassert.are.equal("KEEP_TRACKED=1\n", read_text(proj .. "/backend/keep.secret"))
+        luassert.are.equal("ROOT_ENV=1\n", read_text(proj .. "/.env"))
+        luassert.are.equal("ROOT_SECRET=1\n", read_text(proj .. "/root.secret"))
+        luassert.are.equal("BACKEND_ENV=2\n", read_text(proj .. "/backend/.env"))
+        luassert.are.equal("DIST_BUILD\n", read_text(proj .. "/backend/dist/bundle.js"))
+        luassert.are.equal("DEEP_DIST\n", read_text(proj .. "/backend/deep/dist/chunk.js"))
+        luassert.are.equal("ROUTE_ENV=3\n", read_text(proj .. "/app/[id]/.env"))
+        luassert.are.equal("ROUTE_TMP=4\n", read_text(proj .. "/app/[id]/cache.tmp"))
+
+        -- 3. 再次回滚到 cp1：同样安全且所有忽略文件完好
+        local rb2 = GitCheckpoint.rollback(proj, repo, cp1.checkpoint_id, opts)
+        luassert.is_true(rb2.ok, tostring(rb2.error))
+        luassert.are.equal("v1\n", read_text(proj .. "/main.txt"))
+        luassert.are.equal("ROUTE_ENV=3\n", read_text(proj .. "/app/[id]/.env"))
+        luassert.are.equal("BACKEND_ENV=2\n", read_text(proj .. "/backend/.env"))
+    end)
+
+    it(".gitattributes 写 * text=auto 时 CRLF 在快照、备份与回滚中逐字节不变", function()
+        local key = string.rep("2", 31) .. "a"
+        local proj = Workspace.create(tmp_root, "alice", key)
+        local repo = Workspace.checkpoint_repo(tmp_root, "alice", key)
+
+        write_text(proj .. "/.gitattributes", "* text=auto\n*.txt eol=lf\n")
+        write_text(proj .. "/win.txt", "line1\r\nline2\r\n")
+        local cp1 = GitCheckpoint.create(proj, repo, "cp-1000000000001-crlf0001", opts)
+
+        write_text(proj .. "/win.txt", "changed1\r\nchanged2\r\n")
+        local rb = GitCheckpoint.rollback(proj, repo, cp1.checkpoint_id, opts)
+        luassert.is_true(rb.ok, tostring(rb.error))
+        luassert.are.equal("line1\r\nline2\r\n", read_text(proj .. "/win.txt"))
+
+        local undo = GitCheckpoint.rollback(proj, repo, rb.backup_checkpoint_id, opts)
+        luassert.is_true(undo.ok, tostring(undo.error))
+        luassert.are.equal("changed1\r\nchanged2\r\n", read_text(proj .. "/win.txt"))
+    end)
+
+    it("文件先受控后被加进 .gitignore：改动页不误报删除，回滚与撤回完整保留新旧内容", function()
+        local key = string.rep("3", 31) .. "a"
+        local proj = Workspace.create(tmp_root, "alice", key)
+        local repo = Workspace.checkpoint_repo(tmp_root, "alice", key)
+
+        write_text(proj .. "/cfg.local", "v1-tracked\n")
+        local cp1 = GitCheckpoint.create(proj, repo, "cp-1000000000001-lign0001", opts)
+
+        write_text(proj .. "/.gitignore", "cfg.local\n")
+        write_text(proj .. "/cfg.local", "v2-later-ignored\n")
+
+        local changes = GitCheckpoint.list_changes(proj, repo, cp1.checkpoint_id, opts)
+        local status_by_path = {}
+        for _, f in ipairs(changes.files) do status_by_path[f.path] = f.status end
+        luassert.are.equal("modified", status_by_path["cfg.local"])
+
+        local rb = GitCheckpoint.rollback(proj, repo, cp1.checkpoint_id, opts)
+        luassert.is_true(rb.ok, tostring(rb.error))
+        luassert.are.equal("v1-tracked\n", read_text(proj .. "/cfg.local"))
+
+        local undo = GitCheckpoint.rollback(proj, repo, rb.backup_checkpoint_id, opts)
+        luassert.is_true(undo.ok, tostring(undo.error))
+        luassert.are.equal("v2-later-ignored\n", read_text(proj .. "/cfg.local"))
+    end)
+
+    it("目标已有大文件/超200文件嵌套仓库/嵌套新文件/FIFO/不可读目录均原样保留并列入 skipped_paths", function()
+        local unistd = require("posix.unistd")
+        local stat = require("posix.sys.stat")
+        local key = string.rep("4", 31) .. "a"
+        local proj = Workspace.create(tmp_root, "alice", key)
+        local repo = Workspace.checkpoint_repo(tmp_root, "alice", key)
+        local small_opts = { skynet = false, max_file_bytes = 512 }
+
+        -- 目标检查点状态：普通文件与普通目录（含 210 个文件用于验证分批 assume-unchanged）
+        write_text(proj .. "/normal.txt", "normal-v1\n")
+        write_text(proj .. "/data/db", "small-v1")
+        write_text(proj .. "/pipe_target", "was-file-v1\n")
+        write_text(proj .. "/locked_dir/inside.txt", "locked-v1\n")
+        for i = 1, 210 do
+            write_text(string.format("%s/subrepo/f_%03d.txt", proj, i), "orig-" .. i .. "\n")
+        end
+        local cp1 = GitCheckpoint.create(proj, repo, "cp-1000000000001-skip0001", small_opts)
+
+        -- 演进为多种极端边界：
+        -- 1. data/ 被忽略且 data/db 长大超过上限
+        write_text(proj .. "/.gitignore", "data/\nsubrepo/\n")
+        write_text(proj .. "/data/db", string.rep("B", 1024))
+        -- 2. subrepo/ 变成嵌套子仓库且新建未跟踪文件（同时 subrepo/ 也被忽略）
+        Workspace.mkdir(proj .. "/subrepo/.git")
+        write_text(proj .. "/subrepo/f_001.txt", "subrepo-modified\n")
+        write_text(proj .. "/subrepo/brand_new.txt", "subrepo-new-file\n")
+        -- 3. pipe_target 被替换成有名管道 FIFO
+        assert(os.remove(proj .. "/pipe_target"))
+        assert(stat.mkfifo(proj .. "/pipe_target", tonumber("600", 8)))
+        -- 4. locked_dir 设为 chmod 000（UID 65532 下不可读目录）
+        assert(stat.chmod(proj .. "/locked_dir", 0))
+        -- 5. 普通受控文件改动
+        write_text(proj .. "/normal.txt", "normal-v2\n")
+
+        local ok_prev, prev = pcall(GitCheckpoint.list_changes, proj, repo, cp1.checkpoint_id, small_opts)
+        local ok_rb, rb = pcall(GitCheckpoint.rollback, proj, repo, cp1.checkpoint_id, small_opts)
+        pcall(stat.chmod, proj .. "/locked_dir", tonumber("755", 8))
+
+        luassert.is_true(ok_prev, tostring(prev))
+        luassert.is_true(ok_rb, tostring(rb))
+        luassert.is_true(rb.ok, tostring(rb.error))
+
+        -- 普通文件已还原
+        luassert.are.equal("normal-v1\n", read_text(proj .. "/normal.txt"))
+        -- 大文件、嵌套仓库旧文件与新文件、FIFO、不可读目录内文件均原样保留
+        luassert.are.equal(1024, #read_text(proj .. "/data/db"))
+        luassert.are.equal("subrepo-modified\n", read_text(proj .. "/subrepo/f_001.txt"))
+        luassert.are.equal("subrepo-new-file\n", read_text(proj .. "/subrepo/brand_new.txt"))
+        luassert.are.equal("named pipe", lfs.symlinkattributes(proj .. "/pipe_target", "mode"))
+        luassert.are.equal("locked-v1\n", read_text(proj .. "/locked_dir/inside.txt"))
+
+        -- skipped_paths 合并嵌套仓库为根目录 1 条，并包含大文件与 FIFO（非 root 下另含 locked_dir/）
+        local skipped_map = {}
+        local subrepo_entries = 0
+        for _, entry in ipairs(prev.skipped_paths or {}) do
+            skipped_map[entry.path] = entry.reason
+            if entry.path:find("subrepo", 1, true) then
+                subrepo_entries = subrepo_entries + 1
+            end
+        end
+        luassert.are.equal(1, subrepo_entries)
+        luassert.are.equal("nested_repo", skipped_map["subrepo/"])
+        luassert.are.equal("too_large", skipped_map["data/db"])
+        luassert.are.equal("special_file", skipped_map["pipe_target"])
+        if unistd.getuid() ~= 0 then
+            luassert.are.equal("unreadable", skipped_map["locked_dir/"])
+        end
+    end)
+
+    it("文件目录互换含未受控内容与被忽略软链父目录均拒绝，逐字节不变且不新增垃圾备份引用", function()
+        local key = string.rep("5", 31) .. "a"
+        local proj = Workspace.create(tmp_root, "alice", key)
+        local other = Workspace.create(tmp_root, "bob", key)
+        local repo = Workspace.checkpoint_repo(tmp_root, "alice", key)
+
+        write_text(proj .. "/target_file", "orig-file\n")
+        write_text(proj .. "/sub/a.txt", "orig-sub\n")
+        write_text(other .. "/outside.txt", "bob-data\n")
+        local cp1 = GitCheckpoint.create(proj, repo, "cp-1000000000001-conf0001", opts)
+
+        -- 1. 文件换为目录且内含忽略文件 -> 拒绝
+        assert(os.remove(proj .. "/target_file"))
+        write_text(proj .. "/target_file/secret.env", "KEEP_ME\n")
+        write_text(proj .. "/.gitignore", "*.env\n")
+        local rb1 = GitCheckpoint.rollback(proj, repo, cp1.checkpoint_id, opts)
+        luassert.is_false(rb1.ok)
+        luassert.are.equal("KEEP_ME\n", read_text(proj .. "/target_file/secret.env"))
+
+        -- 2. 目录换为被忽略的软链接 -> 拒绝且外部目录不受影响
+        rm_rf(proj .. "/target_file")
+        write_text(proj .. "/target_file", "orig-file\n")
+        rm_rf(proj .. "/sub")
+        assert(lfs.link(other, proj .. "/sub", true))
+        write_text(proj .. "/.gitignore", "sub\n")
+        local rb2 = GitCheckpoint.rollback(proj, repo, cp1.checkpoint_id, opts)
+        luassert.is_false(rb2.ok)
+        luassert.are.equal("link", lfs.symlinkattributes(proj .. "/sub", "mode"))
+        luassert.are.equal("bob-data\n", read_text(other .. "/outside.txt"))
+        luassert.is_nil(lfs.symlinkattributes(other .. "/a.txt"))
+    end)
+
+    it("501 个新增文件与重命名、空格/换行路径统计精确，且 expected_tree_id 不匹配时不产生垃圾备份", function()
+        local key = string.rep("6", 31) .. "a"
+        local proj = Workspace.create(tmp_root, "alice", key)
+        local repo = Workspace.checkpoint_repo(tmp_root, "alice", key)
+
+        write_text(proj .. "/old_name.txt", "same-content-for-rename-detection\nline2\nline3\n")
+        write_text(proj .. "/keep.txt", "v1\n")
+        local cp1 = GitCheckpoint.create(proj, repo, "cp-1000000000001-stat0001", opts)
+
+        -- 新增 501 个文件（含空格、尾随空格、换行）+ 重命名 1 个文件
+        for i = 1, 498 do
+            write_text(string.format("%s/add_%03d.txt", proj, i), "x\n")
+        end
+        write_text(proj .. "/space name.txt", "sp\n")
+        write_text(proj .. "/trailing .txt", "tr\n")
+        write_text(proj .. "/new\nline.txt", "nl\n")
+        assert(os.rename(proj .. "/old_name.txt", proj .. "/new_name.txt"))
+
+        local prev = GitCheckpoint.list_changes(proj, repo, cp1.checkpoint_id, opts)
+        luassert.is_true(prev.truncated)
+        luassert.are.equal(500, #prev.files)
+        -- 501 个新增 + 1 个重命名（计 1 还原 + 1 移除） => restored=1, deleted=502
+        luassert.are.equal(1, prev.restored_count)
+        luassert.are.equal(502, prev.deleted_count)
+        luassert.is_truthy(prev.tree_id and prev.tree_id:match("^[0-9a-f]+$") and #prev.tree_id == 40)
+
+        -- expected_tree_id 不匹配必须拒绝且不新增 bak-* 引用
+        local stale_rb = GitCheckpoint.rollback(proj, repo, cp1.checkpoint_id, {
+            skynet = false,
+            expected_tree_id = string.rep("0", 40),
+        })
+        luassert.is_false(stale_rb.ok)
+        luassert.is_true(stale_rb.stale)
+        local after_stale = GitCheckpoint.list_changes(proj, repo, cp1.checkpoint_id, opts)
+        luassert.are.equal(1, #after_stale.checkpoints)
+
+        -- 携带正确 expected_tree_id 回滚成功，计数与预览一致
+        local rb = GitCheckpoint.rollback(proj, repo, cp1.checkpoint_id, {
+            skynet = false,
+            expected_tree_id = prev.tree_id,
+        })
+        luassert.is_true(rb.ok, tostring(rb.error))
+        luassert.are.equal(1, rb.restored_count)
+        luassert.are.equal(502, rb.deleted_count)
+        luassert.are.equal("same-content-for-rename-detection\nline2\nline3\n", read_text(proj .. "/old_name.txt"))
+        luassert.is_nil(lfs.symlinkattributes(proj .. "/new_name.txt"))
+        luassert.is_nil(lfs.symlinkattributes(proj .. "/new\nline.txt"))
+
+        -- 无改动再次回滚直接拒绝且不新增多余备份
+        local no_chg = GitCheckpoint.rollback(proj, repo, cp1.checkpoint_id, opts)
+        luassert.is_false(no_chg.ok)
+        luassert.is_true(no_chg.no_changes)
+    end)
+
+    it("GitCheckpoint.remove_repo 持锁安全删除影子库，后续查询返回不存在且绝不复活僵尸目录", function()
+        local key = string.rep("7", 31) .. "a"
+        local proj = Workspace.create(tmp_root, "alice", key)
+        local repo = Workspace.checkpoint_repo(tmp_root, "alice", key)
+        write_text(proj .. "/a.txt", "v1\n")
+        GitCheckpoint.create(proj, repo, "cp-1000000000001-rm000001", opts)
+        luassert.are.equal("directory", lfs.symlinkattributes(repo, "mode"))
+
+        GitCheckpoint.remove_repo(repo)
+        luassert.is_nil(lfs.symlinkattributes(repo))
+
+        -- 查询已删除的影子库不得重建目录
+        local list_res = GitCheckpoint.list_changes(proj, repo, "", opts)
+        luassert.is_false(list_res.has_baseline)
+        luassert.is_nil(lfs.symlinkattributes(repo))
+
+        local diff_res = GitCheckpoint.file_diff(proj, repo, "a.txt", "", opts)
+        luassert.is_false(diff_res.ok)
+        luassert.is_true(diff_res.not_found)
+        luassert.is_nil(lfs.symlinkattributes(repo))
     end)
 end)

@@ -12,11 +12,16 @@ local GitCheckpoint = {
     MAX_DIFF_BYTES = 128 * 1024,
     MAX_LIST_BYTES = 16 * 1024 * 1024,
     MAX_CHANGED_FILES = 500,
+    MAX_SKIPPED_PATHS = 500,
     DEFAULT_TIMEOUT_MS = 30000,
     GIT_SANDBOX_PATH = "/usr/local/libexec/git-sandbox",
 }
 
 local ZERO_OID = string.rep("0", 40)
+local BATCH_PATH_LIMIT = 200
+local ATTRIBUTES_CONTENT = "* -text -eol -ident -filter -working-tree-encoding\n"
+local ERRNO_EPERM = 1
+local ERRNO_EACCES = 13
 
 local HARD_EXCLUDE_PATHSPECS = {
     ":(exclude,glob).git",
@@ -73,6 +78,130 @@ local FILE_GUARD_MT = {
 ---@return table
 local function file_guard(path, remove_lock)
     return setmetatable({ path = path, remove_lock = remove_lock == true }, FILE_GUARD_MT)
+end
+
+---@param path string
+local function remove_tree(path)
+    local info = lfs.symlinkattributes(path)
+    if not info then return end
+    if info.mode == "directory" then
+        if info.permissions and info.permissions:sub(1, 3) ~= "rwx" then
+            pcall(filesystem.make_directory_removable, path)
+        end
+        local ok_dir, iter, dir_obj = pcall(lfs.dir, path)
+        if ok_dir then
+            for name in iter, dir_obj do
+                if name ~= "." and name ~= ".." then
+                    remove_tree(path .. "/" .. name)
+                end
+            end
+        end
+        pcall(lfs.rmdir, path)
+    else
+        pcall(os.remove, path)
+    end
+end
+
+local DIR_GUARD_MT = {
+    __close = function(guard)
+        local path = guard.path
+        if type(path) == "string" and path ~= "" then
+            remove_tree(path)
+        end
+    end,
+}
+
+---@param path string
+---@return table
+local function dir_guard(path)
+    return setmetatable({ path = path }, DIR_GUARD_MT)
+end
+
+---在影子库 info/attributes 禁用换行与属性转换（优先级高于工作区任意 .gitattributes）。
+---@param repo_dir string
+local function ensure_attributes(repo_dir)
+    local info_dir = repo_dir .. "/info"
+    Workspace.mkdir(info_dir)
+    local attr_path = info_dir .. "/attributes"
+    local f = io.open(attr_path, "rb")
+    if f then
+        local current = f:read("a")
+        f:close()
+        if current == ATTRIBUTES_CONTENT then return end
+    end
+    filesystem.atomic_write(attr_path, ATTRIBUTES_CONTENT, false)
+end
+
+---@param value any
+---@return boolean
+local function valid_oid(value)
+    return type(value) == "string" and #value == 40 and value:match("^[0-9a-f]+$") ~= nil
+end
+
+---@param dir string
+---@return string
+local function escape_gitignore_dir(dir)
+    return (dir:gsub("([\\#%*?%[%]])", "\\%1"))
+end
+
+---剥离行末未转义的空格/制表符（保留 `\ ` 转义的尾随空格）。
+---@param line string
+---@return string
+local function strip_unescaped_trailing_space(line)
+    local last = #line
+    while last > 0 do
+        local ch = line:sub(last, last)
+        if ch ~= " " and ch ~= "\t" then break end
+        -- 统计紧邻前面的连续反斜杠数量：奇数表示被转义，须保留。
+        local bs = 0
+        local p = last - 1
+        while p > 0 and line:sub(p, p) == "\\" do
+            bs = bs + 1
+            p = p - 1
+        end
+        if bs % 2 == 1 then break end
+        last = last - 1
+    end
+    return line:sub(1, last)
+end
+
+---将子目录 .gitignore 的全部有效规则转写为根级 core.excludesFile 规则。
+---@param dir string 空串表示根目录
+---@param content string
+---@param out string[]
+local function rewrite_gitignore_lines(dir, content, out)
+    if content:sub(1, 3) == "\239\187\191" then
+        content = content:sub(4)
+    end
+    content = content:gsub("\r\n", "\n"):gsub("\r", "\n")
+    local escaped_dir = dir ~= "" and escape_gitignore_dir(dir) or ""
+    for raw_line in (content .. "\n"):gmatch("(.-)\n") do
+        if raw_line ~= "" and raw_line:sub(1, 1) ~= "#" then
+            local line = strip_unescaped_trailing_space(raw_line)
+            if line ~= "" then
+                if dir == "" then
+                    out[#out + 1] = line
+                else
+                    local neg, body = "", line
+                    if line:sub(1, 1) == "!" then
+                        neg = "!"
+                        body = line:sub(2)
+                    end
+                    if body ~= "" then
+                        local trimmed = body:sub(-1) == "/" and body:sub(1, -2) or body
+                        if body:sub(1, 1) == "/" or trimmed:find("/", 1, true) then
+                            local rel = body:sub(1, 1) == "/" and body:sub(2) or body
+                            if rel ~= "" then
+                                out[#out + 1] = neg .. "/" .. escaped_dir .. "/" .. rel
+                            end
+                        else
+                            out[#out + 1] = neg .. "/" .. escaped_dir .. "/**/" .. body
+                        end
+                    end
+                end
+            end
+        end
+    end
 end
 
 ---清理强杀遗留在影子库中的共享锁文件（须在 repo_lock 内调用）。
@@ -237,6 +366,10 @@ local function run_git(project_root, repo_dir, git_args, opts)
         argv[#argv + 1] = "-c"
         argv[#argv + 1] = "core.bare=false"
     end
+    if type(opts.excludes_file) == "string" and opts.excludes_file ~= "" then
+        argv[#argv + 1] = "-c"
+        argv[#argv + 1] = "core.excludesFile=" .. opts.excludes_file
+    end
     for i = 1, #git_args do
         argv[#argv + 1] = git_args[i]
     end
@@ -296,16 +429,19 @@ local function ensure_repo(project_root, repo_dir, opts)
         })
         assert(ok, "初始化影子 Git 仓库失败: " .. stderr)
     end
+    ensure_attributes(repo_dir)
 end
 
 ---@param project_root string
 ---@param repo_dir string
 ---@param ref string
+---@param suffix string?
 ---@param opts table?
 ---@return string?
-local function resolve_ref(project_root, repo_dir, ref, opts)
+local function resolve_ref(project_root, repo_dir, ref, opts, suffix)
     if not lfs.symlinkattributes(repo_dir .. "/HEAD") then return nil end
-    local ok, stdout = run_git(project_root, repo_dir, { "rev-parse", "--verify", "--quiet", ref .. "^{commit}" }, {
+    local spec = ref .. (suffix or "^{commit}")
+    local ok, stdout = run_git(project_root, repo_dir, { "rev-parse", "--verify", "--quiet", spec }, {
         with_work_tree = false,
         git_sandbox = opts and opts.git_sandbox,
         skynet = opts and opts.skynet,
@@ -369,6 +505,7 @@ local function collect_untracked_excludes(project_root, repo_dir, index_file, op
     end
     local ok_ls, ls_out, ls_err, _, ls_timeout = run_git(project_root, repo_dir, ls_args, {
         index_file = index_file,
+        excludes_file = opts and opts.excludes_file,
         max_bytes = max_list_bytes,
         check_truncation = true,
         timeout_ms = opts and opts.timeout_ms,
@@ -399,6 +536,303 @@ local function collect_untracked_excludes(project_root, repo_dir, index_file, op
         end
     end
     return excludes
+end
+
+---从已 read-tree 的目标索引中批量导出全部 .gitignore（含子目录）并转写为单一 core.excludesFile。
+---@param project_root string
+---@param repo_dir string
+---@param index_file string
+---@param cached_paths string[]
+---@param opts table?
+---@return string? excludes_file
+local function build_target_excludes_file(project_root, repo_dir, index_file, cached_paths, opts)
+    local gi_paths = {}
+    for _, p in ipairs(cached_paths) do
+        if p == ".gitignore" or p:sub(-11) == "/.gitignore" then
+            gi_paths[#gi_paths + 1] = p
+        end
+    end
+    if #gi_paths == 0 then return nil end
+
+    -- 按目录深度从浅到深排序，保持 Git 父子目录覆盖优先级一致。
+    table.sort(gi_paths, function(a, b)
+        local _, da = a:gsub("/", "")
+        local _, db = b:gsub("/", "")
+        if da ~= db then return da < db end
+        return a < b
+    end)
+
+    local export_dir = repo_dir .. "/tmp/gi." .. GitCheckpoint.generate_id("gi")
+    Workspace.mkdir(export_dir)
+    local _export_guard <close> = dir_guard(export_dir)
+    local _ = _export_guard
+
+    local prefix = export_dir .. "/"
+    for start_idx = 1, #gi_paths, BATCH_PATH_LIMIT do
+        local args = { "checkout-index", "--prefix=" .. prefix, "--" }
+        local end_idx = math.min(#gi_paths, start_idx + BATCH_PATH_LIMIT - 1)
+        for i = start_idx, end_idx do
+            args[#args + 1] = gi_paths[i]
+        end
+        local ok_coi, _, err_coi, _, to_coi = run_git(project_root, repo_dir, args, {
+            index_file = index_file,
+            timeout_ms = opts and opts.timeout_ms,
+            git_sandbox = opts and opts.git_sandbox,
+            skynet = opts and opts.skynet,
+            launcher = opts and opts.launcher,
+        })
+        check_git_ok(ok_coi, to_coi, "读取目标检查点忽略规则失败", err_coi)
+    end
+
+    local rewritten = {}
+    for _, p in ipairs(gi_paths) do
+        local exported = prefix .. p
+        local attr = lfs.symlinkattributes(exported)
+        if attr and attr.mode == "file" then
+            local f = io.open(exported, "rb")
+            if f then
+                local content = f:read("a") or ""
+                f:close()
+                local dir = p == ".gitignore" and "" or p:sub(1, -12)
+                rewrite_gitignore_lines(dir, content, rewritten)
+            end
+        end
+    end
+    if #rewritten == 0 then return nil end
+
+    local excludes_file = repo_dir .. "/tmp/excludes." .. GitCheckpoint.generate_id("ex")
+    filesystem.atomic_write(excludes_file, table.concat(rewritten, "\n") .. "\n", false)
+    return excludes_file
+end
+
+---检查目标已有路径的父目录是否为嵌套子仓库或不可读目录（带目录缓存）。
+---@param project_root string
+---@param rel_path string
+---@param cache table<string, { kind: string, root: string? }>
+---@return { kind: string, root: string? }
+local function inspect_cached_ancestors(project_root, rel_path, cache)
+    local parent = rel_path:match("^(.*)/[^/]+$")
+    if not parent or parent == "" then
+        return { kind = "ok" }
+    end
+    local cached = cache[parent]
+    if cached then return cached end
+
+    local upper = inspect_cached_ancestors(project_root, parent, cache)
+    if upper.kind == "nested_repo" or upper.kind == "unreadable" then
+        cache[parent] = upper
+        return upper
+    end
+
+    local abs_dir = project_root .. "/" .. parent
+    local attr, _, err_no = lfs.symlinkattributes(abs_dir)
+    local res
+    if not attr then
+        if err_no == ERRNO_EACCES or err_no == ERRNO_EPERM then
+            res = { kind = "unreadable", root = parent .. "/" }
+        else
+            res = { kind = "ok" }
+        end
+    elseif attr.mode == "directory" then
+        if lfs.symlinkattributes(abs_dir .. "/.git") ~= nil then
+            res = { kind = "nested_repo", root = parent .. "/" }
+        elseif not is_accessible_dir(abs_dir) then
+            res = { kind = "unreadable", root = parent .. "/" }
+        else
+            res = { kind = "ok" }
+        end
+    else
+        res = { kind = "ok" }
+    end
+    cache[parent] = res
+    return res
+end
+
+---三步法建树（供预览与回滚共用）：基于目标检查点建树，保护多级 .gitignore、大文件、嵌套仓库、不可读项与特殊文件。
+---@param project_root string
+---@param repo_dir string
+---@param target_commit string
+---@param index_file string
+---@param opts table?
+---@return { tree: string, skipped_paths: table[], skipped_total: integer, skipped_truncated: boolean }
+local function snapshot_against_target(project_root, repo_dir, target_commit, index_file, opts)
+    local max_file_bytes = (type(opts) == "table" and tonumber(opts.max_file_bytes))
+        or GitCheckpoint.MAX_TRACKED_FILE_BYTES
+    local max_list_bytes = (type(opts) == "table" and tonumber(opts.max_list_bytes))
+        or GitCheckpoint.MAX_LIST_BYTES
+    local max_skipped = (type(opts) == "table" and tonumber(opts.max_skipped_paths))
+        or GitCheckpoint.MAX_SKIPPED_PATHS
+
+    pcall(os.remove, index_file)
+    pcall(os.remove, index_file .. ".lock")
+
+    local base_run_opts = {
+        index_file = index_file,
+        timeout_ms = opts and opts.timeout_ms,
+        git_sandbox = opts and opts.git_sandbox,
+        skynet = opts and opts.skynet,
+        launcher = opts and opts.launcher,
+    }
+
+    -- 1. 先载入目标检查点树，使后来被加进 .gitignore 的原受控文件仍保持追踪并可安全备份与还原。
+    local ok_rt, _, err_rt, _, to_rt = run_git(project_root, repo_dir, { "read-tree", target_commit }, base_run_opts)
+    check_git_ok(ok_rt, to_rt, "载入目标检查点索引失败", err_rt)
+
+    local ok_cached, cached_out, err_cached, _, to_cached = run_git(
+        project_root,
+        repo_dir,
+        { "ls-files", "--cached", "-z" },
+        {
+            index_file = index_file,
+            max_bytes = max_list_bytes,
+            check_truncation = true,
+            timeout_ms = opts and opts.timeout_ms,
+            git_sandbox = opts and opts.git_sandbox,
+            skynet = opts and opts.skynet,
+            launcher = opts and opts.launcher,
+        }
+    )
+    check_git_ok(ok_cached, to_cached, "读取目标检查点路径清单失败", err_cached)
+    local cached_paths = split_nul_paths(cached_out)
+
+    -- 2. 批量导出并转写目标检查点各级 .gitignore，通过 core.excludesFile 叠加保护 .env 等文件。
+    local excludes_file = build_target_excludes_file(project_root, repo_dir, index_file, cached_paths, opts)
+    local _excl_guard <close> = file_guard(excludes_file or "", false)
+    local _ = _excl_guard
+
+    -- 3a. 扫描目标已有路径：对超限大文件、嵌套仓库、不可读文件/目录、FIFO 等特殊类型分批标记 --assume-unchanged。
+    local assume_unchanged = {}
+    local skipped_paths = {}
+    local skipped_seen = {}
+    local skipped_total = 0
+    local skipped_truncated = false
+    local ancestor_cache = {}
+
+    local function record_skipped(display_path, reason)
+        if skipped_seen[display_path] then return end
+        skipped_seen[display_path] = true
+        skipped_total = skipped_total + 1
+        if #skipped_paths < max_skipped then
+            skipped_paths[#skipped_paths + 1] = { path = display_path, reason = reason }
+        else
+            skipped_truncated = true
+        end
+    end
+
+    for _, rel in ipairs(cached_paths) do
+        local anc = inspect_cached_ancestors(project_root, rel, ancestor_cache)
+        if anc.kind == "nested_repo" or anc.kind == "unreadable" then
+            assume_unchanged[#assume_unchanged + 1] = rel
+            record_skipped(anc.root, anc.kind)
+        else
+            local abs_path = project_root .. "/" .. rel
+            local attr, _, err_no = lfs.symlinkattributes(abs_path)
+            if not attr then
+                if err_no == ERRNO_EACCES or err_no == ERRNO_EPERM then
+                    assume_unchanged[#assume_unchanged + 1] = rel
+                    record_skipped(rel, "unreadable")
+                end
+            elseif attr.mode == "file" then
+                if (attr.size or 0) > max_file_bytes then
+                    assume_unchanged[#assume_unchanged + 1] = rel
+                    record_skipped(rel, "too_large")
+                elseif not is_readable_file(abs_path) then
+                    assume_unchanged[#assume_unchanged + 1] = rel
+                    record_skipped(rel, "unreadable")
+                end
+            elseif attr.mode == "directory" then
+                if lfs.symlinkattributes(abs_path .. "/.git") ~= nil then
+                    assume_unchanged[#assume_unchanged + 1] = rel
+                    record_skipped(rel .. "/", "nested_repo")
+                elseif not is_accessible_dir(abs_path) then
+                    assume_unchanged[#assume_unchanged + 1] = rel
+                    record_skipped(rel .. "/", "unreadable")
+                end
+            elseif attr.mode ~= "link" then
+                assume_unchanged[#assume_unchanged + 1] = rel
+                record_skipped(rel, "special_file")
+            end
+        end
+    end
+
+    for start_idx = 1, #assume_unchanged, BATCH_PATH_LIMIT do
+        local args = { "update-index", "--assume-unchanged", "--" }
+        local end_idx = math.min(#assume_unchanged, start_idx + BATCH_PATH_LIMIT - 1)
+        for i = start_idx, end_idx do
+            args[#args + 1] = assume_unchanged[i]
+        end
+        local ok_ui, _, err_ui, _, to_ui = run_git(project_root, repo_dir, args, base_run_opts)
+        check_git_ok(ok_ui, to_ui, "标记未还原保护路径失败", err_ui)
+    end
+
+    -- 3b. 扫描未跟踪路径：凡上级目录含 .git 或不可读、或自身超限/不可读/特殊类型，逐路径排除。
+    local untracked_opts = {
+        max_file_bytes = max_file_bytes,
+        max_list_bytes = max_list_bytes,
+        excludes_file = excludes_file,
+        timeout_ms = opts and opts.timeout_ms,
+        git_sandbox = opts and opts.git_sandbox,
+        skynet = opts and opts.skynet,
+        launcher = opts and opts.launcher,
+    }
+    local dynamic_excludes = collect_untracked_excludes(project_root, repo_dir, index_file, untracked_opts)
+
+    local ps_items = { "." }
+    for i = 1, #HARD_EXCLUDE_PATHSPECS do
+        ps_items[#ps_items + 1] = HARD_EXCLUDE_PATHSPECS[i]
+    end
+    for i = 1, #dynamic_excludes do
+        ps_items[#ps_items + 1] = ":(top,exclude,literal)" .. dynamic_excludes[i]
+    end
+
+    local ps_file = repo_dir .. "/tmp/pathspec." .. GitCheckpoint.generate_id("ps")
+    local _ps_guard <close> = file_guard(ps_file, false)
+    local _ = _ps_guard
+    filesystem.atomic_write(ps_file, table.concat(ps_items, "\0") .. "\0", false)
+
+    local ok_add, _, err_add, _, to_add = run_git(
+        project_root,
+        repo_dir,
+        { "add", "-A", "--pathspec-from-file=" .. ps_file, "--pathspec-file-nul" },
+        {
+            index_file = index_file,
+            excludes_file = excludes_file,
+            timeout_ms = opts and opts.timeout_ms,
+            git_sandbox = opts and opts.git_sandbox,
+            skynet = opts and opts.skynet,
+            launcher = opts and opts.launcher,
+        }
+    )
+    check_git_ok(ok_add, to_add, "暂存项目工作区失败", err_add)
+
+    -- 硬排除兜底校验：仅查硬排除目录，断言结果为空。
+    local check_args = { "ls-files", "-s", "-z", "--" }
+    for i = 1, #HARD_EXCLUDE_CHECK_PATHSPECS do
+        check_args[#check_args + 1] = HARD_EXCLUDE_CHECK_PATHSPECS[i]
+    end
+    local ok_chk, chk_out, err_chk, _, to_chk = run_git(project_root, repo_dir, check_args, {
+        index_file = index_file,
+        max_bytes = 64 * 1024,
+        check_truncation = true,
+        timeout_ms = opts and opts.timeout_ms,
+        git_sandbox = opts and opts.git_sandbox,
+        skynet = opts and opts.skynet,
+        launcher = opts and opts.launcher,
+    })
+    check_git_ok(ok_chk, to_chk, "校验检查点硬排除边界失败", err_chk)
+    assert(chk_out == "", "检查点索引意外收录了受保护排除目录")
+
+    local ok_tree, tree_out, err_tree, _, to_tree = run_git(project_root, repo_dir, { "write-tree" }, base_run_opts)
+    check_git_ok(ok_tree, to_tree, "写入快照树对象失败", err_tree)
+    local tree_hash = assert(tree_out:match("^%s*([0-9a-f]+)%s*$"), "无效的树对象哈希")
+    assert(valid_oid(tree_hash), "无效的树对象哈希")
+
+    return {
+        tree = tree_hash,
+        skipped_paths = skipped_paths,
+        skipped_total = skipped_total,
+        skipped_truncated = skipped_truncated,
+    }
 end
 
 ---@param project_root string
@@ -583,53 +1017,61 @@ function GitCheckpoint.create(project_root, repo_dir, checkpoint_id, opts)
     end)
 end
 
----解析 `git diff --name-status -z` 与 `--numstat -z` 输出，合并生成改动文件清单。
+---严格解析 `git diff --name-status -z -M` 与 `--numstat -z -M` 输出，在 500 行列表裁剪前完成全量计数与行数汇总。
 ---@param name_status_raw string
 ---@param numstat_raw string
----@return table[], integer, integer, boolean
+---@return table[], integer, integer, boolean, integer, integer
 local function parse_changes(name_status_raw, numstat_raw)
+    if name_status_raw ~= "" then
+        assert(name_status_raw:sub(-1) == "\0", "name-status 输出不完整，已拒绝")
+    end
+    if numstat_raw ~= "" then
+        assert(numstat_raw:sub(-1) == "\0", "numstat 输出不完整，已拒绝")
+    end
+
     local stats_by_path = {}
+    local numstat_count = 0
     do
         local pos, len = 1, #numstat_raw
         while pos <= len do
             local nul = numstat_raw:find("\0", pos, true)
-            if not nul then break end
+            assert(nul, "numstat 输出残缺，已拒绝")
             local entry = numstat_raw:sub(pos, nul - 1)
             pos = nul + 1
             local add_s, del_s, path = entry:match("^([^\t]+)\t([^\t]+)\t(.*)$")
-            if add_s and del_s then
-                if path == "" then
-                    -- 重命名格式在 -z 下为 "add\tdel\t\0old\0new\0"
-                    local old_end = numstat_raw:find("\0", pos, true)
-                    local new_end = old_end and numstat_raw:find("\0", old_end + 1, true)
-                    if old_end and new_end then
-                        path = numstat_raw:sub(old_end + 1, new_end - 1)
-                        pos = new_end + 1
-                    end
-                end
-                if path ~= "" then
-                    local binary = add_s == "-" or del_s == "-"
-                    stats_by_path[path] = {
-                        additions = binary and 0 or (tonumber(add_s) or 0),
-                        deletions = binary and 0 or (tonumber(del_s) or 0),
-                        binary = binary,
-                    }
-                end
+            assert(add_s and del_s, "numstat 条目格式无效，已拒绝")
+            if path == "" then
+                -- 重命名格式在 -z 下为 "add\tdel\t\0old\0new\0"
+                local old_end = numstat_raw:find("\0", pos, true)
+                local new_end = old_end and numstat_raw:find("\0", old_end + 1, true)
+                assert(old_end and new_end, "numstat 重命名条目不完整，已拒绝")
+                path = numstat_raw:sub(old_end + 1, new_end - 1)
+                pos = new_end + 1
             end
+            assert(path ~= "", "numstat 缺少文件路径，已拒绝")
+            local binary = add_s == "-" or del_s == "-"
+            stats_by_path[path] = {
+                additions = binary and 0 or (tonumber(add_s) or 0),
+                deletions = binary and 0 or (tonumber(del_s) or 0),
+                binary = binary,
+            }
+            numstat_count = numstat_count + 1
         end
     end
 
     local files = {}
     local total_add, total_del = 0, 0
+    local restored_count, deleted_count = 0, 0
+    local ns_count = 0
     local truncated = false
     local pos, len = 1, #name_status_raw
     while pos <= len do
         local nul = name_status_raw:find("\0", pos, true)
-        if not nul then break end
+        assert(nul, "name-status 条目残缺，已拒绝")
         local code = name_status_raw:sub(pos, nul - 1)
         pos = nul + 1
         local p1_end = name_status_raw:find("\0", pos, true)
-        if not p1_end then break end
+        assert(p1_end, "name-status 缺少路径，已拒绝")
         local p1 = name_status_raw:sub(pos, p1_end - 1)
         pos = p1_end + 1
 
@@ -637,7 +1079,7 @@ local function parse_changes(name_status_raw, numstat_raw)
         local head = code:sub(1, 1)
         if head == "R" or head == "C" then
             local p2_end = name_status_raw:find("\0", pos, true)
-            if not p2_end then break end
+            assert(p2_end, "name-status 缺少重命名目标路径，已拒绝")
             old_path = p1
             path = name_status_raw:sub(pos, p2_end - 1)
             pos = p2_end + 1
@@ -650,7 +1092,19 @@ local function parse_changes(name_status_raw, numstat_raw)
             status, path = "modified", p1
         end
 
-        local stat = stats_by_path[path] or { additions = 0, deletions = 0, binary = false }
+        if status == "added" then
+            deleted_count = deleted_count + 1
+        elseif status == "renamed" then
+            -- 重命名在回滚时还原旧路径并移除新路径，各计一次；展示仍合并为一行。
+            restored_count = restored_count + 1
+            deleted_count = deleted_count + 1
+        else
+            restored_count = restored_count + 1
+        end
+
+        local stat = stats_by_path[path]
+        assert(stat ~= nil, "改动统计与路径列表不一致，已拒绝")
+        ns_count = ns_count + 1
         total_add = total_add + stat.additions
         total_del = total_del + stat.deletions
         if #files < GitCheckpoint.MAX_CHANGED_FILES then
@@ -666,7 +1120,45 @@ local function parse_changes(name_status_raw, numstat_raw)
             truncated = true
         end
     end
-    return files, total_add, total_del, truncated
+    assert(ns_count == numstat_count, "改动清单与行数统计条目数不一致，已拒绝")
+    return files, total_add, total_del, truncated, restored_count, deleted_count
+end
+
+---@param project_root string
+---@param repo_dir string
+---@param base_commit string
+---@param current_tree string
+---@param opts table?
+---@return table[], integer, integer, boolean, integer, integer
+local function diff_trees_summary(project_root, repo_dir, base_commit, current_tree, opts)
+    local max_list_bytes = (type(opts) == "table" and tonumber(opts.max_list_bytes))
+        or GitCheckpoint.MAX_LIST_BYTES
+    local diff_opts = {
+        with_work_tree = false,
+        max_bytes = max_list_bytes,
+        check_truncation = true,
+        timeout_ms = opts and opts.timeout_ms,
+        git_sandbox = opts and opts.git_sandbox,
+        skynet = opts and opts.skynet,
+        launcher = opts and opts.launcher,
+    }
+    local ok_ns, ns_out, ns_err, _, to_ns = run_git(
+        project_root,
+        repo_dir,
+        { "diff", "--name-status", "-z", "-M", base_commit, current_tree },
+        diff_opts
+    )
+    check_git_ok(ok_ns, to_ns, "读取改动文件列表失败", ns_err)
+
+    local ok_st, st_out, st_err, _, to_st = run_git(
+        project_root,
+        repo_dir,
+        { "diff", "--numstat", "-z", "-M", base_commit, current_tree },
+        diff_opts
+    )
+    check_git_ok(ok_st, to_st, "统计改动行数失败", st_err)
+
+    return parse_changes(ns_out, st_out)
 end
 
 ---规范化 git unified diff 为不含文件头且带显式 `,count` 的 hunk 文本，直接复用客户端 PatchDiff.tsx。
@@ -746,7 +1238,8 @@ end
 ---@return table
 function GitCheckpoint.list_changes(project_root, repo_dir, base_id, opts)
     return with_repo_lock(repo_dir, function()
-        if not lfs.symlinkattributes(repo_dir .. "/HEAD") then
+        if lfs.symlinkattributes(project_root, "mode") ~= "directory"
+            or not lfs.symlinkattributes(repo_dir .. "/HEAD") then
             return {
                 has_baseline = false,
                 base_checkpoint_id = "",
@@ -754,9 +1247,17 @@ function GitCheckpoint.list_changes(project_root, repo_dir, base_id, opts)
                 files = {},
                 total_additions = 0,
                 total_deletions = 0,
+                restored_count = 0,
+                deleted_count = 0,
+                tree_id = "",
+                skipped_paths = {},
+                skipped_total = 0,
+                skipped_truncated = false,
                 truncated = false,
             }
         end
+        cleanup_stale_locks(repo_dir)
+        ensure_attributes(repo_dir)
         local checkpoints = list_checkpoint_refs(project_root, repo_dir, opts)
         local target_ref = "refs/checkpoints/baseline"
         local resolved_base_id = "baseline"
@@ -777,42 +1278,23 @@ function GitCheckpoint.list_changes(project_root, repo_dir, base_id, opts)
                 files = {},
                 total_additions = 0,
                 total_deletions = 0,
+                restored_count = 0,
+                deleted_count = 0,
+                tree_id = "",
+                skipped_paths = {},
+                skipped_total = 0,
+                skipped_truncated = false,
                 truncated = false,
             }
         end
 
         local temp_index = repo_dir .. "/tmp/diff.index." .. GitCheckpoint.generate_id("idx")
-        local ok_tree, current_tree = pcall(snapshot_worktree_to_tree, project_root, repo_dir, temp_index, opts)
-        os.remove(temp_index)
-        assert(ok_tree, current_tree)
+        local _idx_guard <close> = file_guard(temp_index, true)
+        local _ = _idx_guard
+        local snap = snapshot_against_target(project_root, repo_dir, base_commit, temp_index, opts)
 
-        local ok_ns, ns_out, ns_err = run_git(
-            project_root,
-            repo_dir,
-            { "diff", "--name-status", "-z", "-M", base_commit, current_tree },
-            {
-                with_work_tree = false,
-                git_sandbox = opts and opts.git_sandbox,
-                skynet = opts and opts.skynet,
-                launcher = opts and opts.launcher,
-            }
-        )
-        assert(ok_ns, "读取改动文件列表失败: " .. ns_err)
-
-        local ok_st, st_out, st_err = run_git(
-            project_root,
-            repo_dir,
-            { "diff", "--numstat", "-z", "-M", base_commit, current_tree },
-            {
-                with_work_tree = false,
-                git_sandbox = opts and opts.git_sandbox,
-                skynet = opts and opts.skynet,
-                launcher = opts and opts.launcher,
-            }
-        )
-        assert(ok_st, "统计改动行数失败: " .. st_err)
-
-        local files, total_add, total_del, truncated = parse_changes(ns_out, st_out)
+        local files, total_add, total_del, truncated, restored_count, deleted_count =
+            diff_trees_summary(project_root, repo_dir, base_commit, snap.tree, opts)
         local cp_list = {}
         for i = #checkpoints, math.max(1, #checkpoints - 19), -1 do
             cp_list[#cp_list + 1] = {
@@ -827,6 +1309,12 @@ function GitCheckpoint.list_changes(project_root, repo_dir, base_id, opts)
             files = files,
             total_additions = total_add,
             total_deletions = total_del,
+            restored_count = restored_count,
+            deleted_count = deleted_count,
+            tree_id = snap.tree,
+            skipped_paths = snap.skipped_paths,
+            skipped_total = snap.skipped_total,
+            skipped_truncated = snap.skipped_truncated,
             truncated = truncated,
         }
     end)
@@ -842,9 +1330,12 @@ function GitCheckpoint.file_diff(project_root, repo_dir, rel_path, base_id, opts
     assert(type(rel_path) == "string" and rel_path ~= "" and rel_path:sub(1, 1) ~= "/"
         and not rel_path:find("%z") and not rel_path:find("\\", 1, true), "文件路径无效")
     return with_repo_lock(repo_dir, function()
-        if not lfs.symlinkattributes(repo_dir .. "/HEAD") then
+        if lfs.symlinkattributes(project_root, "mode") ~= "directory"
+            or not lfs.symlinkattributes(repo_dir .. "/HEAD") then
             return { ok = false, not_found = true, error = "项目尚无改动基线" }
         end
+        cleanup_stale_locks(repo_dir)
+        ensure_attributes(repo_dir)
         local target_ref = "refs/checkpoints/baseline"
         if type(base_id) == "string" and base_id ~= "" and base_id ~= "baseline" then
             assert(GitCheckpoint.valid_id(base_id), "无效的检查点标识")
@@ -856,9 +1347,10 @@ function GitCheckpoint.file_diff(project_root, repo_dir, rel_path, base_id, opts
         end
 
         local temp_index = repo_dir .. "/tmp/diff.index." .. GitCheckpoint.generate_id("idx")
-        local ok_tree, current_tree = pcall(snapshot_worktree_to_tree, project_root, repo_dir, temp_index, opts)
-        os.remove(temp_index)
-        assert(ok_tree, current_tree)
+        local _idx_guard <close> = file_guard(temp_index, true)
+        local _ = _idx_guard
+        local snap = snapshot_against_target(project_root, repo_dir, base_commit, temp_index, opts)
+        local current_tree = snap.tree
 
         local ok_ns, ns_out = run_git(
             project_root,
@@ -908,114 +1400,201 @@ function GitCheckpoint.file_diff(project_root, repo_dir, rel_path, base_id, opts
     end)
 end
 
----回滚项目工作区到指定检查点：先自动拍摄回滚前备份快照，再在 Landlock 沙盒内原子切换工作区，绝不触碰忽略文件/附件/大文件/嵌套仓库。
+---持仓库锁安全删除项目影子 Git 仓库并清理 GC 计数，防止与锁外只读差异接口并发复活僵尸目录。
+---@param repo_dir string
+function GitCheckpoint.remove_repo(repo_dir)
+    if type(repo_dir) ~= "string" or repo_dir == "" then return end
+    with_repo_lock(repo_dir, function()
+        prune_gc_counters[repo_dir] = nil
+        if lfs.symlinkattributes(repo_dir) then
+            remove_tree(repo_dir)
+        end
+    end)
+end
+
+---回滚项目工作区到指定检查点：三步建树校验现场并持久化备份引用后，在同一一次性索引下非强制恢复受控文件。
 ---@param project_root string
 ---@param repo_dir string
 ---@param checkpoint_id string
 ---@param opts table?
----@return { ok: boolean, backup_checkpoint_id: string?, restored_count: integer?, deleted_count: integer?, error: string? }
+---@return table
 function GitCheckpoint.rollback(project_root, repo_dir, checkpoint_id, opts)
     if not GitCheckpoint.valid_id(checkpoint_id) then
         return { ok = false, error = "无效的检查点标识" }
     end
+    local expected_tree_id = type(opts) == "table" and opts.expected_tree_id or nil
+    local require_expected = type(opts) == "table" and opts.require_expected_tree == true
+    if require_expected or expected_tree_id ~= nil then
+        if not valid_oid(expected_tree_id) then
+            return { ok = false, stale = true, error = "回滚预览凭据无效，请重新预览后再试" }
+        end
+    end
+
     return with_repo_lock(repo_dir, function()
-        if not lfs.symlinkattributes(repo_dir .. "/HEAD") then
+        if lfs.symlinkattributes(project_root, "mode") ~= "directory"
+            or not lfs.symlinkattributes(repo_dir .. "/HEAD") then
             return { ok = false, error = "目标检查点不存在或已过期" }
         end
-        local target_commit = resolve_ref(project_root, repo_dir, "refs/checkpoints/" .. checkpoint_id, opts)
-        if not target_commit then
+        cleanup_stale_locks(repo_dir)
+        ensure_attributes(repo_dir)
+
+        local target_ref = "refs/checkpoints/" .. checkpoint_id
+        local target_commit = resolve_ref(project_root, repo_dir, target_ref, opts, "^{commit}")
+        local target_tree = target_commit and resolve_ref(project_root, repo_dir, target_ref, opts, "^{tree}") or nil
+        if not target_commit or not target_tree then
             return { ok = false, error = "目标检查点不存在或已过期" }
         end
 
-        -- 1. 先拍回滚前备份快照（同时令主索引与当前全部受控工作区文件对齐）。
+        -- 1. 在唯一一次性索引中用三步法重建当前树（先通过预期树校验与非空改动检查再创建备份引用）。
+        local temp_index = repo_dir .. "/tmp/rb.index." .. GitCheckpoint.generate_id("idx")
+        local _idx_guard <close> = file_guard(temp_index, true)
+        local _ = _idx_guard
+        local snap = snapshot_against_target(project_root, repo_dir, target_commit, temp_index, opts)
+        local backup_tree = snap.tree
+
+        if expected_tree_id and backup_tree ~= expected_tree_id then
+            return {
+                ok = false,
+                stale = true,
+                skipped_paths = snap.skipped_paths,
+                skipped_total = snap.skipped_total,
+                skipped_truncated = snap.skipped_truncated,
+                error = "工作区文件在预览后已发生变化，请刷新预览后再试",
+            }
+        end
+
+        local _, _, _, _, restored_count, deleted_count =
+            diff_trees_summary(project_root, repo_dir, target_commit, backup_tree, opts)
+
+        if backup_tree == target_tree or (restored_count == 0 and deleted_count == 0) then
+            return {
+                ok = false,
+                no_changes = true,
+                skipped_paths = snap.skipped_paths,
+                skipped_total = snap.skipped_total,
+                skipped_truncated = snap.skipped_truncated,
+                error = "当前可恢复文件已与该检查点一致，无需回滚",
+            }
+        end
+
+        -- 2. 持久化并确认回滚前备份引用（仅在全部前置校验通过后才写入，不消耗检查点配额）。
         local backup_id = GitCheckpoint.generate_id("bak")
-        local backup_tree = snapshot_worktree_to_tree(project_root, repo_dir, nil, opts)
-        local ok_bc, bc_out, bc_err = run_git(
+        local ok_bc, bc_out, bc_err, _, to_bc = run_git(
             project_root,
             repo_dir,
             { "commit-tree", backup_tree, "-m", "backup before rollback to " .. checkpoint_id },
             {
                 with_work_tree = false,
+                timeout_ms = opts and opts.timeout_ms,
                 git_sandbox = opts and opts.git_sandbox,
                 skynet = opts and opts.skynet,
                 launcher = opts and opts.launcher,
             }
         )
-        assert(ok_bc, "生成回滚前备份提交失败: " .. bc_err)
+        check_git_ok(ok_bc, to_bc, "生成回滚前备份提交失败", bc_err)
         local backup_commit = assert(bc_out:match("^%s*([0-9a-f]+)%s*$"), "无效的备份提交哈希")
-        local ok_bref, _, bref_err = run_git(
+        local ok_bref, _, bref_err, _, to_bref = run_git(
             project_root,
             repo_dir,
             { "update-ref", "refs/checkpoints/" .. backup_id, backup_commit },
             {
                 with_work_tree = false,
+                timeout_ms = opts and opts.timeout_ms,
                 git_sandbox = opts and opts.git_sandbox,
                 skynet = opts and opts.skynet,
                 launcher = opts and opts.launcher,
             }
         )
-        assert(ok_bref, "写入备份检查点引用失败: " .. bref_err)
+        check_git_ok(ok_bref, to_bref, "写入备份检查点引用失败", bref_err)
 
-        -- 2. 统计本次将被还原/删除的受控文件数。
-        local restored_count, deleted_count = 0, 0
-        local ok_ns, ns_out = run_git(
-            project_root,
-            repo_dir,
-            { "diff", "--name-status", "-z", target_commit, backup_commit },
-            {
-                with_work_tree = false,
-                git_sandbox = opts and opts.git_sandbox,
-                skynet = opts and opts.skynet,
-                launcher = opts and opts.launcher,
-            }
-        )
-        if ok_ns and ns_out ~= "" then
-            local files = parse_changes(ns_out, "")
-            for _, file in ipairs(files) do
-                if file.status == "added" then
-                    deleted_count = deleted_count + 1
-                else
-                    restored_count = restored_count + 1
-                end
-            end
-        end
-
-        -- 3. 将 HEAD 指向备份提交后，在 Landlock git-sandbox 内执行 git checkout --force --detach <target_commit>：
-        --    精准还原 target 中的受控文件并清理 target 之后新增的受控文件，绝不触碰 .gitignore / node_modules / 大文件 / 附件 / 嵌套仓库。
-        local ok_head, _, head_err = run_git(
+        -- 3. 将 HEAD 指向备份提交后，在同一个一次性索引下执行非强制恢复（绝不覆盖未备份忽略冲突）。
+        local ok_head, _, head_err, _, to_head = run_git(
             project_root,
             repo_dir,
             { "update-ref", "--no-deref", "HEAD", backup_commit },
             {
                 with_work_tree = false,
+                timeout_ms = opts and opts.timeout_ms,
                 git_sandbox = opts and opts.git_sandbox,
                 skynet = opts and opts.skynet,
                 launcher = opts and opts.launcher,
             }
         )
-        assert(ok_head, "准备回滚基线失败: " .. head_err)
+        check_git_ok(ok_head, to_head, "准备回滚基线失败", head_err)
 
         local ok_co, _, co_err = run_git(
             project_root,
             repo_dir,
-            { "checkout", "--force", "--detach", target_commit },
+            { "checkout", "--no-overwrite-ignore", "--detach", target_commit },
             {
+                index_file = temp_index,
+                timeout_ms = opts and opts.timeout_ms,
                 git_sandbox = opts and opts.git_sandbox,
                 skynet = opts and opts.skynet,
                 launcher = opts and opts.launcher,
             }
         )
         if not ok_co then
-            log.failure("agent.git_checkpoint", "rollback checkout target=" .. checkpoint_id, co_err)
-            return { ok = false, error = "回滚代码失败: " .. co_err }
+            log.failure("agent.git_checkpoint", "rollback checkout target=" .. checkpoint_id .. " bak=" .. backup_id,
+                co_err)
+            return {
+                ok = false,
+                partial = true,
+                backup_checkpoint_id = backup_id,
+                skipped_paths = snap.skipped_paths,
+                skipped_total = snap.skipped_total,
+                skipped_truncated = snap.skipped_truncated,
+                error = "回滚被未备份文件冲突阻止或执行中断，请核查工作区；已保存备份检查点 " .. backup_id,
+            }
         end
 
-        prune_old_checkpoints(project_root, repo_dir, opts)
+        -- 4. 写后校验：核对 HEAD 树、同一临时索引树与受控文件 diff-files（assume-unchanged 项自动跳过）。
+        local head_tree_after = resolve_ref(project_root, repo_dir, "HEAD", opts, "^{tree}")
+        local ok_wt, wt_out = run_git(project_root, repo_dir, { "write-tree" }, {
+            index_file = temp_index,
+            timeout_ms = opts and opts.timeout_ms,
+            git_sandbox = opts and opts.git_sandbox,
+            skynet = opts and opts.skynet,
+            launcher = opts and opts.launcher,
+        })
+        local idx_tree_after = ok_wt and wt_out:match("^%s*([0-9a-f]+)%s*$") or nil
+        local ok_df, _, df_err = run_git(project_root, repo_dir, { "diff-files", "--quiet" }, {
+            index_file = temp_index,
+            timeout_ms = opts and opts.timeout_ms,
+            git_sandbox = opts and opts.git_sandbox,
+            skynet = opts and opts.skynet,
+            launcher = opts and opts.launcher,
+        })
+        if head_tree_after ~= target_tree or idx_tree_after ~= target_tree or not ok_df then
+            log.failure(
+                "agent.git_checkpoint",
+                "rollback verify target=" .. checkpoint_id .. " bak=" .. backup_id,
+                tostring(df_err or "post-checkout tree mismatch")
+            )
+            return {
+                ok = false,
+                partial = true,
+                backup_checkpoint_id = backup_id,
+                skipped_paths = snap.skipped_paths,
+                skipped_total = snap.skipped_total,
+                skipped_truncated = snap.skipped_truncated,
+                error = "回滚后状态校验未通过，工作区可能部分完成，请核查文件；已保存备份检查点 " .. backup_id,
+            }
+        end
+
+        local ok_prune, prune_err = pcall(prune_old_checkpoints, project_root, repo_dir, opts)
+        if not ok_prune then
+            log.failure("agent.git_checkpoint", "rollback prune bak=" .. backup_id, prune_err)
+        end
         return {
             ok = true,
             backup_checkpoint_id = backup_id,
             restored_count = restored_count,
             deleted_count = deleted_count,
+            tree_id = backup_tree,
+            skipped_paths = snap.skipped_paths,
+            skipped_total = snap.skipped_total,
+            skipped_truncated = snap.skipped_truncated,
         }
     end)
 end

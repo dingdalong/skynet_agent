@@ -1077,6 +1077,12 @@ local function handle_changes(service, context, identity, query)
         files = json_array(res.files),
         total_additions = res.total_additions or 0,
         total_deletions = res.total_deletions or 0,
+        restored_count = res.restored_count or 0,
+        deleted_count = res.deleted_count or 0,
+        tree_id = res.tree_id or "",
+        skipped_paths = json_array(res.skipped_paths),
+        skipped_total = res.skipped_total or 0,
+        skipped_truncated = res.skipped_truncated == true,
         truncated = res.truncated == true,
     })
 end
