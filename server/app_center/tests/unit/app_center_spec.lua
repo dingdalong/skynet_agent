@@ -2912,4 +2912,243 @@ describe("应用中心审批与写入边界", function()
             "AppCenterReviewReq", { app_id = "notes", request_id = sub3.request_id, approve = true }).ret)
         assert.same({ "notes:build-b1", "notes:build-b2" }, deleted_oci)
     end)
+
+    it("阶段4：安全增量基准门禁、审查途中正式版变更拒存、无广播自助预检、权限隔离与重启不卡死", function()
+        local forked = {}
+        local sync_calls = 0
+        local docs = {}
+        local scope = Scope.new({
+            skynet = {
+                now = function() return 100 end,
+                fork = function(fn) forked[#forked + 1] = fn end,
+                error = function() end,
+            },
+            ["skynet.cluster"] = { register = function() end },
+            ["app_center"] = false,
+            ["app_center.app_catalog"] = false,
+            ["app_center.deployment"] = {
+                manage = function() return { exit_code = 0 } end,
+                start = function() end,
+                stop = function() end,
+                cleanup_packages = function() end,
+            },
+            ["app_center.client_package_store"] = {
+                keep_set = function() return {} end,
+                prune_app = function() end,
+                prune_all = function() end,
+                commit_stage = function() end,
+                remove_tree = function() end,
+            },
+            ["etc.cfg"] = {
+                app_center = {
+                    client_package_root = "/tmp/pkg",
+                    project = "skynet-agent",
+                    core_namespace = "skynet-agent-core",
+                    platform_apps = { { app_id = "agent" } },
+                    gitea = {
+                        url = "http://gitea.local:3000",
+                        org = "skynet-apps",
+                        registry_host = "gitea.local:3000",
+                        insecure = true,
+                    },
+                },
+                database = { host = "127.0.0.1", port = 27017 },
+                cluster = { port = 18081 },
+            },
+            rpc = {
+                call = function() return error_code.succ, true end,
+                call_no_timeout = function(_, command, name)
+                    if command == "provision" then
+                        return error_code.succ, { name = "app_" .. tostring(name), username = "u", password = "p" }
+                    end
+                    return error_code.succ, true
+                end,
+                call_timeout = function(_, target, command, coll, filter, payload)
+                    if target == ".database" then
+                        if command == "find_one" and coll == "app_center" then
+                            return error_code.succ, docs[filter._id] and table.deep_copy(docs[filter._id]) or nil
+                        elseif command == "replace_one" and coll == "app_center" then
+                            docs[filter._id] = table.deep_copy(payload)
+                            return error_code.succ, 1
+                        elseif command == "insert" and coll == "app_center" then
+                            docs[payload._id] = table.deep_copy(payload)
+                            return error_code.succ, 1
+                        end
+                    end
+                    return error_code.succ, { ok = true, is_app_admin = true, user_id = "u-dev", username = "dev" }
+                end,
+            },
+        })
+        finally(function() scope:restore() end)
+
+        local AppCatalog = require("app_center.app_catalog")
+        pb.clear()
+        protoc.reload()
+        assert.is_true(protobuf.load("../../common/proto", "app_center/schema.proto"))
+        local Center = require("app_center")
+        local center = Center:new()
+        center.codec:init("app-center")
+        center.key, center.gateway = "k", 999
+        local agent_key = string.rep("7", 64)
+        center.documents.agent = { _id = "agent", registration_key = agent_key, approved = { image_id = "r/agent@sha256:" .. string.rep("0", 64) } }
+        center.apps.agent = { app_id = "agent", enabled = true, endpoint = "127.0.0.1:18090", key = agent_key }
+        center._sync = function() sync_calls = sync_calls + 1 end
+
+        local sha_v1 = string.rep("1", 40)
+        local sha_v2 = string.rep("2", 40)
+        local sha_v3 = string.rep("3", 40)
+        local img_v2 = "gitea.local:3000/skynet-apps/notes@sha256:" .. string.rep("b", 64)
+        docs.notes = {
+            _id = "notes",
+            name = "Notes",
+            created = true,
+            lifecycle_id = string.rep("f", 32),
+            git_repo = {
+                org = "skynet-apps",
+                repo = "notes",
+                clone_url = "http://gitea.local:3000/skynet-apps/notes.git",
+                bot_username = "bot-11-notes",
+                bot_token = "tok-notes",
+            },
+            -- 上一正式版为强制批准（override_risk=true）→ 严禁作为增量基准！
+            approved = {
+                name = "Notes",
+                commit_sha = sha_v1,
+                image_id = "gitea.local:3000/skynet-apps/notes@sha256:" .. string.rep("a", 64),
+                ai_review_verdict = "block",
+                ai_review_override_risk = true,
+            },
+            test_slot = {
+                name = "Notes",
+                commit_sha = sha_v2,
+                image = "gitea.local:3000/skynet-apps/notes:build-2",
+                image_id = img_v2,
+                version = "1.0.1",
+            },
+        }
+        center.documents.notes = table.deep_copy(docs.notes)
+
+        -- 1. 上一正式版为 override_risk=true → 不传 base_commit_sha
+        local prep_forced = center:platform_prepare_ai_review({}, "agent", agent_key, {
+            app_id = "notes",
+            user_id = "u-dev",
+        })
+        assert.is_true(prep_forced.ok)
+        assert.is_nil(prep_forced.base_commit_sha)
+
+        -- 2. 上一正式版为正常 pass（无 override_risk）→ 传入 base_commit_sha=sha_v1
+        docs.notes.approved.ai_review_verdict = "pass"
+        docs.notes.approved.ai_review_override_risk = nil
+        center.documents.notes = table.deep_copy(docs.notes)
+        local prep_inc = center:platform_prepare_ai_review({}, "agent", agent_key, {
+            app_id = "notes",
+            user_id = "u-dev",
+        })
+        assert.is_true(prep_inc.ok)
+        assert.are.equal(sha_v1, prep_inc.base_commit_sha)
+
+        -- 3. 审查进行中正式版升级到 sha_v3 → 写回原增量报告（base_commit_sha=sha_v1）必须被拒！
+        docs.notes.approved.commit_sha = sha_v3
+        center.documents.notes = table.deep_copy(docs.notes)
+        local stale_save = center:platform_save_ai_review({}, "agent", agent_key, {
+            app_id = "notes",
+            user_id = "u-dev",
+            image_id = img_v2,
+            commit_sha = sha_v2,
+            reviewed_name = "Notes",
+            ai_review = {
+                status = "completed",
+                verdict = "pass",
+                summary = "过期增量报告",
+                review_mode = "incremental",
+                base_commit_sha = sha_v1,
+                diff_summary = "增量对比",
+            },
+        })
+        assert.is_false(stale_save.ok)
+        assert.matches("增量基准已失效", stale_save.error)
+
+        -- 恢复 approved.commit_sha=sha_v1，验证用户自助预检 AppCenterRunAiReviewReq
+        docs.notes.approved.commit_sha = sha_v1
+        center.documents.notes = table.deep_copy(docs.notes)
+
+        -- 4. 普通用户无权发起审查，且服务列表严禁泄露测试槽审查状态与报告
+        local user_denied = center:handle_request({ user_id = "u-plain", administrator = false, app_admin_ids = {} },
+            "AppCenterRunAiReviewReq", { app_id = "notes" })
+        assert.are.equal(error_code.fail, user_denied.ret)
+        assert.matches("权限", user_denied.error.message)
+
+        -- 5. 应用管理员触发自助预检 → 立即返回 reviewing、仅存内存态、不触发任何广播(_sync)
+        local reviewer_calls = 0
+        local fail_reviewer = true
+        center._call_ai_reviewer = function(_, task)
+            reviewer_calls = reviewer_calls + 1
+            assert.are.equal(sha_v1, task.base_commit_sha)
+            if fail_reviewer then
+                return error_code.succ, { ok = false, retryable = true, error = "Gitea 暂时不可用" }
+            end
+            return error_code.succ, {
+                ok = true,
+                report = {
+                    status = "completed",
+                    verdict = "pass",
+                    summary = "增量自检通过",
+                    reviewer_model = "test-model",
+                    image_id = task.image_id,
+                    commit_sha = task.commit_sha,
+                    review_mode = "incremental",
+                    base_commit_sha = task.base_commit_sha,
+                    diff_summary = "增量对比 11111111..22222222：变更 1 个文件",
+                },
+            }
+        end
+        local admin_id = { user_id = "u-dev", administrator = false, app_admin_ids = { "notes" } }
+        local plain_id = { user_id = "u-plain", administrator = false, app_admin_ids = {} }
+        sync_calls = 0
+
+        local run1 = center:handle_request(admin_id, "AppCenterRunAiReviewReq", { app_id = "notes" })
+        assert.are.equal(error_code.succ, run1.ret)
+        assert.are.equal("reviewing", run1.status)
+        assert.is_true(center.ai_review_running.notes)
+        assert.is_nil(docs.notes.ai_review_running) -- 绝不落库，重启不卡死
+        assert.are.equal(0, sync_calls)             -- 绝不经 AppCenterChangedNtf 广播
+
+        -- 普通用户轮询目录绝不可见 services，应用管理员轮询可见 ai_review_running=true
+        local plain_list = center:handle_request(plain_id, "AppCenterListReq", {})
+        assert.same({}, plain_list.services)
+        local dev_list_running = center:handle_request(admin_id, "AppCenterListReq", {})
+        assert.is_true(dev_list_running.services[1].test_slot.ai_review_running)
+
+        -- Gitea 临时失败 → 不落盘报告，清理内存运行态，允许重试
+        forked[#forked]()
+        assert.are.equal(1, reviewer_calls)
+        assert.is_nil(center.ai_review_running.notes)
+        assert.is_nil(docs.notes.test_slot.ai_review)
+        assert.are.equal(0, sync_calls)
+
+        -- 重试成功 → 落盘报告且仍零广播；管理员轮询拿到完整报告，再次触发直接命中 cached
+        fail_reviewer = false
+        local run2 = center:handle_request(admin_id, "AppCenterRunAiReviewReq", { app_id = "notes" })
+        assert.are.equal("reviewing", run2.status)
+        forked[#forked]()
+        assert.are.equal(2, reviewer_calls)
+        assert.is_nil(center.ai_review_running.notes)
+        assert.are.equal(0, sync_calls)
+
+        local dev_list_done = center:handle_request(admin_id, "AppCenterListReq", {})
+        local test_rev = dev_list_done.services[1].test_slot.ai_review
+        assert.are.equal("pass", test_rev.verdict)
+        assert.are.equal("incremental", test_rev.review_mode)
+        assert.are.equal(sha_v1, test_rev.base_commit_sha)
+        assert.is_false(dev_list_done.services[1].test_slot.ai_review_running)
+
+        local cached_run = center:handle_request(admin_id, "AppCenterRunAiReviewReq", { app_id = "notes" })
+        assert.are.equal("cached", cached_run.status)
+        assert.are.equal("pass", cached_run.ai_review.verdict)
+        assert.are.equal(2, reviewer_calls)
+
+        -- 模拟 App Center 重启：全新实例 ai_review_running 为空，绝无残留“审查中”卡死态
+        local restarted = Center:new()
+        assert.same({}, restarted.ai_review_running)
+    end)
 end)

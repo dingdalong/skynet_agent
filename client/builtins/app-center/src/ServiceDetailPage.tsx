@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useState, type ReactNode } from "react";
 import {
     Badge,
     Banner,
@@ -19,6 +19,7 @@ import {
     MetadataListItem,
     SegmentedControl,
     SegmentedControlItem,
+    Spinner,
     StackItem,
     StatusDot,
     Text,
@@ -42,6 +43,7 @@ import {
     availableServiceScopes,
     buildSettingInputs,
     defaultServiceScope,
+    formatAiReviewModeLabel,
     formatMemoryMiB,
     formatPackageMeta,
     missingRequiredSettings,
@@ -358,6 +360,223 @@ function StoreListingPreview({
     );
 }
 
+function AiReviewReportGroup({
+    section,
+    title,
+    review,
+    running = false,
+    blockCount = 0,
+    mode = "pending",
+    headerEnd,
+}: {
+    section: string;
+    title: string;
+    review?: AiReview;
+    running?: boolean;
+    blockCount?: number;
+    mode?: "test" | "pending";
+    headerEnd?: ReactNode;
+}) {
+    const summary = summarizeAiReview(review);
+    const reviewedAtLabel =
+        review?.reviewed_at && review.reviewed_at > 0
+            ? new Date(review.reviewed_at * 1000).toLocaleString("zh-CN")
+            : "";
+    const modeLabel = formatAiReviewModeLabel(review);
+    const badge = running
+        ? { variant: "info" as const, label: "审查中" }
+        : mode === "test" && summary.missing
+          ? { variant: "neutral" as const, label: "待预检" }
+          : { variant: summary.badgeVariant, label: summary.label };
+
+    return (
+        <AppCenterGroup
+            section={section}
+            title={title}
+            badge={badge}
+            headerEnd={headerEnd}
+        >
+            {blockCount > 0 && (
+                <Banner
+                    status="warning"
+                    container="card"
+                    title={`自上次批准以来累计已有 ${blockCount} 次镜像被 AI 判为高风险（含当前版本）`}
+                />
+            )}
+            {running ? (
+                <HStack gap={2} vAlign="center" width="100%">
+                    <Spinner label="正在执行全栈 AI 安全审查…" />
+                    <Text type="supporting" color="secondary">
+                        正在从受保护 main
+                        分支直读全栈源码并执行审查，结果将在数秒内自动刷新。
+                    </Text>
+                </HStack>
+            ) : summary.missing ? (
+                mode === "test" ? (
+                    <Text type="supporting" color="secondary">
+                        尚未对当前测试槽提交运行 AI 安全审查。点击「运行 AI
+                        审查」即可自助完成可信预检，通过后提交正式上架时将直接复用本报告。
+                    </Text>
+                ) : (
+                    <Banner
+                        status="error"
+                        container="card"
+                        title="缺少 AI 辅助审查报告"
+                        description="服务端要求必须完成上架前 AI 辅助审查方可批准；请先驳回并让开发者重新审查提交。"
+                    />
+                )
+            ) : review?.status === "failed" ? (
+                <Banner
+                    status="error"
+                    container="card"
+                    title="AI 审查未完成"
+                    description={
+                        review.error ||
+                        (mode === "test"
+                            ? "审查未能正常完成，请稍后重试或检查模型服务配置。"
+                            : "审查未能正常完成，建议先驳回让开发者重跑审查。")
+                    }
+                />
+            ) : (
+                <>
+                    <HStack gap={2} vAlign="center" wrap="wrap" width="100%">
+                        {modeLabel && (
+                            <Badge variant="neutral" label={modeLabel} />
+                        )}
+                        {review?.commit_sha && (
+                            <Text
+                                type="supporting"
+                                color="secondary"
+                                data-selectable="true"
+                            >
+                                {`提交：${review.commit_sha.slice(0, 12)}`}
+                            </Text>
+                        )}
+                        {review?.reviewer_model && (
+                            <Text type="supporting" color="secondary">
+                                {`模型：${review.reviewer_model}`}
+                            </Text>
+                        )}
+                        {reviewedAtLabel && (
+                            <Text type="supporting" color="secondary">
+                                {`时间：${reviewedAtLabel}`}
+                            </Text>
+                        )}
+                    </HStack>
+                    {review?.diff_summary && (
+                        <Text
+                            type="supporting"
+                            color="secondary"
+                            data-selectable="true"
+                        >
+                            {review.diff_summary}
+                        </Text>
+                    )}
+                    {review?.summary && (
+                        <Text type="supporting" data-selectable="true">
+                            {review.summary}
+                        </Text>
+                    )}
+                    {summary.findings.length > 0 && (
+                        <VStack gap={3} width="100%">
+                            {summary.findings.map((finding, idx) => (
+                                <Fragment
+                                    key={`${finding.rule_id}-${finding.file}-${finding.line}-${idx}`}
+                                >
+                                    <Divider />
+                                    <VStack gap={1} width="100%">
+                                        <HStack
+                                            gap={1.5}
+                                            vAlign="center"
+                                            wrap="wrap"
+                                        >
+                                            <Badge
+                                                variant={
+                                                    finding.severity === "block"
+                                                        ? "error"
+                                                        : "warning"
+                                                }
+                                                label={
+                                                    finding.severity === "block"
+                                                        ? `${finding.rule_id} 高风险`
+                                                        : `${finding.rule_id} 警示`
+                                                }
+                                            />
+                                            <Text
+                                                type="supporting"
+                                                color="secondary"
+                                                wordBreak="break-all"
+                                                data-selectable="true"
+                                            >
+                                                {`${finding.file}:${finding.line}`}
+                                            </Text>
+                                        </HStack>
+                                        <Text
+                                            type="supporting"
+                                            weight="semibold"
+                                            data-selectable="true"
+                                        >
+                                            {finding.title}
+                                        </Text>
+                                        <Text
+                                            type="supporting"
+                                            color="secondary"
+                                            data-selectable="true"
+                                        >
+                                            {finding.detail}
+                                        </Text>
+                                        {finding.suggestion && (
+                                            <Text
+                                                type="supporting"
+                                                color="secondary"
+                                                data-selectable="true"
+                                            >
+                                                {`建议：${finding.suggestion}`}
+                                            </Text>
+                                        )}
+                                    </VStack>
+                                </Fragment>
+                            ))}
+                        </VStack>
+                    )}
+                </>
+            )}
+            {(review?.skipped_file_count ?? 0) > 0 && (
+                <>
+                    <Divider />
+                    <VStack gap={1} width="100%">
+                        <Text type="supporting" color="secondary">
+                            {`未审查文件（共 ${review?.skipped_file_count} 个${
+                                (review?.skipped_files?.length ?? 0) > 0
+                                    ? "，以下为样例"
+                                    : ""
+                            }）：`}
+                        </Text>
+                        {(review?.skipped_files ?? []).map((path) => (
+                            <Text
+                                key={path}
+                                type="supporting"
+                                color="secondary"
+                                wordBreak="break-all"
+                                data-selectable="true"
+                            >
+                                {`· ${path}`}
+                            </Text>
+                        ))}
+                    </VStack>
+                </>
+            )}
+            <Divider />
+            <Text type="supporting" color="secondary">
+                审查范围说明：本报告由平台直接读取受保护 main
+                分支不可变提交的全栈明文源码（服务端 Lua/Proto/deploy.json
+                与前端
+                TS/TSX/HTML/CSS/manifest.json）生成，并严格绑定提交哈希与不可变镜像摘要；运行期动态行为仍依赖沙盒隔离、CSP、宿主权限校验与人工审批复核。
+            </Text>
+        </AppCenterGroup>
+    );
+}
+
 export function ServiceDetailPage({
     service,
     scope,
@@ -372,6 +591,7 @@ export function ServiceDetailPage({
     onReviewTestQuota,
     onOpenTest,
     onRemoveTest,
+    onRunAiReview,
     onSaveSettings,
     onSaveTestSettings,
     onRequestRemove,
@@ -395,6 +615,7 @@ export function ServiceDetailPage({
     onReviewTestQuota: (service: Service, approve: boolean) => void;
     onOpenTest: (service: Service, asAdmin: boolean) => void;
     onRemoveTest: (service: Service) => void;
+    onRunAiReview?: (service: Service) => void;
     onSaveSettings: (
         service: Service,
         settings: SettingInput[],
@@ -531,12 +752,16 @@ export function ServiceDetailPage({
         ? summarizeAiReview(pendingAiReview)
         : null;
     const pendingBlockCount = service.pending?.block_count ?? 0;
-    const reviewedAtLabel =
-        pendingAiReview?.reviewed_at && pendingAiReview.reviewed_at > 0
-            ? new Date(pendingAiReview.reviewed_at * 1000).toLocaleString(
-                  "zh-CN",
-              )
-            : "";
+    const testAiReview: AiReview | undefined = service.test_slot?.ai_review;
+    const testAiRunning = service.test_slot?.ai_review_running === true;
+    const canRunTestAiReview =
+        (administrator || service.is_app_admin) &&
+        Boolean(onRunAiReview) &&
+        Boolean(service.test_slot?.commit_sha) &&
+        !(
+            service.pending &&
+            service.pending.image_id === service.test_slot?.image_id
+        );
 
     async function handleSaveProd() {
         if (!prodInputs.length || !prodValidation.valid) return;
@@ -878,6 +1103,15 @@ export function ServiceDetailPage({
                                     toastLabel="镜像地址"
                                 />
                             </MetadataListItem>
+                            {service.test_slot.commit_sha && (
+                                <MetadataListItem label="Git 提交">
+                                    <CopyableValue
+                                        value={service.test_slot.commit_sha}
+                                        copyLabel="Git 提交哈希"
+                                        toastLabel="Git 提交哈希"
+                                    />
+                                </MetadataListItem>
+                            )}
                             <MetadataListItem label="镜像摘要">
                                 <CopyableValue
                                     value={service.test_slot.image_id}
@@ -976,6 +1210,36 @@ export function ServiceDetailPage({
                             </>
                         )}
                     </AppCenterGroup>
+
+                    <AiReviewReportGroup
+                        section="test-ai-review"
+                        title="测试槽 AI 安全预检"
+                        review={testAiReview}
+                        running={testAiRunning}
+                        mode="test"
+                        headerEnd={
+                            canRunTestAiReview && (
+                                <Button
+                                    label={
+                                        testAiRunning
+                                            ? "审查中…"
+                                            : testAiReview?.status === "failed"
+                                              ? "重新运行 AI 审查"
+                                              : "运行 AI 审查"
+                                    }
+                                    variant={
+                                        testAiReview?.status === "completed"
+                                            ? "secondary"
+                                            : "primary"
+                                    }
+                                    size="sm"
+                                    isLoading={testAiRunning}
+                                    isDisabled={busy || testAiRunning}
+                                    onClick={() => onRunAiReview?.(service)}
+                                />
+                            )
+                        }
+                    />
 
                     {service.test_slot.client && (
                         <StoreListingPreview
@@ -1237,6 +1501,17 @@ export function ServiceDetailPage({
                                             toastLabel="镜像地址"
                                         />
                                     </MetadataListItem>
+                                    {service.pending.commit_sha && (
+                                        <MetadataListItem label="Git 提交">
+                                            <CopyableValue
+                                                value={
+                                                    service.pending.commit_sha
+                                                }
+                                                copyLabel="Git 提交哈希"
+                                                toastLabel="Git 提交哈希"
+                                            />
+                                        </MetadataListItem>
+                                    )}
                                     <MetadataListItem label="镜像摘要">
                                         <CopyableValue
                                             value={service.pending.image_id}
@@ -1267,185 +1542,13 @@ export function ServiceDetailPage({
                             )}
 
                             {pendingAiSummary && (
-                                <AppCenterGroup
+                                <AiReviewReportGroup
                                     section="pending-ai-review"
                                     title="AI 辅助审查报告"
-                                    badge={{
-                                        variant: pendingAiSummary.badgeVariant,
-                                        label: pendingAiSummary.label,
-                                    }}
-                                >
-                                    {pendingBlockCount > 0 && (
-                                        <Banner
-                                            status="warning"
-                                            container="card"
-                                            title={`自上次批准以来累计已有 ${pendingBlockCount} 次镜像被 AI 判为高风险（含当前版本）`}
-                                        />
-                                    )}
-                                    {pendingAiSummary.missing ? (
-                                        <Banner
-                                            status="error"
-                                            container="card"
-                                            title="缺少 AI 辅助审查报告"
-                                            description="服务端要求必须完成上架前 AI 辅助审查方可批准；请先驳回并让开发者重新审查提交。"
-                                        />
-                                    ) : pendingAiReview?.status === "failed" ? (
-                                        <Banner
-                                            status="error"
-                                            container="card"
-                                            title="AI 审查未完成"
-                                            description={
-                                                pendingAiReview.error ||
-                                                "审查未能正常完成，建议先驳回让开发者重跑审查。"
-                                            }
-                                        />
-                                    ) : (
-                                        <>
-                                            {(pendingAiReview?.reviewer_model ||
-                                                reviewedAtLabel) && (
-                                                <Text
-                                                    type="supporting"
-                                                    color="secondary"
-                                                >
-                                                    {[
-                                                        pendingAiReview?.reviewer_model
-                                                            ? `模型：${pendingAiReview.reviewer_model}`
-                                                            : "",
-                                                        reviewedAtLabel
-                                                            ? `时间：${reviewedAtLabel}`
-                                                            : "",
-                                                    ]
-                                                        .filter(Boolean)
-                                                        .join(" · ")}
-                                                </Text>
-                                            )}
-                                            {pendingAiReview?.summary && (
-                                                <Text
-                                                    type="supporting"
-                                                    data-selectable="true"
-                                                >
-                                                    {pendingAiReview.summary}
-                                                </Text>
-                                            )}
-                                            {pendingAiSummary.findings.length >
-                                                0 && (
-                                                <VStack gap={3} width="100%">
-                                                    {pendingAiSummary.findings.map(
-                                                        (finding, idx) => (
-                                                            <Fragment
-                                                                key={`${finding.rule_id}-${finding.file}-${finding.line}-${idx}`}
-                                                            >
-                                                                <Divider />
-                                                                <VStack
-                                                                    gap={1}
-                                                                    width="100%"
-                                                                >
-                                                                    <HStack
-                                                                        gap={
-                                                                            1.5
-                                                                        }
-                                                                        vAlign="center"
-                                                                        wrap="wrap"
-                                                                    >
-                                                                        <Badge
-                                                                            variant={
-                                                                                finding.severity ===
-                                                                                "block"
-                                                                                    ? "error"
-                                                                                    : "warning"
-                                                                            }
-                                                                            label={
-                                                                                finding.severity ===
-                                                                                "block"
-                                                                                    ? `${finding.rule_id} 高风险`
-                                                                                    : `${finding.rule_id} 警示`
-                                                                            }
-                                                                        />
-                                                                        <Text
-                                                                            type="supporting"
-                                                                            color="secondary"
-                                                                            wordBreak="break-all"
-                                                                            data-selectable="true"
-                                                                        >
-                                                                            {`${finding.file}:${finding.line}`}
-                                                                        </Text>
-                                                                    </HStack>
-                                                                    <Text
-                                                                        type="supporting"
-                                                                        weight="semibold"
-                                                                        data-selectable="true"
-                                                                    >
-                                                                        {
-                                                                            finding.title
-                                                                        }
-                                                                    </Text>
-                                                                    <Text
-                                                                        type="supporting"
-                                                                        color="secondary"
-                                                                        data-selectable="true"
-                                                                    >
-                                                                        {
-                                                                            finding.detail
-                                                                        }
-                                                                    </Text>
-                                                                    {finding.suggestion && (
-                                                                        <Text
-                                                                            type="supporting"
-                                                                            color="secondary"
-                                                                            data-selectable="true"
-                                                                        >
-                                                                            {`建议：${finding.suggestion}`}
-                                                                        </Text>
-                                                                    )}
-                                                                </VStack>
-                                                            </Fragment>
-                                                        ),
-                                                    )}
-                                                </VStack>
-                                            )}
-                                        </>
-                                    )}
-                                    {(pendingAiReview?.skipped_file_count ??
-                                        0) > 0 && (
-                                        <>
-                                            <Divider />
-                                            <VStack gap={1} width="100%">
-                                                <Text
-                                                    type="supporting"
-                                                    color="secondary"
-                                                >
-                                                    {`未审查文件（共 ${pendingAiReview?.skipped_file_count} 个${
-                                                        (pendingAiReview
-                                                            ?.skipped_files
-                                                            ?.length ?? 0) > 0
-                                                            ? "，以下为样例"
-                                                            : ""
-                                                    }）：`}
-                                                </Text>
-                                                {(
-                                                    pendingAiReview?.skipped_files ??
-                                                    []
-                                                ).map((path) => (
-                                                    <Text
-                                                        key={path}
-                                                        type="supporting"
-                                                        color="secondary"
-                                                        wordBreak="break-all"
-                                                        data-selectable="true"
-                                                    >
-                                                        {`· ${path}`}
-                                                    </Text>
-                                                ))}
-                                            </VStack>
-                                        </>
-                                    )}
-                                    <Divider />
-                                    <Text type="supporting" color="secondary">
-                                        审查盲区说明：客户端打包产物（client/ui/
-                                        与 client/runtime.js）不纳入本期 AI
-                                        审查，依赖各端已有的运行时隔离、CSP、宿主权限校验和管理员权限清单复核；不同端的隔离强度存在差异，客户端业务行为仍属于审查盲区。
-                                    </Text>
-                                </AppCenterGroup>
+                                    review={pendingAiReview}
+                                    blockCount={pendingBlockCount}
+                                    mode="pending"
+                                />
                             )}
 
                             {service.pending.exception_note && (

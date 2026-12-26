@@ -9,9 +9,9 @@ AiReviewRelease.spec = {
     type = "function",
     name = "ai_review_release",
     description =
-        "在提交正式发布（submit_release）前，由平台服务端从当前测试槽不可变 @sha256 镜像提取明文源码与配置清单，"
-        .. "使用平台默认模型在独立无状态上下文中执行安全与质量规范（R1–R7）辅助审查，并将报告持久化绑定到当前镜像。"
-        .. "同一镜像产出 completed 报告后不可重刷覆盖；如发现真实问题请修复代码重新部署测试槽后再检，"
+        "在提交正式发布（submit_release）前，由平台服务端从受保护 main 分支不可变提交直读全栈明文源码（服务端 Lua/Proto/deploy.json 与前端 TS/TSX/HTML/CSS/manifest.json），"
+        .. "使用平台默认模型在独立无状态上下文中执行安全增量或分批全栈安全与质量规范（R1–R7）辅助审查，并将报告持久化绑定到当前提交与镜像。"
+        .. "同一版本产出 completed 报告后自动命中缓存；如发现真实问题请修复代码重新推送并部署测试槽后再检，"
         .. "如为合理例外可在 submit_release 时附带 exception_note 交由应用中心管理员审核。",
     parameters = {
         type = "object",

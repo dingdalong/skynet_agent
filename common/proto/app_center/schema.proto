@@ -64,6 +64,10 @@ message AppCenterAiReview {
   string error = 8;
   uint32 skipped_file_count = 9;
   repeated string skipped_files = 10;
+  string commit_sha = 11;
+  string review_mode = 12;
+  string diff_summary = 13;
+  string base_commit_sha = 14;
 }
 message AppCenterVersion {
   string request_id = 1;
@@ -78,6 +82,7 @@ message AppCenterVersion {
   string exception_note = 10;
   uint32 block_count = 11;
   bool override_risk = 12;
+  string commit_sha = 13;
 }
 message AppCenterCreatePending {
   string request_id = 1;
@@ -96,6 +101,9 @@ message AppCenterTestSlot {
   AppCenterClientPackage client = 7;
   AppCenterDeploySummary deploy = 8;
   string updated_by = 9;
+  string commit_sha = 10;
+  AppCenterAiReview ai_review = 11;
+  bool ai_review_running = 12;
 }
 message AppCenterTestQuota {
   uint32 max_memory_mib = 1;
@@ -250,6 +258,15 @@ message AppCenterRemoveReq {
 message AppCenterRemoveRes {
   int32 ret = 1;
   ErrorInfo error = 2;
+}
+message AppCenterRunAiReviewReq {
+  string app_id = 1;
+}
+message AppCenterRunAiReviewRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  string status = 3;
+  AppCenterAiReview ai_review = 4;
 }
 message AppCenterChangedNtf {
   string app_id = 1;

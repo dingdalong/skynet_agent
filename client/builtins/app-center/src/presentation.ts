@@ -80,6 +80,10 @@ export interface AiReview {
     error?: string;
     skipped_file_count?: number;
     skipped_files?: string[];
+    commit_sha?: string;
+    review_mode?: string;
+    diff_summary?: string;
+    base_commit_sha?: string;
 }
 
 export type StrongConfirmKind = "block" | "failed" | null;
@@ -99,6 +103,7 @@ export interface ServiceVersion {
     request_id: string;
     image: string;
     image_id: string;
+    commit_sha?: string;
     accepted: boolean;
     reviewer: string;
     client?: ClientPackage;
@@ -120,6 +125,7 @@ export interface CreatePending {
 export interface TestSlot {
     image: string;
     image_id: string;
+    commit_sha?: string;
     version?: string;
     enabled: boolean;
     instances: number;
@@ -127,6 +133,8 @@ export interface TestSlot {
     client?: ClientPackage;
     deploy?: DeploySummary;
     updated_by?: string;
+    ai_review?: AiReview;
+    ai_review_running?: boolean;
 }
 
 export interface TestQuota {
@@ -1113,6 +1121,13 @@ export function filterServices(
             status.label,
         ]);
     });
+}
+
+export function formatAiReviewModeLabel(review?: AiReview): string {
+    if (!review?.review_mode) return "";
+    if (review.review_mode === "incremental") return "增量审查";
+    if (review.review_mode === "full") return "全量审查";
+    return review.review_mode;
 }
 
 export function serviceDisplayName(service: Service): string {

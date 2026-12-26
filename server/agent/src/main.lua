@@ -9,4 +9,5 @@ require("platform.app_host").start(function(node)
         end
     end
     node:launch("llm_limiter", 1, nil, ".llm_limiter")
+    node:launch("ai_reviewer", 1, nil, ".ai_reviewer")
 end)

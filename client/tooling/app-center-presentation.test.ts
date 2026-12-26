@@ -20,6 +20,7 @@ import {
     featuredStoreApps,
     filterServices,
     filterStoreApps,
+    formatAiReviewModeLabel,
     formatMemoryMiB,
     formatPackageMeta,
     formatSettingsError,
@@ -206,6 +207,19 @@ describe("app-center presentation helpers", () => {
             "abcdefghijklmnopqrstu…",
         );
         expect(shortImageId("")).toBe("—");
+        expect(
+            formatAiReviewModeLabel({
+                status: "completed",
+                review_mode: "incremental",
+            }),
+        ).toBe("增量审查");
+        expect(
+            formatAiReviewModeLabel({
+                status: "completed",
+                review_mode: "full",
+            }),
+        ).toBe("全量审查");
+        expect(formatAiReviewModeLabel(undefined)).toBe("");
     });
 
     it("builds discover catalog merging online metadata and local apps", () => {

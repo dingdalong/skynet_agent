@@ -669,6 +669,10 @@ function Runtime:review_release(prepared, run)
         effective.files = collected.files
         effective.skipped_file_count = collected.skipped_file_count
         effective.skipped_files = collected.skipped_files
+        effective.review_mode = collected.review_mode
+        effective.base_commit_sha = collected.base_commit_sha
+        effective.diff_summary = collected.diff_summary
+        effective.diff_text = collected.diff_text
     end
     local provider = self.owner and self.owner.owner and self.owner.owner.model_provider or nil
     return require("agent.ai_review").run(effective, {

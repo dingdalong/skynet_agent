@@ -1184,6 +1184,11 @@ skynet.start(function()
                 files = collected.files,
                 skipped_file_count = collected.skipped_file_count,
                 skipped_files = collected.skipped_files,
+                review_mode = collected.review_mode,
+                base_commit_sha = collected.base_commit_sha,
+                diff_summary = collected.diff_summary,
+                diff_text = collected.diff_text,
+                prepared_base_commit_sha = prepared.base_commit_sha,
             }
             if spec.override_skipped == true then
                 review_input.skipped_file_count = 1
@@ -1667,6 +1672,55 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
     assert.equal(bobDeniedPrepare.ok, false);
     assert.match(bobDeniedPrepare.error || "", /管理员/);
 
+    // 阶段 4：真实跨节点 App Center -> Agent @ai_reviewer -> Gitea 自助 AI 审查闭环与权限隔离验证
+    const bobDeniedRunAi = await devBob.send("AppCenterRunAiReviewReq", {
+        app_id: "echo",
+    });
+    assert.notEqual(
+        bobDeniedRunAi.ret,
+        1,
+        "非应用管理员不得触发 AppCenterRunAiReviewReq",
+    );
+    assert.match(bobDeniedRunAi.error?.message || "", /管理员/);
+
+    const aliceRunAi = await devAlice.send("AppCenterRunAiReviewReq", {
+        app_id: "echo",
+    });
+    assert.equal(
+        aliceRunAi.ret,
+        1,
+        `应用管理员触发测试槽 AI 审查失败: ${JSON.stringify(aliceRunAi)}`,
+    );
+    assert.equal(aliceRunAi.status, "reviewing");
+
+    const aliceReviewedEcho = await until(async () => {
+        const list = await devAlice.send("AppCenterListReq");
+        const svc = (list.services ?? []).find((s) => s.app_id === "echo");
+        if (!svc?.test_slot) return false;
+        if (svc.test_slot.ai_review_running) return false;
+        return svc.test_slot.ai_review?.status === "failed" ? svc : false;
+    }, "等待 @ai_reviewer 异步写回测试槽 AI 审查结果");
+    assert.equal(
+        aliceReviewedEcho.test_slot.commit_sha,
+        firstTestDeploy.commit_sha,
+    );
+    assert.equal(
+        aliceReviewedEcho.test_slot.ai_review?.error,
+        "模型服务未配置",
+    );
+    assert.equal(
+        aliceReviewedEcho.test_slot.ai_review?.commit_sha,
+        firstTestDeploy.commit_sha,
+    );
+    assert.equal(aliceReviewedEcho.test_slot.ai_review?.review_mode, "full");
+
+    const bobListAfterReview = await devBob.send("AppCenterListReq");
+    assert.equal(
+        (bobListAfterReview.services ?? []).some((s) => s.app_id === "echo"),
+        false,
+        "普通无权限用户绝不得在服务列表中看到测试槽或 AI 审查报告",
+    );
+
     // 真实 Agent 裸仓直读 Gitea（git-sandbox + 共享 app_source_filter）+ 假模型输出非法文件名/行号 → 整份降级为 failed("输出格式无效")
     const invalidRefRun = await runReleaseOp({
         op: "fake_ai_review",
@@ -1885,8 +1939,18 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         "同一测试槽已完成报告再次审查应直接命中缓存",
     );
     assert.equal(cachedPassRun.prepared?.ai_review?.verdict, "pass");
+    const aliceCachedRunAi = await devAlice.send("AppCenterRunAiReviewReq", {
+        app_id: "echo",
+    });
+    assert.equal(aliceCachedRunAi.ret, 1);
+    assert.equal(aliceCachedRunAi.status, "cached");
+    assert.equal(aliceCachedRunAi.ai_review?.verdict, "pass");
+    assert.equal(
+        aliceCachedRunAi.ai_review?.commit_sha,
+        firstTestDeploy.commit_sha,
+    );
     console.log(
-        "场景 D（跨节点抽码、假模型降级、提交门禁、exception_note 透传、failed 强确认与重跑覆盖）通过",
+        "场景 D（跨节点抽码、@ai_reviewer 自助审查、假模型降级、提交门禁、exception_note 透传、failed 强确认与重跑覆盖）通过",
     );
 
     await until(
@@ -3199,7 +3263,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
     );
     assert.equal(sec2.key, sec1.key, "更新 settings 应沿用现存注册 key");
 
-    // 5b. 不可变内容哈希 Secret：参数不变连启两次 Secret 名不变；清空无默认值的非必填参数后，新 Secret 与 Pod 环境变量均彻底移除该键
+    // 5b. 不可变内容哈希 Secret + 阶段 4 增量审查基准安全（强行批准不得作增量基准；正常 pass 批准后仅单行改动走增量审查）
     const echoOptBundle = await prepareEchoSourceTree({
         version: "1.0.0",
         deployJson:
@@ -3207,7 +3271,25 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
     });
     const echoOptTest = await deployTestBundle("echo", "Echo", echoOptBundle);
     assert.equal(echoOptTest.status, "running");
-    const echoOptReqId = await submitRelease("echo", "Echo");
+    // 上一正式版（Echo 1.0.0）是 force_approve（override_risk=true）批准的，绝不得作为增量基准，必须回退 full
+    const fullAfterForceRun = await runReleaseOp({
+        op: "fake_ai_review",
+        app_id: "echo",
+        mode: "pass",
+        save: true,
+        user_id: devAlice.userId,
+        username: devAlice.username,
+    });
+    assert.equal(fullAfterForceRun.stage, "saved");
+    assert.equal(
+        fullAfterForceRun.prepared?.prepared_base_commit_sha || "",
+        "",
+        "上一正式版为强行批准时，App Center 绝不得下发 base_commit_sha",
+    );
+    assert.equal(fullAfterForceRun.report?.review_mode, "full");
+    const echoOptReqId = await submitRelease("echo", "Echo", {
+        aiReview: null,
+    });
     assert.equal(
         (
             await review("echo", echoOptReqId, true, [
@@ -3216,6 +3298,46 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         ).ret,
         1,
     );
+    // 正常 pass 批准后推一个单行版本改动，验证 App Center 精准下发上一正式版 commit_sha 且裸仓实时算出 incremental diff
+    const echoIncBundle = await prepareEchoSourceTree({
+        version: "1.0.1",
+        deployJson:
+            '{"schemaVersion":1,"main":{"schema":"echo.proto"},"settings":{"OPTIONAL_NOTE":{"title":"可选备注"}}}\n',
+    });
+    const echoIncTest = await deployTestBundle("echo", "Echo", echoIncBundle);
+    assert.equal(echoIncTest.status, "running");
+    const incPassRun = await runReleaseOp({
+        op: "fake_ai_review",
+        app_id: "echo",
+        mode: "pass",
+        save: true,
+        user_id: devAlice.userId,
+        username: devAlice.username,
+    });
+    assert.equal(incPassRun.stage, "saved");
+    assert.equal(
+        incPassRun.prepared?.prepared_base_commit_sha,
+        echoOptTest.commit_sha,
+        "上一正式版正常 pass 批准后，应下发其 commit_sha 作为增量基准",
+    );
+    assert.equal(incPassRun.report?.review_mode, "incremental");
+    assert.equal(incPassRun.report?.base_commit_sha, echoOptTest.commit_sha);
+    assert.match(
+        incPassRun.report?.diff_summary || "",
+        /增量对比/,
+        "增量审查报告必须包含 diff_summary",
+    );
+    const aliceIncList = await devAlice.send("AppCenterListReq");
+    const echoIncView = (aliceIncList.services ?? []).find(
+        (s) => s.app_id === "echo",
+    );
+    assert.equal(echoIncView?.test_slot?.commit_sha, echoIncTest.commit_sha);
+    assert.equal(echoIncView?.test_slot?.ai_review?.review_mode, "incremental");
+    assert.equal(
+        echoIncView?.test_slot?.ai_review?.base_commit_sha,
+        echoOptTest.commit_sha,
+    );
+    assert.equal(echoIncView?.approved?.commit_sha, echoOptTest.commit_sha);
     const echoSecBefore = await until(async () => {
         const items = await readAppSecrets(echoHash);
         if (items.length !== 1) return false;

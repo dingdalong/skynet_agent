@@ -9,8 +9,12 @@ local M = {}
 M.GIT_BIN = "/usr/bin/git"
 M.GIT_SANDBOX_BIN = "/usr/local/libexec/git-sandbox"
 M.DEFAULT_TIMEOUT_MS = 60000
-M.MAX_FILE_BYTES = 256 * 1024
-M.MAX_TOTAL_BYTES = 800 * 1024
+-- 与 AiReview 统一唯一上限：单批正文 <= 100 KiB，最多 8 批（总计 <= 800 KiB）。
+M.MAX_CHUNK_BYTES = 100 * 1024
+M.MAX_CHUNKS = 8
+M.MAX_FILE_BYTES = M.MAX_CHUNK_BYTES
+M.MAX_TOTAL_BYTES = M.MAX_CHUNK_BYTES * M.MAX_CHUNKS
+M.MAX_DIFF_BYTES = 64 * 1024
 M.MAX_SKIPPED_SAMPLES = 10
 M.MAX_SKIPPED_PATH_BYTES = 128
 
@@ -93,6 +97,28 @@ local function parse_ls_tree_z(raw)
     return entries
 end
 
+---解析 `git diff --name-status -z --no-renames` 输出，返回 `{ status, path }[]`。
+local function parse_name_status_z(raw)
+    local items = {}
+    local pos = 1
+    local len = #raw
+    while pos <= len do
+        local nul1 = raw:find("\0", pos, true)
+        if not nul1 then break end
+        local status = raw:sub(pos, nul1 - 1)
+        pos = nul1 + 1
+        if status ~= "" then
+            local nul2 = raw:find("\0", pos, true)
+            local path = nul2 and raw:sub(pos, nul2 - 1) or raw:sub(pos)
+            pos = nul2 and (nul2 + 1) or (len + 1)
+            if path ~= "" then
+                items[#items + 1] = { status = status:sub(1, 1), path = path }
+            end
+        end
+    end
+    return items
+end
+
 local function write_askpass(creds_dir, username, token)
     ensure_dir(creds_dir)
     stat.chmod(creds_dir, tonumber("700", 8))
@@ -162,15 +188,116 @@ local function run_sandboxed_git(repo_dir, home_dir, args, opts)
     })
 end
 
----直接从本地裸仓经 git-sandbox 与共享 platform.app_source_filter 读取指定提交的原始明文 Git blob。
+local function valid_sha40(value)
+    return type(value) == "string" and #value == 40 and value:match("^[0-9a-f]+$") ~= nil
+end
+
+---在私有裸仓内尝试基于 base_commit_sha 计算现场增量差异；若基准缺失、非祖先或 diff 超限，返回 nil 以回退全量分批审查。
+local function try_build_incremental_plan(repo_dir, work_home, base_sha, head_sha, opts)
+    if not valid_sha40(base_sha) then
+        return nil
+    end
+    local sb_opts = {
+        timeout_ms = opts.timeout_ms,
+        max_output_bytes = 2 * 1024 * 1024,
+        skynet = opts.skynet,
+        launcher = opts.launcher,
+        git_bin = opts.git_bin,
+        git_sandbox_bin = opts.git_sandbox_bin,
+    }
+    local ok_exists = run_sandboxed_git(repo_dir, work_home, {
+        "--git-dir=" .. repo_dir, "cat-file", "-e", base_sha .. "^{commit}",
+    }, sb_opts)
+    if not ok_exists then
+        return nil
+    end
+    local ok_anc = run_sandboxed_git(repo_dir, work_home, {
+        "--git-dir=" .. repo_dir, "merge-base", "--is-ancestor", base_sha, head_sha,
+    }, sb_opts)
+    if not ok_anc then
+        return nil
+    end
+
+    local ok_ns, raw_ns = run_sandboxed_git(repo_dir, work_home, {
+        "--git-dir=" .. repo_dir, "diff", "--name-status", "-z", "--no-renames", base_sha, head_sha,
+    }, sb_opts)
+    if not ok_ns then
+        return nil
+    end
+
+    local items = parse_name_status_z(raw_ns)
+    local added, modified, deleted = 0, 0, 0
+    local changed_paths = {}
+    local changed_present = {}
+    for _, item in ipairs(items) do
+        if AppSourceFilter.is_reviewable_text(item.path) then
+            changed_paths[#changed_paths + 1] = item.path
+            if item.status == "A" then
+                added = added + 1
+                changed_present[item.path] = true
+            elseif item.status == "D" then
+                deleted = deleted + 1
+            else
+                modified = modified + 1
+                changed_present[item.path] = true
+            end
+        end
+    end
+    table.sort(changed_paths)
+
+    local total_changed = added + modified + deleted
+    local diff_summary
+    if total_changed == 0 then
+        diff_summary = string.format("增量对比 %s..%s：可审源码无变更",
+            base_sha:sub(1, 8), head_sha:sub(1, 8))
+        return {
+            base_commit_sha = base_sha,
+            diff_summary = diff_summary,
+            diff_text = "",
+            changed_present = changed_present,
+        }
+    end
+
+    diff_summary = string.format("增量对比 %s..%s：变更 %d 个文件（+%d / ~%d / -%d）",
+        base_sha:sub(1, 8), head_sha:sub(1, 8), total_changed, added, modified, deleted)
+
+    local diff_args = {
+        "--git-dir=" .. repo_dir, "diff", "--unified=3", "--no-color", "--no-renames",
+        base_sha, head_sha, "--",
+    }
+    for i = 1, #changed_paths do
+        diff_args[#diff_args + 1] = changed_paths[i]
+    end
+    local max_diff_bytes = opts.max_diff_bytes or M.MAX_DIFF_BYTES
+    local ok_diff, diff_text = run_sandboxed_git(repo_dir, work_home, diff_args, {
+        timeout_ms = opts.timeout_ms,
+        max_output_bytes = max_diff_bytes + 4096,
+        skynet = opts.skynet,
+        launcher = opts.launcher,
+        git_bin = opts.git_bin,
+        git_sandbox_bin = opts.git_sandbox_bin,
+    })
+    if not ok_diff or #diff_text > max_diff_bytes or diff_text:find("%z") or not utf8.len(diff_text) then
+        -- 增量 diff 过大或不可读取时安全回退到全量分批审查，绝不静默截断遗漏改动。
+        return nil
+    end
+
+    return {
+        base_commit_sha = base_sha,
+        diff_summary = diff_summary,
+        diff_text = diff_text,
+        changed_present = changed_present,
+    }
+end
+
+---直接从本地裸仓经 git-sandbox 与共享 platform.app_source_filter 读取指定提交的原始明文 Git blob（支持可选安全增量 diff）。
 ---@param repo_dir string
 ---@param commit_sha string
 ---@param opts table?
----@return { files: table[], skipped_file_count: integer, skipped_files: string[], total_bytes: integer }
+---@return { review_mode: string, base_commit_sha?: string, diff_summary?: string, diff_text?: string, files: table[], skipped_file_count: integer, skipped_files: string[], total_bytes: integer }
 function M.read_commit_from_bare_repo(repo_dir, commit_sha, opts)
     opts = opts or {}
-    assert(type(commit_sha) == "string" and #commit_sha == 40 and commit_sha:match("^[0-9a-f]+$"),
-        "commit_sha 必须是 40 位小写十六进制提交哈希")
+    assert(valid_sha40(commit_sha), "commit_sha 必须是 40 位小写十六进制提交哈希")
     local work_home = assert(mkdtemp("/tmp/skynet-rev-home-XXXXXX"))
     stat.chmod(work_home, tonumber("700", 8))
     local home_guard <close> = setmetatable({}, {
@@ -197,6 +324,17 @@ function M.read_commit_from_bare_repo(repo_dir, commit_sha, opts)
         size_by_path[item.path] = item.size
     end
 
+    local inc = try_build_incremental_plan(repo_dir, work_home, opts.base_commit_sha, commit_sha, opts)
+    local target_entries = filtered.reviewable
+    if inc then
+        target_entries = {}
+        for _, entry in ipairs(filtered.reviewable) do
+            if inc.changed_present[entry.path] then
+                target_entries[#target_entries + 1] = entry
+            end
+        end
+    end
+
     local max_file_bytes = opts.max_file_bytes or M.MAX_FILE_BYTES
     local max_total_bytes = opts.max_total_bytes or M.MAX_TOTAL_BYTES
     local max_samples = opts.max_skipped_samples or M.MAX_SKIPPED_SAMPLES
@@ -214,7 +352,7 @@ function M.read_commit_from_bare_repo(repo_dir, commit_sha, opts)
         end
     end
 
-    for _, entry in ipairs(filtered.reviewable) do
+    for _, entry in ipairs(target_entries) do
         local sz = size_by_path[entry.path] or 0
         if sz > max_file_bytes or total_bytes + sz > max_total_bytes then
             record_skipped(entry.path)
@@ -249,6 +387,10 @@ function M.read_commit_from_bare_repo(repo_dir, commit_sha, opts)
     end
 
     return {
+        review_mode = inc and "incremental" or "full",
+        base_commit_sha = inc and inc.base_commit_sha or nil,
+        diff_summary = inc and inc.diff_summary or nil,
+        diff_text = inc and inc.diff_text or nil,
         files = files,
         skipped_file_count = skipped_count,
         skipped_files = skipped_files,
@@ -257,9 +399,9 @@ function M.read_commit_from_bare_repo(repo_dir, commit_sha, opts)
 end
 
 ---从 Gitea 私有裸仓直接拉取受保护 main 并读取 commit_sha 原始明文源码供 AI 审查（Gitea 故障抛可重试错误，绝不判 pass）。
----@param task { repo_url: string, git_username: string, git_token: string, commit_sha: string, gitea_insecure?: boolean, ca_file?: string }
+---@param task { repo_url: string, git_username: string, git_token: string, commit_sha: string, base_commit_sha?: string, gitea_insecure?: boolean, ca_file?: string }
 ---@param opts table?
----@return { files: table[], skipped_file_count: integer, skipped_files: string[], total_bytes: integer }
+---@return { review_mode: string, base_commit_sha?: string, diff_summary?: string, diff_text?: string, files: table[], skipped_file_count: integer, skipped_files: string[], total_bytes: integer }
 function M.collect(task, opts)
     opts = opts or {}
     assert(type(task) == "table", "缺少审查取码任务")
@@ -270,8 +412,7 @@ function M.collect(task, opts)
     end
     assert(type(task.git_username) == "string" and task.git_username ~= "", "缺少单仓凭据用户名")
     assert(type(task.git_token) == "string" and task.git_token ~= "", "缺少单仓凭据令牌")
-    assert(type(task.commit_sha) == "string" and #task.commit_sha == 40 and task.commit_sha:match("^[0-9a-f]+$"),
-        "缺少有效的 40 位 commit_sha")
+    assert(valid_sha40(task.commit_sha), "缺少有效的 40 位 commit_sha")
 
     local work_dir = assert(mkdtemp("/tmp/skynet-review-git-XXXXXX"))
     stat.chmod(work_dir, tonumber("700", 8))
@@ -323,7 +464,12 @@ function M.collect(task, opts)
     }), exec_opts)
     assert(ok_anc, "待审提交不在受保护的 main 分支历史中: " .. task.commit_sha)
 
-    return M.read_commit_from_bare_repo(repo_dir, task.commit_sha, opts)
+    local read_opts = {}
+    for k, v in pairs(opts) do read_opts[k] = v end
+    if read_opts.base_commit_sha == nil then
+        read_opts.base_commit_sha = task.base_commit_sha
+    end
+    return M.read_commit_from_bare_repo(repo_dir, task.commit_sha, read_opts)
 end
 
 return M

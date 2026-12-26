@@ -5,6 +5,11 @@ local defaults = loader.defaults()
 defaults.database = loader.app_database("database", skynet.getenv("start") == "main")
 defaults.application = loader.application_defaults()
 defaults.cluster = loader.app_cluster()
+defaults.cluster.exposed[".ai_reviewer"] = {
+    commands = {
+        run_ai_review = true,
+    },
+}
 defaults.agent = {
     storage_limit_mib = 10240,
     project_instructions_max_bytes = 32768,

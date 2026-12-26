@@ -53,6 +53,7 @@ const hostTransaction = new Set([
 const longRequests = new Map([
     ["app-center.list", 60_000],
     ["app-center.asset", 30_000],
+    ["app-center.runAiReview", 30_000],
     ["settings.onlineVersions", 60_000],
     ["app-center.review", 135_000],
 ]);

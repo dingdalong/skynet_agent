@@ -629,6 +629,21 @@ function AppCenter() {
         );
     }
 
+    function runAiReview(service: Service) {
+        void perform(
+            service.app_id,
+            serviceRequest(service, "runAiReview"),
+            "remote",
+            (res) =>
+                res &&
+                typeof res === "object" &&
+                "status" in res &&
+                res.status === "cached"
+                    ? "已命中当前测试槽版本的可信 AI 审查缓存"
+                    : "已启动全栈 AI 安全审查，完成后将自动刷新",
+        );
+    }
+
     function removeTest(service: Service) {
         setConfirmation({
             id: service.app_id,
@@ -1023,6 +1038,7 @@ function AppCenter() {
                                         onReviewTestQuota={reviewTestQuota}
                                         onOpenTest={openTest}
                                         onRemoveTest={removeTest}
+                                        onRunAiReview={runAiReview}
                                         onSaveSettings={saveSettings}
                                         onSaveTestSettings={saveTestSettings}
                                         onRequestRemove={removeService}

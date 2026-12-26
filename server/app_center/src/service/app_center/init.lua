@@ -68,6 +68,7 @@ function Center:ctor()
     self.documents, self.locks, self.reconciling, self.uncertain = {}, {}, {}, {}
     self.platform_syncing = {}
     self.building_apps = {}
+    self.ai_review_running = {}
     self.gitea_platform = nil
     self.gitea_override = nil
     self.gitea_pull_secret_synced = false
@@ -276,6 +277,26 @@ function Center:_prune_unreferenced_image(app_id, candidate_image_id, candidate_
         return false
     end
     return deleted == true
+end
+
+local AI_REVIEWER_RPC_TIMEOUT_TICKS = 48000
+
+function Center:_call_ai_reviewer(task)
+    local agent_app = self.apps["agent"]
+    if type(agent_app) ~= "table" or not agent_app.enabled
+        or type(agent_app.endpoint) ~= "string" or agent_app.endpoint == ""
+        or type(agent_app.key) ~= "string" or agent_app.key == "" then
+        return error_code.call_fail, "内置 Agent 尚未在线，请稍后再试"
+    end
+    local ok, proxy = pcall(cluster.proxy, "app_prod_agent", "@ai_reviewer")
+    if not ok or not proxy then
+        return error_code.call_fail, "无法连接内置 Agent 审查服务"
+    end
+    local code, res = rpc.call_timeout(AI_REVIEWER_RPC_TIMEOUT_TICKS, proxy, "run_ai_review", agent_app.key, task)
+    if code ~= error_code.succ and nodes.reconnect then
+        nodes.reconnect("app_prod_agent")
+    end
+    return code, res
 end
 
 function Center:_call_app_builder(command, ...)
@@ -1371,25 +1392,7 @@ function Center:platform_submit_release(_, caller_app_id, caller_key, args)
     return { ok = true, app_id = app_id, request_id = res.request_id }
 end
 
----平台应用内部 RPC：仅限 agent 调用，鉴权并返回轻量 Gitea 直读审查任务单（命中三元组缓存则直接返回）。
-function Center:platform_prepare_ai_review(_, caller_app_id, caller_key, args)
-    if caller_app_id ~= "agent" then
-        return { ok = false, error = "仅 Agent 平台应用可调用 AI 审查准备接口" }
-    end
-    local ok_caller, caller_err = self:_verify_platform_caller(caller_app_id, caller_key)
-    if not ok_caller then return { ok = false, error = caller_err } end
-    if self.freezing or self.closed then return { ok = false, error = "应用中心正在关闭" } end
-    if type(args) ~= "table" or not Frame.valid_app(args.app_id) or Frame.is_reserved_app(args.app_id) then
-        return { ok = false, error = "应用 ID 无效" }
-    end
-    local app_id = args.app_id
-    if AppCatalog.is_platform_app(app_id) then
-        return { ok = false, error = "平台内置应用无需执行测试槽 AI 审查" }
-    end
-    local perm = self:_check_user_permission(args.user_id, app_id)
-    if not perm.ok or not perm.is_app_admin then
-        return { ok = false, error = "当前用户不是该应用的管理员，无权执行上架前 AI 审查" }
-    end
+function Center:_prepare_ai_review_snapshot(app_id)
     local snap_ok, snap = pcall(AppCatalog.lock(self, app_id), function()
         assert(not self.freezing and not self.closed, "节点正在关闭")
         AppCatalog.refresh(self, app_id)
@@ -1420,10 +1423,13 @@ function Center:platform_prepare_ai_review(_, caller_app_id, caller_key, args)
         assert(type(doc.git_repo) == "table" and type(doc.git_repo.clone_url) == "string"
             and type(doc.git_repo.bot_username) == "string" and type(doc.git_repo.bot_token) == "string",
             "该应用缺少 Gitea 仓库与单仓凭据")
+        local base_commit_sha = AppCatalog.incremental_base_commit(doc)
         return {
             cached = false,
+            app_id = app_id,
             image_id = slot.image_id,
             commit_sha = slot.commit_sha,
+            base_commit_sha = base_commit_sha,
             reviewed_name = reviewed_name,
             repo_url = doc.git_repo.clone_url,
             git_username = doc.git_repo.bot_username,
@@ -1440,7 +1446,33 @@ function Center:platform_prepare_ai_review(_, caller_app_id, caller_key, args)
         }
     end)
     if not snap_ok then
-        return { ok = false, error = extract_error_message(snap, "读取待审测试槽状态失败") }
+        return nil, extract_error_message(snap, "读取待审测试槽状态失败")
+    end
+    return snap, nil
+end
+
+---平台应用内部 RPC：仅限 agent 调用，鉴权并返回轻量 Gitea 直读审查任务单（命中三元组缓存则直接返回）。
+function Center:platform_prepare_ai_review(_, caller_app_id, caller_key, args)
+    if caller_app_id ~= "agent" then
+        return { ok = false, error = "仅 Agent 平台应用可调用 AI 审查准备接口" }
+    end
+    local ok_caller, caller_err = self:_verify_platform_caller(caller_app_id, caller_key)
+    if not ok_caller then return { ok = false, error = caller_err } end
+    if self.freezing or self.closed then return { ok = false, error = "应用中心正在关闭" } end
+    if type(args) ~= "table" or not Frame.valid_app(args.app_id) or Frame.is_reserved_app(args.app_id) then
+        return { ok = false, error = "应用 ID 无效" }
+    end
+    local app_id = args.app_id
+    if AppCatalog.is_platform_app(app_id) then
+        return { ok = false, error = "平台内置应用无需执行测试槽 AI 审查" }
+    end
+    local perm = self:_check_user_permission(args.user_id, app_id)
+    if not perm.ok or not perm.is_app_admin then
+        return { ok = false, error = "当前用户不是该应用的管理员，无权执行上架前 AI 审查" }
+    end
+    local snap, snap_err = self:_prepare_ai_review_snapshot(app_id)
+    if not snap then
+        return { ok = false, error = snap_err }
     end
     if snap.cached then
         return {
@@ -1458,6 +1490,7 @@ function Center:platform_prepare_ai_review(_, caller_app_id, caller_key, args)
         app_id = app_id,
         image_id = snap.image_id,
         commit_sha = snap.commit_sha,
+        base_commit_sha = snap.base_commit_sha,
         reviewed_name = snap.reviewed_name,
         cached = false,
         repo_url = snap.repo_url,
@@ -1504,11 +1537,12 @@ function Center:platform_save_ai_review(_, caller_app_id, caller_key, args)
     }
 end
 
-local function build_test_slot_view(slot_doc, test_app)
+local function build_test_slot_view(slot_doc, test_app, ai_review_running)
     if type(slot_doc) ~= "table" then return nil end
     return {
         image = slot_doc.image,
         image_id = slot_doc.image_id,
+        commit_sha = slot_doc.commit_sha,
         version = slot_doc.version,
         enabled = test_app and test_app.enabled or false,
         instances = test_app and test_app.count or 0,
@@ -1516,6 +1550,8 @@ local function build_test_slot_view(slot_doc, test_app)
         client = slot_doc.client,
         deploy = slot_doc.deploy,
         updated_by = slot_doc.updated_by,
+        ai_review = slot_doc.ai_review,
+        ai_review_running = ai_review_running == true,
     }
 end
 
@@ -1629,7 +1665,7 @@ function Center:_catalog_page(identity, after)
                             approved = approved,
                             pending = doc.pending,
                             pending_create = doc.pending_create,
-                            test_slot = build_test_slot_view(doc.test_slot, test_app),
+                            test_slot = build_test_slot_view(doc.test_slot, test_app, self.ai_review_running[id]),
                             test_quota = AppCatalog.effective_test_quota(doc),
                             pending_test_quota = doc.pending_test_quota,
                             last = doc.last,
@@ -1836,6 +1872,72 @@ function Center:handle_request(identity, name, args)
             end
             return { ret = error_code.succ }
         end)
+    end
+
+    if name == "AppCenterRunAiReviewReq" then
+        if not Frame.valid_app(args.app_id) or Frame.is_reserved_app(args.app_id) then
+            return failure("应用 ID 无效")
+        end
+        if AppCatalog.is_platform_app(args.app_id) then
+            return failure("平台内置应用无需执行测试槽 AI 审查")
+        end
+        if not administrator and not is_identity_app_admin(identity, args.app_id) then
+            return failure("需要该应用管理员或应用中心管理员权限")
+        end
+        if self.building_apps[args.app_id] then
+            return failure("该应用正在构建测试版本，请等待构建完成后再运行 AI 审查", true)
+        end
+        local app_id = args.app_id
+        local snap, snap_err = self:_prepare_ai_review_snapshot(app_id)
+        if not snap then
+            return failure(snap_err)
+        end
+        if snap.cached then
+            return {
+                ret = error_code.succ,
+                status = "cached",
+                ai_review = snap.ai_review,
+            }
+        end
+        if self.ai_review_running[app_id] then
+            return { ret = error_code.succ, status = "reviewing" }
+        end
+        local agent_app = self.apps["agent"]
+        if type(agent_app) ~= "table" or not agent_app.enabled
+            or type(agent_app.endpoint) ~= "string" or agent_app.endpoint == ""
+            or type(agent_app.key) ~= "string" or agent_app.key == "" then
+            return failure("内置 Agent 尚未在线，请稍后再试", true)
+        end
+        -- 审查运行态仅存进程内存、绝不存库也不经 AppCenterChangedNtf 广播，前端复用权限过滤后的服务页轮询读取结果。
+        self.ai_review_running[app_id] = true
+        skynet.fork(function()
+            local _guard <close> = setmetatable({}, {
+                __close = function()
+                    self.ai_review_running[app_id] = nil
+                end,
+            })
+            local _ = _guard
+            local code, res = self:_call_ai_reviewer(snap)
+            if code ~= error_code.succ or type(res) ~= "table" or res.ok ~= true or type(res.report) ~= "table" then
+                local detail = type(res) == "table" and tostring(res.error or "") or tostring(res or code)
+                log.failure("app_center", "run_ai_review app=" .. app_id, detail)
+                return
+            end
+            local saved = self:_manage(app_id, function(center, id)
+                AppCatalog.save_ai_review(center, id, {
+                    image_id = snap.image_id,
+                    commit_sha = snap.commit_sha,
+                    reviewed_name = snap.reviewed_name,
+                    ai_review = res.report,
+                })
+                return { ret = error_code.succ }
+            end)
+            if saved.ret ~= error_code.succ then
+                log.failure("app_center", "save_ai_review app=" .. app_id,
+                    tostring(saved.error and saved.error.message or "保存失败"))
+            end
+        end)
+        return { ret = error_code.succ, status = "reviewing" }
     end
 
     if not administrator then return failure("需要应用中心管理员权限") end

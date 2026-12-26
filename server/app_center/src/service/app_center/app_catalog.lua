@@ -74,6 +74,19 @@ local function sanitize_ai_review(raw, image_id, commit_sha)
     if norm_sha then
         clean.commit_sha = norm_sha
     end
+    if raw.review_mode ~= nil and raw.review_mode ~= "" then
+        assert(raw.review_mode == "full" or raw.review_mode == "incremental", "AI 审查模式无效")
+        clean.review_mode = raw.review_mode
+    end
+    if raw.base_commit_sha ~= nil and raw.base_commit_sha ~= "" then
+        assert(type(raw.base_commit_sha) == "string" and #raw.base_commit_sha == 40
+            and raw.base_commit_sha:match("^[0-9a-f]+$") ~= nil, "AI 审查基准提交哈希无效")
+        clean.base_commit_sha = raw.base_commit_sha
+    end
+    if raw.diff_summary ~= nil and raw.diff_summary ~= "" then
+        assert(valid_utf8_bytes(raw.diff_summary, 1, 256, false), "AI 审查变更摘要无效")
+        clean.diff_summary = raw.diff_summary
+    end
     if raw.reviewer_model ~= nil and raw.reviewer_model ~= "" then
         assert(valid_utf8_bytes(raw.reviewer_model, 1, 256, false), "AI 审查模型标识无效")
         clean.reviewer_model = raw.reviewer_model
@@ -792,6 +805,31 @@ function AppCatalog.purge_test_slot(center, id)
     return old_image_id, old_image
 end
 
+---返回允许作为本次安全增量审查基准的上一正式版 commit_sha；
+---仅当上一正式版存在 40 位 commit_sha、原 AI 审查结论为 pass 且非例外强行批准时放行，否则返回 nil 强制走全量分批审查。
+---@param doc table?
+---@return string?
+function AppCatalog.incremental_base_commit(doc)
+    if type(doc) ~= "table" or doc.removed then
+        return nil
+    end
+    local approved = doc.approved
+    if type(approved) ~= "table" then
+        return nil
+    end
+    local sha = approved.commit_sha
+    if type(sha) ~= "string" or #sha ~= 40 or not sha:match("^[0-9a-f]+$") then
+        return nil
+    end
+    if approved.ai_review_verdict ~= enum.ai_review_verdict.pass then
+        return nil
+    end
+    if approved.ai_review_override_risk == true then
+        return nil
+    end
+    return sha
+end
+
 ---保存测试槽不可变镜像对应的 AI 辅助审查报告（同 (commit_sha, image_id, reviewed_name) 已 completed 时不覆盖直接返回库版）。
 ---@param center app_center.Service
 ---@param id string
@@ -823,6 +861,12 @@ function AppCatalog.save_ai_review(center, id, args)
         and (not slot.commit_sha or slot.ai_review.commit_sha == slot.commit_sha)
         and slot.ai_review.status == enum.ai_review_status.completed then
         return table.deep_copy(slot.ai_review), false
+    end
+    -- 增量审查落盘前必须在应用短锁内再次核对当前正式版提交是否仍等于基准提交，防止审查途中正式版变更引入漏检。
+    if type(args.ai_review) == "table" and args.ai_review.review_mode == "incremental" then
+        local current_base = AppCatalog.incremental_base_commit(doc)
+        assert(current_base ~= nil and args.ai_review.base_commit_sha == current_base,
+            "审查期间正式版本已变更，增量基准已失效，请重新运行 AI 审查")
     end
     local clean = sanitize_ai_review(args.ai_review, args.image_id, slot.commit_sha or args.commit_sha)
     slot.ai_review = clean

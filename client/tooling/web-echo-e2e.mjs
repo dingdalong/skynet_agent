@@ -240,6 +240,20 @@ await browserTest(async ({ url, context, page }) => {
         .first();
     await testScopeBtn.waitFor({ timeout: TEST_TIMEOUTS.ui });
     await testScopeBtn.click();
+    // 阶段 4：在隔离测试槽详情通过真实 Web 宿主桥点击「运行 AI 审查」，经 3 秒轮询展示服务端报告。
+    const runAiReviewBtn = ac.getByRole("button", {
+        name: "运行 AI 审查",
+        exact: true,
+    });
+    await runAiReviewBtn.waitFor({ timeout: TEST_TIMEOUTS.sync });
+    await runAiReviewBtn.click();
+    await ac
+        .getByText("模型服务未配置", { exact: false })
+        .first()
+        .waitFor({ timeout: TEST_TIMEOUTS.sync });
+    await ac
+        .getByRole("button", { name: "重新运行 AI 审查", exact: true })
+        .waitFor({ timeout: TEST_TIMEOUTS.sync });
     const openTestBtn = ac.getByRole("button", {
         name: "打开测试版",
         exact: true,
