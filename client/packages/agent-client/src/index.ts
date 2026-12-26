@@ -2725,7 +2725,20 @@ export function reduceAgent(
         const message = error instanceof Error ? error.message : String(error);
         if (command.type === "$gateway" || command.type === "$effect")
             turn.offline(message, false);
-        else state.error = message;
+        else {
+            state.error = message;
+            if (command.type === "workspace.rollback") {
+                const nextSeq = (state.lastRollbackError?.seq ?? 0) + 1;
+                state.lastRollbackError = {
+                    seq: nextSeq,
+                    sessionId: String(body.session_id ?? "").trim(),
+                    checkpointId: String(body.checkpoint_id ?? "").trim(),
+                    message,
+                    backupCheckpointId: "",
+                    partialOrUnconfirmed: false,
+                };
+            }
+        }
     }
     return turn.finish();
 }

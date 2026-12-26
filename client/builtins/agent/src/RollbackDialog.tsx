@@ -103,7 +103,10 @@ export function RollbackDialog({
     lastRollback?: AgentState["lastRollback"];
     lastRollbackError?: AgentState["lastRollbackError"];
     onClose: () => void;
-    onConfirm: (checkpointId: string, expectedTreeId: string) => void;
+    onConfirm: (
+        checkpointId: string,
+        expectedTreeId: string,
+    ) => void | Promise<void>;
 }) {
     const [preview, setPreview] = useState<RollbackPreviewState | null>(null);
     const [localSubmitting, setLocalSubmitting] = useState(false);
@@ -332,12 +335,21 @@ export function RollbackDialog({
         onClose();
     };
 
-    const handleConfirm = () => {
+    const handleConfirm = async () => {
         if (!confirmEnabled || submitLockRef.current || !preview) return;
         submitLockRef.current = true;
         setLocalSubmitting(true);
         setSubmitError(null);
-        onConfirm(target.checkpointId, preview.treeId);
+        try {
+            await onConfirm(target.checkpointId, preview.treeId);
+        } catch (err) {
+            submitLockRef.current = false;
+            setLocalSubmitting(false);
+            setSubmitError({
+                message: err instanceof Error ? err.message : String(err),
+                backupCheckpointId: "",
+            });
+        }
     };
 
     return (
@@ -380,7 +392,10 @@ export function RollbackDialog({
                                     status="error"
                                     title="回滚未完成"
                                     description={
-                                        submitError.backupCheckpointId
+                                        submitError.backupCheckpointId &&
+                                        !submitError.message.includes(
+                                            submitError.backupCheckpointId,
+                                        )
                                             ? `${submitError.message}（备份检查点：${submitError.backupCheckpointId}）`
                                             : submitError.message
                                     }
@@ -578,7 +593,9 @@ export function RollbackDialog({
                                 label={busy ? "正在回滚…" : "确认回滚代码"}
                                 variant="destructive"
                                 isDisabled={!confirmEnabled}
-                                onClick={handleConfirm}
+                                onClick={() => {
+                                    void handleConfirm();
+                                }}
                             />
                         </HStack>
                     </LayoutFooter>

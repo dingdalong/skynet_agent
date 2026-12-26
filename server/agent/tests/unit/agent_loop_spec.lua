@@ -680,6 +680,8 @@ describe("Agent 工具循环检查点", function()
         local cancel_during_record = false
         local record_calls = 0
         local publish_calls = 0
+        local active_sess = nil
+        local rolling_back_during_create = false
 
         local sess_scope = Scope.new({
             skynet = { now = function() return 100 end, fork = function(fn) fn() end },
@@ -696,6 +698,9 @@ describe("Agent 工具循环检查点", function()
             },
             ["agent.git_checkpoint"] = {
                 create = function(_, _)
+                    if active_sess and active_sess._rolling_back then
+                        rolling_back_during_create = true
+                    end
                     if git_behavior == "timeout" then
                         error(Run.error("checkpoint_timeout", "快照未完成，已保存部分进度，可直接重试"), 0)
                     elseif git_behavior == "error" then
@@ -742,6 +747,7 @@ describe("Agent 工具循环检查点", function()
                         publish_calls = publish_calls + 1
                     end,
                 }, { __index = Sess })
+                active_sess = s
                 return s, r
             end
 
@@ -912,6 +918,7 @@ describe("Agent 工具循环检查点", function()
             assert.are.equal(0, res_db.exec_hits)
             assert.is_true(res_db.sess.storage_failed)
 
+            assert.is_false(rolling_back_during_create)
             local _ = publish_calls
         end)
         sess_scope:restore()

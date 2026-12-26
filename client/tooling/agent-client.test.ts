@@ -4067,5 +4067,28 @@ describe("Agent actor", () => {
         expect(restarted.state.customSkills?.status).toBe("idle");
         expect(restarted.state.customSkills?.error).toBe("");
         expect(restarted.state.customSkills?.saving).toBe(false);
+
+        // 5. workspace.rollback 客户端前置同步拒绝时必须推进 lastRollbackError，避免弹窗卡死在提交中
+        const prevRbErrSeq = client.state.lastRollbackError?.seq ?? 0;
+        const peerRunning: ChatSession = {
+            ...s2,
+            session: { ...s2.session, revision: 5, run_id: "r-peer" },
+        };
+        client.resource("AgentSessionUpdatedNtf", {
+            chat_session: peerRunning,
+        });
+        client.command("workspace.rollback", {
+            session_id: "s1",
+            checkpoint_id: "cp-1700000000000-abcd1234",
+            expected_tree_id: "a".repeat(40),
+        });
+        expect(client.state.lastRollbackError?.seq).toBe(prevRbErrSeq + 1);
+        expect(client.state.lastRollbackError?.sessionId).toBe("s1");
+        expect(client.state.lastRollbackError?.checkpointId).toBe(
+            "cp-1700000000000-abcd1234",
+        );
+        expect(client.state.lastRollbackError?.message).toContain(
+            "当前项目有任务正在执行",
+        );
     });
 });

@@ -586,7 +586,34 @@ export function ProjectChanges({
                                                         />
                                                     }
                                                 />
-                                            ) : diffState?.data?.binary ? (
+                                            ) : !diffState?.data ? (
+                                                !online ? (
+                                                    <Text
+                                                        type="supporting"
+                                                        color="secondary"
+                                                    >
+                                                        当前未连接服务器，恢复连接后可查看文件差异。
+                                                    </Text>
+                                                ) : loading ||
+                                                  (viewSeq === seqRef.current &&
+                                                      Boolean(
+                                                          summary?.tree_id,
+                                                      )) ? (
+                                                    <Center
+                                                        axis="both"
+                                                        padding={3}
+                                                    >
+                                                        <Spinner label="正在加载差异…" />
+                                                    </Center>
+                                                ) : (
+                                                    <Text
+                                                        type="supporting"
+                                                        color="secondary"
+                                                    >
+                                                        当前改动汇总尚未刷新成功，请先点击顶部「刷新」后再展开查看。
+                                                    </Text>
+                                                )
+                                            ) : diffState.data.binary ? (
                                                 <Text
                                                     type="supporting"
                                                     color="secondary"
@@ -598,8 +625,8 @@ export function ProjectChanges({
                                                     <AppliedPatchDiff
                                                         file={applied}
                                                     />
-                                                    {diffState?.data
-                                                        ?.truncated && (
+                                                    {diffState.data
+                                                        .truncated && (
                                                         <Text
                                                             type="supporting"
                                                             color="secondary"
@@ -609,7 +636,7 @@ export function ProjectChanges({
                                                         </Text>
                                                     )}
                                                 </>
-                                            ) : diffState?.data?.truncated ? (
+                                            ) : diffState.data.truncated ? (
                                                 <Text
                                                     type="supporting"
                                                     color="secondary"

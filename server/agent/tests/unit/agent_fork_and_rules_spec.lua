@@ -1452,6 +1452,12 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
             }, 12)
             luassert.is_nil(r_bad)
             luassert.is_truthy(r_err)
+            local r_dup, dup_err = RewindFilter.compute_ranges({
+                { seq = 5, rewind_to = 2 },
+                { seq = 5, rewind_to = 1 },
+            }, 10)
+            luassert.is_nil(r_dup)
+            luassert.are.equal("duplicate rewind seq", dup_err)
 
             -- 2. 准备失败（项目目录突然不可用）、含 \0 文本、前轮已下线旧模型且当前会话已切新模型
             local fail_append = false

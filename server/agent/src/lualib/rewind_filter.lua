@@ -88,7 +88,7 @@ function RewindFilter.compute_ranges(rewinds, max_seq)
     for i = 1, #entries do
         local s = entries[i].seq
         local k = entries[i].rewind_to
-        if s < cursor then
+        if i > 1 and s == entries[i - 1].seq then
             return nil, "duplicate rewind seq"
         end
         if k < 0 or k >= s then

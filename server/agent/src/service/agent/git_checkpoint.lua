@@ -226,7 +226,6 @@ end
 
 local repo_locks = setmetatable({}, { __mode = "v" })
 local prune_gc_counters = {}
-local id_sequence = 0
 
 ---@param repo_dir string
 ---@param fn fun(): ...
@@ -265,7 +264,6 @@ end
 ---@param prefix string?
 ---@return string
 function GitCheckpoint.generate_id(prefix)
-    id_sequence = id_sequence + 1
     local crypt = require("skynet.crypt")
     assert(type(crypt) == "table" and type(crypt.randomkey) == "function" and type(crypt.hexencode) == "function",
         "skynet.crypt 不可用")

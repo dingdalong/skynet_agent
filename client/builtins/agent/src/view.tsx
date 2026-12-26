@@ -405,15 +405,15 @@ function Agent() {
         [selectedIdForRetry],
     );
     const confirmRollbackToCheckpoint = useCallback(
-        (checkpointId: string, expectedTreeId: string) => {
+        async (checkpointId: string, expectedTreeId: string) => {
             if (!selectedIdForRetry || !checkpointId || !expectedTreeId) return;
-            void send("workspace.rollback", {
+            await app.command("workspace.rollback", {
                 session_id: selectedIdForRetry,
                 checkpoint_id: checkpointId,
                 expected_tree_id: expectedTreeId,
             });
         },
-        [selectedIdForRetry, send],
+        [selectedIdForRetry],
     );
     const closeRollbackDialog = useCallback(() => {
         setRollbackTarget(null);

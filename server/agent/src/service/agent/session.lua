@@ -1281,12 +1281,6 @@ function AgentSession:ensure_turn_checkpoint(run)
         return false, "原项目目录不可用，无法建立代码保护快照；请检查项目是否存在后重试", false
     end
 
-    self._rolling_back = true
-    local _rb_guard <close> = setmetatable({}, {
-        __close = function() self._rolling_back = nil end,
-    })
-    local _ = _rb_guard
-
     local Workspace = require("agent.workspace")
     local GitCheckpoint = require("agent.git_checkpoint")
     local repo_dir = Workspace.checkpoint_repo(config.tools.workspace_root, self.owner.identity.user_id, item
