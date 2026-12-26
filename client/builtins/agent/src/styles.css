@@ -9,8 +9,10 @@
     white-space: pre-wrap;
 }
 .agent-question-dock {
-    max-block-size: calc(100cqh - var(--spacing-6));
     min-block-size: 0;
+}
+.agent-question-dock:has(.agent-question-card) {
+    max-block-size: calc(100cqh - var(--spacing-6));
 }
 .agent-question-dock > .agent-composer {
     flex: 0 0 auto;
