@@ -13,6 +13,32 @@ final class MobileHostTests: XCTestCase {
         super.setUp()
         TestTimeouts.ensureInitialized()
     }
+    override func tearDown() async throws {
+        await restoreHostLayoutIfNeeded()
+        try await super.tearDown()
+    }
+    private func restoreHostLayoutIfNeeded() async {
+        guard let hostWindow = activeHostWindow() else { return }
+        hostWindow.overrideUserInterfaceStyle = .unspecified
+        if UIDevice.current.userInterfaceIdiom == .phone,
+            let scene = hostWindow.windowScene,
+            hostWindow.bounds.width > hostWindow.bounds.height
+        {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+            _ = try? await eventually("Did not restore portrait orientation") {
+                hostWindow.bounds.height > hostWindow.bounds.width
+            }
+            await displayFrame()
+        }
+        if let shell = findView("workspace-shell") as? WKWebView, let hostView = shell.superview {
+            if shell.frame != hostView.bounds {
+                shell.frame = hostView.bounds
+                shell.setNeedsLayout()
+                shell.layoutIfNeeded()
+                await displayFrame()
+            }
+        }
+    }
     private func login(_ core: HostCore) async throws {
         let gateway = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_GATEWAY"])
         _ = try? await workspace(core, "logout")
@@ -330,12 +356,14 @@ final class MobileHostTests: XCTestCase {
         let gateway = try XCTUnwrap(environment["SKYNET_TEST_GATEWAY"])
         let username = environment["SKYNET_TEST_HISTORY_USER"] ?? "fragment-history"
         let id = "wire-history-fixture"
+        let shell = try await view("workspace-shell") as! WKWebView
         // Each login creates fresh physical sockets for both the shell and Agent.
         for attempt in 0..<2 {
             _ = try? await workspace(core, "logout")
             _ = try await workspace(
                 core, "login",
                 ["url": gateway, "username": username, "password": "native-fixture-password"])
+            try await waitForWeb(shell, "document.querySelector('[data-drop-area=desktop]') !== null")
             _ = try await workspace(core, "open", ["appId": "agent"])
             let lease = core.attach(appId: "agent") { _ in }
             defer { core.detach(lease) }
@@ -920,7 +948,7 @@ final class MobileHostTests: XCTestCase {
         let fullShellFrame = shell.frame
         if UIDevice.current.userInterfaceIdiom == .phone, let scene {
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
-            try await eventually("Did not rotate to landscape", timeout: 8) {
+            try await eventually("Did not rotate to landscape") {
                 hostWindow.bounds.width > hostWindow.bounds.height
             }
             await displayFrame()
@@ -972,7 +1000,7 @@ final class MobileHostTests: XCTestCase {
 
         if UIDevice.current.userInterfaceIdiom == .phone, let scene {
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
-            try await eventually("Did not rotate back to portrait", timeout: 8) {
+            try await eventually("Did not rotate back to portrait") {
                 abs(hostWindow.bounds.width - portraitBounds.width) < 2
             }
             await displayFrame()
@@ -1252,7 +1280,6 @@ final class MobileHostTests: XCTestCase {
         let hostWindow = try XCTUnwrap(activeHostWindow())
         let shell = try await view("workspace-shell") as! WKWebView
         let hostView = try XCTUnwrap(shell.superview)
-        let originalBounds = hostView.bounds
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
 
         func saveSnap(_ name: String) async {
@@ -1268,9 +1295,11 @@ final class MobileHostTests: XCTestCase {
         }
 
         defer {
-            hostView.frame = originalBounds
-            hostView.setNeedsLayout()
-            hostView.layoutIfNeeded()
+            if isPad {
+                shell.frame = hostView.bounds
+                shell.setNeedsLayout()
+                shell.layoutIfNeeded()
+            }
             if let scene = hostWindow.windowScene {
                 scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
             }
@@ -1295,8 +1324,6 @@ final class MobileHostTests: XCTestCase {
         try await waitForWeb(web, "document.body.innerText.includes('外观与显示')")
 
         let fullShellFrame = shell.frame
-        let fullSettingsSceneFrame = settingsScene.frame
-        let fullSettingsWebFrame = web.frame
 
         func saveSettledSnap(_ name: String, settleMs: UInt64 = 120) async {
             await displayFrame()
@@ -1309,9 +1336,7 @@ final class MobileHostTests: XCTestCase {
         }
 
         defer {
-            shell.frame = fullShellFrame
-            settingsScene.frame = fullSettingsSceneFrame
-            web.frame = fullSettingsWebFrame
+            shell.frame = hostView.bounds
             shell.setNeedsLayout()
             shell.layoutIfNeeded()
             settingsScene.setNeedsLayout()
@@ -1439,6 +1464,10 @@ final class MobileHostTests: XCTestCase {
         // 2. Portrait <-> Landscape switch inside AppDetail (verify zero overflow & clean reflow).
         if !isPad, let scene = hostWindow.windowScene {
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
+            try await eventually("Did not rotate Settings to landscape") {
+                hostWindow.bounds.width > hostWindow.bounds.height
+            }
+            await displayFrame()
             try await waitForWeb(web, "innerWidth > innerHeight")
             let landOverflow =
                 try await web.evaluateJavaScript(
@@ -1448,6 +1477,10 @@ final class MobileHostTests: XCTestCase {
             XCTAssertEqual(landOverflow, false, "iPhone landscape AppDetail must not horizontally overflow")
             await saveSettledSnap("4b-03-app-detail-landscape")
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+            try await eventually("Did not rotate Settings back to portrait") {
+                hostWindow.bounds.height > hostWindow.bounds.width
+            }
+            await displayFrame()
             try await waitForWeb(web, "innerHeight > innerWidth")
         } else {
             // iPad: resize shell to 390pt narrow width (matching real Stage Manager / Slide Over) -> switches cleanly to Drawer mode & zero overflow!
@@ -1607,7 +1640,6 @@ final class MobileHostTests: XCTestCase {
         let hostWindow = try XCTUnwrap(activeHostWindow())
         let shell = try await view("workspace-shell") as! WKWebView
         let hostView = try XCTUnwrap(shell.superview)
-        let originalBounds = hostView.bounds
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
 
         func saveSnap(_ name: String) async {
@@ -1623,9 +1655,11 @@ final class MobileHostTests: XCTestCase {
         }
 
         defer {
-            hostView.frame = originalBounds
-            hostView.setNeedsLayout()
-            hostView.layoutIfNeeded()
+            if isPad {
+                shell.frame = hostView.bounds
+                shell.setNeedsLayout()
+                shell.layoutIfNeeded()
+            }
             if let scene = hostWindow.windowScene {
                 scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
             }
@@ -1649,8 +1683,6 @@ final class MobileHostTests: XCTestCase {
         try await waitForWeb(web, "document.querySelectorAll('[data-discover-app]').length === 24")
 
         let fullShellFrame = shell.frame
-        let fullSceneFrame = appCenterScene.frame
-        let fullWebFrame = web.frame
 
         func saveSettledSnap(_ name: String, settleMs: UInt64 = 120) async {
             await displayFrame()
@@ -1663,9 +1695,7 @@ final class MobileHostTests: XCTestCase {
         }
 
         defer {
-            shell.frame = fullShellFrame
-            appCenterScene.frame = fullSceneFrame
-            web.frame = fullWebFrame
+            shell.frame = hostView.bounds
             shell.setNeedsLayout()
             shell.layoutIfNeeded()
             appCenterScene.setNeedsLayout()
@@ -1808,6 +1838,10 @@ final class MobileHostTests: XCTestCase {
         // 2. Portrait <-> Landscape (iPhone) or 390pt narrow Drawer (iPad) -> zero overflow + Drawer return preserves scroll & row focus!
         if !isPad, let scene = hostWindow.windowScene {
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
+            try await eventually("Did not rotate App Center to landscape") {
+                hostWindow.bounds.width > hostWindow.bounds.height
+            }
+            await displayFrame()
             try await waitForWeb(web, "innerWidth > innerHeight")
             let landOverflow =
                 try await web.evaluateJavaScript(
@@ -1816,6 +1850,10 @@ final class MobileHostTests: XCTestCase {
             XCTAssertEqual(landOverflow, false, "iPhone landscape AppPage must not overflow")
             await saveSettledSnap("4c-03-app-detail-landscape")
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+            try await eventually("Did not rotate App Center back to portrait") {
+                hostWindow.bounds.height > hostWindow.bounds.width
+            }
+            await displayFrame()
             try await waitForWeb(web, "innerHeight > innerWidth")
         } else {
             shell.frame = CGRect(
@@ -1974,8 +2012,6 @@ final class MobileHostTests: XCTestCase {
         let deviceTag = UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
         let hostWindow = try XCTUnwrap(activeHostWindow())
         let shell = try await view("workspace-shell") as! WKWebView
-        let hostView = try XCTUnwrap(shell.superview)
-        let originalBounds = hostView.bounds
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
 
         func saveSettledSnap(_ name: String, settleMs: UInt64 = 150) async {
@@ -1997,9 +2033,6 @@ final class MobileHostTests: XCTestCase {
         }
 
         defer {
-            hostView.frame = originalBounds
-            hostView.setNeedsLayout()
-            hostView.layoutIfNeeded()
             if let scene = hostWindow.windowScene {
                 scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
             }
