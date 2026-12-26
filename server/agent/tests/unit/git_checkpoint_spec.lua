@@ -102,8 +102,10 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
         luassert.is_true(changes.total_deletions > 0)
 
         -- 核对单文件 Unified Diff 格式（严格 @@ -a,b +c,d @@ 无文件头，便于 PatchDiff.tsx 直接渲染）
-        local diff = GitCheckpoint.file_diff(proj, repo, "app.lua", "", opts)
+        local diff = GitCheckpoint.file_diff(proj, repo, "app.lua", "", { skynet = false, tree_id = changes.tree_id })
         luassert.is_true(diff.ok)
+        luassert.are.equal("baseline", diff.base_checkpoint_id)
+        luassert.are.equal(changes.tree_id, diff.tree_id)
         luassert.are.equal("update", diff.operation)
         luassert.is_false(diff.binary)
         luassert.is_truthy(diff.unified_diff:match("^@@ %-%d+,%d+ %+%d+,%d+ @@"))
@@ -316,12 +318,62 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
             local res_diff = FilesHttp.open(fake_service, {}, identity, "s2", {
                 method = "GET",
                 path = "/files/change-diff",
-                query = "project_id=proj-1&path=alpha.js",
+                query = "project_id=proj-1&path=alpha.js&tree_id=" .. body_list.tree_id,
             })
             luassert.are.equal(200, res_diff.status)
             local body_diff = cjson.decode(res_diff.body)
             luassert.are.equal("alpha.js", body_diff.path)
+            luassert.are.equal("baseline", body_diff.base_checkpoint_id)
+            luassert.are.equal(body_list.tree_id, body_diff.tree_id)
             luassert.is_truthy(body_diff.unified_diff:find("+export const v = 2;", 1, true))
+
+            -- 缺 tree_id 或传非法 Git 修订表达式返回 400
+            local bad_missing = FilesHttp.open(fake_service, {}, identity, "s3", {
+                method = "GET",
+                path = "/files/change-diff",
+                query = "project_id=proj-1&path=alpha.js",
+            })
+            luassert.are.equal(400, bad_missing.status)
+            local bad_expr = FilesHttp.open(fake_service, {}, identity, "s4", {
+                method = "GET",
+                path = "/files/change-diff",
+                query = "project_id=proj-1&path=alpha.js&tree_id=HEAD",
+            })
+            luassert.are.equal(400, bad_expr.status)
+
+            -- 有效 40 位 hex 但仓库中不存在的 tree_id 返回 409；不存在的 base 返回 404（优先于 409）
+            local missing_base = FilesHttp.open(fake_service, {}, identity, "s5", {
+                method = "GET",
+                path = "/files/change-diff",
+                query = "project_id=proj-1&path=alpha.js&base=cp-1700000000099-deadbeef&tree_id="
+                    .. string.rep("0", 40),
+            })
+            luassert.are.equal(404, missing_base.status)
+            local missing_tree = FilesHttp.open(fake_service, {}, identity, "s6", {
+                method = "GET",
+                path = "/files/change-diff",
+                query = "project_id=proj-1&path=alpha.js&tree_id=" .. string.rep("f", 40),
+            })
+            luassert.are.equal(409, missing_tree.status)
+
+            -- 跨用户隔离：另一用户按相同 project_id 访问必须返回 404（且不泄露 u1 的 tree_id）
+            local other_identity = { user_id = "u2", username = "bob" }
+            local orig_by_id = require("agent.projects").by_id
+            require("agent.projects").by_id = function(app_arg, pid)
+                if app_arg.user_id ~= "u1" then error("项目不存在") end
+                return orig_by_id(app_arg, pid)
+            end
+            local iso_service = {
+                available = true,
+                _run_locked = function(_, _, fn) return fn() end,
+                _ensure_app = function(_, _, ident) return { closed = false, user_id = ident.user_id } end,
+            }
+            local other_res = FilesHttp.open(iso_service, {}, other_identity, "s7", {
+                method = "GET",
+                path = "/files/change-diff",
+                query = "project_id=proj-1&path=alpha.js&tree_id=" .. body_list.tree_id,
+            })
+            luassert.are.equal(404, other_res.status)
         end)
         http_scope:restore()
         assert(ok_test, err)
@@ -791,10 +843,150 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
         luassert.is_false(list_res.has_baseline)
         luassert.is_nil(lfs.symlinkattributes(repo))
 
-        local diff_res = GitCheckpoint.file_diff(proj, repo, "a.txt", "", opts)
+        local diff_res = GitCheckpoint.file_diff(proj, repo, "a.txt", "", {
+            skynet = false,
+            tree_id = string.rep("a", 40),
+        })
         luassert.is_false(diff_res.ok)
         luassert.is_true(diff_res.not_found)
         luassert.is_nil(lfs.symlinkattributes(repo))
+    end)
+
+    it("任务 4.2：汇总后展开 10 文件仅建树 1 次，支持双端并存不互顶、GC 后 409、字面特殊路径、重命名、二进制与超 128 KiB 截断", function()
+        local key = string.rep("9", 31) .. "c"
+        local proj = Workspace.create(tmp_root, "alice", key)
+        local repo = Workspace.checkpoint_repo(tmp_root, "alice", key)
+
+        for i = 1, 10 do
+            write_text(proj .. string.format("/f%02d.lua", i), string.format("return %d\n", i))
+        end
+        write_text(proj .. "/old_mod.lua",
+            "local a = 1\nlocal b = 2\nlocal c = 3\nlocal d = 4\nlocal e = 5\nreturn a+b+c+d+e\n")
+        write_text(proj .. "/literal*.txt", "star-v1\n")
+        write_text(proj .. "/:!a.txt", "bang-v1\n")
+        write_text(proj .. "/other.txt", "other-v1\n")
+        write_text(proj .. "/img.bin", "\0\1\2\3old")
+        write_text(proj .. "/big.txt", "header\n")
+
+        GitCheckpoint.create(proj, repo, "cp-1700000000001-t4200001", opts)
+
+        for i = 1, 10 do
+            write_text(proj .. string.format("/f%02d.lua", i), string.format("return %d\n", i + 100))
+        end
+        assert(os.remove(proj .. "/old_mod.lua"))
+        write_text(proj .. "/new_mod.lua",
+            "local a = 1\nlocal b = 2\nlocal c = 30\nlocal d = 4\nlocal e = 5\nreturn a+b+c+d+e\n")
+        write_text(proj .. "/literal*.txt", "star-v2\n")
+        write_text(proj .. "/:!a.txt", "bang-v2\n")
+        write_text(proj .. "/other.txt", "other-v2\n")
+        write_text(proj .. "/img.bin", "\0\4\5\6new")
+        local big_lines = { "header" }
+        for i = 1, 5000 do
+            big_lines[#big_lines + 1] = string.format("line-%05d-%s", i, string.rep("x", 32))
+        end
+        write_text(proj .. "/big.txt", table.concat(big_lines, "\n") .. "\n")
+
+        -- 统计 1 次汇总 + 10 次展开的 write-tree 次数：严格等于 1
+        local write_tree_count = 0
+        local orig_exec = process_runner.exec_binary
+        process_runner.exec_binary = function(bin, argv, exec_opts)
+            if type(argv) == "table" then
+                for _, arg in ipairs(argv) do
+                    if arg == "write-tree" then
+                        write_tree_count = write_tree_count + 1
+                        break
+                    end
+                end
+            end
+            return orig_exec(bin, argv, exec_opts)
+        end
+        local ok_cnt, err_cnt = pcall(function()
+            local view1 = GitCheckpoint.list_changes(proj, repo, "", opts)
+            luassert.is_true(view1.has_baseline)
+            luassert.is_truthy(view1.tree_id and #view1.tree_id == 40)
+            for i = 1, 10 do
+                local d = GitCheckpoint.file_diff(proj, repo, string.format("f%02d.lua", i), "", {
+                    skynet = false,
+                    tree_id = view1.tree_id,
+                })
+                luassert.is_true(d.ok)
+                luassert.are.equal(view1.tree_id, d.tree_id)
+                luassert.is_truthy(d.unified_diff:find(string.format("+return %d", i + 100), 1, true))
+            end
+            luassert.are.equal(1, write_tree_count)
+
+            -- 修改磁盘文件并模拟设备 B 刷新汇总得到 view2：设备 A 的 view1.tree_id 仍保持旧内容不被顶掉，view2 返回最新内容
+            write_text(proj .. "/f01.lua", "return 999\n")
+            local view2 = GitCheckpoint.list_changes(proj, repo, "", opts)
+            luassert.are_not.equal(view1.tree_id, view2.tree_id)
+            local d_view1 = GitCheckpoint.file_diff(proj, repo, "f01.lua", "",
+                { skynet = false, tree_id = view1.tree_id })
+            local d_view2 = GitCheckpoint.file_diff(proj, repo, "f01.lua", "",
+                { skynet = false, tree_id = view2.tree_id })
+            luassert.is_true(d_view1.ok)
+            luassert.is_truthy(d_view1.unified_diff:find("+return 101", 1, true))
+            luassert.is_nil(d_view1.unified_diff:find("+return 999", 1, true))
+            luassert.is_true(d_view2.ok)
+            luassert.is_truthy(d_view2.unified_diff:find("+return 999", 1, true))
+
+            -- 重命名文件带 old_path：按 -M 生成精准行级变更（不失真为全文件新增）
+            local d_ren = GitCheckpoint.file_diff(proj, repo, "new_mod.lua", "", {
+                skynet = false,
+                tree_id = view1.tree_id,
+                old_path = "old_mod.lua",
+            })
+            luassert.is_true(d_ren.ok)
+            luassert.are.equal("update", d_ren.operation)
+            luassert.are.equal(1, d_ren.additions)
+            luassert.are.equal(1, d_ren.deletions)
+            luassert.is_truthy(d_ren.unified_diff:find("-local c = 3", 1, true))
+            luassert.is_truthy(d_ren.unified_diff:find("+local c = 30", 1, true))
+
+            -- 含通配符 * 与 pathspec 魔法前缀 :!a 的字面路径严格隔离，不匹配 other.txt
+            local d_star = GitCheckpoint.file_diff(proj, repo, "literal*.txt", "", {
+                skynet = false,
+                tree_id = view1.tree_id,
+            })
+            luassert.is_true(d_star.ok)
+            luassert.is_truthy(d_star.unified_diff:find("+star-v2", 1, true))
+            luassert.is_nil(d_star.unified_diff:find("other-v2", 1, true))
+
+            local d_bang = GitCheckpoint.file_diff(proj, repo, ":!a.txt", "", {
+                skynet = false,
+                tree_id = view1.tree_id,
+            })
+            luassert.is_true(d_bang.ok)
+            luassert.is_truthy(d_bang.unified_diff:find("+bang-v2", 1, true))
+            luassert.is_nil(d_bang.unified_diff:find("other-v2", 1, true))
+
+            -- 二进制文件与超 128 KiB 大 diff 截断
+            local d_bin = GitCheckpoint.file_diff(proj, repo, "img.bin", "", {
+                skynet = false,
+                tree_id = view1.tree_id,
+            })
+            luassert.is_true(d_bin.ok)
+            luassert.is_true(d_bin.binary)
+
+            local d_big = GitCheckpoint.file_diff(proj, repo, "big.txt", "", {
+                skynet = false,
+                tree_id = view1.tree_id,
+            })
+            luassert.is_true(d_big.ok)
+            luassert.is_true(d_big.truncated)
+
+            -- 主动执行 git gc --prune=now 回收悬空树后，旧 tree_id 返回 conflict (409)
+            local ok_gc = orig_exec("/usr/bin/git", { "--git-dir=" .. repo, "gc", "--prune=now", "--quiet" },
+                { cwd = proj })
+            luassert.is_true(ok_gc)
+            local after_gc = GitCheckpoint.file_diff(proj, repo, "f01.lua", "", {
+                skynet = false,
+                tree_id = view1.tree_id,
+            })
+            luassert.is_false(after_gc.ok)
+            luassert.is_true(after_gc.conflict)
+        end)
+        process_runner.exec_binary = orig_exec
+        assert(ok_cnt, err_cnt)
     end)
 
     it("任务 3.1：缺少 skynet.queue、skynet.crypt 或默认路径缺少有效 skynet 时显式失败", function()

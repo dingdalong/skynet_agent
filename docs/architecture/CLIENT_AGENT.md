@@ -96,7 +96,7 @@ iOS 系统后台关闭本地 VM 与连接，回前台恢复服务器快照；这
 
 - 选定有效云端项目时，可从会话顶栏（或首发前输入托盘）的「项目文件」按钮或侧栏项目菜单的「查看项目文件」打开项目文件区（宽屏下与对话并排的可收起右侧辅助面板，窄屏下为应用内文件页，关闭/返回时保持原会话阅读位置与当前任务状态），顶部通过 `SegmentedControl` 提供「文件 / 改动汇总」双视图切换：
   - **文件视图**：由 `Breadcrumbs` + `Table` + `FileInput` 组成，统一复用平台流式 HTTP 通道管理云端项目目录。
-  - **改动汇总视图（`ProjectChanges.tsx`）**：通过 `GET /files/changes` 与 `GET /files/change-diff` 展示自基线（或下拉选择的任意检查点）以来的新增/修改/删除/重命名文件清单、总增删行数与折叠按需加载的 Unified Diff（复用 `AppliedPatchDiff`）。
+  - **改动汇总视图（`ProjectChanges.tsx`）**：通过 `GET /files/changes` 与 `GET /files/change-diff`（携带汇总返回的 `tree_id` 与重命名 `old_path` 直接复用同一份树对象）展示自基线（或下拉选择的任意检查点）以来的新增/修改/删除/重命名文件清单、完整/截断文件数徽标、总增删行数与折叠按需加载的 Unified Diff（复用 `AppliedPatchDiff`）；所有汇总与单文件请求均受请求代次、切项目基线复位（`lastProjectRef`）、离线与卸载守卫保护；首个 hunk 超 128 KiB 截断为空时明确提示而非误报无行变更，单文件加载失败提供「重试」，当悬空树被 GC 回收返回 HTTP 409 时展示警告条与「刷新改动汇总」按钮（禁止静默换树）。
 - **列目录与整理**：`GET /files` 通过 `openat`/`fdopendir`（`O_NOFOLLOW`）按文件夹优先返回目录项（单层上限 `1000` 项并提示截断，符号链接灰显标识不可访问）；`POST /files/mkdir` 新建目录（重名返回 `409`）；`DELETE /files` 仅允许删除单文件或空目录（非空目录返回 `409`）。
 - **上传与重名体验**：项目文件上传（`POST /files/upload?scope=project`）保持原文件字节不变（不做聊天图片缩放，单文件上限 `50 MiB`，上传前在用户锁外执行软配额检查，确认超限返回 `413`；若 `du` 统计超时或偶发失败则记录日志并放行，避免大项目用户完全无法上传）；选择或拖拽上传前先对照当前目录列表弹 Astryx `AlertDialog` 提示「覆盖 / 跳过」，服务端提交阶段保留 `409` 并发兜底。
 - **只读预览与下载**：`GET /files/content?mode=preview` 支持 `≤ 5 MiB` 的 PNG/JPEG/WebP/GIF 图片（通过 `Lightbox` 查看并支持下载原图）与 `≤ 256 KiB` 的 UTF-8 文本/代码（通过 Astryx `CodeBlock` 展示），二进制或超限文件返回 `415` 并提供一键下载；`mode=download` 与目录打包导出统一经宿主 `http.download` 流式下载（Web 走浏览器原生下载，macOS 走 `NSSavePanel`，iOS 走系统导出面板），所有读取响应附带 `X-Content-Type-Options: nosniff`、`Cache-Control: private, no-store` 与 `Content-Security-Policy: sandbox`。

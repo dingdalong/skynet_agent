@@ -35,6 +35,7 @@ import { presentAppliedPatch } from "./patch";
 interface DiffCacheEntry {
     readonly loading: boolean;
     readonly error: string;
+    readonly conflict?: boolean;
     readonly data: ProjectChangeDiffResponse | null;
 }
 
@@ -190,38 +191,53 @@ export function ProjectChanges({
     }, [projectId, online, baseId, refreshKey, loadChanges]);
 
     const loadFileDiff = useCallback(
-        async (filePath: string) => {
-            if (!projectId || !online || loading) return;
+        async (file: ProjectChangeFile) => {
+            const treeId = summary?.tree_id ?? "";
+            if (!projectId || !online || loading || !treeId) return;
             const requestSeq = seqRef.current;
             if (viewSeq !== requestSeq) return;
             const cacheKey = projectChangesDiffCacheKey(
                 requestSeq,
                 projectId,
                 baseId,
-                filePath,
+                file.path,
             );
             setDiffs((prev) => ({
                 ...prev,
-                [cacheKey]: { loading: true, error: "", data: null },
+                [cacheKey]: {
+                    loading: true,
+                    error: "",
+                    conflict: false,
+                    data: null,
+                },
             }));
             try {
                 const payload = await http.request<ProjectChangeDiffResponse>({
                     method: "GET",
                     path: buildProjectChangeDiffUrl(
                         projectId,
-                        filePath,
+                        file.path,
                         baseId === "baseline" ? undefined : baseId,
+                        treeId,
+                        file.old_path,
                     ),
                 });
                 if (!mountedRef.current || requestSeq !== seqRef.current)
                     return;
                 setDiffs((prev) => ({
                     ...prev,
-                    [cacheKey]: { loading: false, error: "", data: payload },
+                    [cacheKey]: {
+                        loading: false,
+                        error: "",
+                        conflict: false,
+                        data: payload,
+                    },
                 }));
             } catch (err) {
                 if (!mountedRef.current || requestSeq !== seqRef.current)
                     return;
+                const isConflict =
+                    err instanceof AppHttpError && err.status === 409;
                 const message =
                     err instanceof AppHttpError
                         ? err.message
@@ -230,26 +246,37 @@ export function ProjectChanges({
                           : "加载文件差异失败";
                 setDiffs((prev) => ({
                     ...prev,
-                    [cacheKey]: { loading: false, error: message, data: null },
+                    [cacheKey]: {
+                        loading: false,
+                        error: message,
+                        conflict: isConflict,
+                        data: null,
+                    },
                 }));
             }
         },
-        [projectId, online, baseId, loading, viewSeq],
+        [projectId, online, baseId, loading, viewSeq, summary?.tree_id],
     );
 
     useEffect(() => {
-        if (!projectId || !online || loading || viewSeq !== seqRef.current)
+        if (
+            !projectId ||
+            !online ||
+            loading ||
+            viewSeq !== seqRef.current ||
+            !summary?.tree_id
+        )
             return;
-        for (const [filePath, isOpen] of Object.entries(expanded)) {
-            if (!isOpen) continue;
+        for (const file of summary.files) {
+            if (!expanded[file.path]) continue;
             const cacheKey = projectChangesDiffCacheKey(
                 viewSeq,
                 projectId,
                 baseId,
-                filePath,
+                file.path,
             );
             if (!diffs[cacheKey]) {
-                void loadFileDiff(filePath);
+                void loadFileDiff(file);
             }
         }
     }, [
@@ -261,6 +288,7 @@ export function ProjectChanges({
         baseId,
         loading,
         viewSeq,
+        summary,
     ]);
 
     const baseOptions = useMemo(() => {
@@ -508,6 +536,35 @@ export function ProjectChanges({
                                                 <Center axis="both" padding={3}>
                                                     <Spinner label="正在加载差异…" />
                                                 </Center>
+                                            ) : diffState?.conflict ? (
+                                                <Banner
+                                                    status="warning"
+                                                    title="改动视图已过期"
+                                                    description={
+                                                        diffState.error ||
+                                                        "当前改动汇总对应的快照树已被清理，请刷新改动汇总后再展开。"
+                                                    }
+                                                    endContent={
+                                                        <Button
+                                                            label="刷新改动汇总"
+                                                            size="sm"
+                                                            variant="secondary"
+                                                            isDisabled={
+                                                                !online ||
+                                                                !projectId ||
+                                                                loading
+                                                            }
+                                                            onClick={() => {
+                                                                if (projectId) {
+                                                                    void loadChanges(
+                                                                        projectId,
+                                                                        baseId,
+                                                                    );
+                                                                }
+                                                            }}
+                                                        />
+                                                    }
+                                                />
                                             ) : diffState?.error ? (
                                                 <Banner
                                                     status="error"
@@ -523,7 +580,7 @@ export function ProjectChanges({
                                                             isDisabled={!online}
                                                             onClick={() =>
                                                                 void loadFileDiff(
-                                                                    file.path,
+                                                                    file,
                                                                 )
                                                             }
                                                         />

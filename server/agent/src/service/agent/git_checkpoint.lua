@@ -1314,6 +1314,8 @@ function GitCheckpoint.list_changes(project_root, repo_dir, base_id, opts)
     end)
 end
 
+---按既定基线与汇总返回的 tree_id 直接计算单文件差异（不重扫工作区、不写索引、不新建树）。
+---严格按顺序返回：参数无效直接 assert → 影子库/基线不存在返回 not_found → tree_id 查不到返回 conflict。
 ---@param project_root string
 ---@param repo_dir string
 ---@param rel_path string
@@ -1323,67 +1325,87 @@ end
 function GitCheckpoint.file_diff(project_root, repo_dir, rel_path, base_id, opts)
     assert(type(rel_path) == "string" and rel_path ~= "" and rel_path:sub(1, 1) ~= "/"
         and not rel_path:find("%z") and not rel_path:find("\\", 1, true), "文件路径无效")
+    local tree_id = type(opts) == "table" and opts.tree_id or nil
+    assert(valid_oid(tree_id), "tree_id 无效")
+    local old_path = type(opts) == "table" and opts.old_path or nil
+    if old_path ~= nil and old_path ~= "" then
+        assert(type(old_path) == "string" and old_path:sub(1, 1) ~= "/"
+            and not old_path:find("%z") and not old_path:find("\\", 1, true), "原文件路径无效")
+    else
+        old_path = nil
+    end
+
     return with_repo_lock(repo_dir, function()
         if lfs.symlinkattributes(project_root, "mode") ~= "directory"
             or not lfs.symlinkattributes(repo_dir .. "/HEAD") then
             return { ok = false, not_found = true, error = "项目尚无改动基线" }
         end
         cleanup_stale_locks(repo_dir)
-        ensure_attributes(repo_dir)
         local target_ref = "refs/checkpoints/baseline"
+        local resolved_base_id = "baseline"
         if type(base_id) == "string" and base_id ~= "" and base_id ~= "baseline" then
             assert(GitCheckpoint.valid_id(base_id), "无效的检查点标识")
             target_ref = "refs/checkpoints/" .. base_id
+            resolved_base_id = base_id
         end
         local base_commit = resolve_ref(project_root, repo_dir, target_ref, opts)
         if not base_commit then
             return { ok = false, not_found = true, error = "目标检查点不存在或已过期" }
         end
 
-        local temp_index = repo_dir .. "/tmp/diff.index." .. GitCheckpoint.generate_id("idx")
-        local _idx_guard <close> = file_guard(temp_index, true)
-        local _ = _idx_guard
-        local snap = snapshot_against_target(project_root, repo_dir, base_commit, temp_index, opts)
-        local current_tree = snap.tree
-
-        local ok_ns, ns_out = run_git(
-            project_root,
-            repo_dir,
-            { "diff", "--name-status", "-z", base_commit, current_tree, "--", rel_path },
-            {
-                with_work_tree = false,
-                git_sandbox = opts and opts.git_sandbox,
-                skynet = opts and opts.skynet,
-                launcher = opts and opts.launcher,
-            }
-        )
-        local operation = "update"
-        if ok_ns and ns_out ~= "" then
-            local head = ns_out:sub(1, 1)
-            if head == "A" then
-                operation = "add"
-            elseif head == "D" then
-                operation = "delete"
-            end
+        local resolved_tree = resolve_ref(project_root, repo_dir, tree_id, opts, "^{tree}")
+        if not resolved_tree then
+            return { ok = false, conflict = true, error = "当前改动视图已过期，请刷新改动汇总" }
         end
 
-        local ok_diff, diff_out, diff_err = run_git(
-            project_root,
-            repo_dir,
-            { "diff", "--unified=3", "--no-color", "--no-ext-diff", base_commit, current_tree, "--", rel_path },
-            {
+        local function run_single_diff(paths)
+            local argv = {
+                "--literal-pathspecs",
+                "diff",
+                "-M",
+                "--unified=3",
+                "--no-color",
+                "--no-ext-diff",
+                base_commit,
+                resolved_tree,
+                "--",
+            }
+            for i = 1, #paths do
+                argv[#argv + 1] = paths[i]
+            end
+            return run_git(project_root, repo_dir, argv, {
                 with_work_tree = false,
                 max_bytes = GitCheckpoint.MAX_DIFF_BYTES * 2,
                 git_sandbox = opts and opts.git_sandbox,
                 skynet = opts and opts.skynet,
                 launcher = opts and opts.launcher,
-            }
-        )
+            })
+        end
+
+        local ok_diff, diff_out, diff_err
+        if old_path and old_path ~= rel_path then
+            ok_diff, diff_out, diff_err = run_single_diff({ old_path, rel_path })
+            -- 若调用方传入了与 rel_path 无重命名配对关系的 old_path，避免混入两个文件块，回退为仅查 rel_path。
+            if ok_diff and diff_out:find("\ndiff --git ", 1, true) then
+                ok_diff, diff_out, diff_err = run_single_diff({ rel_path })
+            end
+        else
+            ok_diff, diff_out, diff_err = run_single_diff({ rel_path })
+        end
         assert(ok_diff, "生成文件差异失败: " .. diff_err)
+
+        local operation = "update"
+        if diff_out:find("\nnew file mode ", 1, true) then
+            operation = "add"
+        elseif diff_out:find("\ndeleted file mode ", 1, true) then
+            operation = "delete"
+        end
         local unified_diff, binary, additions, deletions, truncated = format_unified_diff(diff_out)
         return {
             ok = true,
             path = rel_path,
+            base_checkpoint_id = resolved_base_id,
+            tree_id = resolved_tree,
             operation = operation,
             additions = additions,
             deletions = deletions,

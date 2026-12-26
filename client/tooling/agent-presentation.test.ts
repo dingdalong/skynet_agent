@@ -52,6 +52,7 @@ import {
     buildFileDeleteUrl,
     buildFileListUrl,
     buildFileMkdirUrl,
+    buildProjectChangeDiffUrl,
     buildProjectUploadUrl,
     compressAssistantParts,
     connectionStatusMeta,
@@ -3946,5 +3947,30 @@ describe("agent UI presentation helpers", () => {
         expect(changesSource).toContain("requestSeq !== seqRef.current");
         expect(changesSource).toContain("首个变更块过大");
         expect(changesSource).toContain('label="重试"');
+
+        // 4. Task 4.2: buildProjectChangeDiffUrl 携带 tree_id 与重命名 old_path，ProjectChanges 显式处理 409 刷新汇总
+        const treeHex = "a".repeat(40);
+        const renamedUrl = buildProjectChangeDiffUrl(
+            "p1",
+            "src/new.ts",
+            "cp-1",
+            treeHex,
+            "src/old.ts",
+        );
+        expect(renamedUrl).toContain(`tree_id=${treeHex}`);
+        expect(renamedUrl).toContain("old_path=src%2Fold.ts");
+        expect(renamedUrl).toContain("base=cp-1");
+
+        const samePathUrl = buildProjectChangeDiffUrl(
+            "p1",
+            "src/a.ts",
+            undefined,
+            treeHex,
+            "src/a.ts",
+        );
+        expect(samePathUrl).toContain(`tree_id=${treeHex}`);
+        expect(samePathUrl).not.toContain("old_path=");
+        expect(changesSource).toContain("err.status === 409");
+        expect(changesSource).toContain('label="刷新改动汇总"');
     });
 });

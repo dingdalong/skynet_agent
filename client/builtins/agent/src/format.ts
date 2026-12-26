@@ -180,6 +180,8 @@ export interface ProjectChangesResponse {
 
 export interface ProjectChangeDiffResponse {
     readonly project_id: string;
+    readonly base_checkpoint_id?: string;
+    readonly tree_id?: string;
     readonly path: string;
     readonly operation: "add" | "delete" | "update";
     readonly additions: number;
@@ -202,9 +204,13 @@ export function buildProjectChangeDiffUrl(
     projectId: string,
     path: string,
     base?: string,
+    treeId?: string,
+    oldPath?: string,
 ): string {
     const params = new URLSearchParams({ project_id: projectId, path });
     if (base) params.set("base", base);
+    if (treeId) params.set("tree_id", treeId);
+    if (oldPath && oldPath !== path) params.set("old_path", oldPath);
     return `/files/change-diff?${params.toString()}`;
 }
 

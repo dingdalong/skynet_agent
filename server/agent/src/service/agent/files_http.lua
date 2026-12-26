@@ -1105,9 +1105,20 @@ local function handle_change_diff(service, context, identity, query)
     if not rel_path then
         return json_error(400, "文件路径无效")
     end
+    local old_path = nil
+    if query.old_path ~= nil and query.old_path ~= "" then
+        old_path = normalize_rel_path(query.old_path, false)
+        if not old_path then
+            return json_error(400, "原文件路径无效")
+        end
+    end
     local base_id = query.base or ""
     if base_id ~= "" and base_id ~= "baseline" and not GitCheckpoint.valid_id(base_id) then
         return json_error(400, "检查点标识无效")
+    end
+    local tree_id = query.tree_id or ""
+    if #tree_id ~= 40 or not tree_id:match("^[0-9a-f]+$") then
+        return json_error(400, "缺少或无效的 tree_id 参数")
     end
 
     local prep = service:_run_locked(identity.user_id, function()
@@ -1129,7 +1140,10 @@ local function handle_change_diff(service, context, identity, query)
         return prep.err
     end
 
-    local ok_diff, res = pcall(GitCheckpoint.file_diff, prep.project_root, prep.repo_dir, rel_path, base_id)
+    local ok_diff, res = pcall(GitCheckpoint.file_diff, prep.project_root, prep.repo_dir, rel_path, base_id, {
+        tree_id = tree_id,
+        old_path = old_path,
+    })
     if not ok_diff then
         log.failure("agent.files_http", "change_diff project=" .. project_id .. " path=" .. rel_path, res)
         return json_error(500, "生成文件差异失败")
@@ -1137,8 +1151,13 @@ local function handle_change_diff(service, context, identity, query)
     if res.ok == false and res.not_found then
         return json_error(404, res.error or "目标检查点不存在或已过期")
     end
+    if res.ok == false and res.conflict then
+        return json_error(409, res.error or "当前改动视图已过期，请刷新改动汇总")
+    end
     return json_response(200, {
         project_id = prep.project_id,
+        base_checkpoint_id = res.base_checkpoint_id or "",
+        tree_id = res.tree_id or tree_id,
         path = res.path,
         operation = res.operation or "update",
         additions = res.additions or 0,
