@@ -58,6 +58,14 @@ end
 local function sanitize_ai_review(raw, image_id, commit_sha)
     assert(type(raw) == "table", "AI 审查报告格式无效")
     assert(type(image_id) == "string" and image_id:find("@sha256:", 1, true), "AI 审查镜像摘要无效")
+    assert(type(commit_sha) == "string" and #commit_sha == 40 and commit_sha:match("^[0-9a-f]+$") ~= nil,
+        "AI 审查提交哈希无效")
+    if raw.image_id ~= nil then
+        assert(raw.image_id == image_id, "AI 审查报告内部 image_id 与请求镜像摘要不一致")
+    end
+    if raw.commit_sha ~= nil then
+        assert(raw.commit_sha == commit_sha, "AI 审查报告内部 commit_sha 与请求提交版本不一致")
+    end
     local status = raw.status
     assert(status == enum.ai_review_status.completed or status == enum.ai_review_status.failed,
         "AI 审查报告状态无效")
@@ -65,15 +73,9 @@ local function sanitize_ai_review(raw, image_id, commit_sha)
     local clean = {
         status = status,
         image_id = image_id,
+        commit_sha = commit_sha,
         reviewed_at = os.time(),
     }
-    local norm_sha = (type(commit_sha) == "string" and #commit_sha == 40 and commit_sha:match("^[0-9a-f]+$") and commit_sha)
-        or
-        (type(raw.commit_sha) == "string" and #raw.commit_sha == 40 and raw.commit_sha:match("^[0-9a-f]+$") and raw.commit_sha)
-        or nil
-    if norm_sha then
-        clean.commit_sha = norm_sha
-    end
     if raw.review_mode ~= nil and raw.review_mode ~= "" then
         assert(raw.review_mode == "full" or raw.review_mode == "incremental", "AI 审查模式无效")
         clean.review_mode = raw.review_mode
@@ -512,14 +514,16 @@ function AppCatalog.request_create(center, id, args, actor)
     }
 end
 
----审批新建应用立项申请；批准时授予申请者应用管理员权限、分配 Gitea 私有仓与单仓机器人，并生成全新随机 lifecycle_id。
+---审批新建应用立项申请；批准时先完成 Gitea 私有仓与单仓机器人准备再授予申请者管理员权限，并生成全新随机 lifecycle_id；
+---若曾触发外部副作用后改判驳回，须先彻底清理残留 Gitea 资源并收回任何残留管理员权限，绝不跨申请继承。
 ---@param center app_center.Service
 ---@param id string
 ---@param args { request_id: string, approve: boolean }
 ---@param reviewer string
 ---@param grant_admin_fn fun(user_id: string, app_id: string): boolean, string?
 ---@param provision_git_fn (fun(app_id: string, existing_git_repo: table?, on_progress: fun(partial: table)): table?, string?)?
-function AppCatalog.review_create(center, id, args, reviewer, grant_admin_fn, provision_git_fn)
+---@param cleanup_fns { remove_git?: fun(app_id: string, git_repo: table): (boolean, string?), revoke_admins?: fun(app_id: string): (boolean, string?) }?
+function AppCatalog.review_create(center, id, args, reviewer, grant_admin_fn, provision_git_fn, cleanup_fns)
     local doc = table.deep_copy(assert(center.documents[id], "未找到立项申请"))
     local accepted = args.approve == true
     if not doc.pending_create then
@@ -535,10 +539,6 @@ function AppCatalog.review_create(center, id, args, reviewer, grant_admin_fn, pr
     end
     local pending = doc.pending_create
     if accepted then
-        local granted, grant_err = grant_admin_fn(pending.applicant_user_id, id)
-        if not granted then
-            retryable_error(grant_err or "授予初始应用管理员权限未完成，请重试")
-        end
         if type(provision_git_fn) == "function" then
             local git_repo, git_err = provision_git_fn(id, doc.git_repo, function(partial)
                 doc.git_repo = table.deep_copy(partial)
@@ -550,6 +550,10 @@ function AppCatalog.review_create(center, id, args, reviewer, grant_admin_fn, pr
             if git_repo ~= nil then
                 doc.git_repo = table.deep_copy(git_repo)
             end
+        end
+        local granted, grant_err = grant_admin_fn(pending.applicant_user_id, id)
+        if not granted then
+            retryable_error(grant_err or "授予初始应用管理员权限未完成，请重试")
         end
         doc.lifecycle_id = crypto.random_hex(16)
         doc.created = true
@@ -566,6 +570,23 @@ function AppCatalog.review_create(center, id, args, reviewer, grant_admin_fn, pr
             name = pending.name,
         }
     else
+        local remove_git = type(cleanup_fns) == "table" and cleanup_fns.remove_git or nil
+        local revoke_admins = type(cleanup_fns) == "table" and cleanup_fns.revoke_admins or nil
+        if doc.git_repo ~= nil then
+            assert(type(remove_git) == "function", "缺少清理残留 Gitea 资源的回调")
+            local removed_git, git_err = remove_git(id, doc.git_repo)
+            if not removed_git then
+                retryable_error(git_err or "清理立项残留 Gitea 仓库与机器人未完成，请重试")
+            end
+            doc.git_repo = nil
+            save(center, doc)
+        end
+        if type(revoke_admins) == "function" then
+            local revoked, revoke_err = revoke_admins(id)
+            if not revoked then
+                retryable_error(revoke_err or "收回立项残留应用管理员权限未完成，请重试")
+            end
+        end
         doc.pending_create = nil
         doc.last_create = {
             request_id = pending.request_id,
@@ -847,10 +868,11 @@ function AppCatalog.save_ai_review(center, id, args)
     local slot = assert(doc.test_slot, "当前没有已部署的测试槽")
     assert(type(args.image_id) == "string" and slot.image_id == args.image_id,
         "测试槽镜像已变更，本次 AI 审查结果已过期")
-    if type(slot.commit_sha) == "string" and slot.commit_sha ~= "" then
-        assert(args.commit_sha == nil or args.commit_sha == slot.commit_sha,
-            "测试槽提交版本已变更，本次 AI 审查结果已过期")
-    end
+    assert(type(slot.commit_sha) == "string" and #slot.commit_sha == 40
+        and slot.commit_sha:match("^[0-9a-f]+$") ~= nil,
+        "测试槽缺少不可变 commit_sha，请重新通过平台构建部署测试槽")
+    assert(type(args.commit_sha) == "string" and args.commit_sha == slot.commit_sha,
+        "测试槽提交版本不匹配或缺失，本次 AI 审查结果已过期")
     local current_name = slot.name or doc.name or id
     assert(type(args.reviewed_name) == "string" and current_name == args.reviewed_name,
         "测试槽应用名称已变更，本次 AI 审查结果已过期")
@@ -858,7 +880,7 @@ function AppCatalog.save_ai_review(center, id, args)
         "该镜像已提交待审，审查结果随申请冻结；如需重审请等待管理员驳回")
     if type(slot.ai_review) == "table"
         and slot.ai_review.image_id == args.image_id
-        and (not slot.commit_sha or slot.ai_review.commit_sha == slot.commit_sha)
+        and slot.ai_review.commit_sha == slot.commit_sha
         and slot.ai_review.status == enum.ai_review_status.completed then
         return table.deep_copy(slot.ai_review), false
     end
@@ -868,7 +890,7 @@ function AppCatalog.save_ai_review(center, id, args)
         assert(current_base ~= nil and args.ai_review.base_commit_sha == current_base,
             "审查期间正式版本已变更，增量基准已失效，请重新运行 AI 审查")
     end
-    local clean = sanitize_ai_review(args.ai_review, args.image_id, slot.commit_sha or args.commit_sha)
+    local clean = sanitize_ai_review(args.ai_review, args.image_id, args.commit_sha)
     slot.ai_review = clean
     if clean.status == enum.ai_review_status.completed and clean.verdict == enum.ai_review_verdict.block then
         doc.block_image_count = (math.tointeger(doc.block_image_count) or 0) + 1

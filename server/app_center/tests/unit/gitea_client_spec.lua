@@ -300,10 +300,15 @@ describe("gitea_client 组织隔离、三类机器人归属核对、受保护 ma
         assert.are.equal(bots.pull_bot.user_id, bots2.pull_bot.user_id)
         assert.are.not_equal(bots.pull_bot.token, bots2.pull_bot.token)
 
-        -- 立项建仓：自动开启受保护 main（允许正常推送、禁强推）、建单仓机器人并授 write 协作者
+        -- 立项建仓：自动开启受保护 main（允许正常推送、禁强推）、建单仓机器人并授 write 协作者（不固化 clone_url）
         local git_repo = GiteaClient.provision_app_repo(cfg, "notes", inst, nil, { http = http })
         assert.are.equal("skynet-apps", git_repo.org)
         assert.are.equal("notes", git_repo.repo)
+        assert.is_nil(git_repo.clone_url)
+        assert.are.equal("https://git.example.test/skynet-apps/notes.git",
+            GiteaClient.repo_clone_url(cfg, git_repo))
+        assert.are.equal("https://git-new.example.test/skynet-apps/notes.git",
+            GiteaClient.repo_clone_url({ url = "https://git-new.example.test/", org = "skynet-apps" }, git_repo))
         assert.is_number(git_repo.repo_id)
         assert.is_number(git_repo.bot_user_id)
         local bp = state.protections["skynet-apps/notes:main"]
@@ -328,19 +333,64 @@ describe("gitea_client 组织隔离、三类机器人归属核对、受保护 ma
             "build-2"
         }
 
-        -- 归属 repo_id 不一致时拒绝误删
+        -- 归属 repo_id 不一致时前置拦截：零删除，镜像包、仓库与机器人全部完好
         local wrong_repo = table.deep_copy(git_repo)
         wrong_repo.repo_id = 999999
         assert.error_matches(function()
             GiteaClient.remove_app_resources(cfg, wrong_repo, { http = http })
         end, "仓库归属 ID 不匹配")
+        assert.is_table(state.packages["skynet-apps/notes:build-1"])
+        assert.is_table(state.packages["skynet-apps/notes:build-2"])
         assert.is_table(state.repos["skynet-apps/notes"])
+        assert.is_table(state.users[git_repo.bot_username])
+
+        -- 归属 bot_user_id 不一致时前置拦截：零删除，镜像包、仓库与机器人全部完好
+        local wrong_bot = table.deep_copy(git_repo)
+        wrong_bot.bot_user_id = 999998
+        assert.error_matches(function()
+            GiteaClient.remove_app_resources(cfg, wrong_bot, { http = http })
+        end, "机器人归属 ID 不匹配")
+        assert.is_table(state.packages["skynet-apps/notes:build-1"])
+        assert.is_table(state.packages["skynet-apps/notes:build-2"])
+        assert.is_table(state.repos["skynet-apps/notes"])
+        assert.is_table(state.users[git_repo.bot_username])
 
         -- 正常下架全清 OCI 镜像包、Git 仓库与单仓机器人
         GiteaClient.remove_app_resources(cfg, git_repo, { http = http })
         assert.is_nil(state.packages["skynet-apps/notes:build-1"])
         assert.is_nil(state.packages["skynet-apps/notes:build-2"])
         assert.is_nil(state.repos["skynet-apps/notes"])
+        assert.is_nil(state.users[git_repo.bot_username])
+    end)
+
+    it("下架清理 OCI 镜像包超过单轮上限时返回可重试错误且不提前删仓，下次重试可彻底清空", function()
+        local state, http = new_fake_gitea()
+        local inst = GiteaClient.instance_hash("skynet-agent", "skynet-agent-core")
+        local git_repo = GiteaClient.provision_app_repo(cfg, "many-imgs", inst, nil, { http = http })
+        for i = 1, 101 do
+            local ver = string.format("build-%03d", i)
+            state.packages["skynet-apps/many-imgs:" .. ver] = {
+                org = "skynet-apps",
+                type = "container",
+                name = "many-imgs",
+                version = ver,
+            }
+        end
+
+        -- 限制单轮最多 2 页（每页 50 条）：首轮删 100 条剩 1 条，必须报错重试且保留仓与机器人
+        assert.error_matches(function()
+            GiteaClient.remove_app_resources(cfg, git_repo, { http = http, max_package_rounds = 2 })
+        end, "超过单轮上限")
+        local remaining = 0
+        for _ in pairs(state.packages) do remaining = remaining + 1 end
+        assert.are.equal(1, remaining)
+        assert.is_table(state.repos["skynet-apps/many-imgs"])
+        assert.is_table(state.users[git_repo.bot_username])
+
+        -- 第二轮重试清完最后 1 条并彻底删除仓库与机器人
+        GiteaClient.remove_app_resources(cfg, git_repo, { http = http, max_package_rounds = 2 })
+        assert.is_nil(next(state.packages))
+        assert.is_nil(state.repos["skynet-apps/many-imgs"])
         assert.is_nil(state.users[git_repo.bot_username])
     end)
 

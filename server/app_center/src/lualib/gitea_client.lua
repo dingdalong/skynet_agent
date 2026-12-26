@@ -389,6 +389,22 @@ local function ensure_main_branch_protection(http, cfg, org, repo)
     assert_status(create_res, { 201 }, "创建 main 分支保护规则")
 end
 
+---基于当前可信 Gitea 配置地址与已确认归属的组织、仓库名拼装仓库地址，绝不复用历史上固化的旧 URL。
+---@param cfg table
+---@param git_repo table
+---@return string
+function GiteaClient.repo_clone_url(cfg, git_repo)
+    assert(type(cfg) == "table" and type(cfg.url) == "string" and cfg.url ~= "", "缺少当前 Gitea 服务地址")
+    assert(type(git_repo) == "table", "缺少应用 Gitea 仓库元数据")
+    local org = assert(type(git_repo.org) == "string" and git_repo.org ~= "" and git_repo.org, "缺少应用 Gitea 组织名")
+    local repo = assert(type(git_repo.repo) == "string" and git_repo.repo ~= "" and git_repo.repo, "缺少应用 Gitea 仓库名")
+    assert(not org:find("[/%s%c@]") and not repo:find("[/%s%c@]"), "应用 Gitea 组织或仓库名无效")
+    if type(cfg.org) == "string" and cfg.org ~= "" then
+        assert(org == cfg.org, "应用 Gitea 组织名与当前平台配置不一致")
+    end
+    return trim_slash(cfg.url) .. "/" .. org .. "/" .. repo .. ".git"
+end
+
 ---批准立项时为业务子应用幂等建私有仓、启用受保护 main 分支并签发单仓读写机器人凭据。
 ---@param cfg table
 ---@param app_id string
@@ -410,7 +426,6 @@ function GiteaClient.provision_app_repo(cfg, app_id, inst, existing, opts)
         org_id = org_info.org_id,
         repo = repo_name,
         repo_id = type(existing) == "table" and existing.repo_id or nil,
-        clone_url = trim_slash(cfg.url) .. "/" .. org .. "/" .. repo_name .. ".git",
         bot_username = GiteaClient.app_bot_name(inst, app_id),
         bot_user_id = type(existing) == "table" and existing.bot_user_id or nil,
         bot_token = type(existing) == "table" and existing.bot_token or nil,
@@ -512,10 +527,10 @@ function GiteaClient.delete_oci_package_version(cfg, package_name, tag_or_versio
     return del_res.status == 204
 end
 
----彻底下架时在核对资源归属 ID 后删除该应用的全部 OCI 镜像包、Git 仓库与单仓机器人账号。
+---彻底下架时先前置核对组织、Git 仓库与单仓机器人的全部归属 ID，全部通过后才开始删除 OCI 镜像包、仓库与机器人。
 ---@param cfg table
 ---@param git_repo table
----@param opts { http?: table }?
+---@param opts { http?: table, max_package_rounds?: integer }?
 function GiteaClient.remove_app_resources(cfg, git_repo, opts)
     opts = opts or {}
     local http = opts.http or HttpClient
@@ -523,87 +538,106 @@ function GiteaClient.remove_app_resources(cfg, git_repo, opts)
     local org = assert(type(git_repo.org) == "string" and git_repo.org ~= "" and git_repo.org, "缺少组织名")
     local repo = assert(type(git_repo.repo) == "string" and git_repo.repo ~= "" and git_repo.repo, "缺少仓库名")
 
-    -- 1. 核对组织归属 ID（若组织仍存在）
+    -- 阶段 1：前置只读核对组织、仓库与机器人归属 ID；任一归属不匹配时零删除直接报错。
+    local org_exists = true
     if git_repo.org_id ~= nil then
         local org_res = api_call(http, cfg, "GET", "/api/v1/orgs/" .. url_encode(org))
         if org_res.status == 200 then
             assert(type(org_res.json) == "table" and math.tointeger(org_res.json.id) == git_repo.org_id,
                 "Gitea 组织归属 ID 不匹配，停止下架删除")
+        elseif org_res.status == 404 then
+            org_exists = false
         else
             assert_status(org_res, { 200, 404 }, "核对 Gitea 组织归属")
         end
     end
 
-    -- 2. 删除该应用在组织下全部 OCI 镜像版本（跨页扫描，避免短名应用被同名片段其他应用挤出第 1 页）
-    local page = 1
-    local page_limit = 50
-    for _ = 1, 100 do
-        local pkg_res = api_call(
-            http,
-            cfg,
-            "GET",
-            string.format("/api/v1/packages/%s?type=container&q=%s&page=%d&limit=%d",
-                url_encode(org), url_encode(repo), page, page_limit)
-        )
-        if pkg_res.status == 404 then
-            break
-        end
-        assert_status(pkg_res, { 200 }, "查询待清理 OCI 镜像包 " .. repo)
-        local items = type(pkg_res.json) == "table" and pkg_res.json or {}
-        local deleted_any = false
-        for _, pkg in ipairs(items) do
-            if type(pkg) == "table" and pkg.type == "container" and pkg.name == repo
-                and type(pkg.version) == "string" and pkg.version ~= "" then
-                local del_pkg = api_call(
-                    http,
-                    cfg,
-                    "DELETE",
-                    string.format("/api/v1/packages/%s/container/%s/%s",
-                        url_encode(org), url_encode(repo), url_encode(pkg.version))
-                )
-                assert_status(del_pkg, { 204, 404 }, "删除应用 OCI 镜像包版本")
-                deleted_any = true
-            end
-        end
-        if not deleted_any then
-            if #items < page_limit then
-                break
-            end
-            page = page + 1
-        end
-    end
-
-    -- 3. 核对 repo_id 归属后删除 Git 仓库
+    local repo_exists = false
     local repo_get = api_call(http, cfg, "GET",
         string.format("/api/v1/repos/%s/%s", url_encode(org), url_encode(repo)))
     if repo_get.status == 200 then
         assert(type(repo_get.json) == "table" and git_repo.repo_id ~= nil
             and math.tointeger(repo_get.json.id) == git_repo.repo_id,
             "Gitea 仓库归属 ID 不匹配，拒绝误删: " .. org .. "/" .. repo)
-        local del_repo = api_call(http, cfg, "DELETE",
-            string.format("/api/v1/repos/%s/%s", url_encode(org), url_encode(repo)))
-        assert_status(del_repo, { 204, 404 }, "删除子应用 Git 仓库 " .. org .. "/" .. repo)
+        repo_exists = true
     else
         assert_status(repo_get, { 200, 404 }, "核对子应用 Git 仓库归属")
     end
 
-    -- 4. 核对 bot_user_id 归属后删除单仓机器人账号
+    local bot_exists = false
     if type(git_repo.bot_username) == "string" and git_repo.bot_username ~= "" then
         local bot_get = api_call(http, cfg, "GET", "/api/v1/users/" .. url_encode(git_repo.bot_username))
         if bot_get.status == 200 then
             assert(type(bot_get.json) == "table" and git_repo.bot_user_id ~= nil
                 and math.tointeger(bot_get.json.id) == git_repo.bot_user_id,
                 "Gitea 机器人归属 ID 不匹配，拒绝误删: " .. git_repo.bot_username)
-            local del_bot = api_call(
-                http,
-                cfg,
-                "DELETE",
-                "/api/v1/admin/users/" .. url_encode(git_repo.bot_username) .. "?purge=true"
-            )
-            assert_status(del_bot, { 204, 404 }, "删除子应用机器人账号 " .. git_repo.bot_username)
+            bot_exists = true
         else
             assert_status(bot_get, { 200, 404 }, "核对子应用机器人归属")
         end
+    end
+
+    -- 阶段 2：全部归属验证通过后才执行删除；OCI 包循环达到单轮上限仍未确认清空时返回可重试错误，绝不误报下架完成。
+    if org_exists then
+        local page = 1
+        local page_limit = 50
+        local max_rounds = math.tointeger(opts.max_package_rounds) or 100
+        local packages_drained = false
+        for _ = 1, max_rounds do
+            local pkg_res = api_call(
+                http,
+                cfg,
+                "GET",
+                string.format("/api/v1/packages/%s?type=container&q=%s&page=%d&limit=%d",
+                    url_encode(org), url_encode(repo), page, page_limit)
+            )
+            if pkg_res.status == 404 then
+                packages_drained = true
+                break
+            end
+            assert_status(pkg_res, { 200 }, "查询待清理 OCI 镜像包 " .. repo)
+            local items = type(pkg_res.json) == "table" and pkg_res.json or {}
+            local deleted_any = false
+            for _, pkg in ipairs(items) do
+                if type(pkg) == "table" and pkg.type == "container" and pkg.name == repo
+                    and type(pkg.version) == "string" and pkg.version ~= "" then
+                    local del_pkg = api_call(
+                        http,
+                        cfg,
+                        "DELETE",
+                        string.format("/api/v1/packages/%s/container/%s/%s",
+                            url_encode(org), url_encode(repo), url_encode(pkg.version))
+                    )
+                    assert_status(del_pkg, { 204, 404 }, "删除应用 OCI 镜像包版本")
+                    deleted_any = true
+                end
+            end
+            if not deleted_any then
+                if #items < page_limit then
+                    packages_drained = true
+                    break
+                end
+                page = page + 1
+            end
+        end
+        assert(packages_drained,
+            "清理应用 OCI 镜像包超过单轮上限（仍有未清理版本），请重试下架完成剩余清理")
+    end
+
+    if repo_exists then
+        local del_repo = api_call(http, cfg, "DELETE",
+            string.format("/api/v1/repos/%s/%s", url_encode(org), url_encode(repo)))
+        assert_status(del_repo, { 204, 404 }, "删除子应用 Git 仓库 " .. org .. "/" .. repo)
+    end
+
+    if bot_exists then
+        local del_bot = api_call(
+            http,
+            cfg,
+            "DELETE",
+            "/api/v1/admin/users/" .. url_encode(git_repo.bot_username) .. "?purge=true"
+        )
+        assert_status(del_bot, { 204, 404 }, "删除子应用机器人账号 " .. git_repo.bot_username)
     end
 end
 

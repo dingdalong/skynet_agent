@@ -177,6 +177,25 @@ describe("Agent 裸仓 git bundle 同步与直读 Gitea 源码（app_git_sync & 
             }, paths)
             assert.are.equal("L1: local x = 1\nL2: return x", res.files[5].content)
 
+            -- ls_tree_max_bytes 经 max_bytes=limit+1 生效：超限直接拒绝，绝不静默截断文件树
+            assert.error_matches(function()
+                ReviewGitSource.read_commit_from_bare_repo(work .. "/.git", sha, {
+                    ls_tree_max_bytes = 32,
+                })
+            end, "文件树输出超出大小上限")
+
+            -- 增量 diff --name-status 超出 name_status_max_bytes 时安全回退全量审查（绝不漏检文件）
+            write_file(work .. "/server/src/service/demo/init.lua", "local x = 2\nreturn x\n")
+            git(work, { "add", "." })
+            git(work, { "commit", "-m", "v2" })
+            local sha2 = git(work, { "rev-parse", "HEAD" })
+            local fallback_res = ReviewGitSource.read_commit_from_bare_repo(work .. "/.git", sha2, {
+                base_commit_sha = sha,
+                name_status_max_bytes = 8,
+            })
+            assert.are.equal("full", fallback_res.review_mode)
+            assert.are.equal(8, #fallback_res.files)
+
             -- Gitea 不可达时 collect 抛出可重试错误，绝不静默返回空文件或 pass
             assert.error_matches(function()
                 ReviewGitSource.collect({

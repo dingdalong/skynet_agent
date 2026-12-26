@@ -316,45 +316,23 @@ describe("Agent 独立应用发布内置工具", function()
         assert.are.equal("submit_release", judge_calls[1].name)
     end)
 
-    it("ai_review_release 免审且拒绝 force，支持缓存直返、skipped 不调模型直落 failed、透传 reviewed_name 与并发回显库版", function()
+    it("ai_review_release 免审且拒绝 force，统一经 App Center platform_run_ai_review 单飞调度并回显权威报告", function()
         local pinned = "registry.local/notes@sha256:" .. string.rep("c", 64)
-        local llm_calls, saved_payloads = 0, {}
-        local prep_response, save_response
+        local sha = string.rep("a", 40)
+        local run_calls = 0
+        local run_response
         local release_mock = {
-            prepare_ai_review = function(actor, args)
+            run_ai_review = function(actor, args)
+                run_calls = run_calls + 1
                 assert.are.equal("u-1", actor.user_id)
                 assert.are.equal("notes", args.app_id)
-                return prep_response
-            end,
-            save_ai_review = function(actor, args)
-                assert.are.equal("u-1", actor.user_id)
-                saved_payloads[#saved_payloads + 1] = args
-                return save_response
+                return run_response
             end,
             submit_release = function(_, args)
                 return { ok = true, request_id = "rel-note", echoed_note = args.exception_note }
             end,
         }
         local rt = make_runtime(release_mock)
-        rt.review_release = function(_, prepared)
-            if (prepared.skipped_file_count or 0) > 0 then
-                return {
-                    status = "failed",
-                    error = "审查覆盖不完整",
-                    image_id = prepared.image_id,
-                    skipped_file_count = prepared.skipped_file_count,
-                    skipped_files = prepared.skipped_files,
-                }, nil
-            end
-            llm_calls = llm_calls + 1
-            return {
-                status = "completed",
-                verdict = "pass",
-                summary = "本地审查通过",
-                image_id = prepared.image_id,
-                reviewer_model = "default-m",
-            }, nil
-        end
 
         local registry = Tools.discover({
             "agent.tools.buildin.ai_review_release",
@@ -375,14 +353,15 @@ describe("Agent 独立应用发布内置工具", function()
             arguments = cjson.encode({ app_id = "notes", force = true }),
         }, {}, {}, { id = "r0", name = "ai_review_release" })
         assert.is_false(bad_force.ok)
+        assert.are.equal(0, run_calls)
         assert.are.equal(0, #judge_calls)
 
-        -- 2. 命中服务端缓存时直接返回，不调模型也不调 save
-        prep_response = {
+        -- 2. 命中服务端缓存时直接返回
+        run_response = {
             ok = true,
             app_id = "notes",
             image_id = pinned,
-            reviewed_name = "便签",
+            commit_sha = sha,
             cached = true,
             ai_review = { status = "completed", verdict = "warn", summary = "缓存警示", image_id = pinned },
         }
@@ -394,24 +373,16 @@ describe("Agent 独立应用发布内置工具", function()
         assert.is_true(cached_res.ok)
         assert.is_true(cached_res.cached)
         assert.are.equal("warn", cached_res.ai_review.verdict)
-        assert.are.equal(0, llm_calls)
-        assert.are.equal(0, #saved_payloads)
+        assert.are.equal(1, run_calls)
         assert.are.equal(0, #judge_calls)
 
-        -- 3. skipped_file_count > 0 不调模型，直接落盘 failed 并透传 reviewed_name
-        prep_response = {
+        -- 3. 覆盖不完整（failed）直接透出服务端落盘报告
+        run_response = {
             ok = true,
             app_id = "notes",
             image_id = pinned,
-            reviewed_name = "便签",
+            commit_sha = sha,
             cached = false,
-            files = {},
-            skipped_file_count = 1,
-            skipped_files = { "src/lualib/huge.lua" },
-        }
-        save_response = {
-            ok = true,
-            saved = true,
             ai_review = {
                 status = "failed",
                 error = "审查覆盖不完整",
@@ -426,24 +397,15 @@ describe("Agent 独立应用发布内置工具", function()
             arguments = cjson.encode({ app_id = "notes" }),
         }, {}, {}, { id = "r2", name = "ai_review_release" })
         assert.is_true(skip_res.ok)
-        assert.are.equal(0, llm_calls)
-        assert.are.equal("便签", saved_payloads[1].reviewed_name)
         assert.are.equal("failed", skip_res.ai_review.status)
 
-        -- 4. 并发写回冲突（saved=false）：工具必须展示服务端返回的库中权威报告（block），而非本地 pass
-        prep_response = {
+        -- 4. 并发复用服务端单飞结果：工具直接展示服务端返回的权威报告（block）
+        run_response = {
             ok = true,
             app_id = "notes",
             image_id = pinned,
-            reviewed_name = "便签",
-            cached = false,
-            files = { { path = "deploy.json", line_count = 1, content = "L1: {}" } },
-            skipped_file_count = 0,
-            skipped_files = {},
-        }
-        save_response = {
-            ok = true,
-            saved = false,
+            commit_sha = sha,
+            cached = true,
             ai_review = { status = "completed", verdict = "block", summary = "库中既有高风险", image_id = pinned },
         }
         local conflict_res = tools:execute({
@@ -452,7 +414,6 @@ describe("Agent 独立应用发布内置工具", function()
             arguments = cjson.encode({ app_id = "notes" }),
         }, {}, {}, { id = "r3", name = "ai_review_release" })
         assert.is_true(conflict_res.ok)
-        assert.are.equal(1, llm_calls)
         assert.is_true(conflict_res.cached)
         assert.are.equal("block", conflict_res.ai_review.verdict)
 
@@ -528,6 +489,10 @@ describe("Agent 独立应用发布内置工具", function()
             Client.get_app_repo({ user_id = "u-1", username = "dev" }, { app_id = "memo", create_if_missing = true })
             assert.are.equal("platform_get_app_repo", captured.command)
             assert.is_true(captured.args.create_if_missing)
+
+            Client.run_ai_review({ user_id = "u-1", username = "dev" }, { app_id = "memo" })
+            assert.are.equal("platform_run_ai_review", captured.command)
+            assert.are.equal(50000, captured.ticks)
 
             Client.prepare_ai_review({ user_id = "u-1", username = "dev" }, { app_id = "memo" })
             assert.are.equal("platform_prepare_ai_review", captured.command)

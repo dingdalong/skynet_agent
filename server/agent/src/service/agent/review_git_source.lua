@@ -71,50 +71,57 @@ local function format_numbered_lines(raw)
 end
 
 local function parse_ls_tree_z(raw)
+    assert(type(raw) == "string", "git ls-tree 输出无效")
+    if raw == "" then
+        return {}
+    end
+    assert(raw:sub(-1) == "\0", "git ls-tree 输出不完整（缺少末尾 NUL 分隔符）")
     local entries = {}
     local pos = 1
     local len = #raw
     while pos <= len do
         local nul = raw:find("\0", pos, true)
-        local rec = nul and raw:sub(pos, nul - 1) or raw:sub(pos)
-        pos = nul and (nul + 1) or (len + 1)
-        if rec ~= "" then
-            local tab = rec:find("\t", 1, true)
-            assert(tab, "git ls-tree 输出格式无效")
-            local meta = rec:sub(1, tab - 1)
-            local path = rec:sub(tab + 1)
-            local mode, obj_type, oid, size_str = meta:match("^(%d+)%s+(%S+)%s+([0-9a-f]+)%s+(%S+)$")
-            assert(mode and obj_type and oid and size_str, "git ls-tree 元数据无效")
-            entries[#entries + 1] = {
-                mode = mode,
-                obj_type = obj_type,
-                oid = oid,
-                size = tonumber(size_str) or 0,
-                path = path,
-            }
-        end
+        assert(nul, "git ls-tree 输出不完整（缺少末尾 NUL 分隔符）")
+        local rec = raw:sub(pos, nul - 1)
+        pos = nul + 1
+        assert(rec ~= "", "git ls-tree 存在空记录")
+        local tab = rec:find("\t", 1, true)
+        assert(tab, "git ls-tree 输出格式无效")
+        local meta = rec:sub(1, tab - 1)
+        local path = rec:sub(tab + 1)
+        local mode, obj_type, oid, size_str = meta:match("^(%d+)%s+(%S+)%s+([0-9a-f]+)%s+(%S+)$")
+        assert(mode and obj_type and oid and size_str, "git ls-tree 元数据无效")
+        entries[#entries + 1] = {
+            mode = mode,
+            obj_type = obj_type,
+            oid = oid,
+            size = tonumber(size_str) or 0,
+            path = path,
+        }
     end
     return entries
 end
 
----解析 `git diff --name-status -z --no-renames` 输出，返回 `{ status, path }[]`。
+---解析 `git diff --name-status -z --no-renames` 输出，返回 `{ status, path }[]`；不完整记录返回 nil 以触发安全回退。
 local function parse_name_status_z(raw)
+    if type(raw) ~= "string" then return nil end
+    if raw == "" then return {} end
+    if raw:sub(-1) ~= "\0" then return nil end
     local items = {}
     local pos = 1
     local len = #raw
     while pos <= len do
         local nul1 = raw:find("\0", pos, true)
-        if not nul1 then break end
+        if not nul1 then return nil end
         local status = raw:sub(pos, nul1 - 1)
         pos = nul1 + 1
-        if status ~= "" then
-            local nul2 = raw:find("\0", pos, true)
-            local path = nul2 and raw:sub(pos, nul2 - 1) or raw:sub(pos)
-            pos = nul2 and (nul2 + 1) or (len + 1)
-            if path ~= "" then
-                items[#items + 1] = { status = status:sub(1, 1), path = path }
-            end
-        end
+        if status == "" then return nil end
+        local nul2 = raw:find("\0", pos, true)
+        if not nul2 then return nil end
+        local path = raw:sub(pos, nul2 - 1)
+        pos = nul2 + 1
+        if path == "" then return nil end
+        items[#items + 1] = { status = status:sub(1, 1), path = path }
     end
     return items
 end
@@ -182,7 +189,7 @@ local function run_sandboxed_git(repo_dir, home_dir, args, opts)
             KUBECONFIG = false,
         },
         timeout_ms = opts.timeout_ms or M.DEFAULT_TIMEOUT_MS,
-        max_output_bytes = opts.max_output_bytes,
+        max_bytes = opts.max_bytes,
         skynet = opts.skynet,
         launcher = opts.launcher,
     })
@@ -197,9 +204,10 @@ local function try_build_incremental_plan(repo_dir, work_home, base_sha, head_sh
     if not valid_sha40(base_sha) then
         return nil
     end
+    local name_status_max_bytes = opts.name_status_max_bytes or (2 * 1024 * 1024)
     local sb_opts = {
         timeout_ms = opts.timeout_ms,
-        max_output_bytes = 2 * 1024 * 1024,
+        max_bytes = name_status_max_bytes + 1,
         skynet = opts.skynet,
         launcher = opts.launcher,
         git_bin = opts.git_bin,
@@ -221,11 +229,14 @@ local function try_build_incremental_plan(repo_dir, work_home, base_sha, head_sh
     local ok_ns, raw_ns = run_sandboxed_git(repo_dir, work_home, {
         "--git-dir=" .. repo_dir, "diff", "--name-status", "-z", "--no-renames", base_sha, head_sha,
     }, sb_opts)
-    if not ok_ns then
+    if not ok_ns or #raw_ns > name_status_max_bytes then
         return nil
     end
 
     local items = parse_name_status_z(raw_ns)
+    if not items then
+        return nil
+    end
     local added, modified, deleted = 0, 0, 0
     local changed_paths = {}
     local changed_present = {}
@@ -271,7 +282,7 @@ local function try_build_incremental_plan(repo_dir, work_home, base_sha, head_sh
     local max_diff_bytes = opts.max_diff_bytes or M.MAX_DIFF_BYTES
     local ok_diff, diff_text = run_sandboxed_git(repo_dir, work_home, diff_args, {
         timeout_ms = opts.timeout_ms,
-        max_output_bytes = max_diff_bytes + 4096,
+        max_bytes = max_diff_bytes + 1,
         skynet = opts.skynet,
         launcher = opts.launcher,
         git_bin = opts.git_bin,
@@ -305,17 +316,19 @@ function M.read_commit_from_bare_repo(repo_dir, commit_sha, opts)
     })
     local _ = home_guard
 
+    local ls_tree_max_bytes = opts.ls_tree_max_bytes or (16 * 1024 * 1024)
     local ok_ls, raw_tree, err_ls = run_sandboxed_git(repo_dir, work_home, {
         "--git-dir=" .. repo_dir, "ls-tree", "-r", "-l", "-z", commit_sha,
     }, {
         timeout_ms = opts.timeout_ms,
-        max_output_bytes = 16 * 1024 * 1024,
+        max_bytes = ls_tree_max_bytes + 1,
         skynet = opts.skynet,
         launcher = opts.launcher,
         git_bin = opts.git_bin,
         git_sandbox_bin = opts.git_sandbox_bin,
     })
     assert(ok_ls, "列出待审提交文件树失败: " .. (err_ls ~= "" and err_ls or raw_tree))
+    assert(#raw_tree <= ls_tree_max_bytes, "待审提交文件树输出超出大小上限，拒绝不完整解析")
 
     local entries = parse_ls_tree_z(raw_tree)
     local filtered = AppSourceFilter.filter_git_tree(entries)
@@ -361,14 +374,14 @@ function M.read_commit_from_bare_repo(repo_dir, commit_sha, opts)
                 "--git-dir=" .. repo_dir, "cat-file", "blob", entry.oid,
             }, {
                 timeout_ms = opts.timeout_ms,
-                max_output_bytes = max_file_bytes + 4096,
+                max_bytes = max_file_bytes + 1,
                 skynet = opts.skynet,
                 launcher = opts.launcher,
                 git_bin = opts.git_bin,
                 git_sandbox_bin = opts.git_sandbox_bin,
             })
             assert(ok_blob, "读取待审源码对象失败 " .. entry.path .. ": " .. tostring(err_blob))
-            if blob:find("%z") or not utf8.len(blob) then
+            if #blob > max_file_bytes or blob:find("%z") or not utf8.len(blob) then
                 record_skipped(entry.path)
             else
                 local content, line_count = format_numbered_lines(blob)

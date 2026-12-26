@@ -53,6 +53,7 @@ Center.commands = {
     platform_build_test_app = true,
     platform_get_test_logs = true,
     platform_submit_release = true,
+    platform_run_ai_review = true,
     platform_prepare_ai_review = true,
     platform_save_ai_review = true,
 }
@@ -1061,14 +1062,16 @@ function Center:platform_get_app_repo(_, caller_app_id, caller_key, args)
             error("当前用户不是该应用的管理员，无权访问应用仓库", 0)
         end
         local gitea_cfg = assert(self:_gitea_config(), "当前环境未配置 Gitea 服务")
-        assert(type(doc.git_repo) == "table" and type(doc.git_repo.clone_url) == "string"
+        assert(type(doc.git_repo) == "table" and type(doc.git_repo.org) == "string" and doc.git_repo.org ~= ""
+            and type(doc.git_repo.repo) == "string" and doc.git_repo.repo ~= ""
             and type(doc.git_repo.bot_username) == "string" and type(doc.git_repo.bot_token) == "string",
             "该应用尚未分配 Gitea 仓库（如为旧测试应用请先下架后重新立项）")
+        local repo_url = GiteaClient.repo_clone_url(gitea_cfg, doc.git_repo)
         return {
             ok = true,
             status = "ready",
             app_id = app_id,
-            repo_url = doc.git_repo.clone_url,
+            repo_url = repo_url,
             git_username = doc.git_repo.bot_username,
             git_token = doc.git_repo.bot_token,
             gitea_insecure = gitea_cfg.insecure == true,
@@ -1154,9 +1157,11 @@ function Center:platform_build_test_app(_, caller_app_id, caller_key, args)
         assert(type(commit_sha) == "string" and #commit_sha == 40 and commit_sha:match("^[0-9a-f]+$"),
             "缺少有效的 40 位十六进制 commit_sha，请先通过 app_repo(push) 推送代码到 main 分支")
         local gitea_cfg = assert(self:_gitea_config(), "当前环境未配置 Gitea 服务")
-        assert(type(doc.git_repo) == "table" and type(doc.git_repo.clone_url) == "string"
+        assert(type(doc.git_repo) == "table" and type(doc.git_repo.org) == "string" and doc.git_repo.org ~= ""
+            and type(doc.git_repo.repo) == "string" and doc.git_repo.repo ~= ""
             and type(doc.git_repo.bot_username) == "string" and type(doc.git_repo.bot_token) == "string",
             "该应用尚未分配 Gitea 仓库（如为旧测试应用请先下架后重新立项）")
+        local repo_url = GiteaClient.repo_clone_url(gitea_cfg, doc.git_repo)
         if not self.gitea_platform then
             self:_ensure_gitea_platform()
         end
@@ -1168,7 +1173,7 @@ function Center:platform_build_test_app(_, caller_app_id, caller_key, args)
             commit_sha = commit_sha,
             expected_lifecycle_id = doc.lifecycle_id,
             test_quota = AppCatalog.effective_test_quota(doc),
-            repo_url = doc.git_repo.clone_url,
+            repo_url = repo_url,
             org = doc.git_repo.org or gitea_cfg.org,
             registry_host = gitea_cfg.registry_host,
             gitea_insecure = gitea_cfg.insecure == true,
@@ -1492,9 +1497,11 @@ function Center:_prepare_ai_review_snapshot(app_id)
             }
         end
         local gitea_cfg = assert(self:_gitea_config(), "当前环境未配置 Gitea 服务")
-        assert(type(doc.git_repo) == "table" and type(doc.git_repo.clone_url) == "string"
+        assert(type(doc.git_repo) == "table" and type(doc.git_repo.org) == "string" and doc.git_repo.org ~= ""
+            and type(doc.git_repo.repo) == "string" and doc.git_repo.repo ~= ""
             and type(doc.git_repo.bot_username) == "string" and type(doc.git_repo.bot_token) == "string",
             "该应用缺少 Gitea 仓库与单仓凭据")
+        local repo_url = GiteaClient.repo_clone_url(gitea_cfg, doc.git_repo)
         local base_commit_sha = AppCatalog.incremental_base_commit(doc)
         return {
             cached = false,
@@ -1503,7 +1510,7 @@ function Center:_prepare_ai_review_snapshot(app_id)
             commit_sha = slot.commit_sha,
             base_commit_sha = base_commit_sha,
             reviewed_name = reviewed_name,
-            repo_url = doc.git_repo.clone_url,
+            repo_url = repo_url,
             git_username = doc.git_repo.bot_username,
             git_token = doc.git_repo.bot_token,
             gitea_insecure = gitea_cfg.insecure == true,
@@ -1521,6 +1528,165 @@ function Center:_prepare_ai_review_snapshot(app_id)
         return nil, extract_error_message(snap, "读取待审测试槽状态失败")
     end
     return snap, nil
+end
+
+---统一启动或复用单应用 AI 审查单飞任务（UI 按钮与 Agent ai_review_release 工具共用同一运行态与 @ai_reviewer 通道）。
+---@param app_id string
+---@return table
+function Center:_start_ai_review(app_id)
+    if self.building_apps[app_id] then
+        return { ok = false, retryable = true, error = "该应用正在构建测试版本，请等待构建完成后再运行 AI 审查" }
+    end
+    local existing = self.ai_review_running[app_id]
+    if type(existing) == "table" then
+        return { ok = true, status = "reviewing", task = existing }
+    end
+    local snap, snap_err = self:_prepare_ai_review_snapshot(app_id)
+    if not snap then
+        return { ok = false, error = snap_err }
+    end
+    if snap.cached then
+        return {
+            ok = true,
+            status = "cached",
+            image_id = snap.image_id,
+            commit_sha = snap.commit_sha,
+            reviewed_name = snap.reviewed_name,
+            ai_review = snap.ai_review,
+        }
+    end
+    -- 在锁外查询返回后再次核对防重入，避免并发请求同时穿过快照阶段启动双份审查。
+    existing = self.ai_review_running[app_id]
+    if type(existing) == "table" then
+        return { ok = true, status = "reviewing", task = existing }
+    end
+    local agent_app = self.apps["agent"]
+    if type(agent_app) ~= "table" or not agent_app.enabled
+        or type(agent_app.endpoint) ~= "string" or agent_app.endpoint == ""
+        or type(agent_app.key) ~= "string" or agent_app.key == "" then
+        return { ok = false, retryable = true, error = "内置 Agent 尚未在线，请稍后再试" }
+    end
+    local task = {
+        app_id = app_id,
+        image_id = snap.image_id,
+        commit_sha = snap.commit_sha,
+        waiters = {},
+        done = false,
+        result = nil,
+    }
+    -- 审查运行态与瞬时基础设施错误均仅存进程内存、绝不存库也不经 AppCenterChangedNtf 广播，前端复用权限过滤后的服务页轮询读取结果。
+    self.ai_review_errors[app_id] = nil
+    self.ai_review_running[app_id] = task
+    skynet.fork(function()
+        local outcome
+        local _guard <close> = setmetatable({}, {
+            __close = function()
+                task.done = true
+                task.result = outcome or { ok = false, retryable = true, error = "AI 审查异常中止，请重试" }
+                if self.ai_review_running[app_id] == task then
+                    self.ai_review_running[app_id] = nil
+                end
+                for _, co in ipairs(task.waiters) do
+                    pcall(skynet.wakeup, co)
+                end
+                task.waiters = {}
+            end,
+        })
+        local _ = _guard
+        local code, res = self:_call_ai_reviewer(snap)
+        if code ~= error_code.succ or type(res) ~= "table" or res.ok ~= true or type(res.report) ~= "table" then
+            local detail = type(res) == "table" and tostring(res.error or "") or tostring(res or code)
+            if detail == "" then detail = "触发 AI 审查失败，请稍后重试" end
+            log.failure("app_center", "run_ai_review app=" .. app_id, detail)
+            self.ai_review_errors[app_id] = {
+                image_id = snap.image_id,
+                commit_sha = snap.commit_sha,
+                reviewed_name = snap.reviewed_name,
+                error = detail,
+                reviewed_at = os.time(),
+                review_mode = snap.base_commit_sha and "incremental" or "full",
+                base_commit_sha = snap.base_commit_sha,
+            }
+            outcome = { ok = false, retryable = true, error = detail }
+            return
+        end
+        local saved = self:_manage(app_id, function(center, id)
+            local report, was_saved = AppCatalog.save_ai_review(center, id, {
+                image_id = snap.image_id,
+                commit_sha = snap.commit_sha,
+                reviewed_name = snap.reviewed_name,
+                ai_review = res.report,
+            })
+            return { ret = error_code.succ, ai_review = report, saved = was_saved }
+        end)
+        if saved.ret ~= error_code.succ then
+            local save_err = tostring(saved.error and saved.error.message or "保存审查结果失败")
+            log.failure("app_center", "save_ai_review app=" .. app_id, save_err)
+            self.ai_review_errors[app_id] = {
+                image_id = snap.image_id,
+                commit_sha = snap.commit_sha,
+                reviewed_name = snap.reviewed_name,
+                error = save_err,
+                reviewed_at = os.time(),
+                review_mode = snap.base_commit_sha and "incremental" or "full",
+                base_commit_sha = snap.base_commit_sha,
+            }
+            outcome = { ok = false, retryable = true, error = save_err }
+            return
+        end
+        self.ai_review_errors[app_id] = nil
+        outcome = {
+            ok = true,
+            app_id = app_id,
+            image_id = snap.image_id,
+            commit_sha = snap.commit_sha,
+            cached = saved.saved == false,
+            ai_review = saved.ai_review,
+        }
+    end)
+    return { ok = true, status = "reviewing", task = task }
+end
+
+---平台应用内部 RPC：仅限 agent 调用，与 UI 按钮共用单飞运行态与 @ai_reviewer 通道并同步等待完成结果。
+function Center:platform_run_ai_review(_, caller_app_id, caller_key, args)
+    if caller_app_id ~= "agent" then
+        return { ok = false, error = "仅 Agent 平台应用可调用 AI 审查运行接口" }
+    end
+    local ok_caller, caller_err = self:_verify_platform_caller(caller_app_id, caller_key)
+    if not ok_caller then return { ok = false, error = caller_err } end
+    if self.freezing or self.closed then return { ok = false, error = "应用中心正在关闭" } end
+    if type(args) ~= "table" or not Frame.valid_app(args.app_id) or Frame.is_reserved_app(args.app_id) then
+        return { ok = false, error = "应用 ID 无效" }
+    end
+    local app_id = args.app_id
+    if AppCatalog.is_platform_app(app_id) then
+        return { ok = false, error = "平台内置应用无需执行测试槽 AI 审查" }
+    end
+    local perm = self:_check_user_permission(args.user_id, app_id)
+    if not perm.ok or not perm.is_app_admin then
+        return { ok = false, error = "当前用户不是该应用的管理员，无权执行上架前 AI 审查" }
+    end
+    local started = self:_start_ai_review(app_id)
+    if not started.ok then
+        return { ok = false, retryable = started.retryable, error = started.error }
+    end
+    if started.status == "cached" then
+        return {
+            ok = true,
+            app_id = app_id,
+            image_id = started.image_id,
+            commit_sha = started.commit_sha,
+            cached = true,
+            ai_review = started.ai_review,
+        }
+    end
+    local task = started.task
+    if not task.done then
+        local co = coroutine.running()
+        task.waiters[#task.waiters + 1] = co
+        skynet.wait(co)
+    end
+    return task.result
 end
 
 ---平台应用内部 RPC：仅限 agent 调用，鉴权并返回轻量 Gitea 直读审查任务单（命中三元组缓存则直接返回）。
@@ -1758,7 +1924,7 @@ function Center:_catalog_page(identity, after)
                             test_slot = build_test_slot_view(
                                 doc.test_slot,
                                 test_app,
-                                self.ai_review_running[id],
+                                self.ai_review_running[id] ~= nil,
                                 self.ai_review_errors[id]
                             ),
                             test_quota = AppCatalog.effective_test_quota(doc),
@@ -1979,81 +2145,17 @@ function Center:handle_request(identity, name, args)
         if not administrator and not is_identity_app_admin(identity, args.app_id) then
             return failure("需要该应用管理员或应用中心管理员权限")
         end
-        if self.building_apps[args.app_id] then
-            return failure("该应用正在构建测试版本，请等待构建完成后再运行 AI 审查", true)
+        local started = self:_start_ai_review(args.app_id)
+        if not started.ok then
+            return failure(started.error, started.retryable)
         end
-        local app_id = args.app_id
-        local snap, snap_err = self:_prepare_ai_review_snapshot(app_id)
-        if not snap then
-            return failure(snap_err)
-        end
-        if snap.cached then
+        if started.status == "cached" then
             return {
                 ret = error_code.succ,
                 status = "cached",
-                ai_review = snap.ai_review,
+                ai_review = started.ai_review,
             }
         end
-        if self.ai_review_running[app_id] then
-            return { ret = error_code.succ, status = "reviewing" }
-        end
-        local agent_app = self.apps["agent"]
-        if type(agent_app) ~= "table" or not agent_app.enabled
-            or type(agent_app.endpoint) ~= "string" or agent_app.endpoint == ""
-            or type(agent_app.key) ~= "string" or agent_app.key == "" then
-            return failure("内置 Agent 尚未在线，请稍后再试", true)
-        end
-        -- 审查运行态与瞬时基础设施错误均仅存进程内存、绝不存库也不经 AppCenterChangedNtf 广播，前端复用权限过滤后的服务页轮询读取结果。
-        self.ai_review_errors[app_id] = nil
-        self.ai_review_running[app_id] = true
-        skynet.fork(function()
-            local _guard <close> = setmetatable({}, {
-                __close = function()
-                    self.ai_review_running[app_id] = nil
-                end,
-            })
-            local _ = _guard
-            local code, res = self:_call_ai_reviewer(snap)
-            if code ~= error_code.succ or type(res) ~= "table" or res.ok ~= true or type(res.report) ~= "table" then
-                local detail = type(res) == "table" and tostring(res.error or "") or tostring(res or code)
-                if detail == "" then detail = "触发 AI 审查失败，请稍后重试" end
-                log.failure("app_center", "run_ai_review app=" .. app_id, detail)
-                self.ai_review_errors[app_id] = {
-                    image_id = snap.image_id,
-                    commit_sha = snap.commit_sha,
-                    reviewed_name = snap.reviewed_name,
-                    error = detail,
-                    reviewed_at = os.time(),
-                    review_mode = snap.base_commit_sha and "incremental" or "full",
-                    base_commit_sha = snap.base_commit_sha,
-                }
-                return
-            end
-            local saved = self:_manage(app_id, function(center, id)
-                AppCatalog.save_ai_review(center, id, {
-                    image_id = snap.image_id,
-                    commit_sha = snap.commit_sha,
-                    reviewed_name = snap.reviewed_name,
-                    ai_review = res.report,
-                })
-                return { ret = error_code.succ }
-            end)
-            if saved.ret ~= error_code.succ then
-                local save_err = tostring(saved.error and saved.error.message or "保存审查结果失败")
-                log.failure("app_center", "save_ai_review app=" .. app_id, save_err)
-                self.ai_review_errors[app_id] = {
-                    image_id = snap.image_id,
-                    commit_sha = snap.commit_sha,
-                    reviewed_name = snap.reviewed_name,
-                    error = save_err,
-                    reviewed_at = os.time(),
-                    review_mode = snap.base_commit_sha and "incremental" or "full",
-                    base_commit_sha = snap.base_commit_sha,
-                }
-            else
-                self.ai_review_errors[app_id] = nil
-            end
-        end)
         return { ret = error_code.succ, status = "reviewing" }
     end
 
@@ -2167,7 +2269,14 @@ function Center:handle_request(identity, name, args)
                 return center:_grant_app_admin(uid, aid)
             end, function(aid, existing, on_progress)
                 return center:_provision_app_git_repo(aid, existing, on_progress)
-            end)
+            end, {
+                remove_git = function(aid, git_repo)
+                    return center:_remove_app_git_resources(aid, git_repo)
+                end,
+                revoke_admins = function(aid)
+                    return center:_revoke_all_app_admins(aid)
+                end,
+            })
             return { ret = error_code.succ }
         end)
     elseif name == "AppCenterReviewTestQuotaReq" then

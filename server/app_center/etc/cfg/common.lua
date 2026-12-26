@@ -25,6 +25,7 @@ defaults.cluster = {
                 platform_build_test_app = true,
                 platform_get_test_logs = true,
                 platform_submit_release = true,
+                platform_run_ai_review = true,
                 platform_prepare_ai_review = true,
                 platform_save_ai_review = true,
             },

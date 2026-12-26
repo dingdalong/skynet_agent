@@ -164,40 +164,45 @@ local function git_exec(args, opts)
         cwd = opts.cwd,
         env = opts.env,
         timeout_ms = opts.timeout_ms or M.DEFAULT_GIT_TIMEOUT_MS,
-        max_output_bytes = opts.max_output_bytes,
+        max_bytes = opts.max_bytes,
         skynet = opts.skynet,
         launcher = opts.launcher,
     })
 end
 
 ---解析 `git ls-tree -r -l -z <commit_sha>` 输出，返回带 mode、oid、size 与 path 的条目数组。
+---每条记录必须以 NUL（\0）结尾，拒绝截断或不完整的输出。
 ---@param raw string
 ---@return { mode: string, oid: string, size: integer, path: string }[]
 function M.parse_ls_tree_z(raw)
     assert(type(raw) == "string", "git ls-tree 输出无效")
+    if raw == "" then
+        return {}
+    end
+    assert(raw:sub(-1) == "\0", "git ls-tree 输出不完整（缺少末尾 NUL 分隔符）")
     local entries = {}
     local pos = 1
     local len = #raw
     while pos <= len do
         local nul = raw:find("\0", pos, true)
-        local rec = nul and raw:sub(pos, nul - 1) or raw:sub(pos)
-        pos = nul and (nul + 1) or (len + 1)
-        if rec ~= "" then
-            local tab = rec:find("\t", 1, true)
-            assert(tab, "git ls-tree 记录格式无效")
-            local meta = rec:sub(1, tab - 1)
-            local path = rec:sub(tab + 1)
-            local mode, obj_type, oid, size_str = meta:match("^(%d+)%s+(%S+)%s+([0-9a-f]+)%s+(%S+)$")
-            assert(mode and obj_type and oid and size_str, "git ls-tree 元数据无效: " .. meta)
-            local size = tonumber(size_str) or 0
-            entries[#entries + 1] = {
-                mode = mode,
-                obj_type = obj_type,
-                oid = oid,
-                size = size,
-                path = path,
-            }
-        end
+        assert(nul, "git ls-tree 输出不完整（缺少末尾 NUL 分隔符）")
+        local rec = raw:sub(pos, nul - 1)
+        pos = nul + 1
+        assert(rec ~= "", "git ls-tree 存在空记录")
+        local tab = rec:find("\t", 1, true)
+        assert(tab, "git ls-tree 记录格式无效")
+        local meta = rec:sub(1, tab - 1)
+        local path = rec:sub(tab + 1)
+        local mode, obj_type, oid, size_str = meta:match("^(%d+)%s+(%S+)%s+([0-9a-f]+)%s+(%S+)$")
+        assert(mode and obj_type and oid and size_str, "git ls-tree 元数据无效: " .. meta)
+        local size = tonumber(size_str) or 0
+        entries[#entries + 1] = {
+            mode = mode,
+            obj_type = obj_type,
+            oid = oid,
+            size = size,
+            path = path,
+        }
     end
     return entries
 end
@@ -284,17 +289,19 @@ end
 function M.extract_from_bare_repo(repo_dir, commit_sha, src_dir, opts)
     opts = opts or {}
     M.ensure_dir(src_dir)
+    local ls_tree_max_bytes = opts.ls_tree_max_bytes or (16 * 1024 * 1024)
     local ok_ls, raw_tree, err_ls = git_exec({
         "--git-dir=" .. repo_dir,
         "ls-tree", "-r", "-l", "-z", commit_sha,
     }, {
         env = opts.env,
         timeout_ms = opts.timeout_ms or M.DEFAULT_GIT_TIMEOUT_MS,
-        max_output_bytes = 16 * 1024 * 1024,
+        max_bytes = ls_tree_max_bytes + 1,
         skynet = opts.skynet,
         launcher = opts.launcher,
     })
     assert(ok_ls, "列出提交文件树失败: " .. (err_ls ~= "" and err_ls or raw_tree))
+    assert(#raw_tree <= ls_tree_max_bytes, "提交文件树输出超出大小上限，拒绝不完整解析")
 
     local entries = M.parse_ls_tree_z(raw_tree)
     local filtered = AppSourceFilter.filter_git_tree(entries)
@@ -319,7 +326,7 @@ function M.extract_from_bare_repo(repo_dir, commit_sha, src_dir, opts)
         }, {
             env = opts.env,
             timeout_ms = opts.timeout_ms or M.DEFAULT_GIT_TIMEOUT_MS,
-            max_output_bytes = M.MAX_FILE_BYTES + 4096,
+            max_bytes = M.MAX_FILE_BYTES + 1,
             skynet = opts.skynet,
             launcher = opts.launcher,
         })

@@ -57,69 +57,34 @@ function AiReviewRelease.execute(action, runtime, run, record)
     assert(actor and actor.user_id and actor.username, "缺少当前用户身份，无法执行上架前 AI 审查")
     local client = runtime:release_client()
 
-    -- Step 1: 向 App Center 鉴权并从当前测试槽 @sha256 不可变镜像抽码（命中 completed 缓存则直接返回）
-    local prep = client.prepare_ai_review(actor, { app_id = args.app_id })
+    -- 统一经 App Center 单飞调度 @ai_reviewer 执行并持久化，与界面按钮共用防重入与运行态。
+    local res = client.run_ai_review(actor, { app_id = args.app_id })
     if run and run.cancelled then
         record.status = "cancelled"
         return { ok = false, error = "任务已停止" }
     end
-    if type(prep) ~= "table" or prep.ok ~= true then
-        local msg = type(prep) == "table" and prep.error or "准备上架前 AI 审查失败"
+    if type(res) ~= "table" or res.ok ~= true or type(res.ai_review) ~= "table" then
+        local msg = type(res) == "table" and res.error or "执行上架前 AI 审查失败"
         record.status = "failed"
         record.error = msg
-        return { ok = false, error = msg }
-    end
-
-    if prep.cached == true and type(prep.ai_review) == "table" then
-        record.status = "completed"
-        record.error = nil
-        record.output = format_summary_output(prep.ai_review, true)
         return {
-            ok = true,
-            app_id = args.app_id,
-            image_id = prep.image_id,
-            cached = true,
-            ai_review = prep.ai_review,
+            ok = false,
+            retryable = type(res) == "table" and res.retryable == true or nil,
+            error = msg,
         }
     end
 
-    -- Step 2: 由 Agent 服务端可信代码直读 Gitea 裸仓源码并在独立无状态上下文执行审查
-    local ok_rev, report, cancel_err = pcall(runtime.review_release, runtime, prep, run)
-    if not ok_rev then
-        local msg = (tostring(report):match("([^\n]+)") or "读取待审源码或执行审查失败"):gsub("^.-:%d+: ", "")
-        record.status = "failed"
-        record.error = msg
-        return { ok = false, retryable = true, error = msg }
-    end
-    if cancel_err or (run and run.cancelled) then
-        record.status = "cancelled"
-        return { ok = false, error = cancel_err or "任务已停止" }
-    end
-
-    -- Step 3: 交回 App Center 绑定 commit_sha、image_id 与 reviewed_name 持久化，始终以服务端返回的权威版本为准
-    local saved = client.save_ai_review(actor, {
-        app_id = args.app_id,
-        image_id = prep.image_id,
-        commit_sha = prep.commit_sha,
-        reviewed_name = prep.reviewed_name,
-        ai_review = report,
-    })
-    if type(saved) ~= "table" or saved.ok ~= true or type(saved.ai_review) ~= "table" then
-        local msg = type(saved) == "table" and saved.error or "保存 AI 审查报告失败"
-        record.status = "failed"
-        record.error = msg
-        return { ok = false, error = msg }
-    end
-
+    local cached = res.cached == true
     record.status = "completed"
     record.error = nil
-    record.output = format_summary_output(saved.ai_review, saved.saved == false)
+    record.output = format_summary_output(res.ai_review, cached)
     return {
         ok = true,
         app_id = args.app_id,
-        image_id = prep.image_id,
-        cached = saved.saved == false,
-        ai_review = saved.ai_review,
+        image_id = res.image_id,
+        commit_sha = res.commit_sha,
+        cached = cached,
+        ai_review = res.ai_review,
     }
 end
 

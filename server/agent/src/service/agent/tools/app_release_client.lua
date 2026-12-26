@@ -7,12 +7,15 @@ local config = require("etc.cfg")
 local CENTER_RPC_TIMEOUT_TICKS = 6000
 -- 平台构建 + 抽包 + 换槽启动的用户等待上限 480s（超时提示刷新测试槽状态核对结果）。
 local BUILD_TEST_TIMEOUT_TICKS = 48000
+-- 与 App Center 调度 @ai_reviewer（480s）对齐，允许单飞等待已有或新建审查完成。
+local RUN_REVIEW_TIMEOUT_TICKS = 50000
 local PREPARE_REVIEW_TIMEOUT_TICKS = 3000
 local SAVE_REVIEW_TIMEOUT_TICKS = 3000
 
 local Client = {}
 
 Client.BUILD_TEST_TIMEOUT_TICKS = BUILD_TEST_TIMEOUT_TICKS
+Client.RUN_REVIEW_TIMEOUT_TICKS = RUN_REVIEW_TIMEOUT_TICKS
 Client.PREPARE_REVIEW_TIMEOUT_TICKS = PREPARE_REVIEW_TIMEOUT_TICKS
 Client.SAVE_REVIEW_TIMEOUT_TICKS = SAVE_REVIEW_TIMEOUT_TICKS
 
@@ -85,6 +88,17 @@ function Client.get_test_logs(actor, args)
         user_id = actor.user_id,
         username = actor.username,
     })
+end
+
+---@param actor { user_id: string, username: string }
+---@param args table
+---@return table
+function Client.run_ai_review(actor, args)
+    return call_center("platform_run_ai_review", {
+        app_id = args.app_id,
+        user_id = actor.user_id,
+        username = actor.username,
+    }, RUN_REVIEW_TIMEOUT_TICKS)
 end
 
 ---@param actor { user_id: string, username: string }

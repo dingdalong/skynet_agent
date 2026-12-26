@@ -415,4 +415,31 @@ describe("App Builder 封闭构建器与共享源码白名单", function()
         assert.matches("构建总耗时已达上限", timeout_res.error, 1, true)
         assert.are.equal(push_before, #push_calls)
     end)
+
+    it("source_validator 使用正确 max_bytes(+1) 拦截截断的 ls-tree 输出并拒绝缺末尾 NUL 记录", function()
+        -- 1. 缺少末尾 NUL 分隔符的不完整记录必须报错拒绝
+        assert.error_matches(function()
+            SourceValidator.parse_ls_tree_z(
+                "100644 blob " .. string.rep("a", 40) .. " 10\tserver/VERSION"
+            )
+        end, "缺少末尾 NUL")
+
+        -- 2. ls_tree_max_bytes 通过 max_bytes = limit + 1 实际生效，超限时直接报错拒绝截断解析
+        local repo_work = root .. "/lstree-limit-repo"
+        SourceValidator.ensure_dir(repo_work)
+        git(repo_work, { "init", "-b", "main" })
+        write_file(repo_work .. "/server/VERSION", "0.1.0\n")
+        write_file(repo_work .. "/server/deploy.json", '{"schemaVersion":1,"main":{"schema":"demo/schema.proto"}}\n')
+        git(repo_work, { "add", "." })
+        git(repo_work, { "commit", "-m", "init" })
+        local sha = git(repo_work, { "rev-parse", "HEAD" })
+
+        local out_dir = root .. "/lstree-limit-out"
+        assert.error_matches(function()
+            SourceValidator.extract_from_bare_repo(repo_work .. "/.git", sha, out_dir, {
+                skynet = false,
+                ls_tree_max_bytes = 32,
+            })
+        end, "文件树输出超出大小上限")
+    end)
 end)
