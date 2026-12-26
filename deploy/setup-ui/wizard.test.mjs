@@ -607,19 +607,40 @@ test("首次本地安装中途失败遗留 .deploy.env 时重跑可按首次安�
             coreNs: "skynet-test-core",
         });
         assert.equal(failedInspect.hasAnyConfig, true);
+        assert.equal(failedInspect.k8sReadFailed, true);
         assert.equal(failedInspect.inspectFailed, true);
         assert.match(failedInspect.inspectWarning, /i\/o timeout/);
-        const blockedEmpty = evaluateRerunGuard({
+        // 即使目标库已初始化且管理员勾选确认、试图更换镜像仓地址，读不到集群现状时也必须直接拦截停下
+        const blockedByClusterRead = evaluateRerunGuard({
             existing: failedInspect,
-            target: validateSetupInput({ deployMode: "local" }),
+            target: validateSetupInput({
+                deployMode: "external-local",
+                mongo: {
+                    host: "10.0.0.10",
+                    port: 27017,
+                    authdb: "admin",
+                    name: "skynet_agent",
+                    username: "extroot",
+                    password: "secret",
+                    egressCidrs: "10.0.0.10",
+                },
+                gitea: {
+                    url: "https://other-git.example:3000",
+                    org: "other-org",
+                    registryHost: "other-git.example:3000",
+                    username: "admin",
+                    password: "secret",
+                    egressCidrs: "10.0.0.20",
+                },
+            }),
             coreNs: "skynet-test-core",
-            mongoProbe: { ok: true, hasBootstrap: false, hasSuperAdmin: false },
+            mongoProbe: { ok: true, hasBootstrap: true, hasSuperAdmin: true },
             confirmManualMigration: true,
         });
-        assert.equal(blockedEmpty.allowed, false);
-        assert.equal(blockedEmpty.code, "TARGET_MONGO_UNINITIALIZED");
+        assert.equal(blockedByClusterRead.allowed, false);
+        assert.equal(blockedByClusterRead.code, "CLUSTER_INSPECT_FAILED");
 
-        // 3. Secret 缺失但集群里已有内置 MongoDB PVC → 仍 fail-closed，不能按首次安装覆盖
+        // 3. Secret 缺失但集群里已有内置 MongoDB PVC → 仍 fail-closed，且无法跳过核对更换镜像仓
         const pvcOnlyAdapter = createK8sAdapter({
             deployEnvFile: envFile,
             kctl: async (args) => {
@@ -633,7 +654,36 @@ test("首次本地安装中途失败遗留 .deploy.env 时重跑可按首次安�
             coreNs: "skynet-test-core",
         });
         assert.equal(pvcInspect.hasAnyConfig, true);
+        assert.equal(pvcInspect.k8sReadFailed, false);
         assert.equal(pvcInspect.inspectFailed, true);
+        const blockedPvcRegChange = evaluateRerunGuard({
+            existing: pvcInspect,
+            target: validateSetupInput({
+                deployMode: "external-local",
+                mongo: {
+                    host: "10.0.0.10",
+                    port: 27017,
+                    authdb: "admin",
+                    name: "skynet_agent",
+                    username: "extroot",
+                    password: "secret",
+                    egressCidrs: "10.0.0.10",
+                },
+                gitea: {
+                    url: "https://other-git.example:3000",
+                    org: "other-org",
+                    registryHost: "other-git.example:3000",
+                    username: "admin",
+                    password: "secret",
+                    egressCidrs: "10.0.0.20",
+                },
+            }),
+            coreNs: "skynet-test-core",
+            mongoProbe: { ok: true, hasBootstrap: true, hasSuperAdmin: true },
+            confirmManualMigration: true,
+        });
+        assert.equal(blockedPvcRegChange.allowed, false);
+        assert.equal(blockedPvcRegChange.code, "GITEA_IDENTITY_LOCKED");
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }

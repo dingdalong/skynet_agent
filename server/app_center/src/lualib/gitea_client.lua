@@ -224,8 +224,16 @@ function GiteaClient.ensure_bot_with_token(cfg, spec)
             local ok_save, save_err = pcall(spec.on_user_created, user_id)
             if not ok_save then
                 -- 归属 ID 落库失败时立即清理刚新建的机器人账号，避免下次重试因缺归属记录被永久判为“未知同名账号，拒绝接管”。
-                pcall(api_call, http, cfg, "DELETE",
+                local ok_del, del_res = pcall(api_call, http, cfg, "DELETE",
                     "/api/v1/admin/users/" .. url_encode(username) .. "?purge=true")
+                if not ok_del or type(del_res) ~= "table"
+                    or (del_res.status ~= 204 and del_res.status ~= 404) then
+                    local del_reason = ok_del
+                        and ("HTTP " .. tostring(type(del_res) == "table" and del_res.status or 0))
+                        or tostring(del_res)
+                    error(string.format("%s（自动回滚新建 Gitea 账号失败[%s]，请人工删除 Gitea 账号 %s 后重试）",
+                        tostring(save_err), del_reason, username), 0)
+                end
                 error(save_err, 0)
             end
         end
@@ -435,8 +443,16 @@ function GiteaClient.provision_app_repo(cfg, app_id, inst, existing, opts)
         local ok_save, save_err = pcall(report_progress)
         if not ok_save then
             -- 归属 ID 落库失败时立即清理刚新建的空仓库，避免下次重试因缺 repo_id 被永久判为“未知同名仓库，拒绝接管”。
-            pcall(api_call, http, cfg, "DELETE",
+            local ok_del, del_res = pcall(api_call, http, cfg, "DELETE",
                 string.format("/api/v1/repos/%s/%s", url_encode(org), url_encode(repo_name)))
+            if not ok_del or type(del_res) ~= "table"
+                or (del_res.status ~= 204 and del_res.status ~= 404) then
+                local del_reason = ok_del
+                    and ("HTTP " .. tostring(type(del_res) == "table" and del_res.status or 0))
+                    or tostring(del_res)
+                error(string.format("%s（自动回滚新建 Gitea 仓库失败[%s]，请人工删除 Gitea 仓库 %s/%s 后重试）",
+                    tostring(save_err), del_reason, org, repo_name), 0)
+            end
             error(save_err, 0)
         end
     else

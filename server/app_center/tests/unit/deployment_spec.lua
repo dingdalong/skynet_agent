@@ -415,7 +415,7 @@ describe("应用容器操作", function()
         local reg_key = string.rep("2", 64)
         local center = {
             freezing = false,
-            gitea_pull_secret_synced = false,
+            gitea_platform = nil,
             _gitea_config = function()
                 return {
                     url = "http://gitea.skynet-test-core.svc:3000",

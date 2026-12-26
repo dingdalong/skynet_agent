@@ -488,6 +488,7 @@ export function createK8sAdapter(options = {}) {
 
         return {
             hasAnyConfig,
+            k8sReadFailed,
             deployMode,
             gatewayPort: Number(deployEnv.GATEWAY_PORT || 18787),
             webClientPort: Number(deployEnv.WEB_CLIENT_PORT || 18788),

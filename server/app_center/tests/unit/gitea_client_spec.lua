@@ -443,5 +443,34 @@ describe("gitea_client 组织隔离、三类机器人归属核对、受保护 ma
         assert.are.equal(persisted_repo.repo_id, final_repo.repo_id)
         assert.is_table(state.users[app_bot_name])
         assert.are.equal(state.users[app_bot_name].id, final_repo.bot_user_id)
+
+        -- 4. 若回滚 DELETE 本身也失败（例如 Gitea 返回 500），错误信息必须写明需要人工清理的具体账号/仓库名
+        local failing_delete_http = {
+            request_json = function(req)
+                if req.method == "DELETE" then
+                    return true, { status = 500, body = '{"message":"gitea busy"}', json = { message = "gitea busy" } }
+                end
+                return http.request_json(req)
+            end,
+        }
+        assert.error_matches(function()
+            GiteaClient.provision_app_repo(cfg, "orphan-repo", inst, nil, {
+                http = failing_delete_http,
+                on_progress = function(partial)
+                    if partial.repo_id then error("模拟写库中断", 0) end
+                end,
+            })
+        end, "请人工删除 Gitea 仓库 skynet%-apps/orphan%-repo 后重试")
+
+        local orphan_bot = GiteaClient.app_bot_name(inst, "orphan-bot-app")
+        assert.error_matches(function()
+            GiteaClient.ensure_bot_with_token(cfg, {
+                http = failing_delete_http,
+                username = orphan_bot,
+                token_name = "skynet-repo",
+                scopes = { "write:repository" },
+                on_user_created = function() error("模拟写库中断", 0) end,
+            })
+        end, "请人工删除 Gitea 账号 " .. orphan_bot:gsub("%-", "%%-") .. " 后重试")
     end)
 end)

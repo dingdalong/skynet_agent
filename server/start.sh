@@ -161,7 +161,13 @@ if ! kctl -n "$core_ns" get secret skynet-cluster-key >/dev/null 2>&1; then
 fi
 
 if [ "$deploy_mode" = "local" ]; then
-    if ! kctl -n "$core_ns" get secret skynet-mongo-config >/dev/null 2>&1; then
+    mongo_sec_exists=$(kctl -n "$core_ns" get secret skynet-mongo-config --ignore-not-found -o name)
+    if [ -z "$mongo_sec_exists" ]; then
+        existing_mongo_pvc=$(kctl -n "$core_ns" get pvc -l skynet.io/component=mongodb --ignore-not-found -o name)
+        if [ -n "$existing_mongo_pvc" ]; then
+            echo "检测到 ${core_ns} 已存在内置 MongoDB 数据卷（${existing_mongo_pvc}）但缺少 skynet-mongo-config Secret；为避免随机生成不匹配的新密码导致连库失败，已中止启动。请恢复原 skynet-mongo-config Secret，或确认清理旧数据卷后再重新初始化。" >&2
+            exit 1
+        fi
         mongo_pass=$(openssl rand -hex 32)
         kctl -n "$core_ns" create secret generic skynet-mongo-config \
             --from-literal="host=mongodb.${core_ns}.svc" \
@@ -171,7 +177,8 @@ if [ "$deploy_mode" = "local" ]; then
             --from-literal="name=skynet_agent" \
             --from-literal="password=${mongo_pass}" >/dev/null
     fi
-    if ! kctl -n "$core_ns" get secret skynet-gitea-admin >/dev/null 2>&1; then
+    gitea_sec_exists=$(kctl -n "$core_ns" get secret skynet-gitea-admin --ignore-not-found -o name)
+    if [ -z "$gitea_sec_exists" ]; then
         gitea_pass=$(openssl rand -hex 32)
         kctl -n "$core_ns" create secret generic skynet-gitea-admin \
             --from-literal="url=http://gitea.${core_ns}.svc:3000" \

@@ -507,6 +507,16 @@ export function evaluateRerunGuard({
     confirmManualMigration = false,
 }) {
     const diff = computeConfigDiff(existing, target, coreNs);
+    if (existing?.k8sReadFailed) {
+        return {
+            allowed: false,
+            code: "CLUSTER_INSPECT_FAILED",
+            diff,
+            error:
+                existing.inspectWarning ||
+                "读取集群现有 Secret / PVC 状态失败，无法确认当前部署与镜像仓归属，已停止操作；请检查集群连接后刷新重试",
+        };
+    }
     const inspectUncertain = Boolean(
         existing?.hasAnyConfig && existing?.inspectFailed,
     );
@@ -559,13 +569,17 @@ export function evaluateRerunGuard({
             target.deployMode === "local" ? "skynet-apps" : target.gitea.org;
         const oldReg = normalizeRegistryHost(existing.gitea?.registryHost);
         const oldOrg = String(existing.gitea?.org ?? "");
-        if ((oldReg && targetReg !== oldReg) || (oldOrg && targetOrg !== oldOrg)) {
+        if (
+            (inspectUncertain && (!oldReg || !oldOrg)) ||
+            (oldReg && targetReg !== oldReg) ||
+            (oldOrg && targetOrg !== oldOrg)
+        ) {
             return {
                 allowed: false,
                 code: "GITEA_IDENTITY_LOCKED",
                 diff,
                 error: inspectUncertain
-                    ? `存在既有配置但无法确认旧数据库中的业务应用状态（保守按已有应用拦截），禁止修改 Gitea OCI 镜像仓完整逻辑地址（当前：${oldReg}，目标：${targetReg}）或专属组织名（当前：${oldOrg}，目标：${targetOrg}）`
+                    ? `存在既有配置但无法确认旧数据库中的业务应用状态（保守按已有应用拦截），禁止修改或跳过核对 Gitea OCI 镜像仓完整逻辑地址（当前：${oldReg || "未知"}，目标：${targetReg}）与专属组织名（当前：${oldOrg || "未知"}，目标：${targetOrg}）`
                     : `当前集群存在 ${effectiveBusinessAppCount} 个未下架业务应用，禁止修改 Gitea OCI 镜像仓完整逻辑地址（当前：${oldReg}，目标：${targetReg}）或专属组织名（当前：${oldOrg}，目标：${targetOrg}）`,
             };
         }
