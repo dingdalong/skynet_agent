@@ -35,6 +35,7 @@ import {
     assistantParts,
     assistantSteps,
     buildAttachmentUploadUrl,
+    buildContinueExecutionPrompt,
     buildFileArchiveUrl,
     buildFileContentUrl,
     buildFileDeleteUrl,
@@ -44,6 +45,7 @@ import {
     compressAssistantParts,
     connectionStatusMeta,
     directoryBasename,
+    findLastValidForkAnchor,
     formatAttachmentMeta,
     formatCompactionLabel,
     formatContextUsageTooltip,
@@ -3329,5 +3331,168 @@ describe("agent UI presentation helpers", () => {
         );
         expect(viewSource).toContain('data-agent-waiting-bar="true"');
         expect(viewSource).toContain("FilePreviewDialog");
+    });
+
+    it("renders monitor model/reasoning controls, monitor usage label, continue execution action, and read-only prefix fork helpers", () => {
+        // 1. 「任务监控」用途标签
+        expect(
+            formatUsagePurposeLabel({ key: "monitor", label: "monitor" }),
+        ).toBe("任务监控");
+
+        // 2. ModelProviderSettings 渲染「任务监控模型」与「任务监控思考深度」选择器（含关闭不思考与受支持档位）
+        const providerHtml = renderToStaticMarkup(
+            createElement(ModelProviderSettings, {
+                settings: {
+                    revision: "rev-mon-ui",
+                    default_model_id: "p1/m1",
+                    permission_model_id: "",
+                    subagent_model_id: "p1/m2",
+                    monitor_model_id: "p1/m2",
+                    monitor_reasoning_effort: "",
+                    max_concurrent_requests: 10,
+                    providers: [
+                        {
+                            id: "p1",
+                            name: "DeepSeek",
+                            api_mode: "openai_responses",
+                            base_url: "https://api.example.com/v1",
+                            api_key_configured: true,
+                            reasoning_efforts: ["low", "high"],
+                            models: [
+                                { id: "m1", name: "主模型" },
+                                { id: "m2", name: "轻量模型" },
+                            ],
+                        },
+                    ],
+                },
+                busy: false,
+                send: () => Promise.resolve(),
+            }),
+        );
+        expect(providerHtml).toContain("任务监控模型");
+        expect(providerHtml).toContain("任务监控思考深度");
+        expect(providerHtml).toContain("关闭（不思考）");
+
+        // 3. findLastValidForkAnchor 精准停在首个 gap-* 或中断工具前
+        const validTurn1: ChatMessage = {
+            id: "a1",
+            role: 2,
+            content: "第1轮完成",
+            created_at: 1700000001000,
+            status: 2,
+            run_id: "r1",
+            error: null,
+            ret: 0,
+            tool_calls: [],
+            reasoning: [],
+            replies: [],
+        };
+        const gapMsg: ChatMessage = {
+            id: "gap-4",
+            role: 2,
+            content: "历史损坏占位",
+            created_at: 1700000002000,
+            status: 4,
+            run_id: "",
+            error: null,
+            ret: 0,
+            tool_calls: [],
+            reasoning: [],
+            replies: [],
+        };
+        const afterGap: ChatMessage = {
+            ...validTurn1,
+            id: "a2",
+            content: "损坏后的消息不应选中",
+        };
+        expect(
+            findLastValidForkAnchor([validTurn1, gapMsg, afterGap])?.id,
+        ).toBe("a1");
+        expect(findLastValidForkAnchor([gapMsg, afterGap])).toBeNull();
+
+        // 4. buildContinueExecutionPrompt 在存在可续跑中断子智能体时显式附带 task_id
+        const cancelledMsg: ChatMessage = {
+            ...validTurn1,
+            id: "a-cancel",
+            status: 3,
+            tasks: [
+                {
+                    id: "sub-1-aabbccdd",
+                    kind: "subagent",
+                    title: "深度代码调研",
+                    status: "interrupted",
+                    turn_count: 1,
+                    output_path: "",
+                    summary: "",
+                    resumable: true,
+                    created_at: 1700000001000,
+                    finished_at: 1700000005000,
+                    position: 1,
+                    run_id: "r1:task:sub-1-aabbccdd",
+                },
+            ],
+        };
+        const contPrompt = buildContinueExecutionPrompt(cancelledMsg);
+        expect(contPrompt).toContain("message_subagent");
+        expect(contPrompt).toContain("sub-1-aabbccdd");
+
+        // 5. MessageRow 对已取消与不可重试失败展示「继续执行」；可重试失败维持「重试本轮任务」不重复展示
+        const cancelledHtml = renderToStaticMarkup(
+            createElement(MessageRow, {
+                message: cancelledMsg,
+                online: true,
+                canContinue: true,
+                onContinue: () => {},
+            }),
+        );
+        expect(cancelledHtml).toContain('data-agent-continue-button="true"');
+        expect(cancelledHtml).toContain("继续执行");
+
+        const nonRetryFailHtml = renderToStaticMarkup(
+            createElement(MessageRow, {
+                message: {
+                    ...validTurn1,
+                    id: "a-fail",
+                    status: 4,
+                    error: {
+                        message: "服务中断，任务已停止",
+                        retryable: false,
+                    },
+                },
+                online: true,
+                canContinue: true,
+                onContinue: () => {},
+            }),
+        );
+        expect(nonRetryFailHtml).toContain('data-agent-continue-button="true"');
+        expect(nonRetryFailHtml).toContain("继续执行");
+
+        const retryableFailHtml = renderToStaticMarkup(
+            createElement(MessageRow, {
+                message: {
+                    ...validTurn1,
+                    id: "a-retry",
+                    status: 4,
+                    error: { message: "临时错误", retryable: true },
+                },
+                online: true,
+                canRetry: true,
+                onRetry: () => {},
+                canContinue: false,
+            }),
+        );
+        expect(retryableFailHtml).toContain("重试本轮任务");
+        expect(retryableFailHtml).not.toContain(
+            'data-agent-continue-button="true"',
+        );
+
+        // 6. view.tsx 接入只读有效前缀分叉按钮与继续执行入口
+        const viewSource = readFileSync(
+            new URL("../builtins/agent/src/view.tsx", import.meta.url),
+            "utf8",
+        );
+        expect(viewSource).toContain('data-agent-readonly-fork="true"');
+        expect(viewSource).toContain("从最后完整处分叉继续");
+        expect(viewSource).toContain("buildContinueExecutionPrompt");
     });
 });

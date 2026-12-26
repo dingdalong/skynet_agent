@@ -48,6 +48,7 @@ import {
     FilmIcon,
     PencilSquareIcon,
     PhotoIcon,
+    PlayIcon,
     XCircleIcon,
 } from "@heroicons/react/24/outline";
 import { ForkArrowIcon } from "./icons";
@@ -1109,6 +1110,8 @@ export const MessageRow = memo(function MessageRow({
     reduceMotion = false,
     canRetry,
     onRetry,
+    canContinue,
+    onContinue,
     canEditResend,
     onEditResend,
     canRegenerate,
@@ -1131,6 +1134,8 @@ export const MessageRow = memo(function MessageRow({
     reduceMotion?: boolean;
     canRetry?: boolean;
     onRetry?: () => void;
+    canContinue?: boolean;
+    onContinue?: () => void;
     canEditResend?: boolean;
     onEditResend?: (message: Message, text: string) => void;
     canRegenerate?: boolean;
@@ -1550,9 +1555,35 @@ export const MessageRow = memo(function MessageRow({
                                             }
                                             onClick={onRetry}
                                         />
+                                    ) : canContinue && onContinue ? (
+                                        <Button
+                                            data-agent-continue-button="true"
+                                            label="继续执行"
+                                            variant="secondary"
+                                            size="sm"
+                                            icon={
+                                                <Icon
+                                                    icon={PlayIcon}
+                                                    size="sm"
+                                                />
+                                            }
+                                            onClick={onContinue}
+                                        />
                                     ) : undefined
                                 }
                             />
+                        )}
+                        {message.status === 3 && canContinue && onContinue && (
+                            <HStack gap={2} vAlign="center">
+                                <Button
+                                    data-agent-continue-button="true"
+                                    label="继续执行"
+                                    variant="secondary"
+                                    size="sm"
+                                    icon={<Icon icon={PlayIcon} size="sm" />}
+                                    onClick={onContinue}
+                                />
+                            </HStack>
                         )}
                     </VStack>
                 </ChatMessageBubble>

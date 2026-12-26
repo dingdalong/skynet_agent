@@ -6,6 +6,7 @@ import {
     startAgent,
 } from "../packages/agent-client/src/index";
 import {
+    decodeBody,
     decodePacket,
     encodeBody,
     encodePacket,
@@ -2984,7 +2985,7 @@ describe("Agent actor", () => {
         expect(client.state.syncing).toBe(true);
         expect(client.pending("AgentSnapshotReq")).toBeTruthy();
 
-        // 4. 管理员模型配置透传 subagent_model_id 与 max_concurrent_requests
+        // 4. 管理员模型配置透传 subagent_model_id、monitor_model_id、monitor_reasoning_effort 与 max_concurrent_requests
         client.command("model_provider.load");
         const getReq = client.pending("AgentModelProviderGetReq")!;
         client.resource(
@@ -3000,6 +3001,7 @@ describe("Agent actor", () => {
                             api_mode: "openai_responses",
                             base_url: "https://api.example.com/v1",
                             api_key_configured: true,
+                            reasoning_efforts: ["low", "high"],
                             models: [
                                 { id: "m1", name: "主模型" },
                                 { id: "m2", name: "小模型" },
@@ -3009,6 +3011,8 @@ describe("Agent actor", () => {
                     default_model_id: "p1/m1",
                     permission_model_id: "",
                     subagent_model_id: "p1/m2",
+                    monitor_model_id: "p1/m2",
+                    monitor_reasoning_effort: "low",
                     max_concurrent_requests: 6,
                 },
             },
@@ -3017,9 +3021,78 @@ describe("Agent actor", () => {
         expect(client.state.modelProvider.settings?.subagent_model_id).toBe(
             "p1/m2",
         );
+        expect(client.state.modelProvider.settings?.monitor_model_id).toBe(
+            "p1/m2",
+        );
+        expect(
+            client.state.modelProvider.settings?.monitor_reasoning_effort,
+        ).toBe("low");
         expect(
             client.state.modelProvider.settings?.max_concurrent_requests,
         ).toBe(6);
+
+        const setPayload = {
+            revision: "rev-sub",
+            providers: [
+                {
+                    id: "p1",
+                    name: "P1",
+                    api_mode: "openai_responses",
+                    base_url: "https://api.example.com/v1",
+                    api_key: "",
+                    reasoning_efforts: ["low", "high"],
+                    models: [
+                        { id: "m1", name: "主模型" },
+                        { id: "m2", name: "小模型" },
+                    ],
+                },
+            ],
+            default_model_id: "p1/m1",
+            permission_model_id: "",
+            subagent_model_id: "p1/m2",
+            monitor_model_id: "p1/m2",
+            monitor_reasoning_effort: "low",
+            max_concurrent_requests: 6,
+        };
+        const setTransition = client.command("model_provider.set", setPayload);
+        const setEffect = setTransition.effects?.find(
+            (item) => item.kind === "gateway.request",
+        );
+        expect(setEffect).toBeTruthy();
+        const encodedSet = String(
+            (setEffect as { input?: { data?: string } })?.input?.data ?? "",
+        );
+        expect(encodedSet).toBe(
+            encodeBody("AgentModelProviderSetReq", setPayload, "agent"),
+        );
+        expect(encodedSet).not.toBe(
+            encodeBody(
+                "AgentModelProviderSetReq",
+                { ...setPayload, monitor_model_id: "" },
+                "agent",
+            ),
+        );
+        expect(encodedSet).not.toBe(
+            encodeBody(
+                "AgentModelProviderSetReq",
+                { ...setPayload, monitor_reasoning_effort: "" },
+                "agent",
+            ),
+        );
+
+        // 5. 只读损坏会话允许从有效前缀发起 session.fork
+        const roSession = session(1, 2);
+        roSession.read_only = true;
+        roSession.session.id = "s-ro";
+        client.login([roSession]);
+        client.open(roSession);
+        client.command("session.fork", {
+            session_id: "s-ro",
+            anchor_message_id: "m1",
+            mode: "after",
+        });
+        expect(client.pending("AgentSessionForkReq")).toBeTruthy();
+
         expect(
             effectiveSubagentModelId(
                 { model_id: "p1/m1", subagent_model_id: "" },

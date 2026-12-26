@@ -1013,32 +1013,49 @@ local FORK_COPY_BATCH_SIZE = 64
 
 ---扫描父会话原始 history 事件，校验完整轮次边界并定位精确截止序号 cutoff_seq。
 ---支持从压缩点之前的任意历史轮次分叉；禁止在未完成或工具缺结果的半截状态分叉。
+---当 opts.allow_valid_prefix == true（只读损坏会话）时，遇首个缺号/版本不兼容/损坏 payload 停止向后扫描，
+---仅允许从损坏点之前的连续完整轮次分叉。
 ---@param user_id string
 ---@param session_id string
 ---@param anchor_message_id string
 ---@param mode "after"|"before"
+---@param opts { allow_valid_prefix?: boolean }?
 ---@return integer? cutoff_seq
 ---@return string? err_message
-function Store.locate_fork_cutoff(user_id, session_id, anchor_message_id, mode)
+function Store.locate_fork_cutoff(user_id, session_id, anchor_message_id, mode, opts)
+    local allow_valid_prefix = type(opts) == "table" and opts.allow_valid_prefix == true
     local after_seq = 0
     local expected_seq = 1
     local turns = {}
     local current_turn = nil
     local target_index = nil
+    local stopped_at_corruption = false
 
-    while true do
+    while not stopped_at_corruption do
         local rows = Store.find_history_seq_page(user_id, session_id, after_seq, 128)
         if #rows == 0 then break end
         for _, row in ipairs(rows) do
             if math.tointeger(row.seq) ~= expected_seq then
+                if allow_valid_prefix then
+                    stopped_at_corruption = true
+                    break
+                end
                 return nil, "会话历史不完整，无法分叉"
             end
             if row.schema_version ~= 1
                 or (row.session_schema_version ~= nil and row.session_schema_version ~= 1) then
+                if allow_valid_prefix then
+                    stopped_at_corruption = true
+                    break
+                end
                 return nil, "当前版本无法分叉该历史记录"
             end
             local ok_decode, d = pcall(json.decode, row.payload)
             if not ok_decode or type(d) ~= "table" then
+                if allow_valid_prefix then
+                    stopped_at_corruption = true
+                    break
+                end
                 return nil, "会话历史记录损坏，无法分叉"
             end
             local kind = row.kind

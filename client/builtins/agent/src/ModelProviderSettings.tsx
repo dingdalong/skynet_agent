@@ -25,6 +25,7 @@ import {
     MIN_CONCURRENT_REQUESTS,
     REASONING_EFFORTS,
     normalizeReasoningEfforts,
+    resolveReasoningEffort,
 } from "@skynet/agent-client/selectors";
 import type {
     AgentModelProvider,
@@ -261,6 +262,12 @@ export function ModelProviderSettings({
     const [subagentModel, setSubagentModel] = useState(
         settings.subagent_model_id ?? "",
     );
+    const [monitorModel, setMonitorModel] = useState(
+        settings.monitor_model_id ?? "",
+    );
+    const [monitorReasoningEffort, setMonitorReasoningEffort] = useState(
+        settings.monitor_reasoning_effort ?? "",
+    );
     const [maxConcurrentText, setMaxConcurrentText] = useState(() => {
         const saved = settings.max_concurrent_requests;
         return typeof saved === "number" &&
@@ -301,6 +308,42 @@ export function ModelProviderSettings({
         label: mode.label,
     }));
 
+    function effortsForMonitorModel(
+        list: ProviderDraft[],
+        compositeId: string,
+    ): ReasoningEffort[] {
+        if (!compositeId) return [...REASONING_EFFORTS];
+        for (const provider of list) {
+            for (const item of provider.models) {
+                if (
+                    item.id &&
+                    composeModelId(provider.id, item.id) === compositeId
+                ) {
+                    return provider.reasoning_efforts;
+                }
+            }
+        }
+        return [];
+    }
+
+    function alignMonitorEffort(
+        list: ProviderDraft[],
+        compositeId: string,
+        currentEffort: string,
+    ): string {
+        if (!currentEffort) return "";
+        if (!compositeId) return currentEffort;
+        const supported = effortsForMonitorModel(list, compositeId);
+        if (supported.length === 0) return "";
+        if (supported.includes(currentEffort as ReasoningEffort)) {
+            return currentEffort;
+        }
+        return resolveReasoningEffort(
+            { reasoning_efforts: supported },
+            currentEffort,
+        );
+    }
+
     function syncFallbackPolicies(nextProviders: ProviderDraft[]) {
         const validIds = new Set<string>();
         let firstId = "";
@@ -322,6 +365,19 @@ export function ModelProviderSettings({
         }
         if (subagentModel && !validIds.has(subagentModel)) {
             setSubagentModel("");
+        }
+        let nextMonitorModel = monitorModel;
+        if (monitorModel && !validIds.has(monitorModel)) {
+            nextMonitorModel = "";
+            setMonitorModel("");
+        }
+        const alignedEffort = alignMonitorEffort(
+            nextProviders,
+            nextMonitorModel,
+            monitorReasoningEffort,
+        );
+        if (alignedEffort !== monitorReasoningEffort) {
+            setMonitorReasoningEffort(alignedEffort);
         }
     }
 
@@ -380,15 +436,30 @@ export function ModelProviderSettings({
         effort: ReasoningEffort,
         checked: boolean,
     ) {
-        updateProvider(providerRow, (provider) => ({
-            ...provider,
-            reasoning_efforts: checked
-                ? normalizeReasoningEfforts([
-                      ...provider.reasoning_efforts,
-                      effort,
-                  ])
-                : provider.reasoning_efforts.filter((val) => val !== effort),
-        }));
+        const next = providers.map((provider) =>
+            provider.row === providerRow
+                ? {
+                      ...provider,
+                      reasoning_efforts: checked
+                          ? normalizeReasoningEfforts([
+                                ...provider.reasoning_efforts,
+                                effort,
+                            ])
+                          : provider.reasoning_efforts.filter(
+                                (val) => val !== effort,
+                            ),
+                  }
+                : provider,
+        );
+        setProviders(next);
+        const alignedEffort = alignMonitorEffort(
+            next,
+            monitorModel,
+            monitorReasoningEffort,
+        );
+        if (alignedEffort !== monitorReasoningEffort) {
+            setMonitorReasoningEffort(alignedEffort);
+        }
     }
 
     function addManualModel(providerRow: number) {
@@ -451,6 +522,8 @@ export function ModelProviderSettings({
                 setPermission(newComposite);
             if (subagentModel && subagentModel === oldComposite)
                 setSubagentModel(newComposite);
+            if (monitorModel && monitorModel === oldComposite)
+                setMonitorModel(newComposite);
         }
     }
 
@@ -699,11 +772,21 @@ export function ModelProviderSettings({
         if (
             !compositeIds.has(defaultId) ||
             (permission && !compositeIds.has(permission)) ||
-            (subagentModel && !compositeIds.has(subagentModel))
+            (subagentModel && !compositeIds.has(subagentModel)) ||
+            (monitorModel && !compositeIds.has(monitorModel))
         ) {
             return setError(
-                "请从已启用的模型清单中选择默认模型、权限判断模型与子智能体模型",
+                "请从已启用的模型清单中选择默认模型、权限判断模型、子智能体模型与任务监控模型",
             );
+        }
+        if (
+            monitorReasoningEffort &&
+            monitorModel &&
+            !effortsForMonitorModel(providers, monitorModel).includes(
+                monitorReasoningEffort as ReasoningEffort,
+            )
+        ) {
+            return setError("所选任务监控模型不支持当前任务监控思考深度");
         }
 
         const parsedMaxConcurrent =
@@ -722,6 +805,8 @@ export function ModelProviderSettings({
             default_model_id: defaultId,
             permission_model_id: permission,
             subagent_model_id: subagentModel,
+            monitor_model_id: monitorModel,
+            monitor_reasoning_effort: monitorReasoningEffort,
             max_concurrent_requests: parsedMaxConcurrent,
         });
     }
@@ -1398,8 +1483,8 @@ export function ModelProviderSettings({
                 title="默认策略"
                 info={
                     <InfoPopover label="默认策略说明">
-                        权限判断模型与子智能体模型留空时均跟随当前会话模型；全局最大并发请求数限制全站模型并发（1–100，默认
-                        10），超限时自动排队不拒绝，主对话优先于子智能体。
+                        权限判断模型、子智能体模型与任务监控模型留空时均跟随当前会话模型；任务监控思考深度默认关闭（不思考）以降低耗时与开销，开启且跟随会话模型时运行期自动对齐至最接近的受支持档位；全局最大并发请求数限制全站模型并发（1–100，默认
+                        10），超限时自动排队不拒绝，主对话优先于子智能体与任务监控。
                     </InfoPopover>
                 }
             >
@@ -1426,6 +1511,40 @@ export function ModelProviderSettings({
                     ]}
                     value={subagentModel}
                     onChange={(v) => setSubagentModel(v ?? "")}
+                />
+                <Selector
+                    label="任务监控模型"
+                    options={[
+                        { value: "", label: "跟随会话模型" },
+                        ...modelOptions,
+                    ]}
+                    value={monitorModel}
+                    onChange={(v) => {
+                        const nextModel = v ?? "";
+                        setMonitorModel(nextModel);
+                        const aligned = alignMonitorEffort(
+                            providers,
+                            nextModel,
+                            monitorReasoningEffort,
+                        );
+                        if (aligned !== monitorReasoningEffort) {
+                            setMonitorReasoningEffort(aligned);
+                        }
+                    }}
+                />
+                <Selector
+                    label="任务监控思考深度"
+                    options={[
+                        { value: "", label: "关闭（不思考）" },
+                        ...effortsForMonitorModel(providers, monitorModel).map(
+                            (effort) => ({
+                                value: effort,
+                                label: REASONING_EFFORT_LABELS[effort],
+                            }),
+                        ),
+                    ]}
+                    value={monitorReasoningEffort}
+                    onChange={(v) => setMonitorReasoningEffort(v ?? "")}
                 />
                 <VStack
                     gap={0}

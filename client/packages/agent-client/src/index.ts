@@ -1495,7 +1495,6 @@ export function reduceAgent(
                 if (!sessionId || !state.sessions[sessionId])
                     throw Error("会话不存在");
                 const session = state.sessions[sessionId];
-                if (session.read_only) throw Error("只读会话无法分叉");
                 if (session.needs_workspace)
                     throw Error("原项目目录不可用，请先重建项目目录");
                 if (session.session.run_id)

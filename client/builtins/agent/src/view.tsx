@@ -82,7 +82,9 @@ import { SessionDrawer, SessionSideNav } from "./SessionSidebar";
 import { WelcomeView } from "./WelcomeView";
 import {
     appendStarterPromptToDraft,
+    buildContinueExecutionPrompt,
     connectionStatusMeta,
+    findLastValidForkAnchor,
     isPresetStarterDraft,
     messageDateLabel,
     shouldShowDateDivider,
@@ -342,6 +344,14 @@ function Agent() {
             runId: lastRunIdForRetry,
         });
     }, [lastRunIdForRetry, selectedIdForRetry, send]);
+    const continueLast = useCallback(() => {
+        const currentLast = latestAssistant(session);
+        if (!selectedIdForRetry || !currentLast) return;
+        void send("chat.send", {
+            target: selectedIdForRetry,
+            text: buildContinueExecutionPrompt(currentLast),
+        });
+    }, [selectedIdForRetry, send, session]);
     const editResendMessage = useCallback(
         (message: ChatMessage, text: string) => {
             if (!selectedIdForRetry) return;
@@ -658,6 +668,20 @@ function Agent() {
         !state.syncing &&
         online &&
         !isSending(state, state.selectedId);
+    const canContinueLast =
+        !!last &&
+        last.role === 2 &&
+        (last.status === 3 || (last.status === 4 && !last.error?.retryable)) &&
+        !session?.session.run_id &&
+        !session?.read_only &&
+        !session?.needs_workspace &&
+        !state.syncing &&
+        online &&
+        !isSending(state, state.selectedId);
+    const readOnlyForkAnchor =
+        session?.read_only && !session.needs_workspace
+            ? findLastValidForkAnchor(messages)
+            : null;
     const canOperateMessages =
         !!session &&
         !session.session.run_id &&
@@ -1007,13 +1031,41 @@ function Agent() {
                                                 title={session.recovery_notice}
                                                 description={
                                                     session.read_only
-                                                        ? "可阅读已恢复的消息，请另开会话继续。"
+                                                        ? readOnlyForkAnchor
+                                                            ? "可阅读已恢复的消息，可从最后完整处分叉继续，或另开会话。"
+                                                            : "可阅读已恢复的消息，请另开会话继续。"
                                                         : undefined
                                                 }
                                                 endContent={
                                                     session.read_only ||
                                                     session.needs_workspace ? (
                                                         <HStack gap={1.5}>
+                                                            {session.read_only &&
+                                                                readOnlyForkAnchor && (
+                                                                    <Button
+                                                                        data-agent-readonly-fork="true"
+                                                                        label="从最后完整处分叉继续"
+                                                                        variant="primary"
+                                                                        size="sm"
+                                                                        isLoading={isForkingSession(
+                                                                            state,
+                                                                            state.selectedId,
+                                                                        )}
+                                                                        isDisabled={
+                                                                            !online ||
+                                                                            state.syncing ||
+                                                                            isForkingSession(
+                                                                                state,
+                                                                                state.selectedId,
+                                                                            )
+                                                                        }
+                                                                        onClick={() =>
+                                                                            forkFromMessage(
+                                                                                readOnlyForkAnchor,
+                                                                            )
+                                                                        }
+                                                                    />
+                                                                )}
                                                             {session.needs_workspace &&
                                                                 !session.read_only &&
                                                                 session.cloud_project && (
@@ -1292,6 +1344,9 @@ function Agent() {
                                                 const isRetryableLast =
                                                     canRetryLast &&
                                                     message.id === last?.id;
+                                                const isContinuableLast =
+                                                    canContinueLast &&
+                                                    message.id === last?.id;
                                                 const activeStatusNotice =
                                                     message.id === last?.id &&
                                                     message.status === 1 &&
@@ -1344,6 +1399,14 @@ function Agent() {
                                                             onRetry={
                                                                 isRetryableLast
                                                                     ? retryLast
+                                                                    : undefined
+                                                            }
+                                                            canContinue={
+                                                                isContinuableLast
+                                                            }
+                                                            onContinue={
+                                                                isContinuableLast
+                                                                    ? continueLast
                                                                     : undefined
                                                             }
                                                             canEditResend={

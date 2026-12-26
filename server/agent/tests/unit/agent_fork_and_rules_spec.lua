@@ -1287,5 +1287,74 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
             remove_tree(ws_root)
             assert(ok_test, test_err)
         end)
+
+        it("只读损坏会话可从损坏点前的完整轮次分叉出健康可写新会话，损坏点后锚点与 storage_failed 会话被拒绝", function()
+            local env = setup_service()
+            env.req("AgentSnapshotReq")
+            local r1 = env.req("AgentChatReq", { cloud_project = "分叉项目", text = "第一轮完整提问" })
+            local parent_id = r1.chat_session.session.id
+            luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+
+            env.req("AgentChatReq", { session_id = parent_id, text = "第二轮提问" })
+            luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+
+            local parent_before = env.service.users.alice.sessions[parent_id]
+            local turn1_assistant_id = parent_before.messages[2].id
+            local turn2_assistant_id = parent_before.messages[4].id
+
+            -- 故意把第 2 轮最后一条历史记录（finish）篡改为损坏 JSON，模拟写库损坏导致重启后锁只读
+            local last_row_idx
+            for i = #env.db_history, 1, -1 do
+                if env.db_history[i].session_id == parent_id then
+                    last_row_idx = i
+                    break
+                end
+            end
+            luassert.is_number(last_row_idx)
+            env.db_history[last_row_idx].payload = "{corrupted_json"
+
+            -- 重启重新加载 -> 父会话自动锁定 read_only=true
+            env.service.users.alice = nil
+            env.req("AgentSnapshotReq")
+            local hist = env.req("AgentSessionHistoryReq", { session_id = parent_id, before = 0 })
+            luassert.is_true(hist.chat_session.read_only)
+
+            -- 1. 尝试对损坏轮次（第 2 轮）分叉 -> 必须拒绝
+            local bad_fork = env.req("AgentSessionForkReq", {
+                session_id = parent_id,
+                anchor_message_id = turn2_assistant_id,
+                mode = "after",
+            })
+            luassert.are.equal(error_code.invalid_param, bad_fork.ret)
+
+            -- 2. 对损坏点前的完整第 1 轮分叉 -> 成功产出健康可写新会话（read_only=false），并保留完整首轮记忆
+            local ok_fork = env.req("AgentSessionForkReq", {
+                session_id = parent_id,
+                anchor_message_id = turn1_assistant_id,
+                mode = "after",
+            })
+            luassert.are.equal(error_code.succ, ok_fork.ret)
+            luassert.is_false(ok_fork.chat_session.read_only)
+            local child_id = ok_fork.chat_session.session.id
+            local child_hist = env.req("AgentSessionHistoryReq", { session_id = child_id, before = 0 })
+            luassert.are.equal(2, #child_hist.chat_session.session.messages)
+            luassert.are.equal("第一轮完整提问", child_hist.chat_session.session.messages[1].content)
+
+            -- 分叉出的新会话可正常继续对话
+            local cont = env.req("AgentChatReq", { session_id = child_id, text = "基于完整前缀续聊" })
+            luassert.are.equal(error_code.succ, cont.ret)
+            luassert.is_true(coroutine.resume(env.tasks[#env.tasks]))
+
+            -- 3. App:fork_session 对未确认写入的 storage_failed 会话严格拒绝分叉
+            local user_app = env.service.users.alice
+            local parent_after = user_app.sessions[parent_id]
+            parent_after.storage_failed = true
+            local sf_fork = user_app:fork_session({
+                session_id = parent_id,
+                anchor_message_id = turn1_assistant_id,
+                mode = "after",
+            })
+            luassert.are.equal(error_code.fail, sf_fork.ret)
+        end)
     end)
 end)

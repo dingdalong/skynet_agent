@@ -284,8 +284,8 @@ end
 function App:fork_session(args)
     local parent = self.sessions[args.session_id]
     if not parent then return failure(error_code.fail, "会话不存在或已经失效") end
-    if parent.read_only or parent.storage_failed then
-        return failure(error_code.fail, "会话历史不完整，无法分叉")
+    if parent.storage_failed then
+        return failure(error_code.fail, "会话写入状态未确认，无法分叉")
     end
     if parent.needs_workspace then
         return failure(error_code.fail, "原项目目录不可用，请先重建项目目录")
@@ -308,7 +308,8 @@ function App:fork_session(args)
         self.identity.user_id,
         parent.id,
         anchor_message_id,
-        mode
+        mode,
+        { allow_valid_prefix = parent.read_only == true }
     )
     if not ok_loc then
         log.failure("agent.app", "fork locate_cutoff session=" .. parent.id, cutoff_seq)

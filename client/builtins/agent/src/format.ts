@@ -963,7 +963,51 @@ export const USAGE_PURPOSE_LABELS: Record<string, string> = {
     title: "自动标题",
     ai_review: "AI 审查",
     subagent: "子智能体",
+    monitor: "任务监控",
 };
+
+/**
+ * 在只读损坏会话的消息列表中，定位首个缺口/未结算工具之前最后一条可安全分叉的完整助手消息。
+ * 若损坏发生在首轮完成之前则返回 null。
+ */
+export function findLastValidForkAnchor(
+    messages: readonly ChatMessage[],
+): ChatMessage | null {
+    let lastValid: ChatMessage | null = null;
+    for (const msg of messages) {
+        if (!msg.id || msg.id.startsWith("gap-")) break;
+        if (msg.role === 2) {
+            const hasInterruptedTool = (msg.tool_calls ?? []).some(
+                (tool) => tool.status === "interrupted",
+            );
+            if (msg.status === 1 || hasInterruptedTool) break;
+            if (msg.status === 2 || msg.status === 3 || msg.status === 4) {
+                lastValid = msg;
+            }
+        }
+    }
+    return lastValid;
+}
+
+/**
+ * 构造中断/取消轮次一键「继续执行」的尾部续跑指令（不改历史前缀以兼顾 Prompt Cache）。
+ */
+export function buildContinueExecutionPrompt(message: ChatMessage): string {
+    const resumableSubagents = (message.tasks ?? []).filter(
+        (task) =>
+            task.kind === "subagent" &&
+            task.resumable &&
+            task.status !== "completed" &&
+            task.status !== "running",
+    );
+    const base =
+        "上一轮任务被中断，请先核查当前工作区文件、已有任务报告/日志与进度，避免重复已完成的操作，然后接着继续完成原任务。";
+    if (resumableSubagents.length === 0) return base;
+    const ids = resumableSubagents
+        .map((task) => `${task.id}（${task.title}）`)
+        .join("、");
+    return `${base}\n以下中断的子智能体已保存断点，可直接调用 message_subagent 续跑：${ids}`;
+}
 
 export function formatUsagePurposeLabel(
     entry: Pick<UsageDimensionEntry, "key" | "label">,
