@@ -1,32 +1,99 @@
 local lfs = require("lfs")
+local unistd = require("posix.unistd")
 local filesystem = require("agent_filesystem")
 local process_runner = require("helper.process_runner")
 local Workspace = require("agent.workspace")
+local Run = require("agent.run")
 local log = require("log")
 
 local GitCheckpoint = {
     MAX_CHECKPOINTS = 50,
     MAX_TRACKED_FILE_BYTES = 10 * 1024 * 1024,
     MAX_DIFF_BYTES = 128 * 1024,
+    MAX_LIST_BYTES = 16 * 1024 * 1024,
     MAX_CHANGED_FILES = 500,
     DEFAULT_TIMEOUT_MS = 30000,
     GIT_SANDBOX_PATH = "/usr/local/libexec/git-sandbox",
 }
 
-local BASE_EXCLUDES = {
-    ".git",
-    ".git/",
-    ".skynet-attachments/",
-    ".skynet-tasks/",
-    "node_modules/",
+local ZERO_OID = string.rep("0", 40)
+
+local HARD_EXCLUDE_PATHSPECS = {
+    ":(exclude,glob).git",
+    ":(exclude,glob).git/**",
+    ":(exclude,glob)**/.git",
+    ":(exclude,glob)**/.git/**",
+    ":(exclude,glob).skynet-attachments",
+    ":(exclude,glob).skynet-attachments/**",
+    ":(exclude,glob)**/.skynet-attachments",
+    ":(exclude,glob)**/.skynet-attachments/**",
+    ":(exclude,glob).skynet-tasks",
+    ":(exclude,glob).skynet-tasks/**",
+    ":(exclude,glob)**/.skynet-tasks",
+    ":(exclude,glob)**/.skynet-tasks/**",
+    ":(exclude,glob)node_modules",
+    ":(exclude,glob)node_modules/**",
+    ":(exclude,glob)**/node_modules",
+    ":(exclude,glob)**/node_modules/**",
 }
 
-local SKIP_SCAN_DIRS = {
-    [".git"] = true,
-    [".skynet-attachments"] = true,
-    [".skynet-tasks"] = true,
-    ["node_modules"] = true,
+local HARD_EXCLUDE_CHECK_PATHSPECS = {
+    ":(glob).git",
+    ":(glob).git/**",
+    ":(glob)**/.git",
+    ":(glob)**/.git/**",
+    ":(glob).skynet-attachments",
+    ":(glob).skynet-attachments/**",
+    ":(glob)**/.skynet-attachments",
+    ":(glob)**/.skynet-attachments/**",
+    ":(glob).skynet-tasks",
+    ":(glob).skynet-tasks/**",
+    ":(glob)**/.skynet-tasks",
+    ":(glob)**/.skynet-tasks/**",
+    ":(glob)node_modules",
+    ":(glob)node_modules/**",
+    ":(glob)**/node_modules",
+    ":(glob)**/node_modules/**",
 }
+
+local FILE_GUARD_MT = {
+    __close = function(guard)
+        local path = guard.path
+        if type(path) == "string" and path ~= "" then
+            pcall(os.remove, path)
+            if guard.remove_lock then
+                pcall(os.remove, path .. ".lock")
+            end
+        end
+    end,
+}
+
+---@param path string
+---@param remove_lock boolean?
+---@return table
+local function file_guard(path, remove_lock)
+    return setmetatable({ path = path, remove_lock = remove_lock == true }, FILE_GUARD_MT)
+end
+
+---清理强杀遗留在影子库中的共享锁文件（须在 repo_lock 内调用）。
+---@param repo_dir string
+local function cleanup_stale_locks(repo_dir)
+    pcall(os.remove, repo_dir .. "/index.lock")
+    pcall(os.remove, repo_dir .. "/HEAD.lock")
+    pcall(os.remove, repo_dir .. "/packed-refs.lock")
+end
+
+---@param abs_path string
+---@return boolean
+local function is_readable_file(abs_path)
+    return unistd.access(abs_path, "r") == 0
+end
+
+---@param abs_path string
+---@return boolean
+local function is_accessible_dir(abs_path)
+    return unistd.access(abs_path, "rx") == 0
+end
 
 local repo_locks = setmetatable({}, { __mode = "v" })
 local prune_gc_counters = {}
@@ -84,81 +151,63 @@ function GitCheckpoint.generate_id(prefix)
     return string.format("%s-%013d-%s", tag, os.time() * 1000, suffix)
 end
 
----@param rel string
----@return string
-local function escape_gitignore_path(rel)
-    local escaped = rel:gsub("([\\#%*?%[%]])", "\\%1")
-    if escaped:sub(1, 1) == "!" then
-        escaped = "\\" .. escaped
+---@param project_root string
+---@param rel_path string
+---@param dir_cache table<string, boolean>
+---@return boolean
+local function has_excluded_ancestor(project_root, rel_path, dir_cache)
+    local parent = rel_path:match("^(.*)/[^/]+$")
+    if not parent or parent == "" then
+        return false
     end
-    return "/" .. escaped
+    local cached = dir_cache[parent]
+    if cached ~= nil then
+        return cached
+    end
+    if has_excluded_ancestor(project_root, parent, dir_cache) then
+        dir_cache[parent] = true
+        return true
+    end
+    local abs_dir = project_root .. "/" .. parent
+    local attr = lfs.symlinkattributes(abs_dir)
+    if not attr or attr.mode ~= "directory" or not is_accessible_dir(abs_dir)
+        or lfs.symlinkattributes(abs_dir .. "/.git") ~= nil then
+        dir_cache[parent] = true
+        return true
+    end
+    dir_cache[parent] = false
+    return false
 end
 
----无符号链接跟随地扫描项目目录，找出嵌套 .git 子仓库与超限大文件（> 10 MiB）写入 info/exclude。
----@param project_root string
----@param max_bytes integer
+---@param raw string
 ---@return string[]
-local function collect_dynamic_excludes(project_root, max_bytes)
-    local excludes = {}
-    local visited_dirs = 0
-    local MAX_SCAN_DIRS = 5000
-
-    local function walk(abs_dir, rel_dir, depth)
-        visited_dirs = visited_dirs + 1
-        if visited_dirs > MAX_SCAN_DIRS then return end
-        local ok_iter, iter, dir_obj = pcall(lfs.dir, abs_dir)
-        if not ok_iter then return end
-        local entries = {}
-        local has_nested_git = false
-        for name in iter, dir_obj do
-            if name ~= "." and name ~= ".." then
-                if depth > 0 and name == ".git" then
-                    has_nested_git = true
-                end
-                entries[#entries + 1] = name
-            end
+local function split_nul_paths(raw)
+    if raw == "" then return {} end
+    assert(raw:sub(-1) == "\0", "Git NUL 路径输出不完整，已拒绝")
+    local items = {}
+    local pos, len = 1, #raw
+    while pos <= len do
+        local nul = raw:find("\0", pos, true)
+        assert(nul, "Git NUL 路径输出不完整，已拒绝")
+        local entry = raw:sub(pos, nul - 1)
+        if entry ~= "" then
+            items[#items + 1] = entry
         end
-        if has_nested_git and rel_dir ~= "" then
-            excludes[#excludes + 1] = escape_gitignore_path(rel_dir) .. "/"
-            return
-        end
-        table.sort(entries)
-        for _, name in ipairs(entries) do
-            if not SKIP_SCAN_DIRS[name] then
-                local child_abs = abs_dir .. "/" .. name
-                local child_rel = rel_dir ~= "" and (rel_dir .. "/" .. name) or name
-                local attr = lfs.symlinkattributes(child_abs)
-                if attr then
-                    if attr.mode == "directory" then
-                        walk(child_abs, child_rel, depth + 1)
-                    elseif attr.mode == "file" and (attr.size or 0) > max_bytes then
-                        excludes[#excludes + 1] = escape_gitignore_path(child_rel)
-                    end
-                end
-            end
-        end
+        pos = nul + 1
     end
-
-    walk(project_root, "", 0)
-    return excludes
+    return items
 end
 
----@param project_root string
----@param repo_dir string
----@param opts table?
-local function write_excludes(project_root, repo_dir, opts)
-    local max_bytes = (type(opts) == "table" and tonumber(opts.max_file_bytes))
-        or GitCheckpoint.MAX_TRACKED_FILE_BYTES
-    local lines = {}
-    for _, line in ipairs(BASE_EXCLUDES) do
-        lines[#lines + 1] = line
+---@param ok boolean
+---@param timed_out boolean?
+---@param context string
+---@param detail string?
+local function check_git_ok(ok, timed_out, context, detail)
+    if ok then return end
+    if timed_out then
+        error(Run.error("checkpoint_timeout", "快照未完成，已保存部分进度，可直接重试"), 0)
     end
-    for _, line in ipairs(collect_dynamic_excludes(project_root, max_bytes)) do
-        lines[#lines + 1] = line
-    end
-    local info_dir = repo_dir .. "/info"
-    Workspace.mkdir(info_dir)
-    filesystem.atomic_write(info_dir .. "/exclude", table.concat(lines, "\n") .. "\n", false)
+    error(context .. ": " .. tostring(detail or ""), 0)
 end
 
 ---@param project_root string
@@ -210,15 +259,21 @@ local function run_git(project_root, repo_dir, git_args, opts)
         LANG = "C.UTF-8",
     }
 
-    local ok, stdout, stderr, code = process_runner.exec_binary(sandbox_bin, argv, {
+    local max_bytes = opts.max_bytes or (2 * 1024 * 1024)
+    local ok, stdout, stderr, code, timed_out = process_runner.exec_binary(sandbox_bin, argv, {
         cwd = project_root,
         env = env,
         timeout_ms = opts.timeout_ms or GitCheckpoint.DEFAULT_TIMEOUT_MS,
-        max_bytes = opts.max_bytes or (2 * 1024 * 1024),
+        max_bytes = max_bytes,
         skynet = resolve_skynet(opts),
         launcher = opts.launcher,
     })
-    return ok, stdout or "", stderr or "", code or -1
+    stdout = stdout or ""
+    stderr = stderr or ""
+    if ok and opts.check_truncation and #stdout >= max_bytes then
+        return false, stdout, "Git 输出超过上限，已截断", code or -1, false
+    end
+    return ok, stdout, stderr, code or -1, timed_out == true
 end
 
 ---@param project_root string
@@ -301,24 +356,112 @@ end
 ---@param repo_dir string
 ---@param index_file string?
 ---@param opts table?
+---@return string[]
+local function collect_untracked_excludes(project_root, repo_dir, index_file, opts)
+    local max_file_bytes = (type(opts) == "table" and tonumber(opts.max_file_bytes))
+        or GitCheckpoint.MAX_TRACKED_FILE_BYTES
+    local max_list_bytes = (type(opts) == "table" and tonumber(opts.max_list_bytes))
+        or GitCheckpoint.MAX_LIST_BYTES
+
+    local ls_args = { "ls-files", "--others", "--exclude-standard", "-z", "--", "." }
+    for i = 1, #HARD_EXCLUDE_PATHSPECS do
+        ls_args[#ls_args + 1] = HARD_EXCLUDE_PATHSPECS[i]
+    end
+    local ok_ls, ls_out, ls_err, _, ls_timeout = run_git(project_root, repo_dir, ls_args, {
+        index_file = index_file,
+        max_bytes = max_list_bytes,
+        check_truncation = true,
+        timeout_ms = opts and opts.timeout_ms,
+        git_sandbox = opts and opts.git_sandbox,
+        skynet = opts and opts.skynet,
+        launcher = opts and opts.launcher,
+    })
+    check_git_ok(ok_ls, ls_timeout, "扫描项目文件清单失败", ls_err)
+
+    local excludes = {}
+    local dir_cache = {}
+    for _, rel in ipairs(split_nul_paths(ls_out)) do
+        if has_excluded_ancestor(project_root, rel, dir_cache) then
+            excludes[#excludes + 1] = rel
+        else
+            local abs_path = project_root .. "/" .. rel
+            local attr = lfs.symlinkattributes(abs_path)
+            if not attr then
+                excludes[#excludes + 1] = rel
+            elseif attr.mode == "file" then
+                if (attr.size or 0) > max_file_bytes or not is_readable_file(abs_path) then
+                    excludes[#excludes + 1] = rel
+                end
+            elseif attr.mode ~= "link" then
+                -- FIFO、socket、设备节点等特殊文件类型按不受保护跳过，防止 git add 失败或阻塞。
+                excludes[#excludes + 1] = rel
+            end
+        end
+    end
+    return excludes
+end
+
+---@param project_root string
+---@param repo_dir string
+---@param index_file string?
+---@param opts table?
 ---@return string tree_hash
 local function snapshot_worktree_to_tree(project_root, repo_dir, index_file, opts)
-    write_excludes(project_root, repo_dir, opts)
     local run_opts = {
         index_file = index_file,
+        timeout_ms = opts and opts.timeout_ms,
         git_sandbox = opts and opts.git_sandbox,
         skynet = opts and opts.skynet,
         launcher = opts and opts.launcher,
     }
     if index_file then
-        os.remove(index_file)
+        pcall(os.remove, index_file)
+        pcall(os.remove, index_file .. ".lock")
     end
-    local ok_empty, _, err_empty = run_git(project_root, repo_dir, { "read-tree", "--empty" }, run_opts)
-    assert(ok_empty, "重置检查点索引失败: " .. err_empty)
-    local ok_add, _, err_add = run_git(project_root, repo_dir, { "add", "-A" }, run_opts)
-    assert(ok_add, "暂存项目工作区失败: " .. err_add)
-    local ok_tree, tree_out, err_tree = run_git(project_root, repo_dir, { "write-tree" }, run_opts)
-    assert(ok_tree, "写入快照树对象失败: " .. err_tree)
+    local ok_empty, _, err_empty, _, to_empty = run_git(project_root, repo_dir, { "read-tree", "--empty" }, run_opts)
+    check_git_ok(ok_empty, to_empty, "重置检查点索引失败", err_empty)
+
+    local dynamic_excludes = collect_untracked_excludes(project_root, repo_dir, index_file, opts)
+    local ps_items = { "." }
+    for i = 1, #HARD_EXCLUDE_PATHSPECS do
+        ps_items[#ps_items + 1] = HARD_EXCLUDE_PATHSPECS[i]
+    end
+    for i = 1, #dynamic_excludes do
+        ps_items[#ps_items + 1] = ":(top,exclude,literal)" .. dynamic_excludes[i]
+    end
+
+    local ps_file = repo_dir .. "/tmp/pathspec." .. GitCheckpoint.generate_id("ps")
+    local _ps_guard <close> = file_guard(ps_file, false)
+    local _ = _ps_guard
+    filesystem.atomic_write(ps_file, table.concat(ps_items, "\0") .. "\0", false)
+
+    local ok_add, _, err_add, _, to_add = run_git(
+        project_root,
+        repo_dir,
+        { "add", "-A", "--pathspec-from-file=" .. ps_file, "--pathspec-file-nul" },
+        run_opts
+    )
+    check_git_ok(ok_add, to_add, "暂存项目工作区失败", err_add)
+
+    -- 硬排除兜底校验：仅查硬排除目录，断言结果为空，不列出全仓文件。
+    local check_args = { "ls-files", "-s", "-z", "--" }
+    for i = 1, #HARD_EXCLUDE_CHECK_PATHSPECS do
+        check_args[#check_args + 1] = HARD_EXCLUDE_CHECK_PATHSPECS[i]
+    end
+    local ok_chk, chk_out, err_chk, _, to_chk = run_git(project_root, repo_dir, check_args, {
+        index_file = index_file,
+        max_bytes = 64 * 1024,
+        check_truncation = true,
+        timeout_ms = opts and opts.timeout_ms,
+        git_sandbox = opts and opts.git_sandbox,
+        skynet = opts and opts.skynet,
+        launcher = opts and opts.launcher,
+    })
+    check_git_ok(ok_chk, to_chk, "校验检查点硬排除边界失败", err_chk)
+    assert(chk_out == "", "检查点索引意外收录了受保护排除目录")
+
+    local ok_tree, tree_out, err_tree, _, to_tree = run_git(project_root, repo_dir, { "write-tree" }, run_opts)
+    check_git_ok(ok_tree, to_tree, "写入快照树对象失败", err_tree)
     local tree_hash = assert(tree_out:match("^%s*([0-9a-f]+)%s*$"), "无效的树对象哈希")
     return tree_hash
 end
@@ -367,44 +510,75 @@ function GitCheckpoint.create(project_root, repo_dir, checkpoint_id, opts)
 
     return with_repo_lock(repo_dir, function()
         ensure_repo(project_root, repo_dir, opts)
-        local tree_hash = snapshot_worktree_to_tree(project_root, repo_dir, nil, opts)
-        local ok_commit, commit_out, err_commit = run_git(
+        cleanup_stale_locks(repo_dir)
+
+        local temp_index = repo_dir .. "/tmp/snap.index." .. GitCheckpoint.generate_id("idx")
+        local _idx_guard <close> = file_guard(temp_index, true)
+        local _ = _idx_guard
+        local tree_hash = snapshot_worktree_to_tree(project_root, repo_dir, temp_index, opts)
+
+        local ok_commit, commit_out, err_commit, _, to_commit = run_git(
             project_root,
             repo_dir,
             { "commit-tree", tree_hash, "-m", "checkpoint " .. cp_id },
             {
                 with_work_tree = false,
+                timeout_ms = opts and opts.timeout_ms,
                 git_sandbox = opts and opts.git_sandbox,
                 skynet = opts and opts.skynet,
                 launcher = opts and opts.launcher,
             }
         )
-        assert(ok_commit, "生成检查点提交对象失败: " .. err_commit)
+        check_git_ok(ok_commit, to_commit, "生成检查点提交对象失败", err_commit)
         local commit_hash = assert(commit_out:match("^%s*([0-9a-f]+)%s*$"), "无效的提交对象哈希")
 
-        local ok_ref, _, err_ref = run_git(
+        local ok_ref, _, err_ref, _, to_ref = run_git(
             project_root,
             repo_dir,
             { "update-ref", "refs/checkpoints/" .. cp_id, commit_hash },
             {
                 with_work_tree = false,
+                timeout_ms = opts and opts.timeout_ms,
                 git_sandbox = opts and opts.git_sandbox,
                 skynet = opts and opts.skynet,
                 launcher = opts and opts.launcher,
             }
         )
-        assert(ok_ref, "写入持久检查点引用失败: " .. err_ref)
+        check_git_ok(ok_ref, to_ref, "写入持久检查点引用失败", err_ref)
 
+        -- baseline 仅作改动页默认对比起点：写失败仅记日志不阻断本轮保护，缺失时优先取最早现存的 cp-* 原子补建。
         if not resolve_ref(project_root, repo_dir, "refs/checkpoints/baseline", opts) then
-            run_git(project_root, repo_dir, { "update-ref", "refs/checkpoints/baseline", commit_hash }, {
-                with_work_tree = false,
-                git_sandbox = opts and opts.git_sandbox,
-                skynet = opts and opts.skynet,
-                launcher = opts and opts.launcher,
-            })
+            local baseline_commit = commit_hash
+            local ok_list, existing = pcall(list_checkpoint_refs, project_root, repo_dir, opts)
+            if ok_list and type(existing) == "table" then
+                for _, item in ipairs(existing) do
+                    if item.id:sub(1, 3) == "cp-" and item.commit then
+                        baseline_commit = item.commit
+                        break
+                    end
+                end
+            end
+            local ok_base, _, base_err = run_git(
+                project_root,
+                repo_dir,
+                { "update-ref", "refs/checkpoints/baseline", baseline_commit, ZERO_OID },
+                {
+                    with_work_tree = false,
+                    timeout_ms = opts and opts.timeout_ms,
+                    git_sandbox = opts and opts.git_sandbox,
+                    skynet = opts and opts.skynet,
+                    launcher = opts and opts.launcher,
+                }
+            )
+            if not ok_base then
+                log.failure("agent.git_checkpoint", "baseline cp=" .. cp_id, base_err)
+            end
         end
 
-        prune_old_checkpoints(project_root, repo_dir, opts)
+        local ok_prune, prune_err = pcall(prune_old_checkpoints, project_root, repo_dir, opts)
+        if not ok_prune then
+            log.failure("agent.git_checkpoint", "prune cp=" .. cp_id, prune_err)
+        end
         return { checkpoint_id = cp_id, commit = commit_hash, tree = tree_hash }
     end)
 end

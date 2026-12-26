@@ -1210,32 +1210,69 @@ function AgentSession:_on_tool_update(message_id, record)
     })
 end
 
----@param run agent.Run
----@param notice string?
 ---在每轮首个可能修改项目文件的工具执行前自动在主进程拍摄影子检查点，关联到当前用户消息。
+---仅当检查点引用与 checkpoint 历史事件均已确认落盘时返回 true；否则返回脱敏错误提示阻止本次写入。
 ---@param run agent.Run
+---@return boolean ok, string? error_message, boolean? storage_failed
 function AgentSession:ensure_turn_checkpoint(run)
-    if self.run ~= run or run.cancelled or run.checkpoint_taken then return end
-    if self.read_only or self.storage_failed or not self.cloud_project then return end
-    run.checkpoint_taken = true
+    if self.run ~= run or run.cancelled then
+        return false, "任务已停止", false
+    end
+    if self.read_only or self.storage_failed then
+        return false, "数据库写入未确认，请重新同步", self.storage_failed == true
+    end
+    if not self.cloud_project then
+        return false, "当前会话未关联项目目录，无法建立代码保护快照；请先打开项目后重试", false
+    end
+    local user_msg = run.user_message
+    if not user_msg then
+        return false, "当前轮次缺少关联提问记录，无法建立代码保护快照；请重新发送消息", false
+    end
+    if type(user_msg.checkpoint_id) == "string" and user_msg.checkpoint_id ~= "" then
+        return true, nil, false
+    end
+
     local ok_proj, project_root, item = pcall(
         require("agent.projects").cloud,
         self.owner,
         self.cloud_project,
         self.project_id
     )
-    if not ok_proj or not item or not item.storage_key then return end
+    if not ok_proj or not item or not item.storage_key then
+        log.failure(
+            "agent.git_checkpoint",
+            "resolve_project session=" .. tostring(self.id) .. " project=" .. tostring(self.project_id or ""),
+            Run.reason(project_root)
+        )
+        return false, "原项目目录不可用，无法建立代码保护快照；请检查项目是否存在后重试", false
+    end
+
     local Workspace = require("agent.workspace")
     local GitCheckpoint = require("agent.git_checkpoint")
     local repo_dir = Workspace.checkpoint_repo(config.tools.workspace_root, self.owner.identity.user_id, item
         .storage_key)
     local ok_cp, cp = pcall(GitCheckpoint.create, project_root, repo_dir)
     if not ok_cp or type(cp) ~= "table" or not cp.checkpoint_id then
-        log.failure("agent.git_checkpoint", "create session=" .. tostring(self.id), cp)
-        return
+        if not ok_cp and Run.is_error(cp) and cp.code == "checkpoint_timeout" then
+            log.failure(
+                "agent.git_checkpoint",
+                "create_timeout session=" .. tostring(self.id) .. " project=" .. tostring(item.id or ""),
+                cp.code
+            )
+            return false, "快照未完成，已保存部分进度，可直接重试", false
+        end
+        log.failure(
+            "agent.git_checkpoint",
+            "create session=" .. tostring(self.id) .. " project=" .. tostring(item.id or ""),
+            Run.reason(cp)
+        )
+        return false, "建立代码保护快照失败，已阻止修改文件；请稍后重试", false
     end
-    local user_msg = run.user_message
-    if not user_msg then return end
+
+    if run.cancelled then
+        return false, "任务已停止", false
+    end
+
     local saved, save_err = pcall(self.record, self, "checkpoint", {
         run = run.id,
         user_message = user_msg.id,
@@ -1243,11 +1280,21 @@ function AgentSession:ensure_turn_checkpoint(run)
         time = now_ms(),
     })
     if not saved then
-        log.failure("agent.git_checkpoint", "record session=" .. tostring(self.id), save_err)
-        return
+        log.failure(
+            "agent.git_checkpoint",
+            "record session=" .. tostring(self.id) .. " cp=" .. tostring(cp.checkpoint_id),
+            Run.reason(save_err)
+        )
+        return false, "数据库写入未确认，请重新同步", self.storage_failed == true
     end
+
+    -- 数据库确认写入后必须同步回填内存，避免取消竞态导致内存与库记录不一致。
     user_msg.checkpoint_id = cp.checkpoint_id
     self:_publish()
+    if run.cancelled then
+        return false, "任务已停止", false
+    end
+    return true, nil, false
 end
 
 ---将当前会话所属项目工作区一键回滚到指定检查点（自动先拍回滚前备份快照并向模型上下文追加环境事实提醒）。

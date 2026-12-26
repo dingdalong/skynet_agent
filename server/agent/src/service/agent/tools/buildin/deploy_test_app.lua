@@ -105,10 +105,11 @@ function DeployTestApp.execute(action, runtime, run, record)
     assert(runtime.binding and runtime.binding.directory, "云端执行缺少项目绑定")
 
     local cwd = runtime:project_result({ kind = "cwd", cwd = action.app_dir }, run).cwd
-    local archive_name = ".skynet-pack-" .. tostring(ticket_res.build_id) .. ".tar.gz"
+    local archive_name = ".skynet-tasks/.skynet-pack-" .. tostring(ticket_res.build_id) .. ".tar.gz"
     local project_root = Workspace.resolve(runtime.config.workspace_root) .. "/" .. runtime.binding.directory
     local app_host_dir = action.app_dir == "." and project_root or Workspace.resolve(action.app_dir, project_root)
     assert(Workspace.inside(app_host_dir, project_root), "应用目录超出工作区")
+    Workspace.mkdir(app_host_dir .. "/.skynet-tasks")
     local archive_path = app_host_dir .. "/" .. archive_name
     local cleanup_archive <close> = setmetatable({}, {
         __close = function()

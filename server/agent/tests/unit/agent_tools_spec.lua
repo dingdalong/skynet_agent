@@ -1953,4 +1953,217 @@ describe("阶段 2：任务目录检索（--no-ignore）、后台超时与 2 MiB
         end)
         spec_scope:restore()
     end)
+
+    describe("首写检查点保护入口与失败阻断", function()
+        local function make_checkpoint_env(opts)
+            opts = opts or {}
+            local cjson = require("cjson")
+            local judge_allow = opts.judge_allow ~= false
+            local cp_calls = 0
+            local exec_calls = 0
+            local cp_handler = opts.cp_handler
+            local scope = Scope.new({
+                ["agent.tools"] = false,
+                ["agent.tools.runtime"] = false,
+                skynet = {},
+                ["skynet.socket"] = {},
+                ["agent.permission.llm_judge"] = {
+                    new = function()
+                        return {
+                            decide = function()
+                                if not judge_allow then return false, "权限模型拒绝" end
+                                return true, "允许"
+                            end,
+                            set_llm = function() end,
+                        }
+                    end,
+                },
+                log = { info = function() end, failure = function() end },
+            })
+            local Tools = require("agent.tools")
+            local registry = Tools.discover()
+            local owner = {
+                _on_tool_update = function() end,
+                ensure_turn_checkpoint = function(self_owner, run)
+                    cp_calls = cp_calls + 1
+                    if cp_handler then
+                        return cp_handler(self_owner, run, cp_calls)
+                    end
+                    run.user_message.checkpoint_id = "cp-ok-1"
+                    return true
+                end,
+            }
+            local runtime = {
+                config = { workspace_root = root, timeout_ms = 5000 },
+                prepare = function(_, tool, action)
+                    if tool.spec.name == "apply_patch" then
+                        if action.args.patch == "BAD_PATCH" then error("补丁语法无效") end
+                        action.cwd = root
+                        action.needs_permission = true
+                        return action
+                    end
+                    if tool.spec.name == "exec_command" then
+                        action.cwd = root
+                        action.needs_permission = true
+                        return action
+                    end
+                    if tool.spec.name == "browser" then
+                        action.cwd = root
+                        action.needs_permission = action.args.action == "navigate"
+                        return action
+                    end
+                    action.cwd = root
+                    action.needs_permission = false
+                    return action
+                end,
+                execute = function(_, tool)
+                    exec_calls = exec_calls + 1
+                    return { ok = true, output = "ran:" .. tool.spec.name }
+                end,
+                close = function() end,
+            }
+            local tools = Tools:new({
+                tool_registry = registry,
+                workspace = root,
+                tools = { workspace_root = root, timeout_ms = 5000 },
+                permission = {},
+                owner = owner,
+                session_id = "s-cp",
+                runtime = runtime,
+            }, {})
+            local run = {
+                id = "run-1",
+                message_id = "msg-1",
+                cancelled = false,
+                stage = "execute_tool",
+                owner = owner,
+                user_message = { id = "u-1" },
+            }
+            return {
+                cjson = cjson,
+                tools = tools,
+                run = run,
+                get_cp_calls = function() return cp_calls end,
+                get_exec_calls = function() return exec_calls end,
+                restore = function() scope:restore() end,
+            }
+        end
+
+        it("权限拒绝或参数错误时创建 0 次检查点，且不调用执行入口", function()
+            local denied = make_checkpoint_env({ judge_allow = false })
+            local rec = { id = "c1", name = "exec_command" }
+            local res = denied.tools:execute({
+                id = "c1",
+                name = "exec_command",
+                arguments = denied.cjson.encode({ cmd = "touch a.txt" }),
+            }, {}, denied.run, rec)
+            denied.restore()
+            assert.is_false(res.ok)
+            assert.are.equal("denied", rec.status)
+            assert.are.equal(0, denied.get_cp_calls())
+            assert.are.equal(0, denied.get_exec_calls())
+
+            local bad_param = make_checkpoint_env({ judge_allow = true })
+            local rec2 = { id = "c2", name = "apply_patch" }
+            local res2 = bad_param.tools:execute({
+                id = "c2",
+                name = "apply_patch",
+                arguments = bad_param.cjson.encode({ patch = "BAD_PATCH" }),
+            }, {}, bad_param.run, rec2)
+            bad_param.restore()
+            assert.is_false(res2.ok)
+            assert.are.equal("failed", rec2.status)
+            assert.are.equal(0, bad_param.get_cp_calls())
+            assert.are.equal(0, bad_param.get_exec_calls())
+        end)
+
+        it("连续调用 apply_patch、exec_command、browser 仅首次确认创建 1 次，读文件不触发检查点", function()
+            local created_count = 0
+            local env = make_checkpoint_env({
+                cp_handler = function(_, run)
+                    if run.user_message.checkpoint_id then return true end
+                    created_count = created_count + 1
+                    run.user_message.checkpoint_id = "cp-turn-1"
+                    return true
+                end,
+            })
+            local r_read = env.tools:execute({
+                id = "r0",
+                name = "read_file",
+                arguments = env.cjson.encode({ path = "a.txt" }),
+            }, {}, env.run, { id = "r0", name = "read_file" })
+            assert.is_true(r_read.ok)
+            assert.are.equal(0, env.get_cp_calls())
+
+            local r1 = env.tools:execute({
+                id = "w1",
+                name = "apply_patch",
+                arguments = env.cjson.encode({ patch = "*** Begin Patch\n*** End Patch" }),
+            }, {}, env.run, { id = "w1", name = "apply_patch" })
+            local r2 = env.tools:execute({
+                id = "w2",
+                name = "exec_command",
+                arguments = env.cjson.encode({ cmd = "echo hi" }),
+            }, {}, env.run, { id = "w2", name = "exec_command" })
+            local r3 = env.tools:execute({
+                id = "w3",
+                name = "browser",
+                arguments = env.cjson.encode({ action = "snapshot" }),
+            }, {}, env.run, { id = "w3", name = "browser" })
+            env.restore()
+
+            assert.is_true(r1.ok)
+            assert.is_true(r2.ok)
+            assert.is_true(r3.ok)
+            assert.are.equal(1, created_count)
+            assert.are.equal(4, env.get_exec_calls())
+        end)
+
+        it("检查点失败或建点期间取消时阻止执行写工具，且读文件仍可用", function()
+            local env = make_checkpoint_env({
+                cp_handler = function()
+                    return false, "建立代码保护快照失败，已阻止修改文件；请稍后重试", false
+                end,
+            })
+            local rec_w = { id = "w1", name = "exec_command" }
+            local res_w = env.tools:execute({
+                id = "w1",
+                name = "exec_command",
+                arguments = env.cjson.encode({ cmd = "echo hi" }),
+            }, {}, env.run, rec_w)
+            local rec_r = { id = "r1", name = "read_file" }
+            local res_r = env.tools:execute({
+                id = "r1",
+                name = "read_file",
+                arguments = env.cjson.encode({ path = "a.txt" }),
+            }, {}, env.run, rec_r)
+            env.restore()
+
+            assert.is_false(res_w.ok)
+            assert.are.equal("failed", rec_w.status)
+            assert.matches("阻止修改文件", rec_w.error)
+            assert.is_true(res_r.ok)
+            assert.are.equal(1, env.get_exec_calls())
+
+            -- 建点期间取消：即便检查点刚落库成功，也绝不进入 runtime:execute
+            local cancel_env = make_checkpoint_env({
+                cp_handler = function(_, run)
+                    run.user_message.checkpoint_id = "cp-cancelled-1"
+                    run.cancelled = true
+                    return false, "任务已停止", false
+                end,
+            })
+            local rec_c = { id = "wc", name = "apply_patch" }
+            local res_c = cancel_env.tools:execute({
+                id = "wc",
+                name = "apply_patch",
+                arguments = cancel_env.cjson.encode({ patch = "*** Begin Patch\n*** End Patch" }),
+            }, {}, cancel_env.run, rec_c)
+            cancel_env.restore()
+            assert.is_false(res_c.ok)
+            assert.are.equal("cancelled", rec_c.status)
+            assert.are.equal("cp-cancelled-1", cancel_env.run.user_message.checkpoint_id)
+            assert.are.equal(0, cancel_env.get_exec_calls())
+        end)
+    end)
 end)

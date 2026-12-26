@@ -567,6 +567,7 @@ describe("阶段 5：exec_command 单参数 wait_ms 异步化与进程移交", f
         local recorded = {}
         run.owner.ensure_turn_checkpoint = function(_self, _r)
             checkpoints = checkpoints + 1
+            return true
         end
         run.owner.record = function(_self, kind, data)
             recorded[#recorded + 1] = { kind = kind, data = data }

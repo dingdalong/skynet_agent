@@ -313,4 +313,192 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
         http_scope:restore()
         assert(ok_test, err)
     end)
+
+    it("强杀遗留 index.lock/HEAD.lock/packed-refs.lock 时建点仍成功，且淘汰旧检查点与 gc 恢复正常", function()
+        local key = string.rep("d", 32)
+        local proj = Workspace.create(tmp_root, "alice", key)
+        local repo = Workspace.checkpoint_repo(tmp_root, "alice", key)
+        local prune_opts = { skynet = false, max_checkpoints = 2, force_gc = true }
+
+        write_text(proj .. "/a.txt", "v1\n")
+        local cp1 = GitCheckpoint.create(proj, repo, "cp-1000000000001-lock0001", prune_opts)
+        write_text(proj .. "/a.txt", "v2\n")
+        GitCheckpoint.create(proj, repo, "cp-1000000000002-lock0002", prune_opts)
+
+        -- 模拟强杀在影子库遗留全部三类锁文件
+        write_text(repo .. "/index.lock", "stale-index-lock")
+        write_text(repo .. "/HEAD.lock", "stale-head-lock")
+        write_text(repo .. "/packed-refs.lock", "stale-packed-refs-lock")
+
+        write_text(proj .. "/a.txt", "v3\n")
+        local cp3 = GitCheckpoint.create(proj, repo, "cp-1000000000003-lock0003", prune_opts)
+        luassert.are.equal("cp-1000000000003-lock0003", cp3.checkpoint_id)
+        luassert.is_nil(lfs.symlinkattributes(repo .. "/index.lock"))
+        luassert.is_nil(lfs.symlinkattributes(repo .. "/HEAD.lock"))
+        luassert.is_nil(lfs.symlinkattributes(repo .. "/packed-refs.lock"))
+        -- 不再写入共享主索引文件
+        luassert.is_nil(lfs.symlinkattributes(repo .. "/index"))
+        -- 最旧检查点已被正常淘汰（说明 packed-refs.lock 未阻塞 prune 与 gc）
+        local old_rb = GitCheckpoint.rollback(proj, repo, cp1.checkpoint_id, prune_opts)
+        luassert.is_false(old_rb.ok)
+    end)
+
+    it("存在不可读文件、不可读目录与有名管道 FIFO 时建点不阻塞且安全跳过", function()
+        local unistd = require("posix.unistd")
+        local stat = require("posix.sys.stat")
+        local key = string.rep("e", 32)
+        local proj = Workspace.create(tmp_root, "alice", key)
+        local repo = Workspace.checkpoint_repo(tmp_root, "alice", key)
+
+        write_text(proj .. "/ok.txt", "readable\n")
+        write_text(proj .. "/secret_noperm.txt", "unreadable\n")
+        Workspace.mkdir(proj .. "/noperm_dir")
+        write_text(proj .. "/noperm_dir/inside.txt", "hidden\n")
+        assert(stat.mkfifo(proj .. "/pipe.fifo", tonumber("600", 8)))
+        assert(stat.chmod(proj .. "/secret_noperm.txt", 0))
+        assert(stat.chmod(proj .. "/noperm_dir", 0))
+
+        local ok_cp, cp = pcall(GitCheckpoint.create, proj, repo, "cp-1000000000001-perm0001", opts)
+        -- 无论断言是否通过都必须恢复权限以便清理
+        pcall(stat.chmod, proj .. "/secret_noperm.txt", tonumber("644", 8))
+        pcall(stat.chmod, proj .. "/noperm_dir", tonumber("755", 8))
+
+        luassert.is_true(ok_cp, tostring(cp))
+        luassert.are.equal("cp-1000000000001-perm0001", cp.checkpoint_id)
+
+        local ok_ls, listed = process_runner.exec_binary(
+            GitCheckpoint.GIT_SANDBOX_PATH,
+            { "--project=" .. proj, "--repo=" .. repo, "--", "git", "--git-dir=" .. repo, "ls-tree", "-r", "--name-only",
+                cp.tree },
+            { cwd = proj, env = { GIT_CONFIG_NOSYSTEM = "1", GIT_CONFIG_GLOBAL = "/dev/null", TMPDIR = repo .. "/tmp" } }
+        )
+        luassert.is_true(ok_ls)
+        luassert.is_truthy(listed:find("ok.txt", 1, true))
+        luassert.is_nil(listed:find("pipe.fifo", 1, true))
+        if unistd.getuid() ~= 0 then
+            luassert.is_nil(listed:find("secret_noperm.txt", 1, true))
+            luassert.is_nil(listed:find("noperm_dir/inside.txt", 1, true))
+        end
+    end)
+
+    it("项目 .gitignore 含白名单取反时硬排除目录仍绝不被收录", function()
+        local key = string.rep("f", 32)
+        local proj = Workspace.create(tmp_root, "alice", key)
+        local repo = Workspace.checkpoint_repo(tmp_root, "alice", key)
+
+        write_text(proj .. "/.gitignore",
+            "*\n!*/\n!node_modules/**\n!sub/node_modules/**\n!.skynet-attachments/**\n!.skynet-tasks/**\n!keep.txt\n")
+        write_text(proj .. "/keep.txt", "keep\n")
+        write_text(proj .. "/node_modules/pkg/a.js", "nm1\n")
+        write_text(proj .. "/sub/node_modules/pkg/b.js", "nm2\n")
+        write_text(proj .. "/.skynet-attachments/img.png", "png")
+        write_text(proj .. "/.skynet-tasks/s1/r.md", "task")
+
+        local cp = GitCheckpoint.create(proj, repo, "cp-1000000000001-hard0001", opts)
+        local ok_ls, listed = process_runner.exec_binary(
+            GitCheckpoint.GIT_SANDBOX_PATH,
+            { "--project=" .. proj, "--repo=" .. repo, "--", "git", "--git-dir=" .. repo, "ls-tree", "-r", "--name-only",
+                cp.tree },
+            { cwd = proj, env = { GIT_CONFIG_NOSYSTEM = "1", GIT_CONFIG_GLOBAL = "/dev/null", TMPDIR = repo .. "/tmp" } }
+        )
+        luassert.is_true(ok_ls)
+        luassert.is_truthy(listed:find("keep.txt", 1, true))
+        luassert.is_nil(listed:find("node_modules", 1, true))
+        luassert.is_nil(listed:find(".skynet-attachments", 1, true))
+        luassert.is_nil(listed:find(".skynet-tasks", 1, true))
+    end)
+
+    it("baseline 写失败仅记日志不阻断建点，后续优先用最早现存 cp-* 原子补建且不覆写已有 baseline", function()
+        local key = string.rep("9", 32)
+        local proj = Workspace.create(tmp_root, "alice", key)
+        local repo = Workspace.checkpoint_repo(tmp_root, "alice", key)
+
+        -- 1. 创建首次检查点 cp1 后，手工删除 baseline 模拟首次 baseline 写失败
+        write_text(proj .. "/a.txt", "v1\n")
+        local cp1 = GitCheckpoint.create(proj, repo, "cp-1000000000001-base0001", opts)
+        local ok_del = process_runner.exec_binary(
+            GitCheckpoint.GIT_SANDBOX_PATH,
+            { "--project=" .. proj, "--repo=" .. repo, "--", "git", "--git-dir=" .. repo, "update-ref", "-d",
+                "refs/checkpoints/baseline" },
+            { cwd = proj, env = { GIT_CONFIG_NOSYSTEM = "1", GIT_CONFIG_GLOBAL = "/dev/null", TMPDIR = repo .. "/tmp" } }
+        )
+        luassert.is_true(ok_del)
+
+        -- 2. 修改文件后建 cp2，应优先用最早现存的 cp1 补建 baseline，而不是用 cp2
+        write_text(proj .. "/a.txt", "v2\n")
+        local cp2 = GitCheckpoint.create(proj, repo, "cp-1000000000002-base0002", opts)
+        luassert.are.not_equal(cp1.commit, cp2.commit)
+
+        local ok_rev, base_hash = process_runner.exec_binary(
+            GitCheckpoint.GIT_SANDBOX_PATH,
+            { "--project=" .. proj, "--repo=" .. repo, "--", "git", "--git-dir=" .. repo, "rev-parse",
+                "refs/checkpoints/baseline" },
+            { cwd = proj, env = { GIT_CONFIG_NOSYSTEM = "1", GIT_CONFIG_GLOBAL = "/dev/null", TMPDIR = repo .. "/tmp" } }
+        )
+        luassert.is_true(ok_rev)
+        luassert.are.equal(cp1.commit, base_hash:match("^%s*([0-9a-f]+)%s*$"))
+
+        -- 3. 再次建 cp3，已有 baseline 不被覆写
+        write_text(proj .. "/a.txt", "v3\n")
+        GitCheckpoint.create(proj, repo, "cp-1000000000003-base0003", opts)
+        local ok_rev2, base_hash2 = process_runner.exec_binary(
+            GitCheckpoint.GIT_SANDBOX_PATH,
+            { "--project=" .. proj, "--repo=" .. repo, "--", "git", "--git-dir=" .. repo, "rev-parse",
+                "refs/checkpoints/baseline" },
+            { cwd = proj, env = { GIT_CONFIG_NOSYSTEM = "1", GIT_CONFIG_GLOBAL = "/dev/null", TMPDIR = repo .. "/tmp" } }
+        )
+        luassert.is_true(ok_rev2)
+        luassert.are.equal(cp1.commit, base_hash2:match("^%s*([0-9a-f]+)%s*$"))
+    end)
+
+    it("快照超时返回 checkpoint_timeout 结构化错误，扫描清单达上限显式拒绝", function()
+        local Run = require("agent.run")
+        local key = string.rep("8", 32)
+        local proj = Workspace.create(tmp_root, "alice", key)
+        local repo = Workspace.checkpoint_repo(tmp_root, "alice", key)
+        write_text(proj .. "/alpha_long_filename_1234567890.txt", "hello\n")
+
+        -- 1. 扫描清单触顶 max_list_bytes 必须显式失败
+        local ok_trunc, err_trunc = pcall(GitCheckpoint.create, proj, repo, "cp-1000000000001-trun0001", {
+            skynet = false,
+            max_list_bytes = 16,
+        })
+        luassert.is_false(ok_trunc)
+        luassert.is_truthy(tostring(err_trunc):find("截断", 1, true))
+
+        -- 2. 超时必须返回 checkpoint_timeout 结构化错误
+        local timeout_scope = Scope.new({
+            ["helper.process_runner"] = {
+                exec_binary = function(_, argv)
+                    for _, arg in ipairs(argv) do
+                        if arg == "add" then
+                            return false, "", "command timeout (30000ms): ", 124, true
+                        end
+                    end
+                    return process_runner.exec_binary(GitCheckpoint.GIT_SANDBOX_PATH, argv, {
+                        cwd = proj,
+                        env = {
+                            GIT_DIR = repo,
+                            GIT_WORK_TREE = proj,
+                            GIT_CONFIG_NOSYSTEM = "1",
+                            GIT_CONFIG_GLOBAL = "/dev/null",
+                            TMPDIR = repo .. "/tmp",
+                            HOME = repo .. "/tmp",
+                        },
+                    })
+                end,
+            },
+            ["agent.git_checkpoint"] = false,
+            log = { info = function() end, failure = function() end },
+        })
+        local ok_to, err_to = pcall(function()
+            local GC = require("agent.git_checkpoint")
+            return GC.create(proj, repo, "cp-1000000000002-time0001", { skynet = false })
+        end)
+        timeout_scope:restore()
+        luassert.is_false(ok_to)
+        luassert.is_true(Run.is_error(err_to))
+        luassert.are.equal("checkpoint_timeout", err_to.code)
+        luassert.is_truthy(err_to.message:find("快照未完成，已保存部分进度，可直接重试", 1, true))
+    end)
 end)

@@ -8,6 +8,13 @@ local TOOL_DISPLAY_BUDGET = 32 * 1024
 local PATCH_DIFF_MAX_BYTES = 24 * 1024
 local TRUNCATED_MARKER = "\n…（展示已截断）"
 
+---首写前必须建立可用检查点的独占写入工具集合。
+local CHECKPOINT_TOOLS = {
+    apply_patch = true,
+    exec_command = true,
+    browser = true,
+}
+
 ---内置工具静态注册列表（按名称排序，避免运行时扫描目录）。
 local builtin_modules = {
     "agent.tools.buildin.ai_review_release",
@@ -378,6 +385,23 @@ function Tools:execute(call, context, run, record)
         elseif run.cancelled then
             record.status = "cancelled"
             return { ok = false, error = "任务已停止" }
+        end
+        if CHECKPOINT_TOOLS[call.name] and self.owner
+            and type(self.owner.ensure_turn_checkpoint) == "function" then
+            local prev_stage = run.stage
+            run.stage = "checkpoint"
+            local ok_cp, cp_err = self.owner:ensure_turn_checkpoint(run)
+            run.stage = prev_stage
+            if run.cancelled then
+                record.status = "cancelled"
+                return { ok = false, error = "任务已停止" }
+            end
+            if not ok_cp then
+                record.status = "failed"
+                record.error = type(cp_err) == "string" and cp_err ~= "" and cp_err
+                    or "建立代码保护快照失败，已阻止修改文件；请稍后重试"
+                return { ok = false, error = record.error }
+            end
         end
         record.status = "running"
         self:publish(run, record)

@@ -1,4 +1,5 @@
 local FakeLlm = require("tests.support.fake_llm")
+local Scope = require("testkit.modules")
 local lfs = require("lfs")
 local filesystem = require("agent_filesystem")
 local workspace = require("agent.workspace")
@@ -648,5 +649,271 @@ describe("Agent 工具循环检查点", function()
         local err = Run.error("llm_timeout", "超时")
         assert.is_true(Run.is_error(err))
         assert.are.equal(Run.Error, getmetatable(err))
+    end)
+
+    it("Agent 外层不再提前建点，且建点失败区分可继续对话与落盘未确认只读中止", function()
+        local Run = require("agent.run")
+        local cjson = require("cjson")
+
+        -- 1. 外层循环不直接调 ensure_turn_checkpoint（改由 Tools:execute 在权限通过后调用）
+        local outer_cp_calls = 0
+        request.owner = {
+            record = function() end,
+            ensure_turn_checkpoint = function()
+                outer_cp_calls = outer_cp_calls + 1
+                return true
+            end,
+        }
+        model = function(index)
+            if index == 1 then return tool_response() end
+            return "完成"
+        end
+        assert.are.equal("完成", agent:chat("不提前建点", function() end, request))
+        assert.are.equal(0, outer_cp_calls)
+
+        -- 2. 直接验证 AgentSession.ensure_turn_checkpoint 的各种失败路径、脱敏文案与建点中取消
+        local logged_failures = {}
+        local git_behavior = "ok"
+        local project_ok = true
+        local record_ok = true
+        local cancel_during_record = false
+        local record_calls = 0
+        local publish_calls = 0
+
+        local sess_scope = Scope.new({
+            skynet = { now = function() return 100 end, fork = function(fn) fn() end },
+            ["skynet.crypt"] = {
+                randomkey = function() return "12345678" end,
+                hexencode = function() return "0123456789abcdef" end,
+            },
+            ["agent.session"] = false,
+            ["agent.projects"] = {
+                cloud = function()
+                    if not project_ok then error("/secret/host/missing/dir") end
+                    return "/secret/host/work/proj", { id = "p1", storage_key = string.rep("a", 32) }
+                end,
+            },
+            ["agent.git_checkpoint"] = {
+                create = function(_, _)
+                    if git_behavior == "timeout" then
+                        error(Run.error("checkpoint_timeout", "快照未完成，已保存部分进度，可直接重试"), 0)
+                    elseif git_behavior == "error" then
+                        error("git failed in /secret/host/repo/path")
+                    end
+                    return { checkpoint_id = "cp-sess-1" }
+                end,
+            },
+            ["etc.cfg"] = { agent = { tools = { workspace_root = "/secret/host/work" } } },
+            log = {
+                info = function() end,
+                failure = function(mod, tag, err_val)
+                    logged_failures[#logged_failures + 1] = { mod = mod, tag = tag, err = tostring(err_val) }
+                end,
+            },
+        })
+        local ok_sub, sub_err = pcall(function()
+            local Sess = require("agent.session")
+            local function make_session_and_run()
+                local r = Run:new()
+                r.id = "r-cp"
+                r.user_message = { id = "u-cp" }
+                local s = setmetatable({
+                    id = "s-cp",
+                    run = r,
+                    read_only = false,
+                    storage_failed = false,
+                    cloud_project = "demo",
+                    project_id = "p1",
+                    owner = { identity = { user_id = "u1" } },
+                    record = function(self_s, kind, data)
+                        record_calls = record_calls + 1
+                        if not record_ok then
+                            self_s.storage_failed = true
+                            self_s.recovery_notice = "数据库写入未确认，请重新同步"
+                            error(Run.error("db_write_unconfirmed", "数据库写入未确认"), 0)
+                        end
+                        if cancel_during_record then
+                            r.cancelled = true
+                        end
+                        return kind, data
+                    end,
+                    _publish = function()
+                        publish_calls = publish_calls + 1
+                    end,
+                }, { __index = Sess })
+                return s, r
+            end
+
+            -- 2a. 项目丢失：失败、脱敏、不写 checkpoint_id、可重试
+            project_ok = false
+            local s1, r1 = make_session_and_run()
+            local ok1, msg1, sf1 = s1:ensure_turn_checkpoint(r1)
+            assert.is_false(ok1)
+            assert.is_false(sf1)
+            assert.is_nil(msg1:find("/secret/host", 1, true))
+            assert.is_nil(r1.user_message.checkpoint_id)
+            assert.is_nil(r1.checkpoint_taken)
+            project_ok = true
+
+            -- 2b. 超时：返回明确重试提示，不置 storage_failed
+            git_behavior = "timeout"
+            local ok2, msg2, sf2 = s1:ensure_turn_checkpoint(r1)
+            assert.is_false(ok2)
+            assert.is_false(sf2)
+            assert.matches("快照未完成，已保存部分进度，可直接重试", msg2)
+
+            -- 2c. Git 异常：脱敏、不泄宿主机路径
+            git_behavior = "error"
+            local ok3, msg3, sf3 = s1:ensure_turn_checkpoint(r1)
+            assert.is_false(ok3)
+            assert.is_false(sf3)
+            assert.is_nil(msg3:find("/secret/host", 1, true))
+            assert.matches("快照", msg3)
+
+            -- 2d. 落盘未确认：置 storage_failed，返回 storage_failed = true
+            git_behavior = "ok"
+            record_ok = false
+            local s4, r4 = make_session_and_run()
+            local ok4, msg4, sf4 = s4:ensure_turn_checkpoint(r4)
+            assert.is_false(ok4)
+            assert.is_true(sf4)
+            assert.is_true(s4.storage_failed)
+            assert.are.equal("数据库写入未确认，请重新同步", msg4)
+            assert.is_nil(r4.user_message.checkpoint_id)
+            record_ok = true
+
+            -- 2e. 取消发生在 record 成功期间：回填 checkpoint_id 保持内存与库一致，同时返回取消
+            cancel_during_record = true
+            local s5, r5 = make_session_and_run()
+            local ok5, msg5, sf5 = s5:ensure_turn_checkpoint(r5)
+            cancel_during_record = false
+            assert.is_false(ok5)
+            assert.is_false(sf5)
+            assert.are.equal("任务已停止", msg5)
+            assert.are.equal("cp-sess-1", r5.user_message.checkpoint_id)
+
+            -- 2f. 成功建点后再次调用直接读 user_message.checkpoint_id，不重复落盘
+            local before_rec = record_calls
+            local s6, r6 = make_session_and_run()
+            local ok6 = s6:ensure_turn_checkpoint(r6)
+            assert.is_true(ok6)
+            assert.are.equal("cp-sess-1", r6.user_message.checkpoint_id)
+            assert.are.equal(before_rec + 1, record_calls)
+            local ok6_again = s6:ensure_turn_checkpoint(r6)
+            assert.is_true(ok6_again)
+            assert.are.equal(before_rec + 1, record_calls)
+
+            -- 3. 串联 Agent:chat + 真实 Tools:execute，验证两类失败路径在独占工具批处理中的端到端表现
+            local function run_loop_with_cp(cp_mode)
+                local exec_hits = 0
+                local loop_scope = Scope.new({
+                    ["agent.agent"] = false,
+                    ["agent.tools"] = false,
+                    ["agent.tools.runtime"] = false,
+                    ["skynet.socket"] = {},
+                    ["agent.permission.llm_judge"] = {
+                        new = function()
+                            return {
+                                decide = function() return true, "允许" end,
+                                set_llm = function() end,
+                            }
+                        end,
+                    },
+                })
+                local ok_loop, out_or_err = pcall(function()
+                    local Tools = require("agent.tools")
+                    local LoopAgent = require("agent.agent")
+                    local registry = Tools.discover()
+                    local r = Run:new()
+                    r.id = "r-loop-" .. cp_mode
+                    r.user_message = { id = "u-loop" }
+                    local owner_sess = {
+                        id = "s-loop",
+                        storage_failed = false,
+                        _on_tool_update = function() end,
+                        record = function(self_o, kind)
+                            if self_o.storage_failed then
+                                error(Run.error("session_readonly", "会话不可写"), 0)
+                            end
+                            return kind
+                        end,
+                        ensure_turn_checkpoint = function(self_o)
+                            if cp_mode == "git_fail" then
+                                return false, "建立代码保护快照失败，已阻止修改文件；请稍后重试", false
+                            end
+                            self_o.storage_failed = true
+                            return false, "数据库写入未确认，请重新同步", true
+                        end,
+                    }
+                    r.owner = owner_sess
+                    local runtime = {
+                        config = { workspace_root = project_root, timeout_ms = 5000 },
+                        prepare = function(_, tool, action)
+                            action.cwd = project_root
+                            action.needs_permission = tool.spec.name == "exec_command"
+                            return action
+                        end,
+                        execute = function(_, tool)
+                            exec_hits = exec_hits + 1
+                            return { ok = true, output = "ok:" .. tool.spec.name }
+                        end,
+                        close = function() end,
+                    }
+                    local seen_outputs = {}
+                    local step = 0
+                    fake_llm.response_handler = function(_, input)
+                        step = step + 1
+                        if step == 1 then
+                            local batch = {
+                                { type = "function_call", call_id = "c-exec", name = "exec_command", arguments = cjson.encode({ cmd = "echo hi" }) },
+                                { type = "function_call", call_id = "c-next", name = "read_file",    arguments = cjson.encode({ path = "a.txt" }) },
+                            }
+                            return "", nil, { output = batch, calls = batch }
+                        end
+                        for _, item in ipairs(input) do
+                            if item.type == "function_call_output" then
+                                seen_outputs[item.call_id] = cjson.decode(item.output)
+                            end
+                        end
+                        return "已补齐结果并继续对话"
+                    end
+                    local la = LoopAgent:new({ context_window = 128000 }, templates, {
+                        workspace = project_root,
+                        project_root = project_root,
+                        owner = owner_sess,
+                        session_id = "s-loop",
+                        tools = { workspace_root = project_root, timeout_ms = 5000 },
+                        permission = {},
+                        tool_registry = registry,
+                        runtime = runtime,
+                    })
+                    local reply, err_val = la:chat("尝试写文件", function() end, r)
+                    return { reply = reply, err = err_val, exec_hits = exec_hits, seen = seen_outputs, sess = owner_sess }
+                end)
+                loop_scope:restore()
+                assert(ok_loop, out_or_err)
+                return out_or_err
+            end
+
+            -- 3a. Git 建点失败：写工具被拒、同批后续跳过、无副作用、历史可写继续完成本轮
+            local res_git = run_loop_with_cp("git_fail")
+            assert.is_nil(res_git.err)
+            assert.are.equal("已补齐结果并继续对话", res_git.reply)
+            assert.are.equal(0, res_git.exec_hits)
+            assert.is_false(res_git.seen["c-exec"].ok)
+            assert.is_true(res_git.seen["c-next"].skipped)
+
+            -- 3b. checkpoint 落盘未确认：置 storage_failed，写工具不执行，commit_tool_result 立刻按 session_readonly 中止本轮
+            local res_db = run_loop_with_cp("db_fail")
+            assert.is_nil(res_db.reply)
+            assert.is_true(Run.is_error(res_db.err))
+            assert.are.equal("session_readonly", res_db.err.code)
+            assert.are.equal(0, res_db.exec_hits)
+            assert.is_true(res_db.sess.storage_failed)
+
+            local _ = publish_calls
+        end)
+        sess_scope:restore()
+        assert(ok_sub, sub_err)
     end)
 end)

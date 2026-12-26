@@ -39,13 +39,20 @@ describe("Agent 独立应用发布内置工具", function()
 
     after_each(function()
         if scope then scope:restore() end
-        if project_dir then
-            for item in lfs.dir(project_dir) do
-                if item ~= "." and item ~= ".." then os.remove(project_dir .. "/" .. item) end
+        local function remove_dir(path)
+            local attr = lfs.symlinkattributes(path)
+            if not attr then return end
+            if attr.mode == "directory" then
+                for item in lfs.dir(path) do
+                    if item ~= "." and item ~= ".." then remove_dir(path .. "/" .. item) end
+                end
+                lfs.rmdir(path)
+            else
+                os.remove(path)
             end
-            lfs.rmdir(project_dir)
         end
-        if work_root then lfs.rmdir(work_root) end
+        if project_dir then remove_dir(project_dir) end
+        if work_root then remove_dir(work_root) end
     end)
 
     local function make_runtime(release_mock, pack_handler)
@@ -65,6 +72,8 @@ describe("Agent 独立应用发布内置工具", function()
             run_argv = function(_, argv)
                 if pack_handler then return pack_handler(argv) end
                 local out_name = argv[4]
+                local parent = (project_dir .. "/" .. out_name):match("^(.*)/[^/]+$")
+                if parent then lfs.mkdir(parent) end
                 local f <close> = assert(io.open(project_dir .. "/" .. out_name, "wb"))
                 assert(f:write("fake-tar-gz"))
                 return { exit_code = 0, output = '{"ok":true}' }
@@ -96,7 +105,7 @@ describe("Agent 独立应用发布内置工具", function()
                 }
             end,
             upload_to_builder = function(addr, ticket, app_id, archive_path)
-                calls[#calls + 1] = { "upload", addr, ticket, app_id, lfs.attributes(archive_path, "mode") }
+                calls[#calls + 1] = { "upload", addr, ticket, app_id, lfs.attributes(archive_path, "mode"), archive_path }
                 return {
                     ok = true,
                     status = "running",
@@ -145,8 +154,11 @@ describe("Agent 独立应用发布内置工具", function()
         assert.is_false(res2.as_admin)
         assert.is_truthy(res2.test_url:find("skynet%-test%-"))
         assert.are.equal("file", calls[3][5])
-        -- 临时打包文件应在上传完成后自动删除，不污染工作区
+        -- 临时打包文件应写入硬排除目录 .skynet-tasks/ 并在上传完成后自动删除，不污染工作区快照
         assert.is_nil(lfs.attributes(project_dir .. "/.skynet-pack-" .. string.rep("b", 32) .. ".tar.gz"))
+        assert.is_nil(lfs.attributes(project_dir .. "/.skynet-tasks/.skynet-pack-" .. string.rep("b", 32) .. ".tar.gz"))
+        assert.is_truthy(calls[3][4])
+        assert.is_truthy(calls[3][6]:find("/%.skynet%-tasks/%.skynet%-pack%-"))
         -- deploy_test_app 必须经过独立权限裁判审查
         assert.are.equal(2, #judge_calls)
         assert.are.equal("deploy_test_app", judge_calls[1].name)

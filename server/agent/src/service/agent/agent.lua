@@ -7,11 +7,6 @@ local prompts = require("agent.prompts")
 local project = require("agent.prompts.project")
 
 local DEFAULT_MAX_PARALLEL_TOOLS = 4
-local CHECKPOINT_TOOLS = {
-    apply_patch = true,
-    exec_command = true,
-    browser = true,
-}
 
 ---@class agent
 ---@field new fun(self: agent, llm_config: llm.Config, templates: agent.PromptTemplates, options: agent.Options?): agent
@@ -753,11 +748,6 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
                     end
                 else
                     local call = batch.calls[1]
-                    if not run.cancelled and CHECKPOINT_TOOLS[call.name]
-                        and run.owner and type(run.owner.ensure_turn_checkpoint) == "function" then
-                        run.stage = "checkpoint"
-                        run.owner:ensure_turn_checkpoint(run)
-                    end
                     run.stage = "execute_tool"
                     run.current_tool_name = call.name
                     local record, result
