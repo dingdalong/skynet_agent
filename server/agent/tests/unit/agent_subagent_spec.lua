@@ -124,7 +124,7 @@ describe("阶段 4：复用 Agent 类的无状态只读子智能体与按轮不�
                     tasks = {
                         max_active_tasks = 5,
                         max_background_commands = 3,
-                        subagent_max_steps = opts.max_steps or 20,
+                        subagent_max_steps = opts.max_steps ~= nil and opts.max_steps or 100,
                     },
                     tools = {
                         workspace_root = root,
@@ -595,7 +595,7 @@ describe("阶段 4：复用 Agent 类的无状态只读子智能体与按轮不�
         luassert.is_nil(rewind_input_json:find("旧第2轮秘密", 1, true))
     end)
 
-    it("长追问自动触发压缩正常续跑；上下文超 1 MiB 保护上限仍判 completed 产报告但标 resumable=false", function()
+    it("长追问自动触发压缩正常续跑；上下文超 4 MiB 不可压缩时仍判 completed 产报告但标 resumable=false", function()
         -- 1. 设极小 context_window=2000，让追问自动触发 Compaction.run 并成功完成
         local compact_calls = 0
         local h = setup_harness({
@@ -629,12 +629,12 @@ describe("阶段 4：复用 Agent 类的无状态只读子智能体与按轮不�
         luassert.are.equal("completed", h.parent_run.scheduler.tasks[r1.task_id].status)
         luassert.is_true(compact_calls >= 1)
 
-        -- 2. 上下文快照超 1 MiB：任务仍为 completed、报告正常落盘，仅 resumable=false，后续追问被拒并提示新派
+        -- 2. 单条最终回复超 4 MiB（无法靠压缩历史缩小）：任务仍为 completed、报告正常落盘，仅 resumable=false，后续追问被拒并提示新派
         scope:restore()
         scope = nil
         local h_big = setup_harness({
             llm_handler = function()
-                local huge_reply = string.rep("A", 1100 * 1024)
+                local huge_reply = string.rep("A", 4200 * 1024)
                 return huge_reply, nil, {
                     output = { { role = "assistant", content = huge_reply } },
                     calls = {},
@@ -677,6 +677,242 @@ describe("阶段 4：复用 Agent 类的无状态只读子智能体与按轮不�
         local failed_task = h_fail.parent_run.scheduler.tasks[rf.task_id]
         luassert.are.equal("failed", failed_task.status)
         luassert.are.equal("", failed_task.output_path)
+        luassert.is_false(failed_task.resumable)
         luassert.is_nil(seen_cfg_id)
+    end)
+
+    it("步末轻快照断点续跑：第 1/2 步完成、第 3 步取消或模拟重启仍保 resumable=true，续跑逐字节保前缀且零悬空调用", function()
+        filesystem.atomic_write(project_root .. "/AGENTS.md", "# 项目规范\n保持简洁。\n", false)
+        filesystem.atomic_write(project_root .. "/a.txt", "文件A内容", false)
+        filesystem.atomic_write(project_root .. "/b.txt", "文件B内容", false)
+        local strict = cjson.new()
+        strict.decode_array_with_array_mt(true)
+
+        local publish_history = {}
+        local step = 0
+        local h_ref
+        local h = setup_harness({
+            llm_handler = function(entry)
+                step = step + 1
+                if step == 1 then
+                    local rs = { type = "reasoning", id = "rs_cp1", summary = setmetatable({}, strict.array_mt) }
+                    local c1 = {
+                        type = "function_call",
+                        call_id = "cp_c1",
+                        name = "read_file",
+                        arguments =
+                        '{"path":"a.txt"}'
+                    }
+                    return "", nil, { output = { rs, c1 }, calls = { c1 } }
+                elseif step == 2 then
+                    local c2 = {
+                        type = "function_call",
+                        call_id = "cp_c2",
+                        name = "read_file",
+                        arguments =
+                        '{"path":"b.txt"}'
+                    }
+                    return "", nil, { output = { c2 }, calls = { c2 } }
+                elseif step == 3 then
+                    -- 第 3 步挂起等待被单任务取消
+                    local gate = coroutine.running()
+                    entry.req.stream = { close = function() h_ref.release_co(gate) end }
+                    h_ref.wait_co()
+                    return nil, h_ref.Run.error("llm_cancelled", "cancelled")
+                end
+                -- 断点续跑第 2 轮直接产出最终结论
+                return "# 断点续跑完成\n综合文件A与文件B结论。", nil, {
+                    output = { { role = "assistant", content = "# 断点续跑完成\n综合文件A与文件B结论。" } },
+                    calls = {},
+                }
+            end,
+        })
+        h_ref = h
+        local orig_on_task_update = h.session.on_task_update
+        h.session.on_task_update = function(self, run, card)
+            publish_history[#publish_history + 1] = {
+                status = card.status,
+                turn = card.turn_count,
+                resumable = card.resumable,
+            }
+            return orig_on_task_update(self, run, card)
+        end
+
+        local r1 = h.Subagent.dispatch("spawn", { title = "多步调研", prompt = "先读 a.txt 再读 b.txt" }, h.runtime, h
+            .parent_run)
+        luassert.is_true(r1.ok)
+        h.pump()
+
+        -- 运行至第 3 步被挂起：第 1 步落盘后仅发布过 1 次 running+resumable=true，第 2 步不重复发库
+        local running_resumable_publishes = 0
+        for _, p in ipairs(publish_history) do
+            if p.status == "running" and p.resumable == true then
+                running_resumable_publishes = running_resumable_publishes + 1
+            end
+        end
+        luassert.are.equal(1, running_resumable_publishes)
+
+        -- 取消第 3 步 -> 终态 cancelled，但因第 1/2 步已存档，仍保留 resumable=true 且通知带断点续跑提示
+        luassert.is_true((h.parent_run.scheduler:cancel_task(r1.task_id)))
+        h.pump()
+        local cancelled_task = h.parent_run.scheduler.tasks[r1.task_id]
+        luassert.are.equal("cancelled", cancelled_task.status)
+        luassert.is_true(cancelled_task.resumable)
+        luassert.are.equal("", cancelled_task.output_path)
+        local inbox = h.parent_run.scheduler:drain_inbox()
+        luassert.are.equal(1, #inbox)
+        luassert.is_truthy(inbox[1].content:find("断点续跑：可用", 1, true))
+
+        -- 校验磁盘 -t1.json 零悬空 function_call，且包含前 2 步完整调用与输出
+        local saved_t1 = assert(h.TaskFiles.load_context(root, "u1", "sess-sub", r1.task_id, 1))
+        local call_ids, out_ids = {}, {}
+        for _, item in ipairs(saved_t1) do
+            if item.type == "function_call" then call_ids[item.call_id] = true end
+            if item.type == "function_call_output" then out_ids[item.call_id] = true end
+        end
+        luassert.is_true(call_ids["cp_c1"] and out_ids["cp_c1"])
+        luassert.is_true(call_ids["cp_c2"] and out_ids["cp_c2"])
+
+        -- 调用 message_subagent 断点续跑：发往模型的线级前缀逐字节一致（保 Prompt Cache），不重复注入 AGENTS.md
+        local function wire_item(item)
+            local copy = table.copy(item)
+            for k in pairs(copy) do
+                if type(k) == "string" and k:sub(1, 1) == "_" then copy[k] = nil end
+            end
+            copy.source = nil
+            return strict.encode(copy)
+        end
+        local step3_input_before_cancel = h.captured_requests[3].input
+        local r2 = h.Subagent.dispatch("message", { task_id = r1.task_id, prompt = "请从断点继续汇总" }, h.runtime, h.parent_run)
+        luassert.is_true(r2.ok)
+        luassert.are.equal(2, r2.turn_count)
+        h.pump()
+
+        local resumed_task = h.parent_run.scheduler.tasks[r1.task_id]
+        luassert.are.equal("completed", resumed_task.status)
+        luassert.is_true(resumed_task.resumable)
+        local resumed_input = h.captured_requests[4].input
+        luassert.are.equal(#step3_input_before_cancel + 1, #resumed_input)
+        local project_count = 0
+        for idx = 1, #step3_input_before_cancel do
+            luassert.are.equal(wire_item(step3_input_before_cancel[idx]), wire_item(resumed_input[idx]))
+            if resumed_input[idx].source == "project" then project_count = project_count + 1 end
+        end
+        luassert.are.equal(1, project_count)
+        luassert.are.equal("请从断点继续汇总", resumed_input[#resumed_input].content)
+
+        -- 中断提醒同样透出 resumable=true
+        local reminder = h.Scheduler.build_interruption_reminder({
+            { id = r1.task_id, kind = "subagent", status = "interrupted", output_path = "", resumable = true },
+        })
+        luassert.is_truthy(reminder:find("resumable=true", 1, true))
+        h_ref = nil
+    end)
+
+    it("多步子智能体轮末超 4 MiB 自动触发存前 Compaction 并保 resumable=true；默认支持 >20 步且 0 关闭上限", function()
+        -- 1. 构造 3 步工具调用总计 > 4 MiB、最终回复精简的子智能体，验证轮末 save_context 超限时先自动压缩并保存成功
+        local big_blob = string.rep("X", 1500 * 1024)
+        local step = 0
+        local compact_called = 0
+        local h = setup_harness({
+            context_window = 4000000, -- 模拟大窗口模型：运行中未触发 80% 阈值，但落盘超 4 MiB
+            llm_handler = function(entry)
+                local last = entry.input[#entry.input]
+                if type(last.content) == "string" and last.content:find("压缩", 1, true) then
+                    compact_called = compact_called + 1
+                    local summary = "## 用户目标与要求\n调研大文件\n## 已完成进度\n已读 3 个大文件\n## 下一步\n保持结论"
+                    return summary, nil, { output = { { role = "assistant", content = summary } }, calls = {} }
+                end
+                step = step + 1
+                if step <= 3 then
+                    local call = {
+                        type = "function_call",
+                        call_id = "big_" .. step,
+                        name = "read_file",
+                        arguments = '{"path":"big.txt"}',
+                    }
+                    return "", nil, { output = { call }, calls = { call } }
+                end
+                return "简明最终报告：已完成 3 个大文件分析。", nil, {
+                    output = { { role = "assistant", content = "简明最终报告：已完成 3 个大文件分析。" } },
+                    calls = {},
+                }
+            end,
+        })
+        h.runtime.read_only_tool = function()
+            return { ok = true, content = big_blob }
+        end
+
+        local rb = h.Subagent.dispatch("spawn", { title = "大上下文压缩存档", prompt = "分析 3 个大文件" }, h.runtime, h.parent_run)
+        luassert.is_true(rb.ok)
+        h.pump()
+
+        local big_task = h.parent_run.scheduler.tasks[rb.task_id]
+        luassert.are.equal("completed", big_task.status)
+        luassert.are.equal(1, compact_called)
+        luassert.is_true(big_task.resumable)
+        local loaded = assert(h.TaskFiles.load_context(root, "u1", "sess-sub", rb.task_id, 1))
+        luassert.is_true(#loaded >= 2)
+
+        -- 2. 默认 100 步允许超过 20 步（实测 25 步）完整跑完不触发收尾；max_steps = 0 关闭步数上限
+        scope:restore()
+        scope = nil
+        local deep_step = 0
+        local h_deep = setup_harness({
+            llm_handler = function()
+                deep_step = deep_step + 1
+                if deep_step <= 25 then
+                    local call = {
+                        type = "function_call",
+                        call_id = "deep_" .. deep_step,
+                        name = "read_file",
+                        arguments = '{"path":"a.txt"}',
+                    }
+                    return "", nil, { output = { call }, calls = { call } }
+                end
+                return "25 步深度调研完成", nil, {
+                    output = { { role = "assistant", content = "25 步深度调研完成" } },
+                    calls = {},
+                }
+            end,
+        })
+        h_deep.runtime.read_only_tool = function() return { ok = true, content = "ok" } end
+        local rd = h_deep.Subagent.dispatch("spawn", { title = "25步深度调研", prompt = "深度分析" }, h_deep.runtime,
+            h_deep.parent_run)
+        luassert.is_true(rd.ok)
+        h_deep.pump()
+        luassert.are.equal("completed", h_deep.parent_run.scheduler.tasks[rd.task_id].status)
+        luassert.are.equal(26, deep_step)
+        luassert.is_truthy(h_deep.captured_requests[26].options and h_deep.captured_requests[26].options.tools)
+
+        scope:restore()
+        scope = nil
+        local unlim_step = 0
+        local h_unlim = setup_harness({
+            max_steps = 0,
+            llm_handler = function()
+                unlim_step = unlim_step + 1
+                if unlim_step <= 3 then
+                    local call = {
+                        type = "function_call",
+                        call_id = "u_" .. unlim_step,
+                        name = "read_file",
+                        arguments = '{"path":"a.txt"}',
+                    }
+                    return "", nil, { output = { call }, calls = { call } }
+                end
+                return "关闭步数上限完成", nil, {
+                    output = { { role = "assistant", content = "关闭步数上限完成" } },
+                    calls = {},
+                }
+            end,
+        })
+        h_unlim.runtime.read_only_tool = function() return { ok = true, content = "ok" } end
+        local ru = h_unlim.Subagent.dispatch("spawn", { title = "无上限", prompt = "测试" }, h_unlim.runtime, h_unlim
+            .parent_run)
+        luassert.is_true(ru.ok)
+        h_unlim.pump()
+        luassert.are.equal("completed", h_unlim.parent_run.scheduler.tasks[ru.task_id].status)
+        luassert.are.equal(4, unlim_step)
     end)
 end)

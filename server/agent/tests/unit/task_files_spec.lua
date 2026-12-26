@@ -87,7 +87,8 @@ describe("agent.task_files 任务目录固化、空数组保真、分叉复制�
         luassert.is_truthy(read_back:find("256 KiB", 1, true))
     end)
 
-    it("宿主机上下文快照保留空数组（reasoning.summary=[]），拒绝 source=app 与超 1 MiB 写入", function()
+    it("宿主机上下文快照保留空数组（reasoning.summary=[]），拒绝 source=app 与超 4 MiB 写入", function()
+        luassert.are.equal(4 * 1024 * 1024, TaskFiles.MAX_CONTEXT_BYTES)
         local strict = cjson.new()
         strict.decode_array_with_array_mt(true)
 
@@ -143,7 +144,7 @@ describe("agent.task_files 任务目录固化、空数组保真、分叉复制�
         luassert.is_nil(spoofed)
         luassert.is_truthy(spoof_err)
 
-        -- 超过 1 MiB 返回 false, "context_too_large" 且不写盘（任务本身仍可判成功并标 resumable=false）
+        -- 超过 4 MiB 返回 false, "context_too_large" 且不写盘（任务本身仍可判成功并标 resumable=false）
         local oversize_ok, oversize_reason = TaskFiles.save_context(root, "alice", "sess-1", "sub-big", 1, {
             { role = "user", content = string.rep("x", TaskFiles.MAX_CONTEXT_BYTES + 4096), source = "user" },
         })

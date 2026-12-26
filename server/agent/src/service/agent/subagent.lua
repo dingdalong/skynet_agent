@@ -8,7 +8,7 @@ local TaskFiles = require("agent.task_files")
 local Tools = require("agent.tools")
 local Usage = require("agent.usage")
 
-local DEFAULT_MAX_STEPS = 20
+local DEFAULT_MAX_STEPS = 100
 local MAX_PROMPT_BYTES = 20000
 local MAX_TITLE_BYTES = 128
 local MAX_SUMMARY_BYTES = 1536
@@ -26,7 +26,7 @@ local function resolve_max_steps()
         and type(cfg.agent) == "table"
         and type(cfg.agent.tasks) == "table"
         and cfg.agent.tasks.subagent_max_steps or nil
-    if math.type(steps) == "integer" and steps >= 1 and steps <= 100 then
+    if math.type(steps) == "integer" and steps >= 0 and steps <= 500 then
         return steps
     end
     return DEFAULT_MAX_STEPS
@@ -210,7 +210,9 @@ function Subagent.dispatch(mode, params, runtime, parent_run)
         turn_count = next_turn,
         output_path = "",
         resumable = false,
-    }, function(_scheduled_task, child_run)
+    }, function(scheduled_task, child_run)
+        local has_checkpoint = false
+        local checkpoint_published = false
         local sub_options = {
             workspace = runtime.root or "/workspace",
             session_id = session_id,
@@ -230,6 +232,21 @@ function Subagent.dispatch(mode, params, runtime, parent_run)
             prompt_mode = "subagent",
             max_steps = max_steps,
             initial_history = initial_history,
+            on_step_complete = function(step_messages)
+                if child_run.cancelled then return end
+                local ok_save = TaskFiles.save_context(
+                    workspace_root, user_id, session_id, task_id, next_turn,
+                    Compaction.saved_context(step_messages)
+                )
+                if ok_save then
+                    has_checkpoint = true
+                    if not checkpoint_published then
+                        checkpoint_published = true
+                        scheduled_task.resumable = true
+                        scheduler:_publish_task(scheduled_task)
+                    end
+                end
+            end,
             refresh_llm_for_retry = type(parent_session.refresh_llm_for_retry) == "function"
                 and function(target_agent)
                     return parent_session:refresh_llm_for_retry(target_agent, "subagent")
@@ -248,33 +265,59 @@ function Subagent.dispatch(mode, params, runtime, parent_run)
 
         local reply, chat_err = sub_agent:chat(prompt_text, function() end, child_run)
 
-        -- 汇总子智能体 Token 消耗进主任务 run.usage（分用途 usage_daily 已由 Base:stream 按 subagent 记入）。
-        if type(child_run.usage) == "table" then
-            parent_run.usage = Usage.add(parent_run.usage, child_run.usage)
-        end
-
         if child_run.cancelled then
+            if type(child_run.usage) == "table" then
+                parent_run.usage = Usage.add(parent_run.usage, child_run.usage)
+            end
             return {
                 status = parent_run.cancelled and enum.task_status.interrupted or enum.task_status.cancelled,
                 output_path = "",
-                resumable = false,
+                resumable = has_checkpoint,
             }
         end
         if reply == nil then
+            if type(child_run.usage) == "table" then
+                parent_run.usage = Usage.add(parent_run.usage, child_run.usage)
+            end
             return {
                 status = enum.task_status.failed,
                 output_path = "",
                 error = Run.reason(chat_err),
-                resumable = false,
+                resumable = has_checkpoint,
             }
         end
 
         -- 写入按轮不可变报告（上限 256 KiB）
         local written_rel = TaskFiles.write_report(project_root, session_id, task_id, next_turn, reply, workspace_root)
 
-        -- 原样保存完整上下文（零 Base64、保留 reasoning 空数组与 project 规则）；超 1 MiB 仍算成功，仅标 resumable=false。
+        -- 原样保存完整上下文（零 Base64、保留 reasoning 空数组与 project 规则）；
+        -- 超 4 MiB 时先触发自带 Compaction 压缩一次再尝试落盘，仍超限则标 resumable=false（任务仍判 completed）。
         local saved_items = Compaction.saved_context(sub_agent.messages)
-        local ctx_ok = TaskFiles.save_context(workspace_root, user_id, session_id, task_id, next_turn, saved_items)
+        local ctx_ok, ctx_err = TaskFiles.save_context(
+            workspace_root, user_id, session_id, task_id, next_turn, saved_items
+        )
+        if not ctx_ok and ctx_err == "context_too_large" and not child_run.cancelled then
+            local compact_outcome = Compaction.run(sub_agent, sub_agent.messages, {
+                run = child_run,
+                at_turn_start = true,
+                mode = "proactive",
+                tools_specs = readonly_registry.specs,
+                request_options = { tools = readonly_registry.specs, parallel_tool_calls = true },
+                current_run_id = child_run.id,
+            })
+            if compact_outcome.status == "completed" and type(compact_outcome.messages) == "table" then
+                sub_agent.messages = compact_outcome.messages
+                ctx_ok = TaskFiles.save_context(
+                    workspace_root, user_id, session_id, task_id, next_turn,
+                    Compaction.saved_context(sub_agent.messages)
+                )
+            end
+        end
+
+        -- 汇总子智能体全轮（含存前压缩）Token 消耗进主任务 run.usage。
+        if type(child_run.usage) == "table" then
+            parent_run.usage = Usage.add(parent_run.usage, child_run.usage)
+        end
 
         return {
             status = enum.task_status.completed,

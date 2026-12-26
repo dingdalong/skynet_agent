@@ -272,6 +272,10 @@ function Scheduler.format_notification(event)
     if type(event.error) == "string" and event.error ~= "" then
         lines[#lines + 1] = "错误：" .. truncate_text(event.error, 512)
     end
+    if event.kind == enum.task_kind.subagent and event.resumable == true
+        and event.status ~= enum.task_status.completed then
+        lines[#lines + 1] = "断点续跑：可用（已保存至中断前最近完成步骤，可调用 message_subagent 传入 task_id 续跑）"
+    end
     local summary = truncate_text(event.summary or "", MAX_SUMMARY_BYTES)
     if summary ~= "" then
         lines[#lines + 1] = "摘要："
@@ -294,7 +298,11 @@ function Scheduler.build_interruption_reminder(tasks)
         local kind = tostring(task.kind or "")
         local status = tostring(task.status or enum.task_status.interrupted)
         local path = (type(task.output_path) == "string" and task.output_path ~= "") and task.output_path or "(无)"
-        lines[#lines + 1] = string.format("- task_id=%s kind=%s status=%s output_path=%s", tid, kind, status, path)
+        local resumable_note = (kind == enum.task_kind.subagent
+                and (task.resumable == true or (type(task.card) == "table" and task.card.resumable == true)))
+            and " resumable=true" or ""
+        lines[#lines + 1] = string.format("- task_id=%s kind=%s status=%s output_path=%s%s",
+            tid, kind, status, path, resumable_note)
     end
     return table.concat(lines, "\n")
 end
@@ -386,6 +394,7 @@ function Scheduler:launch(spec, worker_fn)
                     task.output_path = result.output_path
                 end
                 if result.exit_code ~= nil then task.exit_code = result.exit_code end
+                if result.resumable ~= nil then task.resumable = result.resumable == true end
             end
             task.error = task.error or (self.run.cancelled and "主任务已中断" or "任务已取消")
         elseif not ok then
@@ -422,6 +431,7 @@ function Scheduler:launch(spec, worker_fn)
                 summary = truncate_text(task.summary, MAX_SUMMARY_BYTES),
                 exit_code = task.exit_code,
                 error = task.error,
+                resumable = task.resumable == true,
                 time = task.finished_at,
             }
             event.content = Scheduler.format_notification(event)

@@ -23,7 +23,7 @@ defaults.agent = {
     tasks = {
         max_active_tasks = 5,
         max_background_commands = 3,
-        subagent_max_steps = 20,
+        subagent_max_steps = 100,
     },
     max_message_length = 20000,
     session_title_length = 24,

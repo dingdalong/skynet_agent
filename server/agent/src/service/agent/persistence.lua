@@ -721,6 +721,7 @@ local function apply(s, state, kind, d)
                     status = card.status,
                     output_path = card.output_path,
                     turn_count = card.turn_count,
+                    resumable = card.resumable == true,
                     card = card,
                 }
                 state.tasks[tid] = tracked
@@ -730,6 +731,7 @@ local function apply(s, state, kind, d)
                 tracked.status = card.status
                 tracked.output_path = card.output_path
                 tracked.turn_count = card.turn_count
+                tracked.resumable = card.resumable == true
                 tracked.card = card
             end
             s.updated_at = math.tointeger(d.time) or s.updated_at

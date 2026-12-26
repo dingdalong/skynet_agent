@@ -63,7 +63,7 @@ function Schema.validate(config, loader)
     loader.integer_field(tasks.max_background_commands, "agent.tasks.max_background_commands", 1, 10)
     assert(tasks.max_background_commands <= tasks.max_active_tasks,
         "agent.tasks.max_background_commands 不能大于 agent.tasks.max_active_tasks")
-    loader.integer_field(tasks.subagent_max_steps, "agent.tasks.subagent_max_steps", 1, 100)
+    loader.integer_field(tasks.subagent_max_steps, "agent.tasks.subagent_max_steps", 0, 500)
     local llm = loader.table_field(agent.llm, "agent.llm")
     loader.integer_field(llm.request_timeout_ticks, "agent.llm.request_timeout_ticks", 1)
     loader.integer_field(llm.stream_idle_timeout_ms, "agent.llm.stream_idle_timeout_ms", 0, 600000)

@@ -45,8 +45,9 @@ local CHECKPOINT_TOOLS = {
 ---@field project_name string?
 ---@field llm_purpose string? 默认 "main"，子智能体传 "subagent"
 ---@field prompt_mode "main"|"subagent"|nil 提示词装配模式
----@field max_steps integer? 可选最大工具步数上限（子智能体默认 20）
+---@field max_steps integer? 可选最大工具步数上限（0 表示不限制，子智能体默认 100）
 ---@field initial_history llm.Message[]? 追问时接在 source=="app" 前缀之后的还原历史
+---@field on_step_complete (fun(messages: llm.Message[], step_count: integer, summary: table))? 步末全部工具结果落库并追加后回调
 ---@field refresh_llm_for_retry (fun(target_agent: agent, purpose: string): llm.Config?, agent.Error?)?
 
 local Agent = class()
@@ -531,7 +532,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
         end
 
         step_count = step_count + 1
-        if max_steps and step_count > max_steps and not wrap_up_mode then
+        if max_steps and max_steps > 0 and step_count > max_steps and not wrap_up_mode then
             wrap_up_mode = true
             messages[#messages + 1] = {
                 role = "developer",
@@ -653,6 +654,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
             self.messages, self.project_loaded = messages, project_loaded
             local context = { user_input = latest_user_input, history = messages }
             local failed_call_name = nil
+            local step_tools = {}
             for _, batch in ipairs(partition_tool_batches(self.tools, response.calls)) do
                 if not run.cancelled and failed_call_name then
                     -- 前序独占操作未成功（失败或被拒绝），跳过本轮剩余工具调用并交回模型决策。
@@ -667,12 +669,26 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
                             skipped = true,
                             error = skip_reason,
                         }, run, messages, project_root)
+                        step_tools[#step_tools + 1] = {
+                            name = call.name,
+                            status = "cancelled",
+                            failed = true,
+                            error = skip_reason,
+                        }
                     end
                 elseif batch.parallel and #batch.calls > 1 then
                     run.stage = "execute_tool"
                     local records, results = execute_parallel_batch(self, batch.calls, context, run, tool_position)
                     for index, call in ipairs(batch.calls) do
-                        commit_tool_result(call, records[index], results[index], run, messages, project_root)
+                        local rec, res = records[index], results[index]
+                        commit_tool_result(call, rec, res, run, messages, project_root)
+                        step_tools[#step_tools + 1] = {
+                            name = call.name,
+                            status = rec and rec.status or "completed",
+                            failed = exclusive_tool_failed(rec, res),
+                            error = (rec and rec.error)
+                                or (type(res) == "table" and type(res.error) == "string" and res.error or nil),
+                        }
                     end
                 else
                     local call = batch.calls[1]
@@ -690,6 +706,13 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
                         result = self.tools:execute(call, context, run, record)
                     end
                     commit_tool_result(call, record, result, run, messages, project_root)
+                    step_tools[#step_tools + 1] = {
+                        name = call.name,
+                        status = record and record.status or "completed",
+                        failed = exclusive_tool_failed(record, result),
+                        error = (record and record.error)
+                            or (type(result) == "table" and type(result.error) == "string" and result.error or nil),
+                    }
                     local aborts_batch = type(self.tools.aborts_batch_on_error) ~= "function"
                         or self.tools:aborts_batch_on_error(call.name)
                     if not run.cancelled and not batch.parallel and aborts_batch
@@ -702,6 +725,14 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
                 return nil, Run.error("llm_cancelled", "用户已取消生成")
             end
             run.context_tokens = self:estimate_context_tokens(messages)
+            self.messages, self.project_loaded = messages, project_loaded
+            if self.options and type(self.options.on_step_complete) == "function" then
+                pcall(self.options.on_step_complete, messages, step_count, {
+                    step = step_count,
+                    tools = step_tools,
+                    at = os.time(),
+                })
+            end
             inject_pending_events_and_steers()
         end
     end
