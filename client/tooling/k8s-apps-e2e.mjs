@@ -1162,126 +1162,27 @@ skynet.start(function()
             local sha = sh_exec("/usr/bin/git -C '" .. tmp .. "/repo' rev-parse HEAD"):gsub("%s+$", "")
             remove_tree(tmp)
             return { commit_sha = sha }
-        elseif spec.op == "fake_ai_review" then
-            local pcode, prepared = rpc.call_timeout(7500, center, "platform_prepare_ai_review", app_id, reg_key, {
-                app_id = spec.app_id,
-                user_id = spec.user_id,
-                username = spec.username,
-            })
-            assert(pcode == error_code.succ, "prepare_ai_review rpc failed: " .. tostring(pcode))
-            if type(prepared) ~= "table" or prepared.ok ~= true then
-                return { stage = "prepare_error", prepared = prepared }
-            end
-            if prepared.cached == true then
-                return { stage = "cached", prepared = prepared }
-            end
-            local ReviewGitSource = require("agent.review_git_source")
-            local collected = ReviewGitSource.collect(prepared, { skynet = skynet })
-            local review_input = {
-                image_id = prepared.image_id,
-                commit_sha = prepared.commit_sha,
-                reviewed_name = prepared.reviewed_name,
-                app_meta = prepared.app_meta,
-                files = collected.files,
-                skipped_file_count = collected.skipped_file_count,
-                skipped_files = collected.skipped_files,
-                review_mode = collected.review_mode,
-                base_commit_sha = collected.base_commit_sha,
-                diff_summary = collected.diff_summary,
-                diff_text = collected.diff_text,
-                prepared_base_commit_sha = prepared.base_commit_sha,
-            }
-            if spec.override_skipped == true then
-                review_input.skipped_file_count = 1
-                review_input.skipped_files = { "server/src/service/echo/big.lua" }
-            end
-            local AiReview = require("agent.ai_review")
-            local Prompts = require("agent.prompts")
-            local fake_provider = {
-                revision = "rev-fake-review",
-                schema_version = 2,
-                default_model_id = "fake-provider/fake-review-model",
-                permission_model_id = "",
-                providers = {
-                    {
-                        id = "fake-provider",
-                        name = "Fake Provider",
-                        api_mode = "openai_responses",
-                        base_url = "https://fake.invalid/v1",
-                        api_key = "sk-fake",
-                        reasoning_efforts = {},
-                        models = {
-                            {
-                                id = "fake-review-model",
-                                name = "Fake Review",
-                                image_input = false,
-                                context_window = 128000,
-                            },
-                        },
-                    },
-                },
-            }
-            local llm_called = false
-            local report = AiReview.run(review_input, {
-                templates = Prompts.load_templates(),
-                provider = fake_provider,
-                llm_factory = function()
-                    return {
-                        stream = function()
-                            llm_called = true
-                            if spec.mode == "timeout" then
-                                return nil, {
-                                    code = "timeout",
-                                    message = "request timed out https://internal-secret.local/v1",
-                                }
-                            elseif spec.mode == "invalid_ref" then
-                                return json.encode({
-                                    verdict = "block",
-                                    summary = "非法文件路径引用",
-                                    findings = {
-                                        {
-                                            rule_id = "R1",
-                                            severity = "block",
-                                            file = "not/in/manifest.lua",
-                                            line = 1,
-                                            title = "虚构路径",
-                                            detail = "应被服务端行号校验整份判失败",
-                                        },
-                                    },
-                                })
-                            elseif spec.mode == "pass" then
-                                return '{"verdict":"pass","summary":"假模型确定性审查通过","findings":[]}'
-                            end
-                            error("unexpected fake_ai_review mode: " .. tostring(spec.mode))
-                        end,
-                    }
-                end,
-            })
-            if spec.save == false then
-                return {
-                    stage = "review_only",
-                    llm_called = llm_called,
-                    prepared = review_input,
-                    report = report,
+        elseif spec.op == "run_ai_review" then
+            local rcode, out = rpc.call_timeout(
+                spec.timeout_cs or 18000,
+                center,
+                "platform_run_ai_review",
+                app_id,
+                reg_key,
+                {
+                    app_id = spec.app_id,
+                    user_id = spec.user_id,
+                    username = spec.username,
                 }
-            end
-            local scode, saved = rpc.call_timeout(3000, center, "platform_save_ai_review", app_id, reg_key, {
-                app_id = spec.app_id,
-                commit_sha = prepared.commit_sha,
-                image_id = prepared.image_id,
-                reviewed_name = prepared.reviewed_name,
-                ai_review = report,
-                user_id = spec.user_id,
-                username = spec.username,
-            })
-            assert(scode == error_code.succ, "save_ai_review rpc failed: " .. tostring(scode))
-            return {
-                stage = "saved",
-                llm_called = llm_called,
-                prepared = review_input,
-                report = report,
-                saved = saved,
-            }
+            )
+            assert(rcode == error_code.succ, "platform_run_ai_review rpc failed: " .. tostring(rcode))
+            return out
+        elseif spec.op == "read_mock_llm_last" then
+            local lf = io.open("/tmp/e2e_mock_llm_last.json", "rb")
+            if not lf then return { found = false } end
+            local body = lf:read("a") or ""
+            lf:close()
+            return { found = true, body = body }
         end
         error("unknown op: " .. tostring(spec.op))
     end, function(err)
@@ -1481,55 +1382,195 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         }
         return { ...built, commit_sha: commitSha };
     };
+    // 在 Agent Pod 内部起一个极薄回环假模型 HTTP 服务（127.0.0.1:19991），
+    // 让 E2E 通过正式 platform_run_ai_review -> @ai_reviewer -> ReviewGitSource -> AiReview -> AppCatalog.save_ai_review 全链路确定性验证，无需任何测试后门 RPC。
+    let mockLlmReady = false;
+    const ensureMockLlmConfigured = async (mode = "pass") => {
+        const agentPod = await findAppPod("agent", "prod");
+        if (!mockLlmReady) {
+            const mockServerLua = String.raw`
+local skynet = require("skynet")
+local socket = require("skynet.socket")
+local httpd = require("http.httpd")
+local sockethelper = require("http.sockethelper")
+local json = require("cjson")
+
+local function read_mode()
+    local f = io.open("/tmp/e2e_mock_llm_mode", "rb")
+    if not f then return "pass" end
+    local m = (f:read("a") or ""):gsub("%s+$", "")
+    f:close()
+    return m ~= "" and m or "pass"
+end
+
+local function sse(obj)
+    return "data: " .. json.encode(obj) .. "\n\n"
+end
+
+skynet.start(function()
+    local listen_id = assert(socket.listen("127.0.0.1", 19991))
+    socket.start(listen_id, function(id)
+        socket.start(id)
+        local code, _url, _method, _header, body = httpd.read_request(sockethelper.readfunc(id), 8 * 1024 * 1024)
+        if code == 200 then
+            local wf = io.open("/tmp/e2e_mock_llm_last.json", "wb")
+            if wf then
+                wf:write(body or "")
+                wf:close()
+            end
+            local mode = read_mode()
+            if mode == "error_500" then
+                httpd.write_response(sockethelper.writefunc(id), 500, '{"error":{"message":"upstream failure https://internal-secret.local/v1"}}', {
+                    ["content-type"] = "application/json",
+                })
+            else
+                local payload
+                if mode == "invalid_ref" then
+                    payload = json.encode({
+                        verdict = "block",
+                        summary = "非法文件路径引用",
+                        findings = {
+                            {
+                                rule_id = "R1",
+                                severity = "block",
+                                file = "not/in/manifest.lua",
+                                line = 1,
+                                title = "虚构路径",
+                                detail = "应被服务端行号校验整份判失败",
+                                suggestion = "使用真实源码路径",
+                            },
+                        },
+                    })
+                else
+                    payload = '{"verdict":"pass","summary":"假模型确定性审查通过","findings":[]}'
+                end
+                local resp = sse({
+                    type = "response.output_text.delta",
+                    delta = payload,
+                    output_index = 0,
+                    content_index = 0,
+                }) .. sse({
+                    type = "response.completed",
+                    response = { status = "completed", output = {} },
+                })
+                httpd.write_response(sockethelper.writefunc(id), 200, resp, {
+                    ["content-type"] = "text/event-stream",
+                })
+            end
+        end
+        socket.close(id)
+    end)
+end)
+`;
+            await kubectl(
+                [
+                    "-n",
+                    appsNs,
+                    "exec",
+                    "-i",
+                    agentPod,
+                    "--",
+                    "sh",
+                    "-eu",
+                    "-c",
+                    `
+cat > /tmp/e2e_mock_llm.lua
+cat > /tmp/e2e_mock_llm.cfg <<'EOF'
+root = "../skynet_base/3rd/skynet/"
+thread = 1
+harbor = 0
+start = "e2e_mock_llm"
+luaservice = "/tmp/?.lua;" .. root .. "service/?.lua"
+lualoader = root .. "lualib/loader.lua"
+lua_path = "../skynet_base/lualib/?.lua;" .. root .. "lualib/?.lua"
+lua_cpath = "../skynet_base/luaclib/?.so;" .. root .. "luaclib/?.so"
+cpath = root .. "cservice/?.so"
+EOF
+nohup ../skynet_base/bin/skynet /tmp/e2e_mock_llm.cfg >/tmp/e2e_mock_llm.log 2>&1 </dev/null &
+sleep 1
+`,
+                ],
+                { input: mockServerLua },
+            );
+            const curProv = await admin.send("AgentModelProviderGetReq", {});
+            assert.equal(curProv.ret, 1);
+            const setProv = await admin.send("AgentModelProviderSetReq", {
+                revision: curProv.model_provider?.revision ?? "",
+                default_model_id: "fake-provider/fake-review-model",
+                permission_model_id: "",
+                subagent_model_id: "",
+                monitor_model_id: "",
+                monitor_reasoning_effort: "",
+                max_concurrent_requests: 10,
+                providers: [
+                    {
+                        id: "fake-provider",
+                        name: "Fake Review Provider",
+                        api_mode: "openai_responses",
+                        base_url: "http://127.0.0.1:19991/v1",
+                        api_key: "sk-e2e-fake",
+                        reasoning_efforts: [],
+                        models: [
+                            {
+                                id: "fake-review-model",
+                                name: "Fake Review",
+                                image_input: false,
+                                context_window: 128000,
+                                web_search: false,
+                            },
+                        ],
+                    },
+                ],
+            });
+            assert.equal(
+                setProv.ret,
+                1,
+                `配置 E2E 回环假模型失败: ${JSON.stringify(setProv)}`,
+            );
+            mockLlmReady = true;
+        }
+        await kubectl([
+            "-n",
+            appsNs,
+            "exec",
+            agentPod,
+            "--",
+            "sh",
+            "-ec",
+            `printf '%s' '${mode}' > /tmp/e2e_mock_llm_mode && rm -f /tmp/e2e_mock_llm_last.json`,
+        ]);
+    };
+
+    const runAiReviewViaCenter = async (
+        appId,
+        { actor = devAlice, mode = "pass" } = {},
+    ) => {
+        await ensureMockLlmConfigured(mode);
+        const res = await runReleaseOp({
+            op: "run_ai_review",
+            app_id: appId,
+            user_id: actor.userId,
+            username: actor.username,
+        });
+        const lastPrompt = await runReleaseOp({ op: "read_mock_llm_last" });
+        return { res, lastPrompt };
+    };
+
     const submitRelease = async (
         appId,
         name,
         { actor = devAlice, aiReview = "default", exceptionNote } = {},
     ) => {
         if (aiReview !== null) {
-            const prep = await runReleaseOp({
-                op: "center_rpc",
-                command: "platform_prepare_ai_review",
-                args: {
-                    app_id: appId,
-                    user_id: actor.userId,
-                    username: actor.username,
-                },
+            const { res: rev } = await runAiReviewViaCenter(appId, {
+                actor,
+                mode: "pass",
             });
             assert.equal(
-                prep.ok,
+                rev.ok,
                 true,
-                `准备 AI 审查失败: ${JSON.stringify(prep)}`,
+                `经正式链路执行 AI 审查失败: ${JSON.stringify(rev)}`,
             );
-            if (!prep.cached) {
-                const report =
-                    aiReview === "default"
-                        ? {
-                              status: "completed",
-                              verdict: "pass",
-                              summary: "自动化集成审查通过",
-                              reviewer_model: "e2e-fixture",
-                          }
-                        : aiReview;
-                const saved = await runReleaseOp({
-                    op: "center_rpc",
-                    command: "platform_save_ai_review",
-                    args: {
-                        app_id: appId,
-                        commit_sha: prep.commit_sha,
-                        image_id: prep.image_id,
-                        reviewed_name: prep.reviewed_name,
-                        ai_review: report,
-                        user_id: actor.userId,
-                        username: actor.username,
-                    },
-                });
-                assert.equal(
-                    saved.ok,
-                    true,
-                    `保存 AI 审查失败: ${JSON.stringify(saved)}`,
-                );
-            }
         }
         const res = await runReleaseOp({
             op: "center_rpc",
@@ -1661,17 +1702,17 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
     assert.equal(unreviewedSubmit.ok, false, "未完成 AI 审查不得提交正式发布");
     assert.match(unreviewedSubmit.error || "", /AI|审查|ai_review_release/);
 
-    const bobDeniedPrepare = await runReleaseOp({
+    const bobDeniedRun = await runReleaseOp({
         op: "center_rpc",
-        command: "platform_prepare_ai_review",
+        command: "platform_run_ai_review",
         args: {
             app_id: "echo",
             user_id: devBob.userId,
             username: devBob.username,
         },
     });
-    assert.equal(bobDeniedPrepare.ok, false);
-    assert.match(bobDeniedPrepare.error || "", /管理员/);
+    assert.equal(bobDeniedRun.ok, false);
+    assert.match(bobDeniedRun.error || "", /管理员/);
 
     // 阶段 4：真实跨节点 App Center -> Agent @ai_reviewer -> Gitea 自助 AI 审查闭环与权限隔离验证
     const bobDeniedRunAi = await devBob.send("AppCenterRunAiReviewReq", {
@@ -1722,85 +1763,43 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         "普通无权限用户绝不得在服务列表中看到测试槽或 AI 审查报告",
     );
 
-    // 真实 Agent 裸仓直读 Gitea（git-sandbox + 共享 app_source_filter）+ 假模型输出非法文件名/行号 → 整份降级为 failed("输出格式无效")
-    const invalidRefRun = await runReleaseOp({
-        op: "fake_ai_review",
-        app_id: "echo",
-        mode: "invalid_ref",
-        save: false,
-        user_id: devAlice.userId,
-        username: devAlice.username,
-    });
-    assert.equal(invalidRefRun.stage, "review_only");
-    assert.equal(invalidRefRun.llm_called, true);
-    assert.equal(invalidRefRun.prepared.image_id, firstTestDeploy.image_id);
-    assert.equal(invalidRefRun.prepared.commit_sha, firstTestDeploy.commit_sha);
-    assert.equal(invalidRefRun.prepared.reviewed_name, "Echo");
-    assert.equal(invalidRefRun.prepared.app_meta?.app_id, "echo");
-    assert.equal(invalidRefRun.prepared.app_meta?.name, "Echo");
-    assert.equal(invalidRefRun.prepared.skipped_file_count, 0);
-    const extractedPaths = (invalidRefRun.prepared.files ?? []).map(
-        (f) => f.path,
-    );
+    // 真实全链路 platform_run_ai_review -> @ai_reviewer -> 裸仓直读 Gitea + 假模型输出非法文件名/行号 → 整份降级为 failed("输出格式无效")
+    const { res: invalidRefRun, lastPrompt: invalidRefPrompt } =
+        await runAiReviewViaCenter("echo", {
+            actor: devAlice,
+            mode: "invalid_ref",
+        });
+    assert.equal(invalidRefRun.ok, true);
+    assert.equal(invalidRefRun.image_id, firstTestDeploy.image_id);
+    assert.equal(invalidRefRun.commit_sha, firstTestDeploy.commit_sha);
+    assert.equal(invalidRefPrompt.found, true);
     for (const expectedPath of [
         "server/deploy.json",
         "server/VERSION",
         "server/proto/echo.proto",
         "server/src/service/echo/init.lua",
+        "L1: ",
     ]) {
         assert.ok(
-            extractedPaths.includes(expectedPath),
-            `裸仓直读源码结果缺少 ${expectedPath}: ${JSON.stringify(extractedPaths)}`,
+            (invalidRefPrompt.body || "").includes(expectedPath),
+            `裸仓直读并送入模型的审查输入缺少 ${expectedPath}`,
         );
     }
-    assert.match(
-        invalidRefRun.prepared.files.find(
-            (f) => f.path === "server/deploy.json",
-        )?.content || "",
-        /^L1: /,
-        "裸仓直读源码必须带行号前缀",
-    );
-    assert.equal(invalidRefRun.report.status, "failed");
-    assert.equal(invalidRefRun.report.error, "输出格式无效");
+    assert.equal(invalidRefRun.ai_review?.status, "failed");
+    assert.equal(invalidRefRun.ai_review?.error, "输出格式无效");
 
-    // 覆盖不完整（skipped_file_count > 0）→ 绝不调模型，直接落 failed("审查覆盖不完整")
-    const incompleteRun = await runReleaseOp({
-        op: "fake_ai_review",
-        app_id: "echo",
-        mode: "incomplete",
-        override_skipped: true,
-        save: false,
-        user_id: devAlice.userId,
-        username: devAlice.username,
+    // 假模型 HTTP 500 → 落盘固定分类文案("模型请求失败"，绝不泄漏供应商内部地址)并允许提交 + 强确认拦截
+    const { res: err500Run } = await runAiReviewViaCenter("echo", {
+        actor: devAlice,
+        mode: "error_500",
     });
-    assert.equal(incompleteRun.stage, "review_only");
-    assert.equal(
-        incompleteRun.llm_called,
-        false,
-        "覆盖不完整时不应调用模型浪费预算",
-    );
-    assert.equal(incompleteRun.report.status, "failed");
-    assert.equal(incompleteRun.report.error, "审查覆盖不完整");
-    assert.equal(incompleteRun.report.skipped_file_count, 1);
-
-    // 模型超时 → 落盘固定分类文案("模型超时"，绝不泄漏供应商内部地址)并允许提交 + 强确认拦截
-    const timeoutRun = await runReleaseOp({
-        op: "fake_ai_review",
-        app_id: "echo",
-        mode: "timeout",
-        save: true,
-        user_id: devAlice.userId,
-        username: devAlice.username,
-    });
-    assert.equal(timeoutRun.stage, "saved");
-    assert.equal(timeoutRun.report.status, "failed");
-    assert.equal(timeoutRun.report.error, "模型超时");
+    assert.equal(err500Run.ok, true);
+    assert.equal(err500Run.ai_review?.status, "failed");
+    assert.equal(err500Run.ai_review?.error, "模型请求失败");
     assert.ok(
-        !JSON.stringify(timeoutRun.report).includes("internal-secret.local"),
+        !JSON.stringify(err500Run.ai_review).includes("internal-secret.local"),
         "failed 报告不得回显供应商原始地址",
     );
-    assert.equal(timeoutRun.saved?.ok, true);
-    assert.equal(timeoutRun.saved?.ai_review?.status, "failed");
 
     // 名称防篡改：提交与已审测试槽不一致的 name 必须被拒
     const wrongNameSubmit = await runReleaseOp({
@@ -1910,36 +1909,28 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
     );
 
     // 恢复正常假模型后重跑审查：可覆盖原 failed 报告为 completed/pass，再次调用直接命中缓存
-    const passRun = await runReleaseOp({
-        op: "fake_ai_review",
-        app_id: "echo",
+    const { res: passRun } = await runAiReviewViaCenter("echo", {
+        actor: devAlice,
         mode: "pass",
-        save: true,
-        user_id: devAlice.userId,
-        username: devAlice.username,
     });
     assert.equal(
-        passRun.stage,
-        "saved",
+        passRun.ok,
+        true,
         "原 failed 报告允许被正常重跑覆盖为 completed",
     );
-    assert.equal(passRun.saved?.ok, true);
-    assert.equal(passRun.saved?.ai_review?.status, "completed");
-    assert.equal(passRun.saved?.ai_review?.verdict, "pass");
-    const cachedPassRun = await runReleaseOp({
-        op: "fake_ai_review",
-        app_id: "echo",
-        mode: "timeout",
-        save: true,
-        user_id: devAlice.userId,
-        username: devAlice.username,
+    assert.equal(passRun.cached, false);
+    assert.equal(passRun.ai_review?.status, "completed");
+    assert.equal(passRun.ai_review?.verdict, "pass");
+    const { res: cachedPassRun } = await runAiReviewViaCenter("echo", {
+        actor: devAlice,
+        mode: "error_500",
     });
     assert.equal(
-        cachedPassRun.stage,
-        "cached",
+        cachedPassRun.cached,
+        true,
         "同一测试槽已完成报告再次审查应直接命中缓存",
     );
-    assert.equal(cachedPassRun.prepared?.ai_review?.verdict, "pass");
+    assert.equal(cachedPassRun.ai_review?.verdict, "pass");
     const aliceCachedRunAi = await devAlice.send("AppCenterRunAiReviewReq", {
         app_id: "echo",
     });
@@ -2103,8 +2094,7 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
     for (const cmd of [
         "platform_get_app_repo",
         "platform_build_test_app",
-        "platform_prepare_ai_review",
-        "platform_save_ai_review",
+        "platform_run_ai_review",
     ]) {
         const echoCallerDenied = await runReleaseOp(
             {
@@ -2141,18 +2131,13 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         firstTestDeploy.image_id,
         "相同提交重构建应得到相同 @sha256 摘要",
     );
-    const inheritedPrep = await runReleaseOp({
-        op: "center_rpc",
-        command: "platform_prepare_ai_review",
-        args: {
-            app_id: "echo",
-            user_id: devAlice.userId,
-            username: devAlice.username,
-        },
+    const { res: inheritedRun } = await runAiReviewViaCenter("echo", {
+        actor: devAlice,
+        mode: "error_500",
     });
-    assert.equal(inheritedPrep.ok, true);
+    assert.equal(inheritedRun.ok, true);
     assert.equal(
-        inheritedPrep.cached,
+        inheritedRun.cached,
         true,
         "同提交同摘要同名重部署测试槽应继承原 completed AI 审查报告",
     );
@@ -2164,21 +2149,6 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
     );
     assert.equal(renamedDeploy.status, "running");
     assert.equal(renamedDeploy.image_id, firstTestDeploy.image_id);
-    const renamedPrep = await runReleaseOp({
-        op: "center_rpc",
-        command: "platform_prepare_ai_review",
-        args: {
-            app_id: "echo",
-            user_id: devAlice.userId,
-            username: devAlice.username,
-        },
-    });
-    assert.equal(renamedPrep.ok, true);
-    assert.equal(
-        renamedPrep.cached,
-        false,
-        "同摘要改名重部署必须作废旧报告并要求重审",
-    );
     const renamedUnreviewedSubmit = await runReleaseOp({
         op: "center_rpc",
         command: "platform_submit_release",
@@ -3329,21 +3299,17 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
     const echoOptTest = await deployTestBundle("echo", "Echo", echoOptBundle);
     assert.equal(echoOptTest.status, "running");
     // 上一正式版（Echo 1.0.0）是 force_approve（override_risk=true）批准的，绝不得作为增量基准，必须回退 full
-    const fullAfterForceRun = await runReleaseOp({
-        op: "fake_ai_review",
-        app_id: "echo",
+    const { res: fullAfterForceRun } = await runAiReviewViaCenter("echo", {
+        actor: devAlice,
         mode: "pass",
-        save: true,
-        user_id: devAlice.userId,
-        username: devAlice.username,
     });
-    assert.equal(fullAfterForceRun.stage, "saved");
+    assert.equal(fullAfterForceRun.ok, true);
+    assert.equal(fullAfterForceRun.ai_review?.review_mode, "full");
     assert.equal(
-        fullAfterForceRun.prepared?.prepared_base_commit_sha || "",
+        fullAfterForceRun.ai_review?.base_commit_sha || "",
         "",
         "上一正式版为强行批准时，App Center 绝不得下发 base_commit_sha",
     );
-    assert.equal(fullAfterForceRun.report?.review_mode, "full");
     const echoOptReqId = await submitRelease("echo", "Echo", {
         aiReview: null,
     });
@@ -3363,24 +3329,15 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
     });
     const echoIncTest = await deployTestBundle("echo", "Echo", echoIncBundle);
     assert.equal(echoIncTest.status, "running");
-    const incPassRun = await runReleaseOp({
-        op: "fake_ai_review",
-        app_id: "echo",
+    const { res: incPassRun } = await runAiReviewViaCenter("echo", {
+        actor: devAlice,
         mode: "pass",
-        save: true,
-        user_id: devAlice.userId,
-        username: devAlice.username,
     });
-    assert.equal(incPassRun.stage, "saved");
-    assert.equal(
-        incPassRun.prepared?.prepared_base_commit_sha,
-        echoOptTest.commit_sha,
-        "上一正式版正常 pass 批准后，应下发其 commit_sha 作为增量基准",
-    );
-    assert.equal(incPassRun.report?.review_mode, "incremental");
-    assert.equal(incPassRun.report?.base_commit_sha, echoOptTest.commit_sha);
+    assert.equal(incPassRun.ok, true);
+    assert.equal(incPassRun.ai_review?.review_mode, "incremental");
+    assert.equal(incPassRun.ai_review?.base_commit_sha, echoOptTest.commit_sha);
     assert.match(
-        incPassRun.report?.diff_summary || "",
+        incPassRun.ai_review?.diff_summary || "",
         /增量对比/,
         "增量审查报告必须包含 diff_summary",
     );

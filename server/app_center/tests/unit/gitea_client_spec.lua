@@ -200,12 +200,14 @@ describe("gitea_client 组织隔离、三类机器人归属核对、受保护 ma
                     return true, { status = 204, body = "" }
                 end
 
-                -- Packages（支持按 page & limit 真实分页）
-                local pkg_org = path:match("^/api/v1/packages/([^/?]+)%?")
-                if pkg_org and method == "GET" then
+                -- Packages（精确包路径 /api/v1/packages/{org}/container/{repo}?page=1&limit=50，仅返回目标应用版本）
+                local pkg_org, pkg_name = path:match("^/api/v1/packages/([^/]+)/container/([^/?]+)%?")
+                if pkg_org and pkg_name and method == "GET" then
                     local all = {}
                     for k, p in pairs(state.packages) do
-                        if p.org == pkg_org then all[#all + 1] = { key = k, pkg = p } end
+                        if p.org == pkg_org and p.type == "container" and p.name == pkg_name then
+                            all[#all + 1] = { key = k, pkg = p }
+                        end
                     end
                     table.sort(all, function(a, b) return a.key < b.key end)
                     local page = tonumber(path:match("[?&]page=(%d+)")) or 1
@@ -333,6 +335,17 @@ describe("gitea_client 组织隔离、三类机器人归属核对、受保护 ma
             "build-2"
         }
 
+        -- 缺少 org_id 时直接报错拒绝删除（即使仓库和机器人已 404，绝不得跳过组织核对误删 OCI 镜像）
+        local no_org_id = table.deep_copy(git_repo)
+        no_org_id.org_id = nil
+        assert.error_matches(function()
+            GiteaClient.remove_app_resources(cfg, no_org_id, { http = http })
+        end, "缺少 Gitea 组织归属 ID")
+        assert.is_table(state.packages["skynet-apps/notes:build-1"])
+        assert.is_table(state.packages["skynet-apps/notes:build-2"])
+        assert.is_table(state.repos["skynet-apps/notes"])
+        assert.is_table(state.users[git_repo.bot_username])
+
         -- 归属 repo_id 不一致时前置拦截：零删除，镜像包、仓库与机器人全部完好
         local wrong_repo = table.deep_copy(git_repo)
         wrong_repo.repo_id = 999999
@@ -392,6 +405,44 @@ describe("gitea_client 组织隔离、三类机器人归属核对、受保护 ma
         assert.is_nil(next(state.packages))
         assert.is_nil(state.repos["skynet-apps/many-imgs"])
         assert.is_nil(state.users[git_repo.bot_username])
+    end)
+
+    it("下架查询 OCI 镜像包返回 HTTP 200 非 JSON 或非列表结构时报错拒绝，绝不误判清空并删仓", function()
+        local state, http = new_fake_gitea()
+        local inst = GiteaClient.instance_hash("skynet-agent", "skynet-agent-core")
+        local git_repo = GiteaClient.provision_app_repo(cfg, "badjson", inst, nil, { http = http })
+        state.packages["skynet-apps/badjson:v1"] = {
+            org = "skynet-apps",
+            type = "container",
+            name = "badjson",
+            version = "v1",
+        }
+
+        local malformed_mode = "non_json"
+        local bad_pkg_http = {
+            request_json = function(req)
+                if req.method == "GET" and req.url:find("/api/v1/packages/", 1, true) then
+                    if malformed_mode == "non_json" then
+                        return true, { status = 200, body = "<html>proxy error</html>", json = nil }
+                    end
+                    return true, { status = 200, body = '{"error":"bad"}', json = { error = "bad" } }
+                end
+                return http.request_json(req)
+            end,
+        }
+        assert.error_matches(function()
+            GiteaClient.remove_app_resources(cfg, git_repo, { http = bad_pkg_http })
+        end, "非 JSON 响应")
+        assert.is_table(state.packages["skynet-apps/badjson:v1"])
+        assert.is_table(state.repos["skynet-apps/badjson"])
+        assert.is_table(state.users[git_repo.bot_username])
+
+        malformed_mode = "non_array"
+        assert.error_matches(function()
+            GiteaClient.remove_app_resources(cfg, git_repo, { http = bad_pkg_http })
+        end, "非法列表结构")
+        assert.is_table(state.packages["skynet-apps/badjson:v1"])
+        assert.is_table(state.repos["skynet-apps/badjson"])
     end)
 
     it("下架清理 OCI 镜像包时跨页扫描，短名应用不会被第 1 页同名片段包挤掉", function()

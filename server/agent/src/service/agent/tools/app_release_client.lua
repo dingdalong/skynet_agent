@@ -9,15 +9,11 @@ local CENTER_RPC_TIMEOUT_TICKS = 6000
 local BUILD_TEST_TIMEOUT_TICKS = 48000
 -- 与 App Center 调度 @ai_reviewer（480s）对齐，允许单飞等待已有或新建审查完成。
 local RUN_REVIEW_TIMEOUT_TICKS = 50000
-local PREPARE_REVIEW_TIMEOUT_TICKS = 3000
-local SAVE_REVIEW_TIMEOUT_TICKS = 3000
 
 local Client = {}
 
 Client.BUILD_TEST_TIMEOUT_TICKS = BUILD_TEST_TIMEOUT_TICKS
 Client.RUN_REVIEW_TIMEOUT_TICKS = RUN_REVIEW_TIMEOUT_TICKS
-Client.PREPARE_REVIEW_TIMEOUT_TICKS = PREPARE_REVIEW_TIMEOUT_TICKS
-Client.SAVE_REVIEW_TIMEOUT_TICKS = SAVE_REVIEW_TIMEOUT_TICKS
 
 local function call_center(command, args, timeout_ticks)
     local app_cfg = config.application or {}
@@ -99,32 +95,6 @@ function Client.run_ai_review(actor, args)
         user_id = actor.user_id,
         username = actor.username,
     }, RUN_REVIEW_TIMEOUT_TICKS)
-end
-
----@param actor { user_id: string, username: string }
----@param args table
----@return table
-function Client.prepare_ai_review(actor, args)
-    return call_center("platform_prepare_ai_review", {
-        app_id = args.app_id,
-        user_id = actor.user_id,
-        username = actor.username,
-    }, PREPARE_REVIEW_TIMEOUT_TICKS)
-end
-
----@param actor { user_id: string, username: string }
----@param args table
----@return table
-function Client.save_ai_review(actor, args)
-    return call_center("platform_save_ai_review", {
-        app_id = args.app_id,
-        image_id = args.image_id,
-        commit_sha = args.commit_sha,
-        reviewed_name = args.reviewed_name,
-        ai_review = args.ai_review,
-        user_id = actor.user_id,
-        username = actor.username,
-    }, SAVE_REVIEW_TIMEOUT_TICKS)
 end
 
 ---@param actor { user_id: string, username: string }

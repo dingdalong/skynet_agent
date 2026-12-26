@@ -493,22 +493,8 @@ describe("Agent 独立应用发布内置工具", function()
             Client.run_ai_review({ user_id = "u-1", username = "dev" }, { app_id = "memo" })
             assert.are.equal("platform_run_ai_review", captured.command)
             assert.are.equal(50000, captured.ticks)
-
-            Client.prepare_ai_review({ user_id = "u-1", username = "dev" }, { app_id = "memo" })
-            assert.are.equal("platform_prepare_ai_review", captured.command)
-            assert.are.equal(3000, captured.ticks)
-
-            Client.save_ai_review({ user_id = "u-1", username = "dev" }, {
-                app_id = "memo",
-                image_id = "img@sha256:" .. string.rep("1", 64),
-                commit_sha = string.rep("f", 40),
-                reviewed_name = "云端便签",
-                ai_review = { status = "completed", verdict = "pass" },
-            })
-            assert.are.equal("platform_save_ai_review", captured.command)
-            assert.are.equal(3000, captured.ticks)
-            assert.are.equal("云端便签", captured.args.reviewed_name)
-            assert.are.equal(string.rep("f", 40), captured.args.commit_sha)
+            assert.is_nil(Client.prepare_ai_review)
+            assert.is_nil(Client.save_ai_review)
 
             Client.submit_release({ user_id = "u-1", username = "dev" }, {
                 app_id = "memo",

@@ -472,7 +472,11 @@ function AppCatalog.request_create(center, id, args, actor)
     if AppCatalog.has_pending_removal(doc) then
         retryable_error("下架清理未完成，请重试")
     end
-    if AppCatalog.is_created(doc) and not doc.removed then
+    if doc.removed then
+        -- 旧生命周期已彻底清理完毕，新立项使用干净文档，绝不沿用旧生命周期的 removed 等下架遗留字段。
+        doc = { _id = id }
+    end
+    if AppCatalog.is_created(doc) then
         return {
             status = "already_created",
             app_id = id,

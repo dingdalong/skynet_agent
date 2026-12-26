@@ -1525,15 +1525,13 @@ describe("应用中心审批与写入边界", function()
         assert.is_false(blocked_rel.ok)
         assert.matches("AI 辅助审查", blocked_rel.error)
 
-        local saved_notes_review = center:platform_save_ai_review({}, "agent", agent_key, {
-            app_id = "notes",
-            user_id = "u-dev",
+        local saved_notes_report = require("app_center.app_catalog").save_ai_review(center, "notes", {
             image_id = pinned,
             commit_sha = center.documents.notes.test_slot.commit_sha,
             reviewed_name = "Notes",
             ai_review = { status = "completed", verdict = "pass", summary = "通过" },
         })
-        assert.is_true(saved_notes_review.ok)
+        assert.are.equal("pass", saved_notes_report.verdict)
 
         local rel = center:platform_submit_release({}, "agent", agent_key, {
             app_id = "notes",
@@ -1942,8 +1940,8 @@ describe("应用中心审批与写入边界", function()
         cfg_scope:restore()
         local exposed_cmds = common_defaults.cluster.exposed[".app_center"].commands
         assert.is_true(exposed_cmds.platform_run_ai_review)
-        assert.is_true(exposed_cmds.platform_prepare_ai_review)
-        assert.is_true(exposed_cmds.platform_save_ai_review)
+        assert.is_nil(exposed_cmds.platform_prepare_ai_review)
+        assert.is_nil(exposed_cmds.platform_save_ai_review)
 
         local agent_key = string.rep("9", 64)
         local img_a = "registry.local/calc@sha256:" .. string.rep("1", 64)
@@ -2010,8 +2008,8 @@ describe("应用中心审批与写入边界", function()
         local AppCatalog = require("app_center.app_catalog")
         local CenterMod = require("app_center")
         assert.is_true(CenterMod.commands.platform_run_ai_review)
-        assert.is_true(CenterMod.commands.platform_prepare_ai_review)
-        assert.is_true(CenterMod.commands.platform_save_ai_review)
+        assert.is_nil(CenterMod.commands.platform_prepare_ai_review)
+        assert.is_nil(CenterMod.commands.platform_save_ai_review)
         local c = CenterMod:new()
         c.codec:init("app-center")
         c.key, c.epoch, c.gateway = "gw-key", "ep", 77
@@ -2043,15 +2041,14 @@ describe("应用中心审批与写入边界", function()
         }
 
         -- 非 agent 调用方与非应用管理员均被拒
-        local bad_caller = c:platform_prepare_ai_review({}, "other-platform", agent_key,
+        local bad_caller = c:platform_run_ai_review({}, "other-platform", agent_key,
             { app_id = "calc", user_id = "u-dev" })
         assert.is_false(bad_caller.ok)
-        local bad_user = c:platform_prepare_ai_review({}, "agent", agent_key, { app_id = "calc", user_id = "u-other" })
+        local bad_user = c:platform_run_ai_review({}, "agent", agent_key, { app_id = "calc", user_id = "u-other" })
         assert.is_false(bad_user.ok)
 
-        -- 准备审查返回轻量 Gitea 仓任务单（commit_sha + repo_url + bot token + app_meta）
-        local prep = c:platform_prepare_ai_review({}, "agent", agent_key, { app_id = "calc", user_id = "u-dev" })
-        assert.is_true(prep.ok)
+        -- 内部快照返回轻量 Gitea 仓任务单（commit_sha + repo_url + bot token + app_meta）
+        local prep = assert(c:_prepare_ai_review_snapshot("calc"))
         assert.is_false(prep.cached)
         assert.are.equal(img_a, prep.image_id)
         assert.are.equal(sha_a, prep.commit_sha)
@@ -2062,61 +2059,56 @@ describe("应用中心审批与写入边界", function()
         assert.are.equal("服务端计算器", prep.app_meta.description)
 
         -- 缺少 commit_sha 或报告内部 commit_sha/image_id 冲突时一律拒存，绝不替调用方补写
-        local missing_sha_save = c:platform_save_ai_review({}, "agent", agent_key, {
-            app_id = "calc",
-            user_id = "u-dev",
-            image_id = img_a,
-            reviewed_name = "计算器",
-            ai_review = { status = "completed", verdict = "pass", summary = "缺 SHA" },
-        })
-        assert.is_false(missing_sha_save.ok)
-        assert.matches("提交版本", missing_sha_save.error)
+        assert.error_matches(function()
+            AppCatalog.save_ai_review(c, "calc", {
+                image_id = img_a,
+                reviewed_name = "计算器",
+                ai_review = { status = "completed", verdict = "pass", summary = "缺 SHA" },
+            })
+        end, "提交版本")
 
-        local conflict_inner_sha = c:platform_save_ai_review({}, "agent", agent_key, {
-            app_id = "calc",
-            user_id = "u-dev",
-            image_id = img_a,
-            commit_sha = sha_a,
-            reviewed_name = "计算器",
-            ai_review = { status = "completed", verdict = "pass", summary = "冲突 SHA", commit_sha = string.rep("f", 40) },
-        })
-        assert.is_false(conflict_inner_sha.ok)
-        assert.matches("commit_sha", conflict_inner_sha.error)
+        assert.error_matches(function()
+            AppCatalog.save_ai_review(c, "calc", {
+                image_id = img_a,
+                commit_sha = sha_a,
+                reviewed_name = "计算器",
+                ai_review = {
+                    status = "completed",
+                    verdict = "pass",
+                    summary = "冲突 SHA",
+                    commit_sha = string.rep("f", 40),
+                },
+            })
+        end, "commit_sha")
 
-        local conflict_inner_img = c:platform_save_ai_review({}, "agent", agent_key, {
-            app_id = "calc",
-            user_id = "u-dev",
-            image_id = img_a,
-            commit_sha = sha_a,
-            reviewed_name = "计算器",
-            ai_review = { status = "completed", verdict = "pass", summary = "冲突镜像", image_id = img_b },
-        })
-        assert.is_false(conflict_inner_img.ok)
-        assert.matches("image_id", conflict_inner_img.error)
+        assert.error_matches(function()
+            AppCatalog.save_ai_review(c, "calc", {
+                image_id = img_a,
+                commit_sha = sha_a,
+                reviewed_name = "计算器",
+                ai_review = { status = "completed", verdict = "pass", summary = "冲突镜像", image_id = img_b },
+            })
+        end, "image_id")
 
         -- reviewed_name 不匹配时拒绝落盘
-        local wrong_name_save = c:platform_save_ai_review({}, "agent", agent_key, {
-            app_id = "calc",
-            user_id = "u-dev",
-            image_id = img_a,
-            commit_sha = sha_a,
-            reviewed_name = "伪装名称",
-            ai_review = { status = "completed", verdict = "pass", summary = "通过" },
-        })
-        assert.is_false(wrong_name_save.ok)
+        assert.error_matches(function()
+            AppCatalog.save_ai_review(c, "calc", {
+                image_id = img_a,
+                commit_sha = sha_a,
+                reviewed_name = "伪装名称",
+                ai_review = { status = "completed", verdict = "pass", summary = "通过" },
+            })
+        end, "名称已变更")
 
         -- 先落盘 failed，允许被后续 completed(block) 覆盖
-        local saved_fail = c:platform_save_ai_review({}, "agent", agent_key, {
-            app_id = "calc",
-            user_id = "u-dev",
+        local fail_report, fail_saved = AppCatalog.save_ai_review(c, "calc", {
             image_id = img_a,
             commit_sha = sha_a,
             reviewed_name = "计算器",
             ai_review = { status = "failed", error = "模型超时", reviewer_model = "m1" },
         })
-        assert.is_true(saved_fail.ok)
-        assert.is_true(saved_fail.saved)
-        assert.are.equal("failed", saved_fail.ai_review.status)
+        assert.is_true(fail_saved)
+        assert.are.equal("failed", fail_report.status)
 
         local block_report = {
             status = "completed",
@@ -2135,36 +2127,30 @@ describe("应用中心审批与写入边界", function()
                 },
             },
         }
-        local saved_block = c:platform_save_ai_review({}, "agent", agent_key, {
-            app_id = "calc",
-            user_id = "u-dev",
+        local saved_block, block_saved = AppCatalog.save_ai_review(c, "calc", {
             image_id = img_a,
             commit_sha = sha_a,
             reviewed_name = "计算器",
             ai_review = block_report,
         })
-        assert.is_true(saved_block.ok)
-        assert.is_true(saved_block.saved)
-        assert.are.equal("block", saved_block.ai_review.verdict)
+        assert.is_true(block_saved)
+        assert.are.equal("block", saved_block.verdict)
         assert.are.equal(1, c.documents.calc.block_image_count)
 
-        -- 并发冲突：同一三元组已有 completed，再次 save 尝试覆盖为 pass 不会覆盖且直返库中 block 报告；prepare 命中缓存
-        local cached_prep = c:platform_prepare_ai_review({}, "agent", agent_key, { app_id = "calc", user_id = "u-dev" })
-        assert.is_true(cached_prep.ok)
-        assert.is_true(cached_prep.cached)
-        assert.are.equal("block", cached_prep.ai_review.verdict)
+        -- 并发冲突：同一三元组已有 completed，再次 save 尝试覆盖为 pass 不会覆盖且直返库中 block 报告；platform_run_ai_review 直接命中缓存
+        local cached_run = c:platform_run_ai_review({}, "agent", agent_key, { app_id = "calc", user_id = "u-dev" })
+        assert.is_true(cached_run.ok)
+        assert.is_true(cached_run.cached)
+        assert.are.equal("block", cached_run.ai_review.verdict)
 
-        local conflict_save = c:platform_save_ai_review({}, "agent", agent_key, {
-            app_id = "calc",
-            user_id = "u-dev",
+        local conflict_report, conflict_saved = AppCatalog.save_ai_review(c, "calc", {
             image_id = img_a,
             commit_sha = sha_a,
             reviewed_name = "计算器",
             ai_review = { status = "completed", verdict = "pass", summary = "企图洗白" },
         })
-        assert.is_true(conflict_save.ok)
-        assert.is_false(conflict_save.saved)
-        assert.are.equal("block", conflict_save.ai_review.verdict)
+        assert.is_false(conflict_saved)
+        assert.are.equal("block", conflict_report.verdict)
         assert.are.equal(1, c.documents.calc.block_image_count)
 
         -- 同三元组重部署继承原报告；同摘要改名重部署正常放行但不继承旧报告
@@ -2183,9 +2169,7 @@ describe("应用中心审批与写入边界", function()
         AppCatalog.apply_test_build(c, "calc",
             { build_id = "b4", commit_sha = sha_a, name = "计算器", image = "registry.local/calc:t4", image_id = img_a },
             { image_id = img_a, deploy = { schema = "calc/schema.proto", memory_mib = 256 } })
-        c:platform_save_ai_review({}, "agent", agent_key, {
-            app_id = "calc",
-            user_id = "u-dev",
+        AppCatalog.save_ai_review(c, "calc", {
             image_id = img_a,
             commit_sha = sha_a,
             reviewed_name = "计算器",
@@ -2244,15 +2228,13 @@ describe("应用中心审批与写入边界", function()
         AppCatalog.apply_test_build(c, "calc",
             { build_id = "b5", commit_sha = sha_b, name = "计算器", image = "registry.local/calc:t5", image_id = img_b },
             { image_id = img_b, deploy = { schema = "calc/schema.proto", memory_mib = 256 } })
-        local saved_b = c:platform_save_ai_review({}, "agent", agent_key, {
-            app_id = "calc",
-            user_id = "u-dev",
+        local _, saved_b = AppCatalog.save_ai_review(c, "calc", {
             image_id = img_b,
             commit_sha = sha_b,
             reviewed_name = "计算器",
             ai_review = block_report,
         })
-        assert.is_true(saved_b.ok)
+        assert.is_true(saved_b)
         assert.are.equal(2, c.documents.calc.block_image_count)
 
         AppCatalog.review(c, "calc", { request_id = sub1.request_id, approve = true }, "admin")
@@ -2388,9 +2370,7 @@ describe("应用中心审批与写入边界", function()
         -- 3. block 报告允许提交（含对齐归档上限的长源码路径）；批准未传 force_approve 被拒，传 force_approve=true 通过并记 override_risk 与 WARN 审计日志
         local long_file_path = "src/service/gate/" .. string.rep("deep/", 52) .. "init.lua"
         assert.is_true(#long_file_path > 256 and #long_file_path <= 1024)
-        assert.is_true(c:platform_save_ai_review({}, "agent", agent_key, {
-            app_id = "gate",
-            user_id = "u-dev",
+        local _, saved_gate_block = AppCatalog.save_ai_review(c, "gate", {
             image_id = img_1,
             commit_sha = gate_sha_1,
             reviewed_name = "门禁测试",
@@ -2410,7 +2390,8 @@ describe("应用中心审批与写入边界", function()
                     },
                 },
             },
-        }).ok)
+        })
+        assert.is_true(saved_gate_block)
         local block_sub = c:platform_submit_release({}, "agent", agent_key, {
             app_id = "gate",
             user_id = "u-dev",
@@ -2476,50 +2457,47 @@ describe("应用中心审批与写入边界", function()
             { image_id = img_2, deploy = { schema = "gate/schema.proto", memory_mib = 256 } })
         assert.is_false(c:platform_submit_release({}, "agent", agent_key, { app_id = "gate", user_id = "u-dev" }).ok)
 
-        assert.is_true(c:platform_save_ai_review({}, "agent", agent_key, {
-            app_id = "gate",
-            user_id = "u-dev",
+        local _, saved_gate_fail = AppCatalog.save_ai_review(c, "gate", {
             image_id = img_2,
             commit_sha = string.rep("c", 40),
             reviewed_name = "门禁测试",
             ai_review = { status = "failed", error = "模型超时" },
-        }).ok)
+        })
+        assert.is_true(saved_gate_fail)
         local fail_sub = c:platform_submit_release({}, "agent", agent_key, { app_id = "gate", user_id = "u-dev" })
         assert.is_true(fail_sub.ok)
 
-        -- 4.1 镜像已提交待审期间冻结审查结果：prepare 与 save 均拒绝，不污染 block_image_count；驳回后恢复允许重审
+        -- 4.1 镜像已提交待审期间冻结审查结果：run 与 save 均拒绝，不污染 block_image_count；驳回后恢复允许重审
         local block_before_freeze = c.documents.gate.block_image_count or 0
-        local frozen_prep = c:platform_prepare_ai_review({}, "agent", agent_key, {
+        local frozen_run = c:platform_run_ai_review({}, "agent", agent_key, {
             app_id = "gate",
             user_id = "u-dev",
         })
-        assert.is_false(frozen_prep.ok)
-        assert.matches("审查结果随申请冻结", frozen_prep.error)
-        local frozen_save = c:platform_save_ai_review({}, "agent", agent_key, {
-            app_id = "gate",
-            user_id = "u-dev",
-            image_id = img_2,
-            commit_sha = string.rep("c", 40),
-            reviewed_name = "门禁测试",
-            ai_review = {
-                status = "completed",
-                verdict = "block",
-                summary = "待审期间重跑发现高风险",
-                findings = {
-                    {
-                        rule_id = "R1",
-                        severity = "block",
-                        file = "src/service/gate/init.lua",
-                        line = 8,
-                        title = "越权访问",
-                        detail = "缺少 user_id 过滤",
-                        suggestion = "绑定 identity.user_id",
+        assert.is_false(frozen_run.ok)
+        assert.matches("审查结果随申请冻结", frozen_run.error)
+        assert.error_matches(function()
+            AppCatalog.save_ai_review(c, "gate", {
+                image_id = img_2,
+                commit_sha = string.rep("c", 40),
+                reviewed_name = "门禁测试",
+                ai_review = {
+                    status = "completed",
+                    verdict = "block",
+                    summary = "待审期间重跑发现高风险",
+                    findings = {
+                        {
+                            rule_id = "R1",
+                            severity = "block",
+                            file = "src/service/gate/init.lua",
+                            line = 8,
+                            title = "越权访问",
+                            detail = "缺少 user_id 过滤",
+                            suggestion = "绑定 identity.user_id",
+                        },
                     },
                 },
-            },
-        })
-        assert.is_false(frozen_save.ok)
-        assert.matches("审查结果随申请冻结", frozen_save.error)
+            })
+        end, "审查结果随申请冻结")
         assert.are.equal(block_before_freeze, c.documents.gate.block_image_count or 0)
         assert.are.equal("failed", c.documents.gate.test_slot.ai_review.status)
 
@@ -2528,14 +2506,13 @@ describe("应用中心审批与写入边界", function()
         assert.is_nil(c.documents.gate.pending)
         local long_model_id = "provider/" .. string.rep("x", 247)
         assert.are.equal(256, #long_model_id)
-        assert.is_true(c:platform_save_ai_review({}, "agent", agent_key, {
-            app_id = "gate",
-            user_id = "u-dev",
+        local _, saved_long_model = AppCatalog.save_ai_review(c, "gate", {
             image_id = img_2,
             commit_sha = string.rep("c", 40),
             reviewed_name = "门禁测试",
             ai_review = { status = "failed", error = "模型超时", reviewer_model = long_model_id },
-        }).ok)
+        })
+        assert.is_true(saved_long_model)
         local fail_sub_2 = c:platform_submit_release({}, "agent", agent_key, { app_id = "gate", user_id = "u-dev" })
         assert.is_true(fail_sub_2.ok)
 
@@ -2870,14 +2847,12 @@ describe("应用中心审批与写入边界", function()
             user_id = "u-dev",
         })
         assert.is_true(b1_ok.ok)
-        assert.is_true(center:platform_save_ai_review({}, "agent", agent_key, {
-            app_id = "notes",
-            user_id = "u-dev",
+        AppCatalog.save_ai_review(center, "notes", {
             image_id = img1,
             commit_sha = sha1,
             reviewed_name = "Notes",
             ai_review = { status = "completed", verdict = "pass", summary = "ok" },
-        }).ok)
+        })
         local sub1 = center:platform_submit_release({}, "agent", agent_key, { app_id = "notes", user_id = "u-dev" })
         assert.is_true(sub1.ok)
 
@@ -2910,14 +2885,12 @@ describe("应用中心审批与写入边界", function()
         assert.same({ "notes:build-b1" }, deleted_oci)
 
         -- 6. 批准 img2 为正式版，随后手清测试槽 → 因正式版与测试槽共享 img2 摘要，清槽绝不误删 img2！
-        assert.is_true(center:platform_save_ai_review({}, "agent", agent_key, {
-            app_id = "notes",
-            user_id = "u-dev",
+        AppCatalog.save_ai_review(center, "notes", {
             image_id = img2,
             commit_sha = sha2,
             reviewed_name = "Notes",
             ai_review = { status = "completed", verdict = "pass", summary = "ok2" },
-        }).ok)
+        })
         local sub2 = center:platform_submit_release({}, "agent", agent_key, { app_id = "notes", user_id = "u-dev" })
         assert.is_true(sub2.ok)
         assert.are.equal(error_code.succ, center:handle_request({ administrator = true, username = "admin" },
@@ -2948,14 +2921,12 @@ describe("应用中心审批与写入边界", function()
             commit_sha = sha1,
             user_id = "u-dev",
         }).ok)
-        assert.is_true(center:platform_save_ai_review({}, "agent", agent_key, {
-            app_id = "notes",
-            user_id = "u-dev",
+        AppCatalog.save_ai_review(center, "notes", {
             image_id = img3,
             commit_sha = sha1,
             reviewed_name = "Notes",
             ai_review = { status = "completed", verdict = "pass", summary = "ok3" },
-        }).ok)
+        })
         local sub3 = center:platform_submit_release({}, "agent", agent_key, { app_id = "notes", user_id = "u-dev" })
         assert.are.equal(error_code.succ, center:handle_request({ administrator = true, username = "admin" },
             "AppCenterReviewReq", { app_id = "notes", request_id = sub3.request_id, approve = true }).ret)
@@ -3078,44 +3049,34 @@ describe("应用中心审批与写入边界", function()
         center.documents.notes = table.deep_copy(docs.notes)
 
         -- 1. 上一正式版为 override_risk=true → 不传 base_commit_sha
-        local prep_forced = center:platform_prepare_ai_review({}, "agent", agent_key, {
-            app_id = "notes",
-            user_id = "u-dev",
-        })
-        assert.is_true(prep_forced.ok)
+        local prep_forced = assert(center:_prepare_ai_review_snapshot("notes"))
         assert.is_nil(prep_forced.base_commit_sha)
 
         -- 2. 上一正式版为正常 pass（无 override_risk）→ 传入 base_commit_sha=sha_v1
         docs.notes.approved.ai_review_verdict = "pass"
         docs.notes.approved.ai_review_override_risk = nil
         center.documents.notes = table.deep_copy(docs.notes)
-        local prep_inc = center:platform_prepare_ai_review({}, "agent", agent_key, {
-            app_id = "notes",
-            user_id = "u-dev",
-        })
-        assert.is_true(prep_inc.ok)
+        local prep_inc = assert(center:_prepare_ai_review_snapshot("notes"))
         assert.are.equal(sha_v1, prep_inc.base_commit_sha)
 
         -- 3. 审查进行中正式版升级到 sha_v3 → 写回原增量报告（base_commit_sha=sha_v1）必须被拒！
         docs.notes.approved.commit_sha = sha_v3
         center.documents.notes = table.deep_copy(docs.notes)
-        local stale_save = center:platform_save_ai_review({}, "agent", agent_key, {
-            app_id = "notes",
-            user_id = "u-dev",
-            image_id = img_v2,
-            commit_sha = sha_v2,
-            reviewed_name = "Notes",
-            ai_review = {
-                status = "completed",
-                verdict = "pass",
-                summary = "过期增量报告",
-                review_mode = "incremental",
-                base_commit_sha = sha_v1,
-                diff_summary = "增量对比",
-            },
-        })
-        assert.is_false(stale_save.ok)
-        assert.matches("增量基准已失效", stale_save.error)
+        assert.error_matches(function()
+            AppCatalog.save_ai_review(center, "notes", {
+                image_id = img_v2,
+                commit_sha = sha_v2,
+                reviewed_name = "Notes",
+                ai_review = {
+                    status = "completed",
+                    verdict = "pass",
+                    summary = "过期增量报告",
+                    review_mode = "incremental",
+                    base_commit_sha = sha_v1,
+                    diff_summary = "增量对比",
+                },
+            })
+        end, "增量基准已失效")
 
         -- 恢复 approved.commit_sha=sha_v1，验证用户自助预检 AppCenterRunAiReviewReq
         docs.notes.approved.commit_sha = sha_v1
@@ -3232,6 +3193,92 @@ describe("应用中心审批与写入边界", function()
         assert.is_true(tool_cached.cached)
         assert.are.equal("pass", tool_cached.ai_review.verdict)
         assert.are.equal(2, reviewer_calls)
+
+        -- 6. 等待审查期间撤权回归 + 换槽后禁止错误复用旧任务回归
+        local sha_v4 = string.rep("4", 40)
+        local img_v4 = "gitea.local:3000/skynet-apps/notes@sha256:" .. string.rep("d", 64)
+        local sha_v5 = string.rep("5", 40)
+        local img_v5 = "gitea.local:3000/skynet-apps/notes@sha256:" .. string.rep("e", 64)
+        docs.notes.test_slot = {
+            name = "Notes",
+            commit_sha = sha_v4,
+            image = "gitea.local:3000/skynet-apps/notes:build-4",
+            image_id = img_v4,
+            version = "1.0.4",
+        }
+        center.documents.notes = table.deep_copy(docs.notes)
+
+        local admin_users = { ["u-dev"] = true, ["u-dev-b"] = true }
+        center._check_user_permission = function(_, uid)
+            return { ok = true, user_id = uid, username = uid, is_app_admin = admin_users[uid] == true }
+        end
+
+        local waiters_map = {}
+        local res_a, res_b
+        orig_wait, orig_wakeup = skynet_mod.wait, skynet_mod.wakeup
+        skynet_mod.wait = function(co)
+            waiters_map[co] = true
+            coroutine.yield()
+        end
+        skynet_mod.wakeup = function(co)
+            if waiters_map[co] then
+                waiters_map[co] = nil
+                assert(coroutine.resume(co))
+            end
+        end
+
+        local co_a = coroutine.create(function()
+            res_a = center:platform_run_ai_review({}, "agent", agent_key, { app_id = "notes", user_id = "u-dev" })
+        end)
+        local co_b = coroutine.create(function()
+            res_b = center:platform_run_ai_review({}, "agent", agent_key, { app_id = "notes", user_id = "u-dev-b" })
+        end)
+        assert(coroutine.resume(co_a))
+        assert(coroutine.resume(co_b))
+        assert.is_table(center.ai_review_running.notes)
+
+        -- 审查 v4 尚未结束时换槽部署 v5：对 v5 发起审查不得加入 v4 等待队列，且列表不把 v5 误标为 reviewing
+        docs.notes.test_slot = {
+            name = "Notes",
+            commit_sha = sha_v5,
+            image = "gitea.local:3000/skynet-apps/notes:build-5",
+            image_id = img_v5,
+            version = "1.0.5",
+        }
+        center.documents.notes = table.deep_copy(docs.notes)
+        local busy_v5_ui = center:handle_request(admin_id, "AppCenterRunAiReviewReq", { app_id = "notes" })
+        assert.are.equal(error_code.fail, busy_v5_ui.ret)
+        assert.matches("上一测试版本的 AI 审查尚未结束", busy_v5_ui.error.message)
+        local busy_v5_tool = center:platform_run_ai_review({}, "agent", agent_key, {
+            app_id = "notes",
+            user_id = "u-dev-b",
+        })
+        assert.is_false(busy_v5_tool.ok)
+        assert.is_true(busy_v5_tool.busy)
+        assert.matches("上一测试版本的 AI 审查尚未结束", busy_v5_tool.error)
+        local v5_list = center:handle_request(admin_id, "AppCenterListReq", {})
+        assert.is_false(v5_list.services[1].test_slot.ai_review_running)
+
+        -- 切回 v4 让 v4 审查落库成功，但提前撤销 u-dev（A）权限，保留 u-dev-b（B）权限
+        docs.notes.test_slot = {
+            name = "Notes",
+            commit_sha = sha_v4,
+            image = "gitea.local:3000/skynet-apps/notes:build-4",
+            image_id = img_v4,
+            version = "1.0.4",
+        }
+        center.documents.notes = table.deep_copy(docs.notes)
+        admin_users["u-dev"] = nil
+
+        forked[#forked]()
+        skynet_mod.wait, skynet_mod.wakeup = orig_wait, orig_wakeup
+        assert.is_table(res_a)
+        assert.is_false(res_a.ok)
+        assert.matches("无权查看", res_a.error)
+        assert.is_table(res_b)
+        assert.is_true(res_b.ok)
+        assert.are.equal("pass", res_b.ai_review.verdict)
+        assert.are.equal("pass", docs.notes.test_slot.ai_review.verdict)
 
         -- 模拟 App Center 重启：全新实例 ai_review_running 为空，绝无残留“审查中”卡死态
         local restarted = Center:new()
@@ -3367,10 +3414,10 @@ describe("应用中心审批与写入边界", function()
             { user_id = "user-a", username = "alice" })
         local fail_approve = center:handle_request({ administrator = true, username = "admin" },
             "AppCenterReviewCreateReq", {
-            app_id = "demo",
-            request_id = req_a.request_id,
-            approve = true,
-        })
+                app_id = "demo",
+                request_id = req_a.request_id,
+                approve = true,
+            })
         assert.are.equal(error_code.fail, fail_approve.ret)
         assert.is_nil(app_admins.demo) -- A 从未获得权限！
         assert.is_true(git_repos_live.demo)
@@ -3394,10 +3441,10 @@ describe("应用中心审批与写入边界", function()
             { user_id = "user-a", username = "alice" })
         local timeout_approve = center:handle_request({ administrator = true, username = "admin" },
             "AppCenterReviewCreateReq", {
-            app_id = "demo",
-            request_id = req_a2.request_id,
-            approve = true,
-        })
+                app_id = "demo",
+                request_id = req_a2.request_id,
+                approve = true,
+            })
         assert.are.equal(error_code.fail, timeout_approve.ret)
         assert.is_true(app_admins.demo and app_admins.demo["user-a"])
         local rej_a2 = center:handle_request({ administrator = true, username = "admin" }, "AppCenterReviewCreateReq", {
@@ -3458,5 +3505,47 @@ describe("应用中心审批与写入边界", function()
         })
         assert.is_table(captured_builder_req)
         assert.are.equal("https://gitea-new.corp.example:3000/skynet-apps/demo.git", captured_builder_req.repo_url)
+
+        -- 6. 旧应用彻底下架（removed=true）后同名重新立项：必须使用干净文档（清除 removed），
+        --    即使新立项建仓后建机器人失败，也不得被判“下架清理未完成”或被 _reconcile 误删新仓
+        docs.demo = {
+            _id = "demo",
+            removed = true,
+            last = { request_id = "old-rel", accepted = true, name = "Old Demo" },
+            last_create = { request_id = "old-create", accepted = true, name = "Old Demo" },
+        }
+        center.documents.demo = table.deep_copy(docs.demo)
+        git_repos_live.demo = nil
+        app_admins.demo = nil
+        fail_git_stage = "bot"
+
+        local req_c = AppCatalog.request_create(center, "demo", { name = "Demo C" },
+            { user_id = "user-c", username = "carol" })
+        assert.is_nil(docs.demo.removed)
+        assert.is_false(AppCatalog.has_pending_removal(docs.demo))
+
+        local fail_c = center:handle_request({ administrator = true, username = "admin" }, "AppCenterReviewCreateReq", {
+            app_id = "demo",
+            request_id = req_c.request_id,
+            approve = true,
+        })
+        assert.are.equal(error_code.fail, fail_c.ret)
+        assert.is_true(git_repos_live.demo)
+        assert.is_false(AppCatalog.has_pending_removal(docs.demo))
+
+        -- 后台对账绝不得误删新立项刚创建的仓库
+        center:_reconcile("demo")
+        assert.is_true(git_repos_live.demo)
+        assert.is_table(docs.demo.git_repo)
+
+        -- 故障恢复后重试批准直接成功（不再报错“下架清理未完成”）
+        fail_git_stage = "none"
+        local ok_c = center:handle_request({ administrator = true, username = "admin" }, "AppCenterReviewCreateReq", {
+            app_id = "demo",
+            request_id = req_c.request_id,
+            approve = true,
+        })
+        assert.are.equal(error_code.succ, ok_c.ret)
+        assert.is_true(app_admins.demo["user-c"])
     end)
 end)

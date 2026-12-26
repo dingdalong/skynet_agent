@@ -538,18 +538,19 @@ function GiteaClient.remove_app_resources(cfg, git_repo, opts)
     local org = assert(type(git_repo.org) == "string" and git_repo.org ~= "" and git_repo.org, "缺少组织名")
     local repo = assert(type(git_repo.repo) == "string" and git_repo.repo ~= "" and git_repo.repo, "缺少仓库名")
 
-    -- 阶段 1：前置只读核对组织、仓库与机器人归属 ID；任一归属不匹配时零删除直接报错。
-    local org_exists = true
-    if git_repo.org_id ~= nil then
-        local org_res = api_call(http, cfg, "GET", "/api/v1/orgs/" .. url_encode(org))
-        if org_res.status == 200 then
-            assert(type(org_res.json) == "table" and math.tointeger(org_res.json.id) == git_repo.org_id,
-                "Gitea 组织归属 ID 不匹配，停止下架删除")
-        elseif org_res.status == 404 then
-            org_exists = false
-        else
-            assert_status(org_res, { 200, 404 }, "核对 Gitea 组织归属")
-        end
+    -- 阶段 1：前置只读核对组织、仓库与机器人归属 ID；任一归属缺失或不匹配时零删除直接报错。
+    local expected_org_id = assert(math.tointeger(git_repo.org_id),
+        "缺少 Gitea 组织归属 ID（org_id），拒绝在归属不明状态下执行下架删除")
+    local org_exists = false
+    local org_res = api_call(http, cfg, "GET", "/api/v1/orgs/" .. url_encode(org))
+    if org_res.status == 200 then
+        assert(type(org_res.json) == "table" and math.tointeger(org_res.json.id) == expected_org_id,
+            "Gitea 组织归属 ID 不匹配，停止下架删除")
+        org_exists = true
+    elseif org_res.status == 404 then
+        org_exists = false
+    else
+        assert_status(org_res, { 200, 404 }, "核对 Gitea 组织归属")
     end
 
     local repo_exists = false
@@ -577,9 +578,9 @@ function GiteaClient.remove_app_resources(cfg, git_repo, opts)
         end
     end
 
-    -- 阶段 2：全部归属验证通过后才执行删除；OCI 包循环达到单轮上限仍未确认清空时返回可重试错误，绝不误报下架完成。
+    -- 阶段 2：全部归属验证通过后才执行删除；按精确包路径 /api/v1/packages/{org}/container/{repo} 逐轮从第 1 页清空，
+    -- 严格要求 HTTP 200 返回有效 JSON 列表且每轮有删除进展，彻底避免兄弟应用包占页或异常响应误判清空。
     if org_exists then
-        local page = 1
         local page_limit = 50
         local max_rounds = math.tointeger(opts.max_package_rounds) or 100
         local packages_drained = false
@@ -588,15 +589,25 @@ function GiteaClient.remove_app_resources(cfg, git_repo, opts)
                 http,
                 cfg,
                 "GET",
-                string.format("/api/v1/packages/%s?type=container&q=%s&page=%d&limit=%d",
-                    url_encode(org), url_encode(repo), page, page_limit)
+                string.format("/api/v1/packages/%s/container/%s?page=1&limit=%d",
+                    url_encode(org), url_encode(repo), page_limit)
             )
             if pkg_res.status == 404 then
                 packages_drained = true
                 break
             end
             assert_status(pkg_res, { 200 }, "查询待清理 OCI 镜像包 " .. repo)
-            local items = type(pkg_res.json) == "table" and pkg_res.json or {}
+            assert(type(pkg_res.json) == "table",
+                "查询应用 OCI 镜像包返回非 JSON 响应，无法确认清空: " .. repo)
+            local items = pkg_res.json
+            local key_count = 0
+            for _ in pairs(items) do key_count = key_count + 1 end
+            assert(key_count == #items,
+                "查询应用 OCI 镜像包返回非法列表结构，无法确认清空: " .. repo)
+            if #items == 0 then
+                packages_drained = true
+                break
+            end
             local deleted_any = false
             for _, pkg in ipairs(items) do
                 if type(pkg) == "table" and pkg.type == "container" and pkg.name == repo
@@ -612,13 +623,8 @@ function GiteaClient.remove_app_resources(cfg, git_repo, opts)
                     deleted_any = true
                 end
             end
-            if not deleted_any then
-                if #items < page_limit then
-                    packages_drained = true
-                    break
-                end
-                page = page + 1
-            end
+            assert(deleted_any,
+                "查询应用 OCI 镜像包返回了无法识别的条目，无法推进清理: " .. repo)
         end
         assert(packages_drained,
             "清理应用 OCI 镜像包超过单轮上限（仍有未清理版本），请重试下架完成剩余清理")

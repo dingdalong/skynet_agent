@@ -54,8 +54,6 @@ Center.commands = {
     platform_get_test_logs = true,
     platform_submit_release = true,
     platform_run_ai_review = true,
-    platform_prepare_ai_review = true,
-    platform_save_ai_review = true,
 }
 Center.closing_commands = {
     directory = true,
@@ -1530,16 +1528,20 @@ function Center:_prepare_ai_review_snapshot(app_id)
     return snap, nil
 end
 
+local function same_review_target(task, snap)
+    return type(task) == "table" and type(snap) == "table"
+        and task.image_id == snap.image_id
+        and task.commit_sha == snap.commit_sha
+        and task.reviewed_name == snap.reviewed_name
+end
+
 ---统一启动或复用单应用 AI 审查单飞任务（UI 按钮与 Agent ai_review_release 工具共用同一运行态与 @ai_reviewer 通道）。
+---仅当在途任务与当前测试槽三元组 (commit_sha, image_id, reviewed_name) 完全一致时共享等待；若测试槽已换版，提示旧版审查尚未结束。
 ---@param app_id string
 ---@return table
 function Center:_start_ai_review(app_id)
     if self.building_apps[app_id] then
         return { ok = false, retryable = true, error = "该应用正在构建测试版本，请等待构建完成后再运行 AI 审查" }
-    end
-    local existing = self.ai_review_running[app_id]
-    if type(existing) == "table" then
-        return { ok = true, status = "reviewing", task = existing }
     end
     local snap, snap_err = self:_prepare_ai_review_snapshot(app_id)
     if not snap then
@@ -1555,10 +1557,12 @@ function Center:_start_ai_review(app_id)
             ai_review = snap.ai_review,
         }
     end
-    -- 在锁外查询返回后再次核对防重入，避免并发请求同时穿过快照阶段启动双份审查。
-    existing = self.ai_review_running[app_id]
+    local existing = self.ai_review_running[app_id]
     if type(existing) == "table" then
-        return { ok = true, status = "reviewing", task = existing }
+        if same_review_target(existing, snap) then
+            return { ok = true, status = "reviewing", task = existing }
+        end
+        return { ok = false, retryable = true, busy = true, error = "上一测试版本的 AI 审查尚未结束，请稍后重试" }
     end
     local agent_app = self.apps["agent"]
     if type(agent_app) ~= "table" or not agent_app.enabled
@@ -1570,6 +1574,7 @@ function Center:_start_ai_review(app_id)
         app_id = app_id,
         image_id = snap.image_id,
         commit_sha = snap.commit_sha,
+        reviewed_name = snap.reviewed_name,
         waiters = {},
         done = false,
         result = nil,
@@ -1668,7 +1673,7 @@ function Center:platform_run_ai_review(_, caller_app_id, caller_key, args)
     end
     local started = self:_start_ai_review(app_id)
     if not started.ok then
-        return { ok = false, retryable = started.retryable, error = started.error }
+        return { ok = false, retryable = started.retryable, busy = started.busy, error = started.error }
     end
     if started.status == "cached" then
         return {
@@ -1686,94 +1691,13 @@ function Center:platform_run_ai_review(_, caller_app_id, caller_key, args)
         task.waiters[#task.waiters + 1] = co
         skynet.wait(co)
     end
+    -- 唤醒返回报告前再次核对当前用户是否仍具备该应用管理员权限，防止等待审查期间被撤权后仍读取报告；
+    -- 撤权仅拒绝该等待者，不影响其他合法等待者与审查报告落库。
+    local post_perm = self:_check_user_permission(args.user_id, app_id)
+    if not post_perm.ok or not post_perm.is_app_admin then
+        return { ok = false, error = "当前用户不是该应用的管理员，无权查看上架前 AI 审查报告" }
+    end
     return task.result
-end
-
----平台应用内部 RPC：仅限 agent 调用，鉴权并返回轻量 Gitea 直读审查任务单（命中三元组缓存则直接返回）。
-function Center:platform_prepare_ai_review(_, caller_app_id, caller_key, args)
-    if caller_app_id ~= "agent" then
-        return { ok = false, error = "仅 Agent 平台应用可调用 AI 审查准备接口" }
-    end
-    local ok_caller, caller_err = self:_verify_platform_caller(caller_app_id, caller_key)
-    if not ok_caller then return { ok = false, error = caller_err } end
-    if self.freezing or self.closed then return { ok = false, error = "应用中心正在关闭" } end
-    if type(args) ~= "table" or not Frame.valid_app(args.app_id) or Frame.is_reserved_app(args.app_id) then
-        return { ok = false, error = "应用 ID 无效" }
-    end
-    local app_id = args.app_id
-    if AppCatalog.is_platform_app(app_id) then
-        return { ok = false, error = "平台内置应用无需执行测试槽 AI 审查" }
-    end
-    local perm = self:_check_user_permission(args.user_id, app_id)
-    if not perm.ok or not perm.is_app_admin then
-        return { ok = false, error = "当前用户不是该应用的管理员，无权执行上架前 AI 审查" }
-    end
-    local snap, snap_err = self:_prepare_ai_review_snapshot(app_id)
-    if not snap then
-        return { ok = false, error = snap_err }
-    end
-    if snap.cached then
-        return {
-            ok = true,
-            app_id = app_id,
-            image_id = snap.image_id,
-            commit_sha = snap.commit_sha,
-            reviewed_name = snap.reviewed_name,
-            cached = true,
-            ai_review = snap.ai_review,
-        }
-    end
-    return {
-        ok = true,
-        app_id = app_id,
-        image_id = snap.image_id,
-        commit_sha = snap.commit_sha,
-        base_commit_sha = snap.base_commit_sha,
-        reviewed_name = snap.reviewed_name,
-        cached = false,
-        repo_url = snap.repo_url,
-        git_username = snap.git_username,
-        git_token = snap.git_token,
-        gitea_insecure = snap.gitea_insecure,
-        app_meta = snap.app_meta,
-    }
-end
-
----平台应用内部 RPC：仅限 agent 调用，持久化 AI 审查报告并绑定当前测试槽镜像、提交与名称。
-function Center:platform_save_ai_review(_, caller_app_id, caller_key, args)
-    if caller_app_id ~= "agent" then
-        return { ok = false, error = "仅 Agent 平台应用可调用 AI 审查保存接口" }
-    end
-    local ok_caller, caller_err = self:_verify_platform_caller(caller_app_id, caller_key)
-    if not ok_caller then return { ok = false, error = caller_err } end
-    if self.freezing or self.closed then return { ok = false, error = "应用中心正在关闭" } end
-    if type(args) ~= "table" or not Frame.valid_app(args.app_id) or Frame.is_reserved_app(args.app_id) then
-        return { ok = false, error = "应用 ID 无效" }
-    end
-    local app_id = args.app_id
-    local perm = self:_check_user_permission(args.user_id, app_id)
-    if not perm.ok or not perm.is_app_admin then
-        return { ok = false, error = "当前用户不是该应用的管理员，无权保存 AI 审查报告" }
-    end
-    local res = self:_manage(app_id, function(center, id)
-        local report, saved = AppCatalog.save_ai_review(center, id, {
-            image_id = args.image_id,
-            commit_sha = args.commit_sha,
-            reviewed_name = args.reviewed_name,
-            ai_review = args.ai_review,
-        })
-        return { ret = error_code.succ, ai_review = report, saved = saved }
-    end)
-    if res.ret ~= error_code.succ then
-        return { ok = false, error = res.error and res.error.message or "保存 AI 审查报告失败" }
-    end
-    self.ai_review_errors[app_id] = nil
-    return {
-        ok = true,
-        app_id = app_id,
-        ai_review = res.ai_review,
-        saved = res.saved == true,
-    }
 end
 
 local function build_test_slot_view(slot_doc, test_app, ai_review_running, ai_review_error)
@@ -1924,7 +1848,11 @@ function Center:_catalog_page(identity, after)
                             test_slot = build_test_slot_view(
                                 doc.test_slot,
                                 test_app,
-                                self.ai_review_running[id] ~= nil,
+                                doc.test_slot ~= nil and same_review_target(self.ai_review_running[id], {
+                                    image_id = doc.test_slot.image_id,
+                                    commit_sha = doc.test_slot.commit_sha,
+                                    reviewed_name = doc.test_slot.name or doc.name or id,
+                                }),
                                 self.ai_review_errors[id]
                             ),
                             test_quota = AppCatalog.effective_test_quota(doc),
