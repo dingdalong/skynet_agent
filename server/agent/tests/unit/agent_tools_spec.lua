@@ -1924,4 +1924,33 @@ describe("阶段 2：任务目录检索（--no-ignore）、后台超时与 2 MiB
         assert.are.equal(0, #runtime.normal_waiters)
         assert.are.equal(0, runtime.active_slots)
     end)
+
+    it("所有内置工具 Schema 经 cjson 编码后绝不包含空对象 required:{}，且启动期拦截空 required 表", function()
+        local spec_scope = Scope.new({
+            ["agent.tools"] = false,
+            ["agent.tools.runtime"] = false,
+            skynet = {},
+            ["skynet.socket"] = {},
+            log = { info = function() end, failure = function() end },
+        })
+        local cjson = require("cjson")
+        local Tools = require("agent.tools")
+        local Arguments = require("agent.tools.arguments")
+        local registry = Tools.discover()
+        local encoded = cjson.encode(registry.specs)
+        assert.is_nil(encoded:find('"required":{}', 1, true), "工具 schema 不得将空 required 编码为 JSON 对象")
+        assert.has_error(function()
+            Arguments.validate_spec({
+                type = "function",
+                name = "bad_empty_req",
+                description = "bad",
+                parameters = {
+                    type = "object",
+                    properties = { a = { type = "string" } },
+                    required = {},
+                },
+            })
+        end)
+        spec_scope:restore()
+    end)
 end)

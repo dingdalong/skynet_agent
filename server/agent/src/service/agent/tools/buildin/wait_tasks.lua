@@ -30,7 +30,6 @@ WaitTasks.spec = {
                 type = "string",
             },
         },
-        required = {},
         additionalProperties = false,
     },
 }

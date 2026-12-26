@@ -23,6 +23,7 @@ end
 local function check_required_list(required, properties, label)
     if required == nil then return end
     assert(type(required) == "table", "工具必填参数声明无效: " .. label)
+    assert(#required > 0, "工具无必填参数时请省略 required，避免 cjson 编码为空对象 {}: " .. label)
     local count = 0
     for index, name in pairs(required) do
         count = count + 1
