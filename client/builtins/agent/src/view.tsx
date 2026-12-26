@@ -78,6 +78,7 @@ import { MessageRow } from "./Messages";
 import { PlanBar } from "./PlanBar";
 import { ProjectFiles } from "./ProjectFiles";
 import { QuestionCard } from "./QuestionCard";
+import { RollbackDialog, type RollbackTarget } from "./RollbackDialog";
 import { SessionDrawer, SessionSideNav } from "./SessionSidebar";
 import { WelcomeView } from "./WelcomeView";
 import {
@@ -385,16 +386,43 @@ function Agent() {
         },
         [selectedIdForRetry, send],
     );
-    const rollbackToCheckpoint = useCallback(
+    const [rollbackTarget, setRollbackTarget] = useState<RollbackTarget | null>(
+        null,
+    );
+    const lastFilesRefreshSeqRef = useRef(0);
+    useEffect(() => {
+        setRollbackTarget(null);
+    }, [selectedIdForRetry]);
+    const openRollbackDialog = useCallback(
         (message: ChatMessage) => {
             if (!selectedIdForRetry || !message.checkpoint_id) return;
+            setRollbackTarget({
+                sessionId: selectedIdForRetry,
+                messageId: message.id,
+                checkpointId: message.checkpoint_id,
+            });
+        },
+        [selectedIdForRetry],
+    );
+    const confirmRollbackToCheckpoint = useCallback(
+        (checkpointId: string, expectedTreeId: string) => {
+            if (!selectedIdForRetry || !checkpointId || !expectedTreeId) return;
             void send("workspace.rollback", {
                 session_id: selectedIdForRetry,
-                checkpoint_id: message.checkpoint_id,
+                checkpoint_id: checkpointId,
+                expected_tree_id: expectedTreeId,
             });
         },
         [selectedIdForRetry, send],
     );
+    const closeRollbackDialog = useCallback(() => {
+        setRollbackTarget(null);
+        focusAfterModalClose(() =>
+            document.querySelector<HTMLElement>(
+                "#agent-message [contenteditable]",
+            ),
+        );
+    }, []);
     const previewTaskOutput = useCallback((task: AgentTask) => {
         const entry = taskOutputFileEntry(task);
         if (entry) setPreviewTaskFile(entry);
@@ -418,12 +446,17 @@ function Agent() {
                 : new Set<string>(),
         [selectedIdForRetry, state],
     );
+    const filesRefreshSeq = state?.filesRefreshSeq ?? 0;
+    useEffect(() => {
+        if (filesRefreshSeq <= lastFilesRefreshSeqRef.current) return;
+        lastFilesRefreshSeqRef.current = filesRefreshSeq;
+        setFilesRefreshKey((n) => n + 1);
+    }, [filesRefreshSeq]);
     const lastRollback = state?.lastRollback;
     useEffect(() => {
         if (!lastRollback || lastRollback.seq <= lastRollbackSeqRef.current)
             return;
         lastRollbackSeqRef.current = lastRollback.seq;
-        setFilesRefreshKey((n) => n + 1);
         showToast({
             uniqueID: "agent-workspace-rollback",
             body: `已回滚项目代码（还原 ${lastRollback.restoredCount} 个、清理 ${lastRollback.deletedCount} 个；已自动备份）`,
@@ -1458,7 +1491,7 @@ function Agent() {
                                                             }
                                                             onRollbackCheckpoint={
                                                                 canRollbackThis
-                                                                    ? rollbackToCheckpoint
+                                                                    ? openRollbackDialog
                                                                     : undefined
                                                             }
                                                             maxMessageBytes={
@@ -1576,6 +1609,30 @@ function Agent() {
                 file={previewTaskFile}
                 online={online}
                 onClose={() => setPreviewTaskFile(null)}
+            />
+            <RollbackDialog
+                target={rollbackTarget}
+                projectId={currentProjectId}
+                online={online}
+                canRollback={canOperateMessages && !projectHasRunningSession}
+                disabledReason={
+                    !online
+                        ? "当前处于离线状态"
+                        : state.syncing
+                          ? "正在同步会话状态"
+                          : projectHasRunningSession
+                            ? "当前项目有任务正在执行，请先停止或等待完成后再回滚"
+                            : session?.read_only
+                              ? "当前会话仅可阅读"
+                              : session?.needs_workspace
+                                ? "原项目目录不可用"
+                                : undefined
+                }
+                submitting={isRollingBackWorkspace(state, state.selectedId)}
+                lastRollback={state.lastRollback}
+                lastRollbackError={state.lastRollbackError}
+                onClose={closeRollbackDialog}
+                onConfirm={confirmRollbackToCheckpoint}
             />
             {pendingPrompt && (
                 <Dialog

@@ -389,6 +389,16 @@ export interface AgentState {
         restoredCount: number;
         deletedCount: number;
     } | null;
+    lastRollbackError?: {
+        seq: number;
+        sessionId: string;
+        checkpointId: string;
+        message: string;
+        backupCheckpointId: string;
+        partialOrUnconfirmed: boolean;
+    };
+    filesRefreshSeq?: number;
+    pendingRollbackFilesRefresh?: boolean;
     buffered: import("./protocol").Packet[];
     snapshotBuffer?: SnapshotBuffer | null;
     syncing: boolean;

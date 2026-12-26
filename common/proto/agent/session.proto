@@ -356,6 +356,7 @@ message AgentSteerEditRes {
 message AgentWorkspaceRollbackReq {
   string session_id = 1;
   string checkpoint_id = 2;
+  string expected_tree_id = 3;
 }
 
 message AgentWorkspaceRollbackRes {

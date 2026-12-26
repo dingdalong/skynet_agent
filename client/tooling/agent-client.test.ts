@@ -2778,20 +2778,23 @@ describe("Agent actor", () => {
         );
     });
 
-    it("dispatches AgentWorkspaceRollbackReq, blocks when peer session in same project is running, and records lastRollback", () => {
+    it("dispatches AgentWorkspaceRollbackReq with expected_tree_id, blocks invalid/running peer, and tracks filesRefreshSeq & unconfirmed outcomes", () => {
         const s1 = session(1, 2);
         s1.cloud_project = "项目A";
         const s2 = session(2, 1);
         s2.session.id = "s2";
         s2.cloud_project = "项目A";
         s2.session.run_id = "run-peer";
+        const treeId = "a".repeat(40);
         const client = new Client();
         client.login([s1, s2]);
         client.open(s1);
 
+        // 1. 同项目有会话运行中时拦截
         client.command("workspace.rollback", {
             session_id: "s1",
             checkpoint_id: "cp-1",
+            expected_tree_id: treeId,
         });
         expect(client.state.error).toContain("当前项目有任务正在执行");
         expect(client.pending("AgentWorkspaceRollbackReq")).toBeUndefined();
@@ -2802,12 +2805,36 @@ describe("Agent actor", () => {
         };
         client.resource("AgentSessionUpdatedNtf", { chat_session: idleS2 });
 
+        // 2. 缺少或非法 expected_tree_id 被客户端直接拦截
         client.command("workspace.rollback", {
             session_id: "s1",
             checkpoint_id: "cp-1",
+            expected_tree_id: "HEAD",
+        });
+        expect(client.state.error).toContain("预览凭据");
+        expect(client.pending("AgentWorkspaceRollbackReq")).toBeUndefined();
+
+        // 3. 合法请求携带 expected_tree_id，成功后递增 filesRefreshSeq 并记录 lastRollback
+        client.command("workspace.rollback", {
+            session_id: "s1",
+            checkpoint_id: "cp-1",
+            expected_tree_id: treeId,
         });
         const reqId = client.pending("AgentWorkspaceRollbackReq");
         expect(reqId).toBeTruthy();
+        const sentEffect = client.last.effects?.find((e) => e.id === reqId);
+        const expectedEncoded = encodeBody(
+            "AgentWorkspaceRollbackReq",
+            {
+                session_id: "s1",
+                checkpoint_id: "cp-1",
+                expected_tree_id: treeId,
+            },
+            "agent",
+        );
+        expect((sentEffect?.input as { data?: string })?.data).toBe(
+            expectedEncoded,
+        );
 
         const nextS1: ChatSession = {
             ...s1,
@@ -2831,6 +2858,87 @@ describe("Agent actor", () => {
             restoredCount: 2,
             deletedCount: 1,
         });
+        expect(client.state.filesRefreshSeq).toBe(1);
+        expect(client.state.lastRollbackError).toBeUndefined();
+
+        // 4. 磁盘已回滚但落库未确认：返回 chat_session(只读) 与 backup_checkpoint_id，同步递增 filesRefreshSeq
+        client.command("workspace.rollback", {
+            session_id: "s1",
+            checkpoint_id: "cp-1",
+            expected_tree_id: treeId,
+        });
+        const unconfirmedReqId = client.pending("AgentWorkspaceRollbackReq");
+        expect(unconfirmedReqId).toBeTruthy();
+        const readOnlyS1: ChatSession = {
+            ...nextS1,
+            read_only: true,
+            recovery_notice: "数据库写入未确认",
+            session: { ...nextS1.session, revision: 3 },
+        };
+        client.resource(
+            "AgentWorkspaceRollbackRes",
+            {
+                ret: 2,
+                error: { message: "回滚已应用但落库未确认" },
+                chat_session: readOnlyS1,
+                backup_checkpoint_id: "bak-unconfirmed-1",
+                restored_count: 2,
+                deleted_count: 1,
+            },
+            unconfirmedReqId,
+        );
+        expect(client.state.sessions.s1.read_only).toBe(true);
+        expect(client.state.filesRefreshSeq).toBe(2);
+        expect(client.state.lastRollbackError).toMatchObject({
+            sessionId: "s1",
+            checkpointId: "cp-1",
+            backupCheckpointId: "bak-unconfirmed-1",
+            partialOrUnconfirmed: true,
+        });
+
+        // 5. 网关超时/传输失败：先发 AgentSnapshotReq，不提前递增 filesRefreshSeq；等快照返回后再递增，且绝不自动重发回滚
+        const writableS1: ChatSession = {
+            ...nextS1,
+            read_only: false,
+            session: { ...nextS1.session, revision: 4 },
+        };
+        client.resource("AgentSessionUpdatedNtf", { chat_session: writableS1 });
+        client.command("workspace.rollback", {
+            session_id: "s1",
+            checkpoint_id: "cp-2",
+            expected_tree_id: treeId,
+        });
+        const timeoutReqId = client.pending("AgentWorkspaceRollbackReq")!;
+        expect(timeoutReqId).toBeTruthy();
+        client.effect(timeoutReqId, undefined, "gateway request timeout");
+        expect(client.pending("AgentWorkspaceRollbackReq")).toBeUndefined();
+        expect(client.state.pendingRollbackFilesRefresh).toBe(true);
+        expect(client.state.filesRefreshSeq).toBe(2);
+        expect(client.state.notice).toContain("回滚结果尚未确认");
+        expect(client.state.lastRollbackError?.partialOrUnconfirmed).toBe(true);
+
+        const snapReqId = client.pending("AgentSnapshotReq");
+        expect(snapReqId).toBeTruthy();
+        client.resource(
+            "AgentSnapshotRes",
+            { ret: 1, snapshot: client.snapshot([writableS1, idleS2]) },
+            snapReqId,
+        );
+        expect(client.state.pendingRollbackFilesRefresh).toBe(false);
+        expect(client.state.filesRefreshSeq).toBe(3);
+
+        // 6. 断连/重启时仍在途的回滚：标未确认并记住 pendingRollbackFilesRefresh，不自动重发
+        client.open(writableS1);
+        client.command("workspace.rollback", {
+            session_id: "s1",
+            checkpoint_id: "cp-3",
+            expected_tree_id: treeId,
+        });
+        expect(client.pending("AgentWorkspaceRollbackReq")).toBeTruthy();
+        const restarted = startAgent(client.state);
+        expect(restarted.state.pendingRollbackFilesRefresh).toBe(true);
+        expect(restarted.state.notice).toContain("上次回滚结果尚未确认");
+        expect(Object.keys(restarted.state.connection.pending)).toEqual([]);
     });
 
     it("reduces AgentTaskUpdatedNtf, tracks active_tasks & waiting_summary, dispatches AgentTaskCancelReq, and round-trips subagent_model_id / max_concurrent_requests", () => {

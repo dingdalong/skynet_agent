@@ -72,7 +72,6 @@ import {
     assistantParts,
     assistantSteps,
     buildFileContentUrl,
-    buildProjectChangesUrl,
     compressAssistantParts,
     formatAttachmentMeta,
     formatCompactionLabel,
@@ -83,7 +82,6 @@ import {
     parseSafeHttpUrl,
     presentToolCall,
     type AssistantPart,
-    type ProjectChangesResponse,
     type ToolCallPresentation,
 } from "./format";
 import type { PatchFile } from "./patch";
@@ -1158,13 +1156,6 @@ export const MessageRow = memo(function MessageRow({
     const [editText, setEditText] = useState("");
     const [editError, setEditError] = useState("");
     const [regenConfirmOpen, setRegenConfirmOpen] = useState(false);
-    const [rollbackOpen, setRollbackOpen] = useState(false);
-    const [rollbackPreview, setRollbackPreview] = useState<{
-        loading: boolean;
-        error: string;
-        restored: number;
-        deleted: number;
-    } | null>(null);
     const user = message.role === 1;
     const streaming = message.status === 1;
     const attachments = message.attachments ?? [];
@@ -1191,55 +1182,6 @@ export const MessageRow = memo(function MessageRow({
         canRollbackCheckpoint &&
         onRollbackCheckpoint,
     );
-    const openRollbackDialog = () => {
-        setRollbackOpen(true);
-        const cpId = message.checkpoint_id;
-        if (!projectId || !cpId || !online) {
-            setRollbackPreview({
-                loading: false,
-                error: "",
-                restored: 0,
-                deleted: 0,
-            });
-            return;
-        }
-        setRollbackPreview({
-            loading: true,
-            error: "",
-            restored: 0,
-            deleted: 0,
-        });
-        void http
-            .request<ProjectChangesResponse>({
-                method: "GET",
-                path: buildProjectChangesUrl(projectId, cpId),
-            })
-            .then((payload) => {
-                let restored = 0;
-                let deleted = 0;
-                for (const file of payload.files ?? []) {
-                    if (file.status === "added") deleted += 1;
-                    else restored += 1;
-                }
-                setRollbackPreview({
-                    loading: false,
-                    error: "",
-                    restored,
-                    deleted,
-                });
-            })
-            .catch((err) => {
-                setRollbackPreview({
-                    loading: false,
-                    error:
-                        err instanceof Error
-                            ? err.message
-                            : "无法预估本次影响文件数",
-                    restored: 0,
-                    deleted: 0,
-                });
-            });
-    };
     const messageUsage =
         !user && !streaming && message.usage && message.usage.requests > 0
             ? message.usage
@@ -1348,7 +1290,7 @@ export const MessageRow = memo(function MessageRow({
                         variant="ghost"
                         size="sm"
                         icon={<Icon icon={ArrowUturnLeftIcon} size="sm" />}
-                        onClick={openRollbackDialog}
+                        onClick={() => onRollbackCheckpoint?.(message)}
                     />
                 )}
                 {showRegenerate && (
@@ -1682,147 +1624,6 @@ export const MessageRow = memo(function MessageRow({
                         onRegenerate?.(message);
                     }}
                 />
-            )}
-            {rollbackOpen && message.checkpoint_id && (
-                <Dialog
-                    isOpen
-                    width={520}
-                    purpose="form"
-                    data-rollback-confirm-dialog="true"
-                    onOpenChange={(open) => {
-                        if (!open) setRollbackOpen(false);
-                    }}
-                >
-                    <Layout
-                        header={
-                            <DialogHeader
-                                title="回滚代码到此步前"
-                                hasDivider
-                                onOpenChange={(open) => {
-                                    if (!open) setRollbackOpen(false);
-                                }}
-                            />
-                        }
-                        content={
-                            <LayoutContent>
-                                <VStack gap={3} width="100%">
-                                    <Text>
-                                        将把当前项目代码还原到检查点（
-                                        {message.checkpoint_id}
-                                        ）对应的状态，回滚前会自动保存一份备份快照，对话记录保持不变。
-                                    </Text>
-                                    {rollbackPreview?.loading ? (
-                                        <HStack gap={2} vAlign="center">
-                                            <Spinner
-                                                size="sm"
-                                                aria-label="正在统计受影响文件"
-                                            />
-                                            <Text
-                                                type="supporting"
-                                                color="secondary"
-                                            >
-                                                正在计算受控文件变更数量…
-                                            </Text>
-                                        </HStack>
-                                    ) : rollbackPreview?.error ? (
-                                        <Banner
-                                            status="warning"
-                                            title="暂未获取影响预览"
-                                            description={rollbackPreview.error}
-                                        />
-                                    ) : rollbackPreview ? (
-                                        <HStack
-                                            gap={1.5}
-                                            wrap="wrap"
-                                            vAlign="center"
-                                        >
-                                            <Badge
-                                                variant="info"
-                                                label={`还原 ${rollbackPreview.restored} 个受控文件`}
-                                            />
-                                            <Badge
-                                                variant="error"
-                                                label={`移除 ${rollbackPreview.deleted} 个新增受控文件`}
-                                            />
-                                        </HStack>
-                                    ) : null}
-                                    <Card
-                                        variant="muted"
-                                        padding={3}
-                                        width="100%"
-                                    >
-                                        <VStack gap={1} width="100%">
-                                            <Text
-                                                type="supporting"
-                                                weight="semibold"
-                                            >
-                                                以下内容未纳入快照，回滚时不会被还原或删除：
-                                            </Text>
-                                            <Text
-                                                type="supporting"
-                                                color="secondary"
-                                            >
-                                                • .gitignore 忽略的文件（如
-                                                .env、构建产物与缓存）
-                                            </Text>
-                                            <Text
-                                                type="supporting"
-                                                color="secondary"
-                                            >
-                                                • node_modules/ 依赖目录
-                                            </Text>
-                                            <Text
-                                                type="supporting"
-                                                color="secondary"
-                                            >
-                                                • 超过 10 MiB 的大文件
-                                            </Text>
-                                            <Text
-                                                type="supporting"
-                                                color="secondary"
-                                            >
-                                                • .skynet-attachments/
-                                                会话附件目录
-                                            </Text>
-                                            <Text
-                                                type="supporting"
-                                                color="secondary"
-                                            >
-                                                • .skynet-tasks/
-                                                异步任务报告与日志目录
-                                            </Text>
-                                            <Text
-                                                type="supporting"
-                                                color="secondary"
-                                            >
-                                                • 嵌套子 Git 仓库内部的改动
-                                            </Text>
-                                        </VStack>
-                                    </Card>
-                                </VStack>
-                            </LayoutContent>
-                        }
-                        footer={
-                            <LayoutFooter hasDivider>
-                                <HStack hAlign="end" gap={2} width="100%">
-                                    <Button
-                                        label="取消"
-                                        variant="secondary"
-                                        onClick={() => setRollbackOpen(false)}
-                                    />
-                                    <Button
-                                        label="确认回滚代码"
-                                        variant="destructive"
-                                        onClick={() => {
-                                            setRollbackOpen(false);
-                                            onRollbackCheckpoint?.(message);
-                                        }}
-                                    />
-                                </HStack>
-                            </LayoutFooter>
-                        }
-                    />
-                </Dialog>
             )}
         </ChatMessage>
     );

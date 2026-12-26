@@ -225,7 +225,7 @@ WebSocket 传输上限以 [common/proto/wire.json](../../common/proto/wire.json)
 | `AgentSessionUpdateReq(session_id, title\|pinned)`          | 更新 `sessions` 权威元数据并返回更新后的 `ChatSession` |
 | `AgentSessionForkReq(session_id, anchor_message_id, mode)`  | 校验完整轮次边界后按 `1..cutoff_seq` 逐条复制 `history` 并最后写 `sessions`（附 `forked_from`）返回新分支 `ChatSession`；允许末尾损坏的 `read_only`（非 `storage_failed`）会话在首个损坏/缺号前从有效前缀分叉 |
 | `AgentSessionRewindReq(session_id, anchor_message_id, mode, text?)` | 校验前序边界与附件后，原地截断该轮及之后的 `history` 并用新文本或原提问在当前会话重新发起生成 |
-| `AgentWorkspaceRollbackReq(session_id, checkpoint_id)`      | 校验同项目无运行中任务后，先拍备份快照再通过 Landlock `git-sandbox` 还原受控工作区文件、追加环境提醒并广播更新 |
+| `AgentWorkspaceRollbackReq(session_id, checkpoint_id, expected_tree_id)` | 强校验 40 位 `expected_tree_id` 与本项目实时三步重建树严格一致且同项目无运行中任务后，先拍 `bak-*` 备份快照再在同一一次性索引下非强制还原受控工作区文件、写后校验并落盘 `rollback` 事件 |
 | `AgentSteerCancelReq(session_id, run_id, steer_id)`         | 撤回尚未被 `drain_steers()` 注入的排队插话（已注入时明确提示拒绝） |
 | `AgentSteerEditReq(session_id, run_id, steer_id, text)`     | 修改尚未被 `drain_steers()` 注入的排队插话正文（已注入时明确提示拒绝） |
 | `AgentSessionSearchReq(query, limit?)`                      | 在用户锁外按 `created_at` 倒序检索历史正文并返回去重命中片段 |

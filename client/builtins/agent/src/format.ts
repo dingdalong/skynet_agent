@@ -155,6 +155,12 @@ export interface ProjectCheckpointSummary {
     readonly created_at: number;
 }
 
+export interface ProjectChangeSkippedPath {
+    readonly path: string;
+    readonly reason:
+        "nested_repo" | "too_large" | "unreadable" | "special_file" | string;
+}
+
 export interface ProjectChangesResponse {
     readonly project_id: string;
     readonly has_baseline: boolean;
@@ -163,6 +169,12 @@ export interface ProjectChangesResponse {
     readonly files: ProjectChangeFile[];
     readonly total_additions: number;
     readonly total_deletions: number;
+    readonly restored_count?: number;
+    readonly deleted_count?: number;
+    readonly tree_id?: string;
+    readonly skipped_paths?: ProjectChangeSkippedPath[];
+    readonly skipped_total?: number;
+    readonly skipped_truncated?: boolean;
     readonly truncated: boolean;
 }
 

@@ -1313,6 +1313,12 @@ function AgentSession:rollback_workspace(checkpoint_id, expected_tree_id, rollba
     if not GitCheckpoint.valid_id(checkpoint_id) then
         return failure(error_code.invalid_param, "无效的检查点标识")
     end
+    local require_expected = type(rollback_opts) == "table" and rollback_opts.require_expected_tree == true
+    if require_expected or (expected_tree_id ~= nil and expected_tree_id ~= "") then
+        if type(expected_tree_id) ~= "string" or #expected_tree_id ~= 40 or not expected_tree_id:match("^[0-9a-f]+$") then
+            return failure(error_code.invalid_param, "预览凭据无效或缺失，请重新预览后再回滚")
+        end
+    end
     local ok_proj, project_root, item = pcall(
         require("agent.projects").cloud,
         self.owner,

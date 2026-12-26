@@ -386,7 +386,11 @@ end
 function App:rollback_workspace(args)
     local session = self.sessions[args.session_id]
     if not session then return failure(error_code.fail, "会话不存在或已经失效") end
-    return session:rollback_workspace(args.checkpoint_id)
+    return session:rollback_workspace(
+        args.checkpoint_id,
+        args.expected_tree_id,
+        { require_expected_tree = true }
+    )
 end
 
 function App:close()

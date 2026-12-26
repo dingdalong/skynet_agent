@@ -2,6 +2,11 @@ import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MessageRow, PatchFileDiff } from "../builtins/agent/src/Messages";
+import {
+    RollbackDialog,
+    canSubmitRollbackPreview,
+    formatSkippedReasonLabel,
+} from "../builtins/agent/src/RollbackDialog";
 import { FilePreviewDialog } from "../builtins/agent/src/FilePreviewDialog";
 import { PlanBar } from "../builtins/agent/src/PlanBar";
 import { TaskPanel } from "../builtins/agent/src/TaskPanel";
@@ -2920,15 +2925,141 @@ describe("agent UI presentation helpers", () => {
             'data-message-action="rollback-checkpoint"',
         );
 
-        const messagesSource = readFileSync(
-            new URL("../builtins/agent/src/Messages.tsx", import.meta.url),
+        const rollbackDialogSource = readFileSync(
+            new URL(
+                "../builtins/agent/src/RollbackDialog.tsx",
+                import.meta.url,
+            ),
             "utf8",
         );
-        expect(messagesSource).toContain(".gitignore 忽略的文件");
-        expect(messagesSource).toContain("node_modules/");
-        expect(messagesSource).toContain("超过 10 MiB 的大文件");
-        expect(messagesSource).toContain(".skynet-attachments/");
-        expect(messagesSource).toContain("嵌套子 Git 仓库");
+        expect(rollbackDialogSource).toContain(".gitignore 忽略的文件");
+        expect(rollbackDialogSource).toContain("node_modules/");
+        expect(rollbackDialogSource).toContain("超过 10 MiB 的大文件");
+        expect(rollbackDialogSource).toContain(".skynet-attachments/");
+        expect(rollbackDialogSource).toContain("嵌套子 Git 仓库");
+        expect(rollbackDialogSource).toContain("未还原");
+        expect(rollbackDialogSource).toContain("刷新预览");
+
+        expect(formatSkippedReasonLabel("nested_repo")).toBe("嵌套子仓库");
+        expect(formatSkippedReasonLabel("too_large")).toBe("超过 10 MiB");
+        expect(formatSkippedReasonLabel("unreadable")).toBe("无读取权限");
+        expect(formatSkippedReasonLabel("special_file")).toBe("特殊文件类型");
+
+        const validTree = "b".repeat(40);
+        expect(
+            canSubmitRollbackPreview({
+                projectId: "p1",
+                online: true,
+                canRollback: true,
+                submitting: false,
+                localSubmitting: false,
+                preview: {
+                    loading: false,
+                    error: "",
+                    restored: 2,
+                    deleted: 1,
+                    treeId: validTree,
+                    truncated: false,
+                    skippedPaths: [],
+                    skippedTotal: 0,
+                    skippedTruncated: false,
+                },
+            }),
+        ).toBe(true);
+        // 离线、加载中、无改动、无效 tree_id、提交中均禁用确认
+        expect(
+            canSubmitRollbackPreview({
+                projectId: "p1",
+                online: false,
+                canRollback: true,
+                submitting: false,
+                localSubmitting: false,
+                preview: {
+                    loading: false,
+                    error: "",
+                    restored: 2,
+                    deleted: 0,
+                    treeId: validTree,
+                    truncated: false,
+                    skippedPaths: [],
+                    skippedTotal: 0,
+                    skippedTruncated: false,
+                },
+            }),
+        ).toBe(false);
+        expect(
+            canSubmitRollbackPreview({
+                projectId: "p1",
+                online: true,
+                canRollback: true,
+                submitting: false,
+                localSubmitting: false,
+                preview: {
+                    loading: false,
+                    error: "",
+                    restored: 0,
+                    deleted: 0,
+                    treeId: validTree,
+                    truncated: false,
+                    skippedPaths: [],
+                    skippedTotal: 0,
+                    skippedTruncated: false,
+                },
+            }),
+        ).toBe(false);
+        expect(
+            canSubmitRollbackPreview({
+                projectId: "p1",
+                online: true,
+                canRollback: true,
+                submitting: false,
+                localSubmitting: true,
+                preview: {
+                    loading: false,
+                    error: "",
+                    restored: 1,
+                    deleted: 0,
+                    treeId: validTree,
+                    truncated: false,
+                    skippedPaths: [],
+                    skippedTotal: 0,
+                    skippedTruncated: false,
+                },
+            }),
+        ).toBe(false);
+        expect(
+            canSubmitRollbackPreview({
+                projectId: "p1",
+                online: true,
+                canRollback: true,
+                submitting: false,
+                localSubmitting: false,
+                preview: {
+                    loading: false,
+                    error: "",
+                    restored: 1,
+                    deleted: 0,
+                    treeId: "not-hex",
+                    truncated: false,
+                    skippedPaths: [],
+                    skippedTotal: 0,
+                    skippedTruncated: false,
+                },
+            }),
+        ).toBe(false);
+
+        const dialogClosedMarkup = renderToStaticMarkup(
+            createElement(RollbackDialog, {
+                target: null,
+                projectId: "p1",
+                online: true,
+                canRollback: true,
+                submitting: false,
+                onClose: () => {},
+                onConfirm: () => {},
+            }),
+        );
+        expect(dialogClosedMarkup).toBe("");
 
         const projectFilesSource = readFileSync(
             new URL("../builtins/agent/src/ProjectFiles.tsx", import.meta.url),

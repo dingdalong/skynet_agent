@@ -162,10 +162,17 @@ class Turn {
     }
     restoreSnapshot() {
         const { connection, configuration } = this.state;
+        const pendingRequests = Object.values(connection.pending);
         if (
-            Object.values(connection.pending).some(
-                (request) => request.name === "AgentChatReq",
+            pendingRequests.some(
+                (request) => request.name === "AgentWorkspaceRollbackReq",
             )
+        ) {
+            this.state.pendingRollbackFilesRefresh = true;
+            this.state.notice =
+                "回滚结果尚未确认，正在刷新会话并在完成后同步文件列表；为避免重复操作，客户端不会自动重试。";
+        } else if (
+            pendingRequests.some((request) => request.name === "AgentChatReq")
         )
             this.state.notice =
                 "发送结果尚未确认，请先查看服务器恢复的会话，避免重复发送。";
@@ -194,10 +201,17 @@ class Turn {
     }
     offline(message: string, retry = true) {
         const { connection } = this.state;
+        const pendingRequests = Object.values(connection.pending);
         if (
-            Object.values(connection.pending).some(
-                (request) => request.name === "AgentChatReq",
+            pendingRequests.some(
+                (request) => request.name === "AgentWorkspaceRollbackReq",
             )
+        ) {
+            this.state.pendingRollbackFilesRefresh = true;
+            this.state.notice =
+                "回滚结果尚未确认。重连后将刷新会话并在完成后同步文件列表；为避免重复操作，客户端不会自动重试。";
+        } else if (
+            pendingRequests.some((request) => request.name === "AgentChatReq")
         )
             this.state.notice =
                 "发送结果尚未确认。重连后请先查看会话；为避免重复执行，客户端不会自动重发。";
@@ -461,6 +475,10 @@ class Turn {
             this.state.error = "";
         }
         this.state.syncing = false;
+        if (this.state.pendingRollbackFilesRefresh) {
+            this.state.pendingRollbackFilesRefresh = false;
+            this.state.filesRefreshSeq = (this.state.filesRefreshSeq ?? 0) + 1;
+        }
         if (this.state.selectedId) this.history();
         const buffered = this.state.buffered;
         this.state.buffered = [];
@@ -822,6 +840,28 @@ class Turn {
                 this.state.cloudStorage.policy = null;
                 return;
             }
+            if (pending.name === "AgentWorkspaceRollbackReq") {
+                const updated = packet.body.chat_session as
+                    ChatSession | undefined;
+                if (updated?.session?.id) {
+                    this.updateSession(updated);
+                    // 磁盘已回滚但落库未确认时同步触发文件与改动面板刷新。
+                    this.state.filesRefreshSeq =
+                        (this.state.filesRefreshSeq ?? 0) + 1;
+                }
+                const backupId = String(packet.body.backup_checkpoint_id ?? "");
+                const nextSeq = (this.state.lastRollbackError?.seq ?? 0) + 1;
+                this.state.lastRollbackError = {
+                    seq: nextSeq,
+                    sessionId: pending.target,
+                    checkpointId: pending.text,
+                    message,
+                    backupCheckpointId: backupId,
+                    partialOrUnconfirmed: Boolean(backupId || updated),
+                };
+                this.state.error = message;
+                return;
+            }
             if (pending.name === "AgentSnapshotReq" && packet.body.ret === 4)
                 this.unavailable();
             else if (pending.name === "AgentSnapshotReq")
@@ -1084,6 +1124,9 @@ class Turn {
                     restoredCount: Number(packet.body.restored_count ?? 0),
                     deletedCount: Number(packet.body.deleted_count ?? 0),
                 };
+                this.state.filesRefreshSeq =
+                    (this.state.filesRefreshSeq ?? 0) + 1;
+                this.state.lastRollbackError = undefined;
                 this.state.error = "";
                 break;
             }
@@ -1221,6 +1264,37 @@ class Turn {
         delete connection.pending[id];
         if (payload.error) {
             const message = String(payload.error);
+            if (pending.name === "AgentWorkspaceRollbackReq") {
+                const notice =
+                    "回滚结果尚未确认，正在刷新会话状态并在完成后同步文件列表；为避免重复操作，客户端不会自动重试。";
+                this.state.notice = notice;
+                this.state.pendingRollbackFilesRefresh = true;
+                const nextSeq = (this.state.lastRollbackError?.seq ?? 0) + 1;
+                this.state.lastRollbackError = {
+                    seq: nextSeq,
+                    sessionId: pending.target,
+                    checkpointId: pending.text,
+                    message: `${message}（结果尚未确认，等待同步完成后请核查文件状态）`,
+                    backupCheckpointId: "",
+                    partialOrUnconfirmed: true,
+                };
+                this.state.error = message;
+                // 快照请求与回滚共用服务端用户串行锁，等快照返回后再在 snapshot() 中递增 filesRefreshSeq。
+                if (connection.status === "online") {
+                    const snapshotInFlight = Object.values(
+                        connection.pending,
+                    ).some((request) => request.name === "AgentSnapshotReq");
+                    if (!snapshotInFlight) {
+                        if (Object.keys(connection.pending).length < 16) {
+                            this.state.syncing = true;
+                            this.request("AgentSnapshotReq", {});
+                        } else {
+                            this.restoreSnapshot();
+                        }
+                    }
+                }
+                return;
+            }
             if (pending.name === "AgentChatReq") {
                 this.state.notice =
                     "发送结果尚未确认。重连后请先查看会话；为避免重复执行，客户端不会自动重发。";
@@ -1344,10 +1418,17 @@ export function startAgent(previous: AgentState): Transition<AgentState> {
         previous.version === 1 ? previous : initialAgentState(),
     );
     const connection = turn.state.connection;
+    const pendingRequests = Object.values(connection.pending);
     if (
-        Object.values(connection.pending).some(
-            (request) => request.name === "AgentChatReq",
+        pendingRequests.some(
+            (request) => request.name === "AgentWorkspaceRollbackReq",
         )
+    ) {
+        turn.state.pendingRollbackFilesRefresh = true;
+        turn.state.notice =
+            "上次回滚结果尚未确认，恢复连接后将先同步会话再刷新文件列表，不会自动重试。";
+    } else if (
+        pendingRequests.some((request) => request.name === "AgentChatReq")
     )
         turn.state.notice = "上次发送的结果未确认，请先查看服务器恢复的会话。";
     connection.pending = {};
@@ -1650,9 +1731,14 @@ export function reduceAgent(
                     throw Error("请等待连接和会话恢复");
                 const sessionId = String(body.session_id ?? "").trim();
                 const checkpointId = String(body.checkpoint_id ?? "").trim();
+                const expectedTreeId = String(
+                    body.expected_tree_id ?? "",
+                ).trim();
                 if (!sessionId || !state.sessions[sessionId])
                     throw Error("会话不存在");
                 if (!checkpointId) throw Error("缺少检查点标识");
+                if (!/^[0-9a-f]{40}$/.test(expectedTreeId))
+                    throw Error("缺少有效的回滚预览凭据，请先刷新预览");
                 const session = state.sessions[sessionId];
                 if (session.read_only)
                     throw Error("此会话仅可阅读，请另开会话");
@@ -1682,6 +1768,7 @@ export function reduceAgent(
                     {
                         session_id: sessionId,
                         checkpoint_id: checkpointId,
+                        expected_tree_id: expectedTreeId,
                     },
                     sessionId,
                     checkpointId,

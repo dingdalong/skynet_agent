@@ -508,6 +508,16 @@ describe("Agent 项目文件管理与增量 .tar.gz 导出", function()
             assert.is_true(s2.storage_failed)
             assert.is_true(r2.chat_session.read_only)
             assert.is_true(published >= 1)
+
+            -- 3. 启用 require_expected_tree 时缺少或非法 expected_tree_id 必须直接拒绝
+            record_fail = false
+            local s3 = make_sess()
+            local r3 = s3:rollback_workspace("cp-1", "", { require_expected_tree = true })
+            assert.are.equal(error_code.invalid_param, r3.ret)
+            local r4 = s3:rollback_workspace("cp-1", "HEAD~1", { require_expected_tree = true })
+            assert.are.equal(error_code.invalid_param, r4.ret)
+            local r5 = s3:rollback_workspace("cp-1", string.rep("a", 40), { require_expected_tree = true })
+            assert.are.equal(error_code.succ, r5.ret)
         end)
         rb_scope:restore()
         assert(ok_test, test_err)

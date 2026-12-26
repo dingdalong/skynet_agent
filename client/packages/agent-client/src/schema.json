@@ -572,6 +572,7 @@
                 "AgentWorkspaceRollbackReq": {
                   "fields": {
                     "checkpoint_id": { "id": 2, "type": "string" },
+                    "expected_tree_id": { "id": 3, "type": "string" },
                     "session_id": { "id": 1, "type": "string" }
                   }
                 },
