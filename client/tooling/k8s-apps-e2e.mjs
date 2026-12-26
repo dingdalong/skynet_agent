@@ -1884,7 +1884,7 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         ],
         [
             "bad-run-as-group",
-            /ValidatingAdmissionPolicy|65532:65532|denied|Forbidden/i,
+            /65532:65532/,
             {
                 apiVersion: "v1",
                 kind: "Pod",

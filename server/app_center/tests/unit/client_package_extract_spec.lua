@@ -197,7 +197,7 @@ describe("客户端包提取与校验", function()
                     assert(unistd.link("runtime.js", dir .. "/link.js", true))
                 end,
             })
-        end, "镜像内客户端包仅允许普通文件或目录")
+        end, "客户端包仅允许普通文件或目录")
         assert.same({}, temp_leftovers(root))
 
         assert.error_matches(function()
@@ -234,6 +234,15 @@ describe("客户端包提取与校验", function()
             run_package({ files = files, manifest = host_perm })
         end, "应用权限无效")
         assert.same({}, temp_leftovers(root))
+
+        for _, bad_origin in ipairs({ "wss://a.com:", "wss://[::1]8080" }) do
+            local bad_origin_manifest = default_manifest(files)
+            bad_origin_manifest.networkOrigins = { bad_origin }
+            assert.error_matches(function()
+                run_package({ files = files, manifest = bad_origin_manifest })
+            end, "应用网络来源无效")
+            assert.same({}, temp_leftovers(root))
+        end
 
         local no_entry_files = { ["ui/index.html"] = "<!doctype html>" }
         assert.error_matches(function()
