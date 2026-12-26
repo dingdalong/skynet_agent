@@ -695,7 +695,7 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
         -- 被父子取反放行的 keep.secret 属受控新增，已随回滚清理
         luassert.is_nil(lfs.symlinkattributes(proj .. "/backend/keep.secret"))
 
-        -- 2. 撤回回滚（回滚到 bak1）：目标树多级 .gitignore 经 checkout-index + core.excludesFile 生效，.env 等绝不被误删
+        -- 2. 撤回回滚（回滚到 bak1）：目标树多级 .gitignore 经 checkout-index + --exclude-from 独立判定生效，.env 等绝不被误删
         local undo = GitCheckpoint.rollback(proj, repo, rb1.backup_checkpoint_id, opts)
         luassert.is_true(undo.ok, tostring(undo.error))
         luassert.are.equal("v2\n", read_text(proj .. "/main.txt"))

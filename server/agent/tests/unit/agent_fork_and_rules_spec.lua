@@ -1433,6 +1433,111 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
                 mode = "after",
             })
             luassert.are.equal(error_code.fail, sf_fork.ret)
+
+            -- 4. 四轮历史（1..3 原始、4..6 正常 rewind_to=0、7..9 损坏 rewind_to=7、10..12 后续 rewind_to=0）：
+            -- 回放与分叉必须统一截止在首个损坏点（seq 7）前，均展示并可分叉 4..6，绝不跳到 10..12
+            local sid4 = "sess-4turn-corrupt-rewind"
+            env.db_sessions["u-alice/" .. sid4] = {
+                _id = "u-alice/" .. sid4,
+                user_id = "u-alice",
+                session_id = sid4,
+                schema_version = 1,
+                title = "四轮损坏重发一致性",
+                cloud_project = "分叉项目",
+                model_id = "p1/m1",
+                updated_at = 1700000020000,
+            }
+            local function add_turn(base_seq, tag, rewind_to)
+                local ask_row = {
+                    _id = "u-alice/" .. sid4 .. "/" .. tostring(base_seq),
+                    user_id = "u-alice",
+                    session_id = sid4,
+                    seq = base_seq,
+                    schema_version = 1,
+                    kind = "ask",
+                    created_at = 1700000020000 + base_seq,
+                    payload = cjson.encode({
+                        run = "r-" .. tag,
+                        message = "a-" .. tag,
+                        user_message = "u-" .. tag,
+                        text = "提问-" .. tag,
+                        model_id = "p1/m1",
+                        cloud_project = "分叉项目",
+                        time = 1700000020000 + base_seq,
+                    }),
+                }
+                if rewind_to ~= nil then ask_row.rewind_to = rewind_to end
+                env.db_history[#env.db_history + 1] = ask_row
+                env.db_history[#env.db_history + 1] = {
+                    _id = "u-alice/" .. sid4 .. "/" .. tostring(base_seq + 1),
+                    user_id = "u-alice",
+                    session_id = sid4,
+                    seq = base_seq + 1,
+                    schema_version = 1,
+                    kind = "response",
+                    created_at = 1700000020000 + base_seq + 1,
+                    payload = cjson.encode({
+                        run = "r-" .. tag,
+                        text = "回答-" .. tag,
+                        calls = {},
+                        items = {
+                            { role = "user", content = "提问-" .. tag, source = "user" },
+                            { role = "assistant", content = "回答-" .. tag, source = "model" },
+                        },
+                    }),
+                }
+                env.db_history[#env.db_history + 1] = {
+                    _id = "u-alice/" .. sid4 .. "/" .. tostring(base_seq + 2),
+                    user_id = "u-alice",
+                    session_id = sid4,
+                    seq = base_seq + 2,
+                    schema_version = 1,
+                    kind = "finish",
+                    created_at = 1700000020000 + base_seq + 2,
+                    payload = cjson.encode({
+                        run = "r-" .. tag,
+                        status = enum.message_status.completed,
+                        content = "回答-" .. tag,
+                    }),
+                }
+            end
+            add_turn(1, "t1", nil)
+            add_turn(4, "t2", 0)
+            add_turn(7, "t3-bad", 7) -- 损坏：rewind_to >= seq
+            add_turn(10, "t4-after-bad", 0)
+
+            env.service.users.alice = nil
+            env.req("AgentSnapshotReq")
+            local h4 = env.req("AgentSessionHistoryReq", { session_id = sid4, before = 0 })
+            luassert.are.equal(error_code.succ, h4.ret)
+            luassert.is_true(h4.chat_session.read_only)
+            local msgs4 = h4.chat_session.session.messages
+            luassert.are.equal(2, #msgs4)
+            luassert.are.equal("提问-t2", msgs4[1].content)
+            luassert.are.equal("回答-t2", msgs4[2].content)
+
+            -- 尝试分叉损坏点之后的 t4 必须拒绝，分叉界面展示的 t2 必须成功且仅含 t2
+            local bad_t4_fork = env.req("AgentSessionForkReq", {
+                session_id = sid4,
+                anchor_message_id = "a-t4-after-bad",
+                mode = "after",
+            })
+            luassert.are.equal(error_code.invalid_param, bad_t4_fork.ret)
+
+            local ok_t2_fork = env.req("AgentSessionForkReq", {
+                session_id = sid4,
+                anchor_message_id = "a-t2",
+                mode = "after",
+            })
+            luassert.are.equal(error_code.succ, ok_t2_fork.ret)
+            luassert.is_false(ok_t2_fork.chat_session.read_only)
+            local t2_child_hist = env.req("AgentSessionHistoryReq", {
+                session_id = ok_t2_fork.chat_session.session.id,
+                before = 0,
+            })
+            luassert.are.equal(2, #t2_child_hist.chat_session.session.messages)
+            luassert.are.equal("提问-t2", t2_child_hist.chat_session.session.messages[1].content)
+            luassert.are.equal("回答-t2", t2_child_hist.chat_session.session.messages[2].content)
         end)
 
         it("追加式重发覆盖准备失败零破坏、\\0 拒绝、旧模型换新、写库/元数据失败恢复、跳过作废解码与跨页早停", function()

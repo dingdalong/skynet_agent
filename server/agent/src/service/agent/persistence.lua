@@ -1054,6 +1054,8 @@ local function restore_session(app, id, rows)
             local rt = math.tointeger(doc.rewind_to)
             if doc.kind ~= "ask" or not rt or rt ~= doc.rewind_to or rt < 0 or rt >= seq then
                 bad_rewind = true
+                -- 仍交给 RewindFilter.compute_valid_prefix，保证回放与分叉统一截止在首个损坏重发点之前。
+                rewinds[#rewinds + 1] = { seq = seq, rewind_to = (doc.kind == "ask") and doc.rewind_to or -1 }
             else
                 rewinds[#rewinds + 1] = { seq = seq, rewind_to = rt }
             end

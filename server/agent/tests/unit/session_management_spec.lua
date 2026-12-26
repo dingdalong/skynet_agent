@@ -667,7 +667,7 @@ describe("任务 1.2 会话管理、自动标题、锁外检索与流式导出",
         luassert.is_true(ok, tostring(err))
     end)
 
-    it("Database:init 复用 ensure_indexes，search_history 跳过损坏 rewind_to 会话并留痕，session_export 留痕并保持全量导出", function()
+    it("Database:init 复用 ensure_indexes，search_history 跳过损坏 rewind_to 会话并留痕，session_export 遇损坏直接报错留痕", function()
         local failures = {}
         local ensured = {}
         local db_scope = Scope.new({

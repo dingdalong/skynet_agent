@@ -165,7 +165,7 @@ local function strip_unescaped_trailing_space(line)
     return line:sub(1, last)
 end
 
----将子目录 .gitignore 的全部有效规则转写为根级 core.excludesFile 规则。
+---将子目录 .gitignore 的全部有效规则转写为根级 --exclude-from 规则。
 ---@param dir string 空串表示根目录
 ---@param content string
 ---@param out string[]
@@ -520,10 +520,6 @@ local function run_git(project_root, repo_dir, git_args, opts)
         argv[#argv + 1] = "-c"
         argv[#argv + 1] = "core.bare=false"
     end
-    if type(opts.excludes_file) == "string" and opts.excludes_file ~= "" then
-        argv[#argv + 1] = "-c"
-        argv[#argv + 1] = "core.excludesFile=" .. opts.excludes_file
-    end
     for i = 1, #git_args do
         argv[#argv + 1] = git_args[i]
     end
@@ -723,7 +719,7 @@ local function collect_untracked_excludes(project_root, repo_dir, index_file, op
     return excludes
 end
 
----从已 read-tree 的目标索引中批量导出全部 .gitignore（含子目录）并转写为单一 core.excludesFile。
+---从已 read-tree 的目标索引中批量导出全部 .gitignore（含子目录）并转写为单一排除规则文件（供 --exclude-from 独立判定）。
 ---@param project_root string
 ---@param repo_dir string
 ---@param index_file string
@@ -886,7 +882,7 @@ local function snapshot_against_target(project_root, repo_dir, target_commit, in
     check_git_ok(ok_cached, to_cached, "读取目标检查点路径清单失败", err_cached, cached_out)
     local cached_paths = split_nul_paths(cached_out)
 
-    -- 2. 批量导出并转写目标检查点各级 .gitignore，通过 core.excludesFile 叠加保护 .env 等文件。
+    -- 2. 批量导出并转写目标检查点各级 .gitignore，供未跟踪候选路径经 --exclude-from 独立判定，避免工作区 ! 规则覆盖导致误删 .env。
     local excludes_file = build_target_excludes_file(project_root, repo_dir, index_file, cached_paths, opts)
     local _excl_guard <close> = file_guard(excludes_file or "", false)
     local _ = _excl_guard
