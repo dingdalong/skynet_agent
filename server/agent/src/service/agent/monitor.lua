@@ -246,7 +246,6 @@ function Handle:_push_norm_line(line, now)
     end
     local count = #self.norm_ring
     if count < SPAM_MIN_LINES then return false end
-    if (now - self.norm_ring[1].at) < SPAM_MIN_TICKS then return false end
     local freq = {}
     for _, entry in ipairs(self.norm_ring) do
         freq[entry.norm] = (freq[entry.norm] or 0) + 1
@@ -261,8 +260,16 @@ function Handle:_push_norm_line(line, now)
         end
     end
     if ((top1 + top2) / count) >= SPAM_TOP2_RATIO then
-        self.norm_ring = {}
-        return true
+        if not self.spam_streak_started_at then
+            self.spam_streak_started_at = self.norm_ring[1].at
+        end
+        if (now - self.spam_streak_started_at) >= SPAM_MIN_TICKS then
+            self.norm_ring = {}
+            self.spam_streak_started_at = nil
+            return true
+        end
+    else
+        self.spam_streak_started_at = nil
     end
     return false
 end
@@ -526,6 +533,7 @@ function Handle:_trigger(trigger_reason)
     if self.stopped or self.in_flight then return end
     if self.run and self.run.cancelled then return end
     if self.interventions_sent >= MAX_INTERVENTIONS then return end
+    if skynet.now() < self.cooldown_until then return end
     if not self.session or type(self.session.resolve_monitor_llm) ~= "function" then return end
     if not self.templates or not self.templates.task_monitor then return end
 
@@ -535,7 +543,8 @@ function Handle:_trigger(trigger_reason)
         return
     end
     llm_cfg = table.deep_copy(llm_cfg)
-    llm_cfg.request_timeout_ticks = llm_cfg.request_timeout_ticks or MONITOR_TIMEOUT_TICKS
+    llm_cfg.request_timeout_ticks = math.min(llm_cfg.request_timeout_ticks or MONITOR_TIMEOUT_TICKS,
+        MONITOR_TIMEOUT_TICKS)
     llm_cfg.stream_idle_timeout_ms = 0
 
     local evidence = self:_build_evidence(trigger_reason)
@@ -634,7 +643,7 @@ function Handle:_trigger(trigger_reason)
             else
                 self.current_periodic_ticks = math.min(self.max_periodic_ticks, self.current_periodic_ticks * 2)
             end
-            self.next_periodic_at = skynet.now() + self.current_periodic_ticks
+            self.next_periodic_at = math.max(self.cooldown_until, skynet.now() + self.current_periodic_ticks)
         else
             if suggestion == "" then
                 suggestion = "建议核查任务最新输出或进度，若确认正常可忽略本提醒继续等待。"
@@ -655,6 +664,9 @@ function Handle:_arm_timer()
         if silent_due < next_due then
             next_due = silent_due
         end
+    end
+    if self.cooldown_until > next_due then
+        next_due = self.cooldown_until
     end
     local wait_ticks = math.max(1, next_due - now)
     skynet.timeout(wait_ticks, function()
@@ -699,6 +711,10 @@ function Monitor.attach(spec)
     local kind = spec.kind
     assert(kind == "main" or kind == "subagent" or kind == "command" or kind == "tool", "无效的任务监控对象类型")
     local silent_ticks, base_periodic_ticks, max_periodic_ticks, base_cooldown_ticks = schedule_profile(kind, cfg)
+    -- 非流式前台工具（如 browser，无 process 输出流）按周期巡检，不挂静默首检。
+    if kind == "tool" and not spec.process then
+        silent_ticks = nil
+    end
 
     next_seq = next_seq + 1
     local now = skynet.now()

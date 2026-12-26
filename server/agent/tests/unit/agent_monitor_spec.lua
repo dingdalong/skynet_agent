@@ -553,10 +553,12 @@ describe("阶段 3：统一两层任务监控、独立模型/思考深度、误�
         luassert.are.equal("running", launched.status)
         luassert.is_false(launched.notified)
 
-        -- 冷却期 180s 内（t=120s）即使再次触发也不发第 2 条提醒
+        -- 冷却期 180s 内（t=120s）不仅不发第 2 条提醒，也不白耗监控 LLM 调用
+        local calls_before_cooldown = #h.llm_calls
         proc.on_output("line\n")
         h.advance_to(18000) -- 180s < 60s+180s=240s
         luassert.are.equal(0, #h.parent_run.scheduler:drain_inbox())
+        luassert.are.equal(calls_before_cooldown, #h.llm_calls)
 
         -- 超过第 1 次 180s 冷却后（t=250s）发第 2 条提醒（冷却升至 360s -> 610s）
         h.advance_to(25000)
@@ -687,11 +689,10 @@ describe("阶段 3：统一两层任务监控、独立模型/思考深度、误�
         luassert.are.equal(0, h.Monitor.in_flight_count())
         luassert.are.equal(0, h.parent_run.scheduler.in_flight_monitors)
 
-        -- 验证 persistence.lua 回放非终态 task_notification 后不会误标 notified_tasks，崩溃结算仍正确标 interrupted
+        -- 验证 persistence.lua 回放非终态 task_notification 及 wait_tasks 消费非终态 monitor_alert 后均不会误标 notified_tasks，崩溃结算仍正确标 interrupted
         scope:restore()
         scope = nil
         local history_rows = {}
-        local seq = 0
         scope = Scope.new({
             ["agent.persistence"] = false,
             ["agent.session"] = false,
@@ -793,6 +794,47 @@ describe("阶段 3：统一两层任务监控、独立模型/思考深度、误�
             content = "<task_monitor_reminder>仅供参考，可能误报</task_monitor_reminder>",
             time = 1200,
         })
+        -- 同时模拟 wait_tasks 消费了该非终态 monitor_alert 的 response + result 记录（决不能把 cmd-1 标成 notified_tasks）
+        Store.append(writer, "response", {
+            run = "r1",
+            text = "",
+            calls = {
+                {
+                    call_id = "call-wait-1",
+                    name = "wait_tasks",
+                    arguments = '{"mode":"any"}',
+                },
+            },
+            tool_position = 2,
+            items = {
+                { role = "user", content = "跑构建", source = "user" },
+                {
+                    type = "function_call",
+                    call_id = "call-wait-1",
+                    name = "wait_tasks",
+                    arguments = '{"mode":"any"}',
+                },
+            },
+            time = 1210,
+        })
+        Store.append(writer, "result", {
+            run = "r1",
+            id = "call-wait-1",
+            result = {
+                ok = true,
+                events = {
+                    {
+                        task_id = "cmd-1",
+                        kind = "command",
+                        status = "running",
+                        monitor_alert = true,
+                        advisory_only = true,
+                        non_terminal = true,
+                    },
+                },
+            },
+            time = 1220,
+        })
         local restored_app = {
             identity = { user_id = "u1", username = "alice" },
             model_provider = nil,
@@ -819,7 +861,51 @@ describe("阶段 3：统一两层任务监控、独立模型/思考深度、误�
         end
         luassert.is_true(saw_mon_ntf)
         luassert.is_true(saw_interruption)
-        local _ = seq
         h_ref = nil
+    end)
+
+    it("高频刷屏活锁（> 2 行/秒顶出 50 行滑窗）满 30s 仍精准触发 repeat_spam，且非流式 browser 工具不误挂 60s silent", function()
+        local h = setup_env()
+        local proc = {}
+        local mon = h.Monitor.attach({
+            kind = "command",
+            task_id = "cmd-fast-spam",
+            title = "高频重试循环",
+            run = h.parent_run,
+            parent_run = h.parent_run,
+            scheduler = h.parent_run.scheduler,
+            session = h.session,
+            templates = h.templates,
+            process = proc,
+        })
+        -- 5 行/秒（每 20 ticks 1 行）连续 32 秒（160 行，远超 MAX_NORM_RING=50）
+        for i = 1, 160 do
+            h.advance_to(i * 20)
+            proc.on_output(string.format("2026-12-26T10:00:%02dZ retrying connection attempt=%d\n", i % 60, i))
+            h.pump()
+        end
+        luassert.is_true(#h.llm_calls >= 1)
+        luassert.is_truthy(h.llm_calls[1].input[2].content:find("repeat_spam", 1, true))
+        mon:stop()
+
+        -- 非流式前台 browser 工具（无 process）在 60s 不触发 silent，仅在 120s 触发 periodic
+        local calls_before_browser = #h.llm_calls
+        h.advance_to(10000)
+        local browser_mon = h.Monitor.attach({
+            kind = "tool",
+            title = "browser",
+            run = h.parent_run,
+            parent_run = h.parent_run,
+            scheduler = h.parent_run.scheduler,
+            session = h.session,
+            templates = h.templates,
+        })
+        h.advance_to(16500) -- 65s > 60s silent
+        luassert.are.equal(calls_before_browser, #h.llm_calls)
+        h.advance_to(22500) -- 125s > 120s periodic
+        luassert.are.equal(calls_before_browser + 1, #h.llm_calls)
+        luassert.is_truthy(h.llm_calls[#h.llm_calls].input[2].content:find("periodic", 1, true))
+        browser_mon:stop()
+        luassert.are.equal(0, h.Monitor.active_count())
     end)
 end)

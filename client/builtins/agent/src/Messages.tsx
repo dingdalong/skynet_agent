@@ -1400,12 +1400,15 @@ export const MessageRow = memo(function MessageRow({
         />
     );
     const failed = message.status === 4;
+    const showCancelContinue =
+        !user && message.status === 3 && Boolean(canContinue && onContinue);
     const activeNotice = streaming && statusNotice ? statusNotice : "";
     const citations = !user ? (message.citations ?? []) : [];
     const hasAssistantBody =
         !user &&
         (parts.length > 0 ||
             failed ||
+            showCancelContinue ||
             Boolean(activeNotice) ||
             citations.length > 0);
     return (
@@ -1527,7 +1530,7 @@ export const MessageRow = memo(function MessageRow({
                                 aria-live="polite"
                                 data-agent-retry-notice="true"
                             >
-                                <Spinner size="sm" aria-label="正在重试" />
+                                <Spinner size="sm" aria-label="任务状态提示" />
                                 <Text type="supporting" color="secondary">
                                     {activeNotice}
                                 </Text>
@@ -1573,7 +1576,7 @@ export const MessageRow = memo(function MessageRow({
                                 }
                             />
                         )}
-                        {message.status === 3 && canContinue && onContinue && (
+                        {showCancelContinue && (
                             <HStack gap={2} vAlign="center">
                                 <Button
                                     data-agent-continue-button="true"

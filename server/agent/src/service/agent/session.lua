@@ -1570,6 +1570,7 @@ function AgentSession:_run_request(run, text, attachments)
     end
     run.pending_question = nil
     run.pending_steers = {}
+    run.pending_monitor_hints = {}
     run.status_notice = ""
     run.waiting_summary = ""
     assistant.usage = type(run.usage) == "table" and table.copy(run.usage) or nil
@@ -1780,6 +1781,8 @@ function AgentSession:cancel_run(args)
         run.cancelled = true
         run.pending_question = nil
         run.pending_steers = {}
+        run.pending_monitor_hints = {}
+        run.status_notice = ""
         run.waiting_summary = ""
         self:_publish()
         run:cancel()

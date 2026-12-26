@@ -2373,7 +2373,9 @@ export function reduceAgent(
                     effectiveAttachmentPaths.length === 0
                 )
                     throw Error("请输入消息");
-                if (!retry) state.drafts[state.selectedId] = text;
+                const preserveDraft = Boolean(body.preserve_draft);
+                if (!retry && !preserveDraft)
+                    state.drafts[state.selectedId] = text;
                 state.error = "";
                 const initialReasoningEffort = !session
                     ? resolveReasoningEffort(
@@ -2406,7 +2408,7 @@ export function reduceAgent(
                             : {}),
                     },
                     state.selectedId,
-                    retry ? "" : text,
+                    retry || preserveDraft ? "" : text,
                 );
                 break;
             }

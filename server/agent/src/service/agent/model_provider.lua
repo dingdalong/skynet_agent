@@ -37,6 +37,8 @@ end
 ---@field default_model_id string 全局默认模型键（<provider_id>/<remote_model_id>）
 ---@field permission_model_id string 全局权限判断模型键（空串表示跟随会话模型）
 ---@field subagent_model_id string 全局子智能体模型键（空串表示跟随会话模型）
+---@field monitor_model_id string 全局任务监控模型键（空串表示跟随会话模型）
+---@field monitor_reasoning_effort string 全局任务监控思考深度（空串表示关闭不思考）
 ---@field max_concurrent_requests integer 全 Agent 应用级 LLM 最大并发请求数（1–100）
 ---@field revision string
 local Provider = {

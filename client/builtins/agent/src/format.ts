@@ -967,12 +967,15 @@ export const USAGE_PURPOSE_LABELS: Record<string, string> = {
 };
 
 /**
- * 在只读损坏会话的消息列表中，定位首个缺口/未结算工具之前最后一条可安全分叉的完整助手消息。
- * 若损坏发生在首轮完成之前则返回 null。
+ * 在只读损坏会话的消息列表中，定位首个缺口/未结算工具/未落盘 finish 占位轮次之前
+ * 最后一条可安全分叉的完整助手消息。
+ * 当历史为分页截断状态（messageStart > 0）或损坏发生在首轮完成之前时返回 null。
  */
 export function findLastValidForkAnchor(
     messages: readonly ChatMessage[],
+    messageStart = 0,
 ): ChatMessage | null {
+    if (messageStart > 0) return null;
     let lastValid: ChatMessage | null = null;
     for (const msg of messages) {
         if (!msg.id || msg.id.startsWith("gap-")) break;
@@ -980,7 +983,19 @@ export function findLastValidForkAnchor(
             const hasInterruptedTool = (msg.tool_calls ?? []).some(
                 (tool) => tool.status === "interrupted",
             );
-            if (msg.status === 1 || hasInterruptedTool) break;
+            const errMsg = msg.error?.message ?? "";
+            // 服务端重放 ask 时会先构造 status=4 + 「服务中断...」占位，未读到合法 finish 的轮次不可作为分叉点。
+            const isUnfinishedInterrupt =
+                msg.status === 4 &&
+                (errMsg.startsWith("服务中断") ||
+                    errMsg === "保存结果未确认，请重新同步");
+            if (
+                msg.status === 1 ||
+                hasInterruptedTool ||
+                isUnfinishedInterrupt
+            ) {
+                break;
+            }
             if (msg.status === 2 || msg.status === 3 || msg.status === 4) {
                 lastValid = msg;
             }
@@ -991,9 +1006,21 @@ export function findLastValidForkAnchor(
 
 /**
  * 构造中断/取消轮次一键「继续执行」的尾部续跑指令（不改历史前缀以兼顾 Prompt Cache）。
+ * 同一 task_id 存在多轮卡片时按最高 turn_count 取最新态，避免已续跑完成的旧轮次误报。
  */
 export function buildContinueExecutionPrompt(message: ChatMessage): string {
-    const resumableSubagents = (message.tasks ?? []).filter(
+    const latestById = new Map<
+        string,
+        NonNullable<ChatMessage["tasks"]>[number]
+    >();
+    for (const task of message.tasks ?? []) {
+        if (!task.id) continue;
+        const prev = latestById.get(task.id);
+        if (!prev || (task.turn_count ?? 0) >= (prev.turn_count ?? 0)) {
+            latestById.set(task.id, task);
+        }
+    }
+    const resumableSubagents = [...latestById.values()].filter(
         (task) =>
             task.kind === "subagent" &&
             task.resumable &&
@@ -1004,7 +1031,7 @@ export function buildContinueExecutionPrompt(message: ChatMessage): string {
         "上一轮任务被中断，请先核查当前工作区文件、已有任务报告/日志与进度，避免重复已完成的操作，然后接着继续完成原任务。";
     if (resumableSubagents.length === 0) return base;
     const ids = resumableSubagents
-        .map((task) => `${task.id}（${task.title}）`)
+        .map((task) => `${task.id}（${task.title?.trim() || task.id}）`)
         .join("、");
     return `${base}\n以下中断的子智能体已保存断点，可直接调用 message_subagent 续跑：${ids}`;
 }

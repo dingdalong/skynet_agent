@@ -14,7 +14,9 @@ import { QuestionCard } from "../builtins/agent/src/QuestionCard";
 import { WelcomeView } from "../builtins/agent/src/WelcomeView";
 import { validateCustomSkillDraft } from "../builtins/agent/src/CustomSkillsSettings";
 import {
+    alignMonitorEffort,
     composeModelId,
+    effortsForMonitorModel,
     initialModelRows,
     initialProviderDrafts,
     ModelProviderSettings,
@@ -3373,7 +3375,81 @@ describe("agent UI presentation helpers", () => {
         expect(providerHtml).toContain("任务监控思考深度");
         expect(providerHtml).toContain("关闭（不思考）");
 
-        // 3. findLastValidForkAnchor 精准停在首个 gap-* 或中断工具前
+        // 2b. 监控模型/思考深度纯函数过滤与联动校准（含供应商不支持思考时锁定禁用提示）
+        const sampleDrafts = initialProviderDrafts(
+            [
+                {
+                    id: "p1",
+                    name: "P1",
+                    api_mode: "openai_responses",
+                    base_url: "https://api.example.com/v1",
+                    api_key_configured: true,
+                    reasoning_efforts: ["low", "high"],
+                    models: [
+                        { id: "m1", name: "主模型" },
+                        { id: "m2", name: "轻量模型" },
+                    ],
+                },
+                {
+                    id: "p2",
+                    name: "P2",
+                    api_mode: "openai_responses",
+                    base_url: "https://api2.example.com/v1",
+                    api_key_configured: true,
+                    reasoning_efforts: [],
+                    models: [{ id: "no-think", name: "无思考模型" }],
+                },
+            ],
+            [],
+        );
+        expect(effortsForMonitorModel(sampleDrafts, "")).toEqual([
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+        ]);
+        expect(effortsForMonitorModel(sampleDrafts, "p1/m2")).toEqual([
+            "low",
+            "high",
+        ]);
+        expect(effortsForMonitorModel(sampleDrafts, "p2/no-think")).toEqual([]);
+        expect(alignMonitorEffort(sampleDrafts, "p1/m2", "")).toBe("");
+        expect(alignMonitorEffort(sampleDrafts, "p1/m2", "medium")).toBe("low");
+        expect(alignMonitorEffort(sampleDrafts, "p2/no-think", "high")).toBe(
+            "",
+        );
+        expect(alignMonitorEffort(sampleDrafts, "", "xhigh")).toBe("xhigh");
+        const lockedEffortHtml = renderToStaticMarkup(
+            createElement(ModelProviderSettings, {
+                settings: {
+                    revision: "rev-mon-locked",
+                    default_model_id: "p2/no-think",
+                    permission_model_id: "",
+                    subagent_model_id: "",
+                    monitor_model_id: "p2/no-think",
+                    monitor_reasoning_effort: "",
+                    max_concurrent_requests: 10,
+                    providers: [
+                        {
+                            id: "p2",
+                            name: "P2",
+                            api_mode: "openai_responses",
+                            base_url: "https://api2.example.com/v1",
+                            api_key_configured: true,
+                            reasoning_efforts: [],
+                            models: [{ id: "no-think", name: "无思考模型" }],
+                        },
+                    ],
+                },
+                busy: false,
+                send: () => Promise.resolve(),
+            }),
+        );
+        expect(lockedEffortHtml).toContain("任务监控思考深度");
+        expect(lockedEffortHtml).toContain("disabled");
+
+        // 3. findLastValidForkAnchor 精准停在首个 gap-*、中断工具或未落盘 finish 占位轮次前，且分页态返回 null
         const validTurn1: ChatMessage = {
             id: "a1",
             role: 2,
@@ -3386,6 +3462,16 @@ describe("agent UI presentation helpers", () => {
             tool_calls: [],
             reasoning: [],
             replies: [],
+        };
+        const unfinishedCorruptTurn2: ChatMessage = {
+            ...validTurn1,
+            id: "a2-unfin",
+            status: 4,
+            error: {
+                message:
+                    "服务中断，可发送消息继续（如有尚未执行的排队插话请重新发送）",
+                retryable: false,
+            },
         };
         const gapMsg: ChatMessage = {
             id: "gap-4",
@@ -3406,11 +3492,22 @@ describe("agent UI presentation helpers", () => {
             content: "损坏后的消息不应选中",
         };
         expect(
-            findLastValidForkAnchor([validTurn1, gapMsg, afterGap])?.id,
+            findLastValidForkAnchor([
+                validTurn1,
+                unfinishedCorruptTurn2,
+                gapMsg,
+                afterGap,
+            ])?.id,
         ).toBe("a1");
+        expect(
+            findLastValidForkAnchor([unfinishedCorruptTurn2, gapMsg]),
+        ).toBeNull();
+        expect(
+            findLastValidForkAnchor([validTurn1, gapMsg, afterGap], 5),
+        ).toBeNull();
         expect(findLastValidForkAnchor([gapMsg, afterGap])).toBeNull();
 
-        // 4. buildContinueExecutionPrompt 在存在可续跑中断子智能体时显式附带 task_id
+        // 4. buildContinueExecutionPrompt 按 task.id 最新轮次去重，不误报已续跑完成的旧中断轮次
         const cancelledMsg: ChatMessage = {
             ...validTurn1,
             id: "a-cancel",
@@ -3430,13 +3527,42 @@ describe("agent UI presentation helpers", () => {
                     position: 1,
                     run_id: "r1:task:sub-1-aabbccdd",
                 },
+                {
+                    id: "sub-2-11223344",
+                    kind: "subagent",
+                    title: "已完成调研",
+                    status: "interrupted",
+                    turn_count: 1,
+                    output_path: "",
+                    summary: "",
+                    resumable: true,
+                    created_at: 1700000001000,
+                    finished_at: 1700000002000,
+                    position: 2,
+                    run_id: "r1:task:sub-2-11223344",
+                },
+                {
+                    id: "sub-2-11223344",
+                    kind: "subagent",
+                    title: "已完成调研",
+                    status: "completed",
+                    turn_count: 2,
+                    output_path: ".skynet-tasks/s/sub-2-11223344-t2.md",
+                    summary: "完成",
+                    resumable: true,
+                    created_at: 1700000003000,
+                    finished_at: 1700000006000,
+                    position: 3,
+                    run_id: "r1:task:sub-2-11223344:t2",
+                },
             ],
         };
         const contPrompt = buildContinueExecutionPrompt(cancelledMsg);
         expect(contPrompt).toContain("message_subagent");
         expect(contPrompt).toContain("sub-1-aabbccdd");
+        expect(contPrompt).not.toContain("sub-2-11223344");
 
-        // 5. MessageRow 对已取消与不可重试失败展示「继续执行」；可重试失败维持「重试本轮任务」不重复展示
+        // 5. MessageRow 对已取消（含空正文取消）与不可重试失败展示「继续执行」；可重试失败维持「重试本轮任务」不重复展示
         const cancelledHtml = renderToStaticMarkup(
             createElement(MessageRow, {
                 message: cancelledMsg,
@@ -3447,6 +3573,34 @@ describe("agent UI presentation helpers", () => {
         );
         expect(cancelledHtml).toContain('data-agent-continue-button="true"');
         expect(cancelledHtml).toContain("继续执行");
+
+        const emptyCancelledHtml = renderToStaticMarkup(
+            createElement(MessageRow, {
+                message: {
+                    ...validTurn1,
+                    id: "a-empty-cancel",
+                    content: "",
+                    status: 3,
+                    tasks: [],
+                },
+                online: true,
+                canContinue: true,
+                onContinue: () => {},
+            }),
+        );
+        expect(emptyCancelledHtml).toContain(
+            'data-agent-continue-button="true"',
+        );
+        expect(emptyCancelledHtml).toContain("继续执行");
+
+        const noticeHtml = renderToStaticMarkup(
+            createElement(MessageRow, {
+                message: { ...validTurn1, id: "a-stream", status: 1 },
+                online: true,
+                statusNotice: "工具执行耗时较长，正在持续巡检，可随时停止。",
+            }),
+        );
+        expect(noticeHtml).toContain('aria-label="任务状态提示"');
 
         const nonRetryFailHtml = renderToStaticMarkup(
             createElement(MessageRow, {

@@ -5,12 +5,12 @@
   "sessionDefaults": { "selectedId": "" },
   "id": "agent",
   "name": "Agent",
-  "version": "1.19.0",
+  "version": "1.20.0",
   "description": "连接 Gateway，与 Agent 对话并协作处理任务。",
   "store": {
     "category": "productivity",
     "introduction": "Skynet Agent 是面向个人与团队的智能协作助手，连接平台 Gateway 后即可进行多轮对话、调用已授权工具、在隔离沙盒中开发与调试独立子应用，并实时同步会话与文件。",
-    "releaseNotes": "新增异步多智能体协作与任务调度（并发只读子智能体与跨轮追问、`exec_command` 后台执行、原地等待 `wait_tasks`、全局 LLM 并发队列）、协作任务面板与单任务停止，以及管理员子智能体模型和全局并发配置。",
+    "releaseNotes": "新增任务韧性与统一监控：LLM 流式空闲超时自动重试、子智能体步末轻快照断点续跑与 4 MiB 存前压缩、四类任务两层误报无害监控、管理员任务监控模型与思考深度配置、中断轮次一键继续执行及只读损坏会话有效前缀分叉。",
     "icon": "store/icon.webp",
     "screenshots": ["store/screenshots/01.webp"]
   },

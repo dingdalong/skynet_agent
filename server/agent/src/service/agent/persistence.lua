@@ -573,7 +573,8 @@ local function apply(s, state, kind, d)
             state.results[d.id], state.resolved[d.id] = true, true
             if tool.name == "wait_tasks" and type(d.result.events) == "table" then
                 for _, ev in ipairs(d.result.events) do
-                    if type(ev) == "table" and type(ev.task_id) == "string" and ev.task_id ~= "" then
+                    if type(ev) == "table" and type(ev.task_id) == "string" and ev.task_id ~= ""
+                        and ev.monitor_alert ~= true and ev.non_terminal ~= true then
                         state.notified_tasks[ev.task_id] = true
                     end
                 end
@@ -1035,7 +1036,8 @@ function Store.locate_fork_cutoff(user_id, session_id, anchor_message_id, mode, 
         local rows = Store.find_history_seq_page(user_id, session_id, after_seq, 128)
         if #rows == 0 then break end
         for _, row in ipairs(rows) do
-            if math.tointeger(row.seq) ~= expected_seq then
+            local expected_id = user_id .. "/" .. session_id .. "/" .. tostring(expected_seq)
+            if math.tointeger(row.seq) ~= expected_seq or (row._id ~= nil and row._id ~= expected_id) then
                 if allow_valid_prefix then
                     stopped_at_corruption = true
                     break

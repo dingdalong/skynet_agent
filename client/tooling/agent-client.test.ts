@@ -3093,6 +3093,28 @@ describe("Agent actor", () => {
         });
         expect(client.pending("AgentSessionForkReq")).toBeTruthy();
 
+        // 6. preserve_draft=true（用于「继续执行」）不覆写输入框已有草稿
+        const writable = session(1, 3);
+        writable.session.id = "s-cont";
+        client.login([writable]);
+        client.open(writable);
+        client.command("draft.set", {
+            target: "s-cont",
+            text: "未发出的草稿",
+        });
+        client.command("chat.send", {
+            target: "s-cont",
+            text: "请继续执行",
+            preserve_draft: true,
+        });
+        expect(client.state.drafts["s-cont"]).toBe("未发出的草稿");
+        client.resource(
+            "AgentChatRes",
+            { ret: 1, chat_session: writable },
+            client.pending("AgentChatReq")!,
+        );
+        expect(client.state.drafts["s-cont"]).toBe("未发出的草稿");
+
         expect(
             effectiveSubagentModelId(
                 { model_id: "p1/m1", subagent_model_id: "" },

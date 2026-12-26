@@ -325,7 +325,7 @@ local function validate_context_messages(messages)
 end
 
 ---保存子智能体按轮不可变上下文快照到宿主机私有目录（容器不可见，保留空数组元表）。
----超过 1 MiB 上限时返回 false, "context_too_large"，由调用方标记 resumable = false 而保持任务成功。
+---超过 4 MiB 上限时返回 false, "context_too_large"，由调用方尝试压缩或标记 resumable = false 而保持任务成功。
 ---@param workspace_root string
 ---@param user_id string
 ---@param session_id string

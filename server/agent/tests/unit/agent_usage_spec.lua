@@ -8,7 +8,7 @@ local luassert = assert
 
 protobuf.load("../../common/proto", "agent/schema.proto")
 
-describe("任务 1.3 Token 用量统计（单次无重发写入、5 类用途、管理员视角与锁外查询）", function()
+describe("Token 用量统计（单次无重发写入、7 类用途、管理员视角与锁外查询）", function()
     local scope
 
     after_each(function()
@@ -46,7 +46,7 @@ describe("任务 1.3 Token 用量统计（单次无重发写入、5 类用途、
         luassert.are.equal("main", calls[1].entry.purpose)
     end)
 
-    it("Database:inc_usage 与 query_usage 覆盖全部 5 类用途（含 ai_review）并维护最新 username 排行", function()
+    it("Database:inc_usage 与 query_usage 覆盖全部 7 类用途（含 ai_review/subagent/monitor）并维护最新 username 排行", function()
         scope = Scope.new({
             database = false,
             ["database.base"] = {
@@ -387,7 +387,7 @@ describe("任务 1.3 Token 用量统计（单次无重发写入、5 类用途、
         assert(protobuf.encode("skynet.agent.v1.AgentUsageSummaryRes", all_res))
     end)
 
-    it("Base:stream 对 6 类用途（含 subagent）均上报 usage_daily 并向主任务 run.usage 累加（title 不计入 run.usage）", function()
+    it("Base:stream 对 7 类用途（含 subagent/monitor）均上报 usage_daily 并向主任务 run.usage 累加（title 不计入 run.usage）", function()
         local recorded = {}
         local FakeAdapter = {
             new_client = function(cfg) return { config = cfg } end,

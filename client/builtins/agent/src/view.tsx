@@ -350,6 +350,7 @@ function Agent() {
         void send("chat.send", {
             target: selectedIdForRetry,
             text: buildContinueExecutionPrompt(currentLast),
+            preserve_draft: true,
         });
     }, [selectedIdForRetry, send, session]);
     const editResendMessage = useCallback(
@@ -678,9 +679,17 @@ function Agent() {
         !state.syncing &&
         online &&
         !isSending(state, state.selectedId);
+    const isStorageFailedReadOnly =
+        session?.recovery_notice === "数据库写入未确认，请重新同步";
     const readOnlyForkAnchor =
-        session?.read_only && !session.needs_workspace
-            ? findLastValidForkAnchor(messages)
+        session?.read_only &&
+        !isStorageFailedReadOnly &&
+        !session.needs_workspace &&
+        !session.session.run_id
+            ? findLastValidForkAnchor(
+                  messages,
+                  session.session.message_start ?? 0,
+              )
             : null;
     const canOperateMessages =
         !!session &&
@@ -1039,7 +1048,10 @@ function Agent() {
                                                 endContent={
                                                     session.read_only ||
                                                     session.needs_workspace ? (
-                                                        <HStack gap={1.5}>
+                                                        <HStack
+                                                            gap={1.5}
+                                                            wrap="wrap"
+                                                        >
                                                             {session.read_only &&
                                                                 readOnlyForkAnchor && (
                                                                     <Button
@@ -1054,6 +1066,11 @@ function Agent() {
                                                                         isDisabled={
                                                                             !online ||
                                                                             state.syncing ||
+                                                                            Boolean(
+                                                                                session
+                                                                                    .session
+                                                                                    .run_id,
+                                                                            ) ||
                                                                             isForkingSession(
                                                                                 state,
                                                                                 state.selectedId,

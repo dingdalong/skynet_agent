@@ -113,6 +113,42 @@ export function composeModelId(providerId: string, modelId: string): string {
     return `${providerId}/${modelId}`;
 }
 
+export function effortsForMonitorModel(
+    list: ProviderDraft[],
+    compositeId: string,
+): ReasoningEffort[] {
+    if (!compositeId) return [...REASONING_EFFORTS];
+    for (const provider of list) {
+        for (const item of provider.models) {
+            if (
+                item.id &&
+                composeModelId(provider.id, item.id) === compositeId
+            ) {
+                return provider.reasoning_efforts;
+            }
+        }
+    }
+    return [];
+}
+
+export function alignMonitorEffort(
+    list: ProviderDraft[],
+    compositeId: string,
+    currentEffort: string,
+): string {
+    if (!currentEffort) return "";
+    if (!compositeId) return currentEffort;
+    const supported = effortsForMonitorModel(list, compositeId);
+    if (supported.length === 0) return "";
+    if (supported.includes(currentEffort as ReasoningEffort)) {
+        return currentEffort;
+    }
+    return resolveReasoningEffort(
+        { reasoning_efforts: supported },
+        currentEffort,
+    );
+}
+
 export function supportedApiModesOf(
     settings: Pick<AgentModelProvider, "supported_api_modes">,
 ): ApiModeOption[] {
@@ -307,42 +343,6 @@ export function ModelProviderSettings({
         value: mode.id,
         label: mode.label,
     }));
-
-    function effortsForMonitorModel(
-        list: ProviderDraft[],
-        compositeId: string,
-    ): ReasoningEffort[] {
-        if (!compositeId) return [...REASONING_EFFORTS];
-        for (const provider of list) {
-            for (const item of provider.models) {
-                if (
-                    item.id &&
-                    composeModelId(provider.id, item.id) === compositeId
-                ) {
-                    return provider.reasoning_efforts;
-                }
-            }
-        }
-        return [];
-    }
-
-    function alignMonitorEffort(
-        list: ProviderDraft[],
-        compositeId: string,
-        currentEffort: string,
-    ): string {
-        if (!currentEffort) return "";
-        if (!compositeId) return currentEffort;
-        const supported = effortsForMonitorModel(list, compositeId);
-        if (supported.length === 0) return "";
-        if (supported.includes(currentEffort as ReasoningEffort)) {
-            return currentEffort;
-        }
-        return resolveReasoningEffort(
-            { reasoning_efforts: supported },
-            currentEffort,
-        );
-    }
 
     function syncFallbackPolicies(nextProviders: ProviderDraft[]) {
         const validIds = new Set<string>();
@@ -781,7 +781,6 @@ export function ModelProviderSettings({
         }
         if (
             monitorReasoningEffort &&
-            monitorModel &&
             !effortsForMonitorModel(providers, monitorModel).includes(
                 monitorReasoningEffort as ReasoningEffort,
             )
@@ -1532,20 +1531,34 @@ export function ModelProviderSettings({
                         }
                     }}
                 />
-                <Selector
-                    label="任务监控思考深度"
-                    options={[
-                        { value: "", label: "关闭（不思考）" },
-                        ...effortsForMonitorModel(providers, monitorModel).map(
-                            (effort) => ({
-                                value: effort,
-                                label: REASONING_EFFORT_LABELS[effort],
-                            }),
-                        ),
-                    ]}
-                    value={monitorReasoningEffort}
-                    onChange={(v) => setMonitorReasoningEffort(v ?? "")}
-                />
+                {(() => {
+                    const monitorEfforts = effortsForMonitorModel(
+                        providers,
+                        monitorModel,
+                    );
+                    const effortLocked =
+                        Boolean(monitorModel) && monitorEfforts.length === 0;
+                    return (
+                        <Selector
+                            label="任务监控思考深度"
+                            options={[
+                                { value: "", label: "关闭（不思考）" },
+                                ...monitorEfforts.map((effort) => ({
+                                    value: effort,
+                                    label: REASONING_EFFORT_LABELS[effort],
+                                })),
+                            ]}
+                            value={monitorReasoningEffort}
+                            isDisabled={effortLocked}
+                            disabledMessage={
+                                effortLocked
+                                    ? "所选任务监控模型的供应商未启用思考深度"
+                                    : undefined
+                            }
+                            onChange={(v) => setMonitorReasoningEffort(v ?? "")}
+                        />
+                    );
+                })()}
                 <VStack
                     gap={0}
                     width="100%"

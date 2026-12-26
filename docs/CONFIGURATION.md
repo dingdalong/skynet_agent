@@ -131,6 +131,7 @@ flowchart LR
 | -------------------------------------- | --------------------------------------------------------------- |
 | `agent.storage_limit_mib`              | 1–4294967295 的整数；所有账号统一适用的默认云端存储上限（MiB），由 `AGENT_STORAGE_LIMIT_MIB` 提供，管理员覆盖值保存在 Agent 专属库 `app_settings` |
 | `agent.llm.request_timeout_ticks`      | 正整数；覆盖发送到流结束的请求总时长                            |
+| `agent.llm.stream_idle_timeout_ms`     | `0`（关闭）或 `10000–600000` 的整数；SSE 200 流打开后的空闲看门狗超时毫秒，超时关闭流并纳入「可能已花钱」类自动重试，默认 `90000` |
 | `agent.llm.retry_base_delay_ms`        | 100–60000 的整数；LLM 自动退避重试初始等待毫秒，默认 `1000`     |
 | `agent.llm.retry_max_delay_ms`         | 1000–600000 的整数；LLM 自动退避重试最大等待毫秒（`≥ retry_base_delay_ms`），默认 `60000` |
 | `agent.llm.retry_after_max_ms`         | 1000–3600000 的整数；`Retry-After` 响应头等待上限毫秒，默认 `900000` |
@@ -141,7 +142,14 @@ flowchart LR
 | `agent.llm.max_concurrent_requests`    | 1–100 的整数；全局 LLM 并发请求数上限默认值（默认 `10`），管理员覆盖值保存于 `app_settings` |
 | `agent.tasks.max_active_tasks`         | 1–20 的整数；单会话同一轮最多同时运行的异步协作任务数（默认 `5`） |
 | `agent.tasks.max_background_commands`  | 1–10 的整数；单会话最多同时运行的后台命令数（默认 `3`），不大于 `max_active_tasks` |
-| `agent.tasks.subagent_max_steps`       | 1–100 的整数；单个只读子智能体单轮最大工具步数上限（默认 `20`），超步触发禁工具总结收尾 |
+| `agent.tasks.subagent_max_steps`       | 0–500 的整数；单个只读子智能体单轮最大工具步数熔断上限（默认 `100`，`0` 表示不限步数），超步触发禁工具总结收尾 |
+| `agent.tasks.monitor_enabled`          | 布尔值；是否启用主/子智能体、后台命令与前台长耗时工具统一两层任务监控，默认 `true` |
+| `agent.tasks.monitor_command_silent_seconds` | 15–600 的整数；后台命令与前台流式工具（`exec_command`）无新输出触发首检秒数，默认 `60` |
+| `agent.tasks.monitor_command_periodic_seconds` | 60–1800 的整数；后台命令持续输出时的周期巡检秒数，默认 `180` |
+| `agent.tasks.monitor_tool_periodic_seconds` | 30–1800 的整数；前台长耗时工具（`exec_command` / `browser`）周期巡检秒数，默认 `120` |
+| `agent.tasks.monitor_subagent_silent_seconds` | 30–600 的整数；只读子智能体无步进触发首检秒数，默认 `90` |
+| `agent.tasks.monitor_subagent_periodic_seconds` | 60–1800 的整数；只读子智能体持续运行时的周期巡检秒数，默认 `180` |
+| `agent.tasks.monitor_main_periodic_seconds` | 120–3600 的整数；主 Agent 整轮长周期巡检秒数，默认 `600`（不暂停，快照如实透传等待态） |
 | `agent.max_message_length`             | 1–4294967295 的整数；客户端单条消息输入上限（UTF-8 字节），由服务端通过快照下发给客户端 |
 | `agent.session_title_length`           | 正整数；会话标题长度上限                                        |
 | `agent.project_instructions_max_bytes` | 非负整数；根项目规则的字节上限，`0` 关闭自动加载                |
@@ -151,7 +159,7 @@ flowchart LR
 Agent 管理员在「Agent 设置 → 模型服务」按供应商分类管理模型服务（1–16 个供应商，单供应商可启用 1–64 个模型，全局启用的模型总数上限为 128 个）。
 每个供应商配置名称（最多 64 字节）、API 模式（服务端注册表预留 `openai_responses`、`openai_chat`、`anthropic`、`gemini`，当前已实现并可选 `openai_responses`）、HTTP 或 HTTPS 基础地址（可含路径前缀，OpenAI Responses 模式下请求时分别追加 `/responses` 与 `/models`）、API Key 以及供应商级 5 档思考深度（`low`、`medium`、`high`、`xhigh`、`max`，新建默认全选，全不选表示该供应商不支持思考）。HTTPS 连接严格校验服务端证书与主机名/IP，默认使用容器系统根证书；若对接自建私有 CA 网关，须将私有根证书装入镜像或通过 `SSL_CERT_FILE` / `SSL_CERT_DIR` 指定。新增供应商和变更服务地址时须填写 API Key，地址不变时留空沿用已存密钥。
 管理员可在供应商内点击「获取模型列表」由服务端只读代理拉取远端模型（10 秒超时、2 MiB 上限、最多返回 500 个去重模型）并勾选启用，也可通过「手动添加模型」兜底补充；同一供应商下模型 ID 唯一（最多 256 字节，跨供应商允许同名模型，系统内部以 `<provider_id>/<model_id>` 隔离），显示名称最多 128 字节，并可配置「支持图片输入」（`image_input`，可用值 `true`、`false`，缺省为 `false`）、「支持官方联网搜索」（`web_search`，可用值 `true`、`false`，缺省为 `false`；开启后在 OpenAI Responses 请求中注入官方 `web_search` 工具，由模型供应商云端发起搜索，独立于工作区沙盒出网策略）和可选的「上下文窗口」（`context_window`，可用值 `0` 或 `1–4000000` 的整数，留空或 `0` 时采用 `agent.llm.default_context_window`）。工具截图的原图保留在会话历史中。关闭图片输入的模型收到本次请求的纯文本说明，切回开启图片输入的模型后，同一张历史截图会随请求提供。
-全局默认模型必须在已启用的模型清单中，权限判断模型与子智能体模型均可从清单选择或留空跟随会话模型；「全局最大并发请求数」（1–100，默认 `10`）由节点级叫号机 `.llm_limiter` 全局排队生效（不拒绝、主对话优先于子智能体），管理员保存后立即生效且跨重启持久保留。
+全局默认模型必须在已启用的模型清单中，权限判断模型、子智能体模型与任务监控模型（`monitor_model_id`）均可从清单选择或留空跟随会话模型；「任务监控思考深度」（`monitor_reasoning_effort`）默认留空表示关闭不思考（显式传 `false` 不发 `reasoning` 参数），设为非空档位时若任务监控模型固定则须在该模型所属供应商支持档位内，跟随会话模型时运行期按实际模型自动对齐最接近支持档位；「全局最大并发请求数」（1–100，默认 `10`）由节点级叫号机 `.llm_limiter` 全局排队生效（不拒绝、主对话优先于子智能体与任务监控），管理员保存后立即生效且跨重启持久保留。
 
 设置以 `schema_version = 2` 保存在 Agent 专属库，管理界面只显示密钥配置状态。两人同时编辑时，后保存的一方重新加载后再提交。
 新会话优先使用仍可用的个人偏好。已有会话在下一轮读取新配置，原模型移除后需重新选择。

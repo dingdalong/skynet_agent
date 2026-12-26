@@ -11,9 +11,10 @@ MessageSubagent.spec = {
     type = "function",
     name = "message_subagent",
     description =
-        "向当前会话内已完成且可追问的只读子智能体发送新一轮追问，沿用其原 task_id 并基于上轮不可变上下文快照继续分析，"
+        "向当前会话内已完成或已取消/意外中断但仍标记 resumable=true 的只读子智能体发送追问或断点续跑指令，"
+        .. "沿用其原 task_id 并基于已保存的上下文快照继续分析（保留前序上下文前缀），"
         .. "产出新一轮报告 `.skynet-tasks/<session_id>/<task_id>-t<turn>.md`。"
-        .. "运行中的子智能体不可并发重入；若子智能体不可追问，请改用 spawn_subagent 基于已有报告新派。",
+        .. "运行中的子智能体不可并发重入；若子智能体不可追问/不可续跑，请改用 spawn_subagent 基于已有报告新派。",
     parameters = {
         type = "object",
         properties = {

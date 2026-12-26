@@ -551,7 +551,8 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
         on_text = on_text_delta,
         on_reasoning = on_reasoning_delta,
         on_rollback_partial = (run.owner and type(run.owner.rollback_partial_output) == "function")
-            and function() run.owner:rollback_partial_output(run) end or nil,
+            and function() run.owner:rollback_partial_output(run) end
+            or (is_subagent and function() end or nil),
         on_retry_notice = (run.owner and type(run.owner.set_status_notice) == "function")
             and function(notice) run.owner:set_status_notice(run, notice) end or nil,
         on_status = (run.owner and type(run.owner.set_status_notice) == "function")
