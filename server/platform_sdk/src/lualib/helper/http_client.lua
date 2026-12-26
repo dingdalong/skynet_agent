@@ -1,10 +1,4 @@
-local skynet = require("skynet")
-local socket = require("skynet.socket")
-local crypt = require("skynet.crypt")
 local cjson = require("cjson")
-local dns = require("helper.dns")
-local sockethelper = require("http.sockethelper")
-local internal = require("http.internal")
 
 local HttpClient = {}
 
@@ -14,6 +8,26 @@ HttpClient.DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 local json_decode = cjson.new()
 json_decode.decode_array_with_array_mt(true)
 
+local B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+local function base64_encode(input)
+    local out = {}
+    local len = #input
+    for i = 1, len, 3 do
+        local b1, b2, b3 = input:byte(i, i + 2)
+        local n = b1 * 65536 + (b2 or 0) * 256 + (b3 or 0)
+        local c1 = math.floor(n / 262144) % 64 + 1
+        local c2 = math.floor(n / 4096) % 64 + 1
+        local c3 = math.floor(n / 64) % 64 + 1
+        local c4 = n % 64 + 1
+        out[#out + 1] = B64_CHARS:sub(c1, c1)
+            .. B64_CHARS:sub(c2, c2)
+            .. (b2 and B64_CHARS:sub(c3, c3) or "=")
+            .. (b3 and B64_CHARS:sub(c4, c4) or "=")
+    end
+    return table.concat(out)
+end
+
 ---编码 HTTP Basic 认证请求头值。
 ---@param username string
 ---@param password string
@@ -21,7 +35,7 @@ json_decode.decode_array_with_array_mt(true)
 function HttpClient.basic_auth(username, password)
     assert(type(username) == "string" and username ~= "", "Basic Auth 用户名无效")
     assert(type(password) == "string", "Basic Auth 密码无效")
-    return "Basic " .. crypt.base64encode(username .. ":" .. password)
+    return "Basic " .. base64_encode(username .. ":" .. password)
 end
 
 ---解析 HTTP/HTTPS URL 为结构化连接参数（禁止含控制字符或空白）。
@@ -66,12 +80,13 @@ function HttpClient.parse_url(raw_url)
     }
 end
 
+---@param sockethelper table
 ---@param scheme string
 ---@param fd integer
 ---@param host string
 ---@param ca_file string?
 ---@return table
-local function make_interface(scheme, fd, host, ca_file)
+local function make_interface(sockethelper, scheme, fd, host, ca_file)
     if scheme == "http" then
         return {
             init = nil,
@@ -194,12 +209,15 @@ local function make_interface(scheme, fd, host, ca_file)
     error("不支持的协议: " .. tostring(scheme))
 end
 
+---@param skynet table
+---@param socket table
+---@param dns table
 ---@param host string
 ---@param port integer
 ---@param timeout_ticks integer
 ---@return integer?
 ---@return string?
-local function connect_with_timeout(host, port, timeout_ticks)
+local function connect_with_timeout(skynet, socket, dns, host, port, timeout_ticks)
     if timeout_ticks <= 0 then
         return nil, "TCP 建连超时"
     end
@@ -240,13 +258,14 @@ local function connect_with_timeout(host, port, timeout_ticks)
     return nil, err or "TCP 建连超时"
 end
 
+---@param internal table
 ---@param interface table
 ---@param status integer
 ---@param initial_body string
 ---@param headers table
 ---@param max_bytes integer
 ---@return string
-local function read_bounded_body(interface, status, initial_body, headers, max_bytes)
+local function read_bounded_body(internal, interface, status, initial_body, headers, max_bytes)
     local stream = internal.response_stream(interface, status, initial_body, headers)
     local chunks = {}
     local total = 0
@@ -274,13 +293,19 @@ function HttpClient.request(opts)
     local max_bytes = math.tointeger(opts.max_response_bytes) or HttpClient.DEFAULT_MAX_RESPONSE_BYTES
     assert(max_bytes >= 1024 and max_bytes <= 32 * 1024 * 1024, "HTTP 响应上限无效")
 
+    local skynet = require("skynet")
+    local socket = require("skynet.socket")
+    local dns = require("helper.dns")
+    local sockethelper = require("http.sockethelper")
+    local internal = require("http.internal")
+
     local deadline = skynet.now() + math.max(10, math.ceil(timeout_ms / 10))
-    local fd, conn_err = connect_with_timeout(parsed.host, parsed.port, deadline - skynet.now())
+    local fd, conn_err = connect_with_timeout(skynet, socket, dns, parsed.host, parsed.port, deadline - skynet.now())
     if not fd then
         return false, conn_err or "TCP 建连失败"
     end
 
-    local ok_iface, interface = pcall(make_interface, parsed.scheme, fd, parsed.host, opts.ca_file)
+    local ok_iface, interface = pcall(make_interface, sockethelper, parsed.scheme, fd, parsed.host, opts.ca_file)
     if not ok_iface then
         pcall(socket.close, fd)
         return false, tostring(interface)
@@ -328,7 +353,7 @@ function HttpClient.request(opts)
         )
         local body = ""
         if method ~= "HEAD" then
-            body = read_bounded_body(interface, code, init_body, headers, max_bytes)
+            body = read_bounded_body(internal, interface, code, init_body, headers, max_bytes)
         end
         return code, body, headers
     end)

@@ -164,6 +164,7 @@ export interface Service {
     can_set_enabled: boolean;
     settings?: SettingValue[];
     test_settings?: SettingValue[];
+    lifecycle_id?: string;
 }
 
 export interface Directory {

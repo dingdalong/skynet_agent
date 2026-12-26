@@ -172,7 +172,10 @@
                   }
                 },
                 "AppCenterRemoveReq": {
-                  "fields": { "app_id": { "id": 1, "type": "string" } }
+                  "fields": {
+                    "app_id": { "id": 1, "type": "string" },
+                    "expected_lifecycle_id": { "id": 2, "type": "string" }
+                  }
                 },
                 "AppCenterRemoveRes": {
                   "fields": {
@@ -246,6 +249,7 @@
                     "instances": { "id": 4, "type": "uint32" },
                     "is_app_admin": { "id": 16, "type": "bool" },
                     "last": { "id": 9, "type": "AppCenterVersion" },
+                    "lifecycle_id": { "id": 21, "type": "string" },
                     "name": { "id": 2, "type": "string" },
                     "pending": { "id": 8, "type": "AppCenterVersion" },
                     "pending_create": {

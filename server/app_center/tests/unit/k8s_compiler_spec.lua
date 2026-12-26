@@ -353,4 +353,112 @@ describe("k8s_compiler", function()
             )
         end)
     end)
+
+    it("业务子应用挂只读 imagePullSecrets，external-local 编译外部 Mongo/Gitea CIDR 并在沙盒公网排除 Gitea CIDR", function()
+        local pull_sec = compiler.pull_secret({
+            project = "skynet-agent",
+            apps_namespace = "skynet-agent-apps",
+            server = "git.example.com",
+            username = "bot-pull-12345678",
+            password = "tok-pull",
+        })
+        assert.are.equal("kubernetes.io/dockerconfigjson", pull_sec.type)
+        assert.are.equal("skynet-apps-gitea-pull", pull_sec.metadata.name)
+        assert.matches("git.example.com", pull_sec.stringData[".dockerconfigjson"], 1, true)
+
+        local pinned = "git.example.com/skynet-apps/demo@sha256:" .. string.rep("1", 64)
+        local biz_dep = compiler.deployment({
+            project = "skynet-agent",
+            app_id = "demo",
+            slot = "prod",
+            is_platform_app = false,
+            image = pinned,
+            apps_namespace = "skynet-agent-apps",
+            env_hash = "0123456789",
+            image_pull_secret = "skynet-apps-gitea-pull",
+        })
+        assert.same({ { name = "skynet-apps-gitea-pull" } }, biz_dep.spec.template.spec.imagePullSecrets)
+
+        local plat_dep = compiler.deployment({
+            project = "skynet-agent",
+            app_id = "agent",
+            slot = "prod",
+            is_platform_app = true,
+            image = pinned,
+            apps_namespace = "skynet-agent-apps",
+            env_hash = "0123456789",
+            image_pull_secret = "skynet-apps-gitea-pull",
+        })
+        assert.is_nil(plat_dep.spec.template.spec.imagePullSecrets)
+
+        -- external-local 缺少外部 CIDR 时 fail-closed 报错
+        assert.error_matches(function()
+            compiler.app_network_policy({
+                project = "skynet-agent",
+                app_id = "demo",
+                core_namespace = "skynet-agent-core",
+                apps_namespace = "skynet-agent-apps",
+                deploy_mode = "external-local",
+            })
+        end, "mongo_egress_cidrs")
+
+        -- external-local：Agent 主容器放行外部 MongoDB 与外部 Gitea CIDR；沙盒公网放行排除外部 Gitea CIDR
+        local agent_deploy = {
+            egress = true,
+            sandboxes = {
+                max_concurrent = 4,
+                templates = {
+                    workspace = {
+                        egress = true,
+                        egress_ports = { 53, 80, 443 },
+                        containers = { { name = "runner", image = "ws:1", user = "65532:65532" } },
+                        channels = { exec = { container = "runner", argv = { "/bin/true" } } },
+                    },
+                },
+            },
+        }
+        local agent_np = compiler.app_network_policy({
+            project = "skynet-agent",
+            app_id = "agent",
+            is_platform_app = true,
+            core_namespace = "skynet-agent-core",
+            apps_namespace = "skynet-agent-apps",
+            deploy = agent_deploy,
+            deploy_mode = "external-local",
+            mongo_port = 27018,
+            mongo_egress_cidrs = { "198.51.100.10/32" },
+            gitea_port = 443,
+            gitea_egress_cidrs = { "203.0.113.20/32" },
+        })
+        local saw_mongo_cidr, saw_gitea_cidr = false, false
+        for _, rule in ipairs(agent_np.spec.egress) do
+            if type(rule.to) == "table" and rule.to[1] and rule.to[1].ipBlock then
+                if rule.to[1].ipBlock.cidr == "198.51.100.10/32" and rule.ports[1].port == 27018 then
+                    saw_mongo_cidr = true
+                elseif rule.to[1].ipBlock.cidr == "203.0.113.20/32" and rule.ports[1].port == 443 then
+                    saw_gitea_cidr = true
+                end
+            end
+        end
+        assert.is_true(saw_mongo_cidr)
+        assert.is_true(saw_gitea_cidr)
+
+        local sb_nps = compiler.sandbox_network_policies({
+            project = "skynet-agent",
+            app_id = "agent",
+            core_namespace = "skynet-agent-core",
+            apps_namespace = "skynet-agent-apps",
+            deploy = agent_deploy,
+            gitea_egress_cidrs = { "203.0.113.20/32" },
+        })
+        local found_except = false
+        for _, rule in ipairs(sb_nps[1].spec.egress) do
+            if type(rule.to) == "table" and rule.to[1] and rule.to[1].ipBlock and rule.to[1].ipBlock.cidr == "0.0.0.0/0" then
+                for _, cidr in ipairs(rule.to[1].ipBlock.except or {}) do
+                    if cidr == "203.0.113.20/32" then found_except = true end
+                end
+            end
+        end
+        assert.is_true(found_except)
+    end)
 end)

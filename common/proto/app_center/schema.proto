@@ -131,6 +131,7 @@ message AppCenterService {
   AppCenterTestQuota test_quota = 18;
   AppCenterTestQuotaPending pending_test_quota = 19;
   repeated AppCenterSettingValue test_settings = 20;
+  string lifecycle_id = 21;
 }
 message AppCenterCatalogEntry {
   string app_id = 1;
@@ -244,6 +245,7 @@ message AppCenterTestSettingsSetRes {
 }
 message AppCenterRemoveReq {
   string app_id = 1;
+  string expected_lifecycle_id = 2;
 }
 message AppCenterRemoveRes {
   int32 ret = 1;

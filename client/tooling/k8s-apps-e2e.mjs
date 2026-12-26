@@ -4130,8 +4130,27 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
                 testWs.close();
             }
         }
+        const echoLifecycleId = (
+            await admin.send("AppCenterListReq", {})
+        ).services.find((s) => s.app_id === "echo")?.lifecycle_id;
+        assert.ok(echoLifecycleId, "Echo 缺少 lifecycle_id");
         assert.equal(
-            (await admin.send("AppCenterRemoveReq", { app_id: "echo" })).ret,
+            (
+                await admin.send("AppCenterRemoveReq", {
+                    app_id: "echo",
+                    expected_lifecycle_id: "stale-lifecycle-id",
+                })
+            ).ret,
+            2,
+            "过期 lifecycle_id 下架 Echo 应被拒绝",
+        );
+        assert.equal(
+            (
+                await admin.send("AppCenterRemoveReq", {
+                    app_id: "echo",
+                    expected_lifecycle_id: echoLifecycleId,
+                })
+            ).ret,
             1,
             "彻底下架 Echo 失败",
         );
@@ -4311,8 +4330,27 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         async () => (await getSandboxPods("agent")).length > 0,
         "下架前活跃沙盒 Pod 就绪",
     );
+    const agentLifecycleId = (
+        await admin.send("AppCenterListReq", {})
+    ).services.find((s) => s.app_id === "agent")?.lifecycle_id;
+    assert.ok(agentLifecycleId, "Agent 缺少 lifecycle_id");
     assert.equal(
-        (await admin.send("AppCenterRemoveReq", { app_id: "agent" })).ret,
+        (
+            await admin.send("AppCenterRemoveReq", {
+                app_id: "agent",
+                expected_lifecycle_id: "stale-agent-lifecycle",
+            })
+        ).ret,
+        2,
+        "过期 lifecycle_id 下架 Agent 应被拒绝",
+    );
+    assert.equal(
+        (
+            await admin.send("AppCenterRemoveReq", {
+                app_id: "agent",
+                expected_lifecycle_id: agentLifecycleId,
+            })
+        ).ret,
         1,
     );
     for (const [kind, nameOrSel, isSel] of [

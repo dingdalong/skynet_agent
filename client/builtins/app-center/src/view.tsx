@@ -586,9 +586,11 @@ function AppCenter() {
             id: service.app_id,
             title: "下架「" + serviceDisplayName(service) + "」？",
             label: "彻底下架",
-            detail: "将停止并删除正式版与测试槽容器，彻底删除专属数据库、私有数据卷及已保存的运行参数（含密钥），并收回该应用的立项状态与管理员权限，且无法恢复。客户端包将不再分发。",
+            detail: "将停止并删除正式版与测试槽容器，永久删除专属 Git 仓库、容器镜像、专属数据库、私有数据卷及已保存的运行参数（含密钥），并收回该应用的立项状态与管理员权限，且无法恢复。客户端包将不再分发。",
             destructive: true,
-            run: serviceRequest(service, "remove"),
+            run: serviceRequest(service, "remove", {
+                expected_lifecycle_id: service.lifecycle_id ?? "",
+            }),
         });
     }
 

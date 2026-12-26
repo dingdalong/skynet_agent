@@ -107,6 +107,18 @@ function Deployment.cleanup_packages(id, extract_id)
     if not ok then log.failure("app_center", "cleanup client package " .. (id or "all"), err) end
 end
 
+function Deployment.sync_pull_secret(opts)
+    assert(type(opts) == "table", "缺少拉镜 Secret 参数")
+    return run_container({
+        action = "sync-pull-secret",
+        app_id = "",
+        secret_name = opts.name or "skynet-apps-gitea-pull",
+        server = assert(opts.server, "缺少拉镜仓库地址"),
+        username = assert(opts.username, "缺少拉镜账号"),
+        password = assert(opts.password, "缺少拉镜凭据"),
+    }, ACTION_TIMEOUT_TICKS.retain)
+end
+
 function Deployment.package(app, opts)
     validate_app(app)
     local extract_id = crypto.random_hex(8)
@@ -117,8 +129,16 @@ function Deployment.package(app, opts)
         extract_id = extract_id,
         root = config.app_center.client_package_root,
     }
-    if type(opts) == "table" and opts.allow_sandboxes == true then
-        payload.allow_sandboxes = true
+    if type(opts) == "table" then
+        if opts.allow_sandboxes == true then
+            payload.allow_sandboxes = true
+        end
+        if opts.insecure ~= nil then
+            payload.insecure = opts.insecure == true
+        end
+        if type(opts.registry_auth) == "table" then
+            payload.registry_auth = opts.registry_auth
+        end
     end
     local ok, result = pcall(run_container, payload, config.app_center.client_package_timeout_ticks)
     if not ok then
@@ -205,6 +225,18 @@ function Deployment.start(center, app)
             app_builder_addr = config.app_center.app_builder_addr
         end
     end
+    local gitea_cfg = center._gitea_config and center:_gitea_config() or config.app_center.gitea
+    local gitea_port = nil
+    if type(gitea_cfg) == "table" and type(gitea_cfg.url) == "string" then
+        local parsed_port = gitea_cfg.url:match("^https?://[^/]+:(%d+)")
+        if parsed_port then
+            gitea_port = tonumber(parsed_port)
+        elseif gitea_cfg.url:sub(1, 8) == "https://" then
+            gitea_port = 443
+        else
+            gitea_port = 80
+        end
+    end
     local started = Deployment.manage(app, "start", {
         is_platform_app = is_platform_app(app.app_id),
         deploy = deploy,
@@ -212,6 +244,13 @@ function Deployment.start(center, app)
         sandbox = sandbox,
         app_builder_addr = app_builder_addr,
         internal_targets = internal_targets,
+        deploy_mode = config.app_center.deploy_mode or "local",
+        mongo_port = config.database.port,
+        mongo_egress_cidrs = config.app_center.mongo_egress_cidrs,
+        gitea_port = gitea_port,
+        gitea_egress_cidrs = config.app_center.gitea_egress_cidrs,
+        image_pull_secret = (not is_platform_app(app.app_id) and center.gitea_pull_secret_synced == true)
+            and "skynet-apps-gitea-pull" or nil,
         registration_key = registration_key,
         app_env = AppEnvironment.resolve_env(deploy, saved_settings, { omit_secret_defaults = is_test }),
         database = {

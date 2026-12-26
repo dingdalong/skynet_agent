@@ -379,6 +379,63 @@ describe("客户端包提取与校验", function()
         end, "缺少清单声明的应用图标文件")
         assert.same({}, temp_leftovers(root))
     end)
+
+    it("按镜像所属仓库独立写入 0600 临时 DOCKER_CONFIG 与独立 insecure 并在返回后清理", function()
+        local captured_opts = {}
+        local files = default_files()
+        local manifest = default_manifest(files)
+        local orig_digest = package.loaded["k8s.crane"].digest
+        local orig_export = package.loaded["k8s.crane"].export_paths
+        package.loaded["k8s.crane"].digest = function(img, opts)
+            local auth_cfg
+            if type(opts.env) == "table" and opts.env.DOCKER_CONFIG then
+                local f <close> = assert(io.open(opts.env.DOCKER_CONFIG .. "/config.json", "rb"))
+                auth_cfg = f:read("a")
+            end
+            captured_opts[#captured_opts + 1] = {
+                img = img,
+                insecure = opts.insecure,
+                docker_config = opts.env and opts.env.DOCKER_CONFIG or nil,
+                auth_cfg = auth_cfg,
+            }
+            return orig_digest(img, opts)
+        end
+        package.loaded["k8s.crane"].export_paths = function(img, out_dir, opts)
+            captured_opts[#captured_opts + 1] = {
+                export_img = img,
+                insecure = opts.insecure,
+                docker_config = opts.env and opts.env.DOCKER_CONFIG or nil,
+            }
+            return orig_export(img, out_dir, opts)
+        end
+        finally(function()
+            package.loaded["k8s.crane"].digest = orig_digest
+            package.loaded["k8s.crane"].export_paths = orig_export
+        end)
+
+        local result = run_package({
+            files = files,
+            manifest = manifest,
+            package_opts = {
+                insecure = false,
+                registry_auth = {
+                    server = "git.example.com",
+                    username = "bot-pull-12345678",
+                    password = "secret-pull-token",
+                },
+            },
+        })
+        assert.is_table(result.client)
+        assert.is_false(captured_opts[1].insecure)
+        assert.is_string(captured_opts[1].docker_config)
+        assert.matches("git.example.com", captured_opts[1].auth_cfg, 1, true)
+        assert.is_false(captured_opts[2].insecure)
+        assert.are.equal(captured_opts[1].docker_config, captured_opts[2].docker_config)
+        -- 临时凭据目录返回后必须自动清除
+        assert.is_nil(lfs.attributes(captured_opts[1].docker_config))
+        extract.cleanup("skynet-test", "echo", root, result.stage:match("%.stage%-(.+)$"))
+        assert.same({}, temp_leftovers(root))
+    end)
 end)
 
 describe("AI 审查不可变镜像抽码（review_source_extract）", function()

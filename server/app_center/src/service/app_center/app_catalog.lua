@@ -161,7 +161,7 @@ function AppCatalog.effective_test_quota(doc)
     return K8sCompiler.normalize_test_quota(type(doc) == "table" and doc.test_quota or nil)
 end
 
----判断已下架应用是否仍有残留资源（正式库/版本、测试槽/测试库、待收回管理员权限）尚未清理完成。
+---判断已下架应用是否仍有残留资源（正式库/版本、测试槽/测试库、Gitea 仓与机器人、待收回管理员权限）尚未清理完成。
 ---@param doc table?
 ---@return boolean
 function AppCatalog.has_pending_removal(doc)
@@ -170,6 +170,7 @@ function AppCatalog.has_pending_removal(doc)
         or doc.approved ~= nil
         or doc.test_slot ~= nil
         or doc.test_database ~= nil
+        or doc.git_repo ~= nil
         or doc.revoke_admins_pending == true
     )
 end
@@ -371,9 +372,13 @@ function AppCatalog.reconcile_platform_app(center, spec, packaged)
     local doc = table.deep_copy(center.documents[id] or { _id = id })
     if AppCatalog.has_pending_removal(doc) then retryable_error("下架清理未完成，请重试") end
     if not doc.removed and same(doc.approved, candidate) then
-        if not doc.created or doc.name ~= spec.name then
+        if not doc.created or doc.name ~= spec.name
+            or type(doc.lifecycle_id) ~= "string" or doc.lifecycle_id == "" then
             doc.created = true
             doc.name = spec.name
+            if type(doc.lifecycle_id) ~= "string" or doc.lifecycle_id == "" then
+                doc.lifecycle_id = crypto.random_hex(16)
+            end
             save(center, doc)
         end
         return false
@@ -412,6 +417,9 @@ function AppCatalog.reconcile_platform_app(center, spec, packaged)
     doc.secret_keys = next_secrets
     if settings_changed or not doc.approved or doc.removed then
         doc.settings_revision = (doc.settings_revision or 0) + 1
+    end
+    if not doc.approved or doc.removed or type(doc.lifecycle_id) ~= "string" or doc.lifecycle_id == "" then
+        doc.lifecycle_id = crypto.random_hex(16)
     end
     doc.created = true
     doc.name = spec.name
@@ -484,13 +492,14 @@ function AppCatalog.request_create(center, id, args, actor)
     }
 end
 
----审批新建应用立项申请；批准时通过内部 RPC 通知 Gateway 赋予申请者该应用管理员权限。
+---审批新建应用立项申请；批准时授予申请者应用管理员权限、分配 Gitea 私有仓与单仓机器人，并生成全新随机 lifecycle_id。
 ---@param center app_center.Service
 ---@param id string
 ---@param args { request_id: string, approve: boolean }
 ---@param reviewer string
 ---@param grant_admin_fn fun(user_id: string, app_id: string): boolean, string?
-function AppCatalog.review_create(center, id, args, reviewer, grant_admin_fn)
+---@param provision_git_fn (fun(app_id: string, existing_git_repo: table?, on_progress: fun(partial: table)): table?, string?)?
+function AppCatalog.review_create(center, id, args, reviewer, grant_admin_fn, provision_git_fn)
     local doc = table.deep_copy(assert(center.documents[id], "未找到立项申请"))
     local accepted = args.approve == true
     if not doc.pending_create then
@@ -510,6 +519,19 @@ function AppCatalog.review_create(center, id, args, reviewer, grant_admin_fn)
         if not granted then
             retryable_error(grant_err or "授予初始应用管理员权限未完成，请重试")
         end
+        if type(provision_git_fn) == "function" then
+            local git_repo, git_err = provision_git_fn(id, doc.git_repo, function(partial)
+                doc.git_repo = table.deep_copy(partial)
+                save(center, doc)
+            end)
+            if git_err ~= nil then
+                retryable_error(git_err)
+            end
+            if git_repo ~= nil then
+                doc.git_repo = table.deep_copy(git_repo)
+            end
+        end
+        doc.lifecycle_id = crypto.random_hex(16)
         doc.created = true
         doc.name = pending.name
         doc.description = pending.description or ""
@@ -897,6 +919,9 @@ function AppCatalog.review(center, id, args, reviewer)
             doc.settings_revision = (doc.settings_revision or 0) + 1
         end
         doc.created = true
+        if type(doc.lifecycle_id) ~= "string" or doc.lifecycle_id == "" or doc.removed then
+            doc.lifecycle_id = crypto.random_hex(16)
+        end
         doc.name = doc.name or pending.name
         doc.last = decision(pending, true, reviewer, override_risk)
         if not doc.approved or doc.removed then doc.desired = true end
@@ -950,10 +975,18 @@ function AppCatalog.set_settings(center, id, inputs)
     return true
 end
 
-function AppCatalog.remove(center, id)
+function AppCatalog.remove(center, id, expected_lifecycle_id)
     local doc = table.deep_copy(assert(center.documents[id], "应用未登记"))
-    if doc.removed then return end
+    assert(type(expected_lifecycle_id) == "string" and expected_lifecycle_id ~= "",
+        "下架请求缺少必填的生命周期标识 expected_lifecycle_id")
+    if doc.removed then
+        assert(doc.lifecycle_id == expected_lifecycle_id,
+            "应用生命周期标识已过期或变更，请刷新后重试")
+        return
+    end
     assert(doc.approved or doc.created or doc.test_slot, "应用尚未批准或立项")
+    assert(type(doc.lifecycle_id) == "string" and doc.lifecycle_id == expected_lifecycle_id,
+        "应用生命周期标识不匹配，可能已下架并重新立项，请刷新后重试")
     doc.removed, doc.desired, doc.pending, doc.pending_create = true, false, nil, nil
     doc.created, doc.creator_user_id, doc.creator_username = nil, nil, nil
     doc.test_desired = false
@@ -963,6 +996,14 @@ function AppCatalog.remove(center, id)
     doc.revoke_admins_pending = true
     doc.settings, doc.secret_keys, doc.sandbox_token, doc.registration_key = nil, nil, nil, nil
     save(center, doc)
+end
+
+function AppCatalog.clear_git_repo(center, id)
+    local doc = center.documents[id]
+    if not doc or doc.git_repo == nil then return end
+    local copy = table.deep_copy(doc)
+    copy.git_repo = nil
+    save(center, copy)
 end
 
 function AppCatalog.clear_revoke_admins_pending(center, id)

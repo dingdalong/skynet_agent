@@ -14,6 +14,7 @@ local Frame = require("network.frame")
 local Deployment = require("app_center.deployment")
 local AppCatalog = require("app_center.app_catalog")
 local AppEnvironment = require("app_environment")
+local GiteaClient = require("gitea_client")
 local Packages = require("app_center.client_package_store")
 local StoreMeta = require("platform.store_meta")
 
@@ -69,6 +70,9 @@ function Center:ctor()
     self.documents, self.locks, self.reconciling, self.uncertain = {}, {}, {}, {}
     self.platform_syncing = {}
     self.build_tickets = {}
+    self.gitea_platform = nil
+    self.gitea_override = nil
+    self.gitea_pull_secret_synced = false
     self.revision = 0
     self.closed = false
     self.freezing = false
@@ -102,6 +106,116 @@ end
 local function failure(message, retryable)
     log.info("app_center", "request", "%s", message)
     return { ret = error_code.fail, error = { message = message, retryable = retryable } }
+end
+
+function Center:_gitea_config()
+    if type(self.gitea_override) == "table" then
+        return self.gitea_override
+    end
+    local gitea = config.app_center and config.app_center.gitea or nil
+    if type(gitea) == "table" and type(gitea.url) == "string" and gitea.url ~= "" then
+        return gitea
+    end
+    return nil
+end
+
+function Center:_gitea_instance_hash()
+    local center_cfg = config.app_center
+    local core_ns = center_cfg.core_namespace or (center_cfg.project:gsub("_", "-") .. "-core")
+    return GiteaClient.instance_hash(center_cfg.project, core_ns)
+end
+
+function Center:_package_opts_for_image(image, base_opts)
+    local opts = {}
+    if type(base_opts) == "table" then
+        for k, v in pairs(base_opts) do opts[k] = v end
+    end
+    local gitea_cfg = self:_gitea_config()
+    if gitea_cfg and type(gitea_cfg.registry_host) == "string" and gitea_cfg.registry_host ~= ""
+        and type(image) == "string"
+        and image:sub(1, #gitea_cfg.registry_host + 1) == gitea_cfg.registry_host .. "/" then
+        local pull_bot = type(self.gitea_platform) == "table" and self.gitea_platform.pull_bot or nil
+        assert(type(pull_bot) == "table" and type(pull_bot.username) == "string" and type(pull_bot.token) == "string",
+            "Gitea 只读拉镜机器人凭据尚未就绪")
+        opts.insecure = gitea_cfg.insecure == true
+        opts.registry_auth = {
+            server = gitea_cfg.registry_host,
+            username = pull_bot.username,
+            password = pull_bot.token,
+        }
+    end
+    return opts
+end
+
+function Center:_save_gitea_platform_state(state)
+    local doc = table.deep_copy(state)
+    doc._id = "gitea_platform"
+    local code, existing = rpc.call_timeout(180, ".database", "find_one", "platform_settings", { _id = "gitea_platform" })
+    if code == error_code.succ and existing ~= nil then
+        rpc.call_timeout(180, ".database", "replace_one", "platform_settings", { _id = "gitea_platform" }, doc)
+    else
+        rpc.call_timeout(180, ".database", "insert", "platform_settings", doc)
+    end
+end
+
+function Center:_ensure_gitea_platform()
+    local gitea_cfg = self:_gitea_config()
+    if not gitea_cfg then
+        return false
+    end
+    local code, saved = rpc.call_timeout(180, ".database", "find_one", "platform_settings", { _id = "gitea_platform" })
+    local existing = (code == error_code.succ and type(saved) == "table") and saved or nil
+    local inst = self:_gitea_instance_hash()
+    local state = GiteaClient.ensure_platform_bots(gitea_cfg, inst, existing, {
+        on_progress = function(partial)
+            pcall(self._save_gitea_platform_state, self, partial)
+        end,
+    })
+    self:_save_gitea_platform_state(state)
+    Deployment.sync_pull_secret({
+        name = "skynet-apps-gitea-pull",
+        server = gitea_cfg.registry_host,
+        username = state.pull_bot.username,
+        password = state.pull_bot.token,
+    })
+    self.gitea_platform = state
+    self.gitea_pull_secret_synced = true
+    return true
+end
+
+function Center:_provision_app_git_repo(app_id, existing, on_progress)
+    local gitea_cfg = self:_gitea_config()
+    if not gitea_cfg then
+        return nil, nil
+    end
+    if not self.gitea_platform then
+        local ok_boot, boot_err = pcall(self._ensure_gitea_platform, self)
+        if not ok_boot then
+            return nil, "初始化 Gitea 平台机器人失败，请重试: " .. extract_error_message(boot_err, "Gitea 未就绪")
+        end
+    end
+    local inst = self:_gitea_instance_hash()
+    local ok, result = pcall(GiteaClient.provision_app_repo, gitea_cfg, app_id, inst, existing, {
+        on_progress = on_progress,
+    })
+    if not ok then
+        return nil, extract_error_message(result, "创建子应用 Gitea 仓库失败，请重试")
+    end
+    return result, nil
+end
+
+function Center:_remove_app_git_resources(app_id, git_repo)
+    local gitea_cfg = self:_gitea_config()
+    if not gitea_cfg then
+        return false, "缺少 Gitea 配置，无法清理应用仓库资源"
+    end
+    local ok, err = pcall(GiteaClient.remove_app_resources, gitea_cfg, git_repo)
+    if not ok then
+        return false, extract_error_message(err, "清理应用 Gitea 资源失败，请重试")
+    end
+    log.info("app_center", "gitea_removed", "app=%s repo=%s/%s",
+        tostring(app_id), tostring(git_repo.org), tostring(git_repo.repo))
+    return true
 end
 
 function Center:_call_gateway(command, ...)
@@ -272,8 +386,10 @@ function Center:_reconcile(id)
     if doc and doc.removed then
         local has_test = doc.test_slot ~= nil or doc.test_database ~= nil or self.test_apps[id] ~= nil
         local has_prod = doc.approved ~= nil or doc.database ~= nil or self.apps[id] ~= nil
+        local has_git = doc.git_repo ~= nil
         local needs_revoke = doc.revoke_admins_pending == true
-        if not has_test and not has_prod and not needs_revoke then
+        if not has_test and not has_prod and not has_git and not needs_revoke
+            and not AppCatalog.has_pending_removal(doc) then
             return
         end
         if has_test then
@@ -305,6 +421,14 @@ function Center:_reconcile(id)
                 self.apps[id] = nil
             end
             AppCatalog.purge_database(self, id)
+        end
+        if has_git then
+            local removed_git, git_err = self:_remove_app_git_resources(id, doc.git_repo)
+            if not removed_git then
+                return failure(git_err or "清理应用 Gitea 仓库与凭据未完成，请重试", true)
+            end
+            if self.freezing then return end
+            AppCatalog.clear_git_repo(self, id)
         end
         if needs_revoke then
             local revoked, revoke_err = self:_revoke_all_app_admins(id)
@@ -449,6 +573,27 @@ function Center:init()
         self.platform_syncing[spec.app_id] = true
     end
     self:_sync()
+    if self:_gitea_config() then
+        skynet.fork(function()
+            local backoff = 100
+            while not self.freezing and not self.closed do
+                local ok, err = pcall(self._ensure_gitea_platform, self)
+                if ok then
+                    log.info("app_center", "gitea_platform", "org=%s pull_bot=%s push_bot=%s",
+                        tostring(self.gitea_platform and self.gitea_platform.org),
+                        tostring(self.gitea_platform and self.gitea_platform.pull_bot and
+                            self.gitea_platform.pull_bot.username),
+                        tostring(self.gitea_platform and self.gitea_platform.push_bot and
+                            self.gitea_platform.push_bot.username))
+                    return
+                end
+                log.failure("app_center", "gitea_platform", err)
+                if self.freezing or self.closed then return end
+                skynet.sleep(backoff)
+                backoff = math.min(3000, backoff * 2)
+            end
+        end)
+    end
     for _, spec in ipairs(platform_apps) do
         skynet.fork(function()
             self:_reconcile_platform_app(spec)
@@ -882,7 +1027,7 @@ function Center:complete_build(_, key, ticket, report)
 
     local app_id = info.app_id
     local ok_pkg, packaged = pcall(Deployment.package, { app_id = app_id, image = report.image_id },
-        { allow_sandboxes = false })
+        self:_package_opts_for_image(report.image_id, { allow_sandboxes = false }))
     if not ok_pkg then
         local msg = extract_error_message(packaged, "提取测试镜像产物失败")
         return { ok = false, error = msg }
@@ -1307,6 +1452,7 @@ function Center:_catalog_page(identity, after)
                             description = doc.description,
                             created = AppCatalog.is_created(doc),
                             is_app_admin = app_admin,
+                            lifecycle_id = doc.lifecycle_id,
                             approved = approved,
                             pending = doc.pending,
                             pending_create = doc.pending_create,
@@ -1521,6 +1667,8 @@ function Center:handle_request(identity, name, args)
         return self:_manage(args.app_id, function(center, id)
             AppCatalog.review_create(center, id, args, identity.username, function(uid, aid)
                 return center:_grant_app_admin(uid, aid)
+            end, function(aid, existing, on_progress)
+                return center:_provision_app_git_repo(aid, existing, on_progress)
             end)
             return { ret = error_code.succ }
         end)
@@ -1533,7 +1681,7 @@ function Center:handle_request(identity, name, args)
         return self:_manage(args.app_id, AppCatalog.review, args, identity.username)
     elseif name == "AppCenterRemoveReq" then
         return self:_manage(args.app_id, function(center, id)
-            AppCatalog.remove(center, id)
+            AppCatalog.remove(center, id, args.expected_lifecycle_id)
             if center.apps[id] then center.apps[id].retry_at = nil end
             return center:_reconcile(id)
         end)

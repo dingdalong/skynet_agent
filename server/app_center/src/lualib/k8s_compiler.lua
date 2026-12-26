@@ -352,6 +352,11 @@ function M.deployment(opts)
         terminationGracePeriodSeconds = 30,
         containers = { container },
     }
+    if not is_platform and type(opts.image_pull_secret) == "string" and opts.image_pull_secret ~= "" then
+        pod_spec.imagePullSecrets = {
+            { name = opts.image_pull_secret },
+        }
+    end
     if #volumes > 0 then
         pod_spec.volumes = volumes
     end
@@ -430,10 +435,92 @@ local function core_egress_rule(core_namespace, component, port)
     }
 end
 
-local function public_internet_ipblock()
+local B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+local function base64_encode(input)
+    local out = {}
+    local len = #input
+    for i = 1, len, 3 do
+        local b1, b2, b3 = input:byte(i, i + 2)
+        local n = b1 * 65536 + (b2 or 0) * 256 + (b3 or 0)
+        local c1 = math.floor(n / 262144) % 64 + 1
+        local c2 = math.floor(n / 4096) % 64 + 1
+        local c3 = math.floor(n / 64) % 64 + 1
+        local c4 = n % 64 + 1
+        out[#out + 1] = B64_CHARS:sub(c1, c1)
+            .. B64_CHARS:sub(c2, c2)
+            .. (b2 and B64_CHARS:sub(c3, c3) or "=")
+            .. (b3 and B64_CHARS:sub(c4, c4) or "=")
+    end
+    return table.concat(out)
+end
+
+---编译业务子应用命名空间的只读 OCI 拉镜 Secret（kubernetes.io/dockerconfigjson）。
+---@param opts { project: string, apps_namespace: string, name?: string, server: string, username: string, password: string }
+---@return table
+function M.pull_secret(opts)
+    assert(type(opts.project) == "string" and opts.project ~= "", "缺少 project")
+    assert(type(opts.apps_namespace) == "string" and opts.apps_namespace ~= "", "缺少 apps_namespace")
+    assert(type(opts.server) == "string" and opts.server ~= "", "缺少镜像仓库地址")
+    assert(type(opts.username) == "string" and opts.username ~= "", "缺少拉镜账号")
+    assert(type(opts.password) == "string" and opts.password ~= "", "缺少拉镜凭据")
+    local auth_b64 = base64_encode(opts.username .. ":" .. opts.password)
+    local docker_cfg = json.encode({
+        auths = {
+            [opts.server] = {
+                username = opts.username,
+                password = opts.password,
+                auth = auth_b64,
+            },
+        },
+    })
+    return {
+        apiVersion = "v1",
+        kind = "Secret",
+        type = "kubernetes.io/dockerconfigjson",
+        metadata = {
+            name = opts.name or "skynet-apps-gitea-pull",
+            namespace = opts.apps_namespace,
+            labels = {
+                ["skynet.io/project"] = opts.project,
+                ["skynet.io/component"] = "gitea-pull-secret",
+            },
+        },
+        stringData = {
+            [".dockerconfigjson"] = docker_cfg,
+        },
+    }
+end
+
+local function cidr_egress_rule(cidrs, port)
+    local peers = {}
+    for i = 1, #cidrs do
+        peers[i] = { ipBlock = { cidr = cidrs[i] } }
+    end
+    return {
+        to = peers,
+        ports = {
+            { protocol = "TCP", port = port },
+        },
+    }
+end
+
+local function public_internet_ipblock(extra_except_cidrs)
     local except = {}
+    local seen = {}
     for i = 1, #M.BLOCKED_IPV4_CIDRS do
-        except[i] = M.BLOCKED_IPV4_CIDRS[i]
+        local cidr = M.BLOCKED_IPV4_CIDRS[i]
+        seen[cidr] = true
+        except[#except + 1] = cidr
+    end
+    if type(extra_except_cidrs) == "table" then
+        for i = 1, #extra_except_cidrs do
+            local cidr = extra_except_cidrs[i]
+            if type(cidr) == "string" and cidr ~= "" and not seen[cidr] then
+                seen[cidr] = true
+                except[#except + 1] = cidr
+            end
+        end
     end
     return {
         ipBlock = {
@@ -525,21 +612,37 @@ function M.app_network_policy(opts)
     local has_sandboxes = slot == "prod"
         and type(deploy.sandboxes) == "table" and type(deploy.sandboxes.templates) == "table"
 
+    local deploy_mode = opts.deploy_mode or "local"
+    local mongo_cidrs = type(opts.mongo_egress_cidrs) == "table" and opts.mongo_egress_cidrs or {}
+    local gitea_cidrs = type(opts.gitea_egress_cidrs) == "table" and opts.gitea_egress_cidrs or {}
     local egress = {
         dns_egress_rule(),
         core_egress_rule(core_ns, "app-center", 18081),
         core_egress_rule(core_ns, "gateway", 18082),
-        core_egress_rule(core_ns, "mongodb", 27017),
     }
+    if deploy_mode == "external-local" or #mongo_cidrs > 0 then
+        assert(#mongo_cidrs > 0, "external-local 模式必须配置外部 MongoDB 稳定 IP/CIDR（mongo_egress_cidrs）")
+        egress[#egress + 1] = cidr_egress_rule(mongo_cidrs, math.tointeger(opts.mongo_port) or 27017)
+    else
+        egress[#egress + 1] = core_egress_rule(core_ns, "mongodb", 27017)
+    end
     if has_sandboxes then
         egress[#egress + 1] = core_egress_rule(core_ns, "sandbox-manager", 18091)
+    end
+    if slot == "prod" and opts.is_platform_app == true and opts.app_id == "agent" then
+        if deploy_mode == "external-local" or #gitea_cidrs > 0 then
+            assert(#gitea_cidrs > 0, "external-local 模式必须配置外部 Gitea 稳定 IP/CIDR（gitea_egress_cidrs）")
+            egress[#egress + 1] = cidr_egress_rule(gitea_cidrs, math.tointeger(opts.gitea_port) or 443)
+        else
+            egress[#egress + 1] = core_egress_rule(core_ns, "gitea", 3000)
+        end
     end
     if slot == "prod" and type(opts.app_builder_addr) == "string" and opts.app_builder_addr ~= "" then
         egress[#egress + 1] = core_egress_rule(core_ns, "app-builder", parse_endpoint_port(opts.app_builder_addr, 18095))
     end
     if deploy.egress == true then
         egress[#egress + 1] = {
-            to = { public_internet_ipblock() },
+            to = { public_internet_ipblock(opts.is_platform_app == true and opts.app_id == "agent" and nil or gitea_cidrs) },
         }
     end
 
@@ -629,7 +732,7 @@ function M.sandbox_network_policies(opts)
                     end
                 end
                 egress[#egress + 1] = {
-                    to = { public_internet_ipblock() },
+                    to = { public_internet_ipblock(opts.gitea_egress_cidrs) },
                     ports = rules_ports,
                 }
             end

@@ -59,14 +59,29 @@ local function operate()
     local app_env = type(req.app_env) == "table" and req.app_env or {}
     local project = assert(os.getenv("APP_PROJECT"))
     assert(project:match("^[a-z0-9][a-z0-9_-]*$") and (Frame.valid_app(app) or
-        (action == "package-cleanup" and app == "")), "项目或应用 ID 无效")
+        ((action == "package-cleanup" or action == "sync-pull-secret") and app == "")), "项目或应用 ID 无效")
 
     local core_ns = os.getenv("CORE_NAMESPACE") or (project:gsub("_", "-") .. "-core")
     local apps_ns = os.getenv("APPS_NAMESPACE") or (project:gsub("_", "-") .. "-apps")
 
+    if action == "sync-pull-secret" then
+        local secret_obj = compiler.pull_secret({
+            project = project,
+            apps_namespace = apps_ns,
+            name = req.secret_name,
+            server = assert(req.server, "缺少拉镜仓库地址"),
+            username = assert(req.username, "缺少拉镜账号"),
+            password = assert(req.password, "缺少拉镜凭据"),
+        })
+        apply_one(apps_ns, secret_obj)
+        return { exit_code = 0 }
+    end
+
     if action == "package" then
         return require("deploy.client_package_extract").package(project, app, image, assert(req.root), req.extract_id, {
             allow_sandboxes = req.allow_sandboxes == true,
+            insecure = req.insecure,
+            registry_auth = req.registry_auth,
         })
     end
     if action == "package-cleanup" then
@@ -193,6 +208,12 @@ local function operate()
             env_secret_name = env_secret_name,
             app_builder_addr = slot == "prod" and req.app_builder_addr or nil,
             internal_targets = slot == "prod" and req.internal_targets or nil,
+            deploy_mode = req.deploy_mode or "local",
+            mongo_port = req.mongo_port,
+            mongo_egress_cidrs = req.mongo_egress_cidrs,
+            gitea_port = req.gitea_port,
+            gitea_egress_cidrs = req.gitea_egress_cidrs,
+            image_pull_secret = req.image_pull_secret,
             storage_class = os.getenv("APP_STORAGE_CLASS"),
             volume_access_mode = os.getenv("APP_VOLUME_ACCESS_MODE") or "ReadWriteOnce",
             volume_size = os.getenv("APP_VOLUME_SIZE") or "10Gi",

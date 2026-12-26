@@ -814,6 +814,7 @@ describe("应用中心审批与写入边界", function()
         }
         local scope = Scope.new({
             skynet = { now = function() return 100 end },
+            ["skynet.cluster"] = { register = function() end },
             ["app_center"] = false,
             ["app_center.app_catalog"] = false,
             ["app_center.deployment"] = {
@@ -914,9 +915,20 @@ describe("应用中心审批与写入边界", function()
         assert.are.equal(error_code.succ, updated.ret)
         assert.same({ "stop", "start" }, calls)
 
-        -- 下架彻底删容器、撤销账号、删库并清空参数与 approved
+        -- 下架彻底删容器、撤销账号、删库并清空参数与 approved（须携带匹配 lifecycle_id）
         calls = {}
-        local removed = center:handle_request({ administrator = true }, "AppCenterRemoveReq", { app_id = "demo" })
+        local bad_rm = center:handle_request({ administrator = true }, "AppCenterRemoveReq", {
+            app_id = "demo",
+            expected_lifecycle_id = "wrong-lifecycle",
+        })
+        assert.are.equal(error_code.fail, bad_rm.ret)
+        assert.matches("生命周期标识不匹配", bad_rm.error.message)
+        assert.same({}, calls)
+
+        local removed = center:handle_request({ administrator = true }, "AppCenterRemoveReq", {
+            app_id = "demo",
+            expected_lifecycle_id = persisted.lifecycle_id,
+        })
         assert.are.equal(error_code.succ, removed.ret)
         assert.same({
             "stop",
@@ -937,6 +949,7 @@ describe("应用中心审批与写入边界", function()
         local calls = {}
         local scope = Scope.new({
             skynet = { now = function() return 100 end },
+            ["skynet.cluster"] = { register = function() end },
             ["app_center"] = false,
             ["app_center.app_catalog"] = false,
             ["app_center.deployment"] = {
@@ -1152,6 +1165,7 @@ describe("应用中心审批与写入边界", function()
         local prod_digest = string.rep("8", 64)
         local scope = Scope.new({
             skynet = { now = function() return 100 end },
+            ["skynet.cluster"] = { register = function() end },
             ["app_center"] = false,
             ["app_center.app_catalog"] = false,
             ["app_center.deployment"] = {
@@ -1573,11 +1587,13 @@ describe("应用中心审批与写入边界", function()
         -- 10. 彻底下架若收回管理员权限暂败（revoke_admins_pending=true），在清理完成前必须拦截重新立项与审批，不得提前清除 removed
         managed_calls = {}
         fail_revoke = true
+        local notes_lifecycle_id = center.documents.notes.lifecycle_id
+        assert.is_string(notes_lifecycle_id)
         local partial_rm = center:handle_request({
             user_id = "u-admin",
             username = "admin",
             administrator = true,
-        }, "AppCenterRemoveReq", { app_id = "notes" })
+        }, "AppCenterRemoveReq", { app_id = "notes", expected_lifecycle_id = notes_lifecycle_id })
         assert.are.equal(error_code.fail, partial_rm.ret)
         assert.is_true(partial_rm.error.retryable)
         assert.is_true(center.documents.notes.removed)
@@ -1589,6 +1605,7 @@ describe("应用中心审批与写入边界", function()
         local AppCatalog = require("app_center.app_catalog")
         assert.is_true(AppCatalog.has_pending_removal({ removed = true, test_slot = {} }))
         assert.is_true(AppCatalog.has_pending_removal({ removed = true, test_database = { name = "t" } }))
+        assert.is_true(AppCatalog.has_pending_removal({ removed = true, git_repo = { repo = "notes" } }))
         assert.is_true(AppCatalog.has_pending_removal({ removed = true, revoke_admins_pending = true }))
 
         local blocked_recreate = center:handle_request({
@@ -1629,7 +1646,7 @@ describe("应用中心审批与写入边界", function()
             user_id = "u-admin",
             username = "admin",
             administrator = true,
-        }, "AppCenterRemoveReq", { app_id = "notes" })
+        }, "AppCenterRemoveReq", { app_id = "notes", expected_lifecycle_id = notes_lifecycle_id })
         assert.are.equal(error_code.succ, rm_res.ret)
         assert.is_true(center.documents.notes.removed)
         assert.is_nil(center.documents.notes.revoke_admins_pending)
@@ -2105,7 +2122,7 @@ describe("应用中心审批与写入边界", function()
         assert.is_nil(c.documents.calc.approved.block_count)
 
         -- 下架后彻底清零 block_image_count
-        AppCatalog.remove(c, "calc")
+        AppCatalog.remove(c, "calc", c.documents.calc.lifecycle_id)
         assert.is_nil(c.documents.calc.block_image_count)
     end)
 
@@ -2394,5 +2411,131 @@ describe("应用中心审批与写入边界", function()
         assert.is_true(c.documents.gate.last.override_risk)
         assert.are.equal(2, #warn_logs)
         assert.matches("ai_status=failed", warn_logs[2].msg, 1, true)
+    end)
+
+    it("内置平台应用下架后同镜像重新登记生成全新 lifecycle_id，且仅剩 git_repo 时 _reconcile 恢复后自动收敛", function()
+        local git_removed = {}
+        local fail_git_remove = true
+        local scope = Scope.new({
+            skynet = { now = function() return 100 end, error = function() end },
+            ["skynet.cluster"] = { register = function() end },
+            ["app_center"] = false,
+            ["app_center.app_catalog"] = false,
+            ["app_center.deployment"] = {
+                manage = function() return { exit_code = 0 } end,
+                start = function(_, app) app.enabled, app.address = true, 42 end,
+                stop = function(_, app) app.enabled, app.address = false, nil end,
+                cleanup_packages = function() end,
+            },
+            ["app_center.client_package_store"] = {
+                keep_set = function() return {} end,
+                prune_app = function() end,
+                prune_all = function() end,
+                commit_stage = function() end,
+                remove_tree = function() end,
+            },
+            ["etc.cfg"] = {
+                app_center = {
+                    client_package_root = "/tmp/pkg",
+                    project = "skynet-agent",
+                    core_namespace = "skynet-agent-core",
+                    platform_apps = { { app_id = "agent", name = "Agent", image = "registry.local/agent:1" } },
+                    gitea = { url = "http://gitea.local:3000", org = "skynet-apps", registry_host = "gitea.local:3000" },
+                },
+                database = { host = "127.0.0.1", port = 27017 },
+                cluster = { port = 18081 },
+            },
+            gitea_client = {
+                instance_hash = function() return "11223344" end,
+                remove_app_resources = function(_, git_repo)
+                    if fail_git_remove then error("gitea temporarily unavailable", 0) end
+                    git_removed[#git_removed + 1] = git_repo.repo
+                end,
+            },
+            rpc = {
+                call = function() return error_code.succ, true end,
+                call_no_timeout = function(_, command, name)
+                    if command == "provision" then
+                        return error_code.succ,
+                            { name = "app_" .. tostring(name), username = "app_" .. tostring(name), password = "p" }
+                    end
+                    return error_code.succ, true
+                end,
+                call_timeout = function(_, target, command)
+                    if target == 999 and command == "revoke_all_app_admins" then
+                        return error_code.succ, true
+                    end
+                    return error_code.succ, 1
+                end,
+            },
+        })
+        finally(function() scope:restore() end)
+
+        local AppCatalog = require("app_center.app_catalog")
+        pb.clear()
+        protoc.reload()
+        assert.is_true(protobuf.load("../../common/proto", "app_center/schema.proto"))
+        local center = require("app_center"):new()
+        center.codec:init("app-center")
+        center.key, center.gateway = "k", 999
+        local spec = { app_id = "agent", name = "Agent", image = "registry.local/agent:1" }
+        local pkg = {
+            image_id = "registry.local/agent@sha256:" .. string.rep("a", 64),
+            deploy = { schema_version = 1, schema = "agent/schema.proto", memory_mib = 512, egress = false, settings = {} },
+        }
+
+        assert.is_true(AppCatalog.reconcile_platform_app(center, spec, pkg))
+        local first_lifecycle = center.documents.agent.lifecycle_id
+        assert.is_string(first_lifecycle)
+        assert.are.equal(32, #first_lifecycle)
+
+        -- 正常升级保留原 lifecycle_id 不变
+        local pkg2 = {
+            image_id = "registry.local/agent@sha256:" .. string.rep("b", 64),
+            deploy = pkg.deploy,
+        }
+        assert.is_true(AppCatalog.reconcile_platform_app(center, spec, pkg2))
+        assert.are.equal(first_lifecycle, center.documents.agent.lifecycle_id)
+
+        -- 正常下架 Agent 后用完全相同镜像重新登记 → 生成全新 lifecycle_id，旧确认请求被拒
+        local rm_agent = center:handle_request({ administrator = true }, "AppCenterRemoveReq", {
+            app_id = "agent",
+            expected_lifecycle_id = first_lifecycle,
+        })
+        assert.are.equal(error_code.succ, rm_agent.ret)
+        assert.is_true(AppCatalog.reconcile_platform_app(center, spec, pkg))
+        local second_lifecycle = center.documents.agent.lifecycle_id
+        assert.is_string(second_lifecycle)
+        assert.are.not_equal(first_lifecycle, second_lifecycle)
+
+        local stale_rm = center:handle_request({ administrator = true }, "AppCenterRemoveReq", {
+            app_id = "agent",
+            expected_lifecycle_id = first_lifecycle,
+        })
+        assert.are.equal(error_code.fail, stale_rm.ret)
+        assert.matches("生命周期标识不匹配", stale_rm.error.message)
+
+        local fresh_rm = center:handle_request({ administrator = true }, "AppCenterRemoveReq", {
+            app_id = "agent",
+            expected_lifecycle_id = second_lifecycle,
+        })
+        assert.are.equal(error_code.succ, fresh_rm.ret)
+
+        -- 下架时数据库/容器/权限已全清，仅剩 git_repo 且 Gitea 临时故障 → 恢复后 _reconcile 自动完成剩余清理
+        center.documents.notes = {
+            _id = "notes",
+            removed = true,
+            git_repo = { org = "skynet-apps", repo = "notes", repo_id = 7, bot_username = "bot-11223344-x", bot_user_id = 8 },
+        }
+        assert.is_true(AppCatalog.has_pending_removal(center.documents.notes))
+        local failed_rec = center:_reconcile("notes")
+        assert.are.equal(error_code.fail, failed_rec.ret)
+        assert.is_table(center.documents.notes.git_repo)
+
+        fail_git_remove = false
+        center:_reconcile("notes")
+        assert.is_nil(center.documents.notes.git_repo)
+        assert.is_false(AppCatalog.has_pending_removal(center.documents.notes))
+        assert.same({ "notes" }, git_removed)
     end)
 end)

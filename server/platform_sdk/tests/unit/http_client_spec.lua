@@ -101,7 +101,7 @@ describe("helper.http_client 与 agent_tls 证书校验", function()
         assert.error_matches(function() client.parse_url("https://user:pass@git.example.com/") end, "禁止内嵌认证")
         assert.error_matches(function() client.parse_url("ftp://git.example.com/") end, "仅支持 http:// 或 https://")
         assert.error_matches(function() client.parse_url("https://git.example.com/a b") end, "URL 格式无效")
-        assert.are.equal("Basic B64:bot:secret", client.basic_auth("bot", "secret"))
+        assert.are.equal("Basic Ym90OnNlY3JldA==", client.basic_auth("bot", "secret"))
     end)
 
     it("request_json 编码请求、解析响应并在超时或响应过大时返回失败", function()
