@@ -21,16 +21,15 @@ function M:ctor()
 end
 
 function M:init(app_id)
-    self.app_id = app_id
     protobuf.attach()
-    self.hash_to_entry = {}
-    self.short_name_to_entry = {}
+    local hash_to_entry = {}
+    local short_name_to_entry = {}
 
     for full_name, short_name, protobuf_type in pb.types() do
         if protobuf_type == "message" then
             local normalized_name = full_name:gsub("^%.", "")
             local hash = hashing.fnv1a32(normalized_name)
-            local existing_hash = self.hash_to_entry[hash]
+            local existing_hash = hash_to_entry[hash]
             assert(
                 not existing_hash or existing_hash.full_name == normalized_name,
                 string.format(
@@ -40,7 +39,7 @@ function M:init(app_id)
                 )
             )
 
-            local existing_short = self.short_name_to_entry[short_name]
+            local existing_short = short_name_to_entry[short_name]
             assert(
                 not existing_short or existing_short.full_name == normalized_name,
                 string.format(
@@ -56,10 +55,14 @@ function M:init(app_id)
                 short_name = short_name,
                 hash_prefix = string.pack(">I4", hash),
             }
-            self.hash_to_entry[hash] = entry
-            self.short_name_to_entry[short_name] = entry
+            hash_to_entry[hash] = entry
+            short_name_to_entry[short_name] = entry
         end
     end
+
+    self.app_id = app_id
+    self.hash_to_entry = hash_to_entry
+    self.short_name_to_entry = short_name_to_entry
 end
 
 ---校验当前应用的对外消息命名和请求响应配对。

@@ -229,4 +229,12 @@ describe("agent_archive 增量预扫描与非阻塞 .tar.gz 写入器", function
         end
         assert.are.equal("TOO_MANY_FILES", err_code)
     end)
+
+    it("open_tar_gz_writer 拒绝含内嵌 NUL、斜杠、点目录或父目录的 prefix", function()
+        for _, bad_prefix in ipairs({ ".", "..", "a/b", "good\0/evil", "good\0tail" }) do
+            local w, _, code = archive.open_tar_gz_writer(proj, "", { prefix = bad_prefix })
+            assert.is_nil(w)
+            assert.are.equal("EINVAL", code)
+        end
+    end)
 end)

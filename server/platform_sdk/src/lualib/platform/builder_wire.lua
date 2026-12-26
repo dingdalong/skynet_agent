@@ -41,8 +41,9 @@ end
 ---@param data string?
 ---@return string
 function M.encode_frame(kind, data)
-    local body = data or ""
-    assert(type(kind) == "number" and kind >= 0 and kind <= 255, "无效构建帧类型")
+    assert(data == nil or type(data) == "string", "构建帧数据必须是字符串或 nil")
+    local body = data == nil and "" or data
+    assert(math.type(kind) == "integer" and kind >= 0 and kind <= 255, "无效构建帧类型")
     assert(#body <= M.MAX_FRAME_BYTES, "构建帧数据超过上限")
     return string.pack(">BI4", kind, #body) .. body
 end

@@ -113,10 +113,18 @@ end
 ---规范化并校验应用节点公共配置段。
 ---@param config table
 function Platform.normalize_application(config)
-    local app = Loader.table_field(config.application or {}, "application")
+    local raw_app = config.application
+    if raw_app == nil then
+        raw_app = {}
+    end
+    local app = Loader.table_field(raw_app, "application")
     config.application = app
-    app.instances = app.instances or config.worker_thread
-    app.slot = app.slot or "prod"
+    if app.instances == nil then
+        app.instances = config.worker_thread
+    end
+    if app.slot == nil then
+        app.slot = "prod"
+    end
 end
 
 ---@param config table

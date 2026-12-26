@@ -329,9 +329,19 @@ end
 ---@return boolean ok, string stdout, string stderr, integer exit_code, boolean timed_out
 function M.exec_binary(binary, args, opts)
     opts = opts or {}
+    local timeout_ms = opts.timeout_ms
+    if timeout_ms == nil then
+        timeout_ms = M.DEFAULT_TIMEOUT_MS
+    else
+        assert(math.type(timeout_ms) == "integer" and timeout_ms > 0, "timeout_ms 必须是正整数")
+    end
+    local max_bytes = opts.max_bytes
+    if max_bytes == nil then
+        max_bytes = M.MAX_OUTPUT_BYTES
+    else
+        assert(math.type(max_bytes) == "integer" and max_bytes >= 0, "max_bytes 必须是非负整数")
+    end
     local child = M.spawn(binary, args, opts)
-    local timeout_ms = opts.timeout_ms or M.DEFAULT_TIMEOUT_MS
-    local max_bytes = opts.max_bytes or M.MAX_OUTPUT_BYTES
     if opts.skynet then
         return run_in_skynet(child, opts.skynet, timeout_ms, max_bytes)
     end

@@ -27,9 +27,14 @@ describe("app_endpoint 直推通知与排空", function()
                     }
                 end,
             },
-            ["skynet.crypt"] = {
-                randomkey = function() return "12345678" end,
-                hexencode = function() return "gen-1" end,
+            ["helper.crypto"] = {
+                random_hex = function(bytes_len)
+                    assert.are.equal(16, bytes_len)
+                    return "gen-1"
+                end,
+                equals = function(left, right)
+                    return type(left) == "string" and type(right) == "string" and left == right
+                end,
             },
             ["skynet.cluster"] = {
                 register = function() end,
@@ -174,5 +179,32 @@ describe("app_endpoint 直推通知与排空", function()
         endpoint:_reset_gateway("127.0.0.1:19999")
         assert.are.equal("127.0.0.1:18082", endpoint.gateway_endpoint)
         assert.are.equal(80, endpoint.gateway)
+    end)
+
+    it("check_key 拒绝空凭据；发送协程抛错时自动重置 sending 并退避不忙等", function()
+        local cfg = require("etc.cfg")
+        cfg.application.key = ""
+        assert.error_matches(function()
+            endpoint:request({}, "", "gen-1", { username = "alice" }, "EchoReq")
+        end, "无效的应用凭据")
+        cfg.application.key = "app-secret"
+
+        -- 注入一次 _sender_step 内部 rpc 抛错，验证 <close> 守卫重置 sending 且发送循环执行 sleep(100) 退避。
+        local orig_call_timeout = require("rpc").call_timeout
+        local sleeps_before = now_ticks
+        local thrown = false
+        require("rpc").call_timeout = function(...)
+            if not thrown then
+                thrown = true
+                error("injected rpc boom")
+            end
+            return orig_call_timeout(...)
+        end
+        endpoint:_set_gateway("127.0.0.1:18082")
+        endpoint:publish({ source = 10 }, "alice", "EchoNtf", { v = 99 })
+        assert.is_true(thrown)
+        assert.is_false(endpoint.sending)
+        assert.is_true(now_ticks >= sleeps_before + 100)
+        assert.is_true(#logs >= 1)
     end)
 end)

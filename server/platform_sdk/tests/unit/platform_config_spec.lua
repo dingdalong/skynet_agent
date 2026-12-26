@@ -96,6 +96,17 @@ describe("platform.config", function()
         assert.are.equal(3, overridden.application.instances)
         local defaulted = platform.build(common, {}, schema)
         assert.are.equal(4, defaulted.application.instances)
+
+        -- 显式传入 false 错参绝不能被 or 吞掉回落默认值
+        assert.has.error(function()
+            platform.build(common_config(), { application = false }, schema)
+        end)
+        assert.has.error(function()
+            platform.build(common, { application = { instances = false } }, schema)
+        end)
+        assert.has.error(function()
+            platform.build(common, { application = { slot = false } }, schema)
+        end)
     end)
 
     it("强制拒绝 cluster.auth=none 并校验 key_file 与 protocol，database.app 持有默认应用集合", function()

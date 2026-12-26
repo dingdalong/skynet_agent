@@ -170,6 +170,7 @@ export APP_CENTER_PORT=19881
 export GATEWAY_CLUSTER_PORT=19882
 export GATEWAY_PORT="$gateway_port"
 export CLUSTER_KEY_FILE="$temp_dir/cluster.key"
+openssl rand -hex 32 > "$CLUSTER_KEY_FILE"
 export CLIENT_PACKAGE_ROOT="$temp_dir/client-packages"
 export FIXTURE_DIR="$temp_dir"
 

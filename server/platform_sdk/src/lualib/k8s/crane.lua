@@ -217,6 +217,7 @@ end
 ---@param on_entry fun(reader: table, path: string, kind: string, size: integer)
 local function stream_export(pinned_image, out_dir, opts, on_entry)
     opts = opts or {}
+    assert(not opts.skynet, "crane 流式导出为阻塞操作，禁止在 Skynet 服务内传入 opts.skynet 调用")
     assert(type(pinned_image) == "string" and pinned_image:find("@sha256:", 1, true), "导出必须使用 @sha256 锁定镜像")
     assert(type(out_dir) == "string" and out_dir ~= "", "缺少导出目标目录")
     ensure_dir(out_dir)

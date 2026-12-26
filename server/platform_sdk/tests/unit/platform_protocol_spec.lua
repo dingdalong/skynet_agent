@@ -213,4 +213,48 @@ describe("平台 protobuf 与公共帧协议", function()
             for field, value in pairs(fields) do assert.are.equal(value, args[field]) end
         end
     end)
+
+    it("network.protocol:init 冲突失败时不破坏既有映射表，builder_wire.encode_frame 拒绝错参", function()
+        local Protocol = require("network.protocol")
+        local Scope = require("testkit.modules")
+        local codec = Protocol:new()
+        assert.is_true(protobuf.load(AGENT_PROTO_DIR))
+        codec:init("agent")
+        local prev_app_id = codec.app_id
+        local prev_hashes = codec.hash_to_entry
+        local prev_shorts = codec.short_name_to_entry
+
+        local scope = Scope.new({
+            ["network.protocol"] = false,
+            ["helper.protobuf"] = { attach = function() end },
+            pb = {
+                types = function()
+                    local items = {
+                        { ".a.DupMsg", "DupMsg", "message" },
+                        { ".b.DupMsg", "DupMsg", "message" },
+                    }
+                    local i = 0
+                    return function()
+                        i = i + 1
+                        local item = items[i]
+                        if item then return item[1], item[2], item[3] end
+                    end
+                end,
+            },
+        })
+        finally(function() scope:restore() end)
+        local fresh_proto = require("network.protocol")
+        -- 复用 codec 实例测试冲突失败后原状态保持完整
+        assert.error_matches(function()
+            fresh_proto.init(codec, "other")
+        end, "短消息名冲突")
+        assert.are.equal(prev_app_id, codec.app_id)
+        assert.are.equal(prev_hashes, codec.hash_to_entry)
+        assert.are.equal(prev_shorts, codec.short_name_to_entry)
+
+        local wire = require("platform.builder_wire")
+        assert.error_matches(function() wire.encode_frame(1, false) end, "字符串或 nil")
+        assert.error_matches(function() wire.encode_frame(1.5, "ok") end, "无效构建帧类型")
+        assert.are.equal(string.pack(">BI4", 2, 0), wire.encode_frame(2, nil))
+    end)
 end)

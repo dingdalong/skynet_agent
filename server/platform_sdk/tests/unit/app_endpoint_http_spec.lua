@@ -22,9 +22,11 @@ describe("app_endpoint 流式 HTTP 转发与未实现应用 404", function()
                     }
                 end,
             },
-            ["skynet.crypt"] = {
-                randomkey = function() return "12345678" end,
-                hexencode = function() return "gen-1" end,
+            ["helper.crypto"] = {
+                random_hex = function() return "gen-1" end,
+                equals = function(left, right)
+                    return type(left) == "string" and type(right) == "string" and left == right
+                end,
             },
             ["skynet.cluster"] = {
                 register = function() end,

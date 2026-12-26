@@ -111,4 +111,17 @@ describe("helper.process_runner", function()
         assert.is_true(closed_child)
         assert.same({ 41, 42 }, closed_fds)
     end)
+
+    it("exec_binary 在启动子进程前拒绝非法 timeout_ms 与 max_bytes（不吞 false 错参）", function()
+        for _, bad_timeout in ipairs({ false, 0, -10, 1.5, "100" }) do
+            assert.error_matches(function()
+                process_runner.exec_binary("/bin/true", {}, { timeout_ms = bad_timeout })
+            end, "timeout_ms")
+        end
+        for _, bad_max in ipairs({ false, -1, 1.5, "64" }) do
+            assert.error_matches(function()
+                process_runner.exec_binary("/bin/true", {}, { max_bytes = bad_max })
+            end, "max_bytes")
+        end
+    end)
 end)

@@ -70,8 +70,8 @@ build: env-images
 
 dev-image:
 	@$(MAKE) -C skynet_base dev-image
-	@$(MAKE) -C env platform-build platform-dev
-	@$(MAKE) -C platform_sdk ENV_IMAGE_DEP= ENV_DEV_DEP= build-image images dev-image
+	@$(MAKE) -C env platform-build platform-runtime platform-dev
+	@$(MAKE) -C platform_sdk ENV_IMAGE_DEP= ENV_DEV_DEP= images dev-image
 	@sh tests/run_parallel.sh \
 		"gateway:dev-image=$(MAKE) -C gateway DEV_IMAGE_DEPS= dev-image" \
 		"app_center:dev-image=$(MAKE) -C app_center DEV_IMAGE_DEPS= dev-image" \

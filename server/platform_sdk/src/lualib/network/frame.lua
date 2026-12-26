@@ -27,9 +27,8 @@ function Frame.limits()
     if cached_limits then
         return cached_limits
     end
-    local file = assert(io.open(WIRE_CONFIG_PATH, "rb"), "无法读取共享传输上限配置: " .. WIRE_CONFIG_PATH)
+    local file <close> = assert(io.open(WIRE_CONFIG_PATH, "rb"), "无法读取共享传输上限配置: " .. WIRE_CONFIG_PATH)
     local raw = file:read("*a")
-    file:close()
     local cfg = assert(cjson.decode(raw), "无效的共享传输上限配置")
     local max_frame = assert(math.tointeger(cfg.max_frame_bytes), "max_frame_bytes 必须是整数")
     local chunk = assert(math.tointeger(cfg.fragment_chunk_bytes), "fragment_chunk_bytes 必须是整数")

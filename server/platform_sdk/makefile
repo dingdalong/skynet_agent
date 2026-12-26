@@ -59,7 +59,7 @@ app-image: $(ENV_IMAGE_DEP)
 echo-fixture: $(ENV_IMAGE_DEP)
 	@cd "$(REPOSITORY)" && $(DOCKER_BUILD) --provenance=false $(ENV_BUILD_ARGS) --target echo-fixture -t "$(ECHO_IMAGE)" .
 
-images: env-platform-images
+images: $(ENV_IMAGE_DEP)
 	@$(MAKE) ENV_IMAGE_DEP= build-image runtime-image app-image
 
 dev-image: $(ENV_DEV_DEP)

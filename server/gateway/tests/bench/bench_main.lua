@@ -21,7 +21,12 @@ end
 skynet.start(function()
     local cfg = require("etc.cfg")
     protobuf.load(cfg.protocol.agent_gateway_schema_dir, "gateway.proto")
-    nodes.key(true)
+    local key_path = assert(cfg.cluster and cfg.cluster.key_file, "缺少压测集群密钥文件路径")
+    do
+        local key_file <close> = assert(io.open(key_path, "w"))
+        assert(key_file:write(require("helper.crypto").random_hex(32)))
+    end
+    nodes.key()
     nodes.open(PORT)
     cluster.reload({ center = ENDPOINT, gw_self = ENDPOINT })
 

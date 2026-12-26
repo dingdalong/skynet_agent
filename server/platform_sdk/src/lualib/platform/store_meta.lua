@@ -119,12 +119,13 @@ function M.valid_store_path(path)
     return true
 end
 
----解析 PNG 文件头获取像素宽高。
+---解析 PNG 文件头获取像素宽高，并扫描 IDAT 之前的块拒绝 APNG 动图（acTL）。
 ---@param bytes string
 ---@return { format: string, mime: string, width: integer, height: integer }?
 ---@return string?
 local function inspect_png(bytes)
-    if #bytes < 24 then
+    local total = #bytes
+    if total < 24 then
         return nil, "PNG 文件不完整"
     end
     local chunk_len = string.unpack(">I4", bytes, 9)
@@ -135,6 +136,22 @@ local function inspect_png(bytes)
     local width, height = string.unpack(">I4I4", bytes, 17)
     if width <= 0 or height <= 0 then
         return nil, "PNG 像素尺寸无效"
+    end
+    -- IHDR 完整块占 9..33（含 4 字节 CRC），后续块从第 34 字节开始；APNG 的 acTL 必须位于首个 IDAT 之前。
+    local pos = 34
+    while pos + 7 <= total do
+        local clen = string.unpack(">I4", bytes, pos)
+        local ctype = bytes:sub(pos + 4, pos + 7)
+        if ctype == "acTL" then
+            return nil, "不支持动态 PNG（APNG）动画图片，请使用静态图片"
+        end
+        if ctype == "IDAT" or ctype == "IEND" then
+            break
+        end
+        if clen > 0x7FFFFFFF or pos + 12 + clen > total + 1 then
+            break
+        end
+        pos = pos + 12 + clen
     end
     return { format = "png", mime = "image/png", width = width, height = height }
 end
@@ -407,13 +424,17 @@ end
 ---@return boolean ready
 ---@return string[] missing
 function M.check_release_ready(client_meta)
-    if type(client_meta) ~= "table" then
+    if client_meta == nil then
         return true, {}
+    end
+    if type(client_meta) ~= "table" then
+        return false, { "客户端包元信息格式无效" }
     end
     local missing = {}
     local desc = type(client_meta.description) == "string" and trim(client_meta.description) or ""
     local desc_len = utf8.len(desc) or 0
-    if desc_len < M.MIN_DESCRIPTION_CHARS or desc_len > M.MAX_DESCRIPTION_CHARS or desc:find("%c") then
+    if desc_len < M.MIN_DESCRIPTION_CHARS or desc_len > M.MAX_DESCRIPTION_CHARS
+        or not M.valid_single_line(client_meta.description, 1, M.MAX_DESCRIPTION_CHARS) then
         missing[#missing + 1] = "一句话简介（description，4–120 字）"
     end
     if not M.valid_category(client_meta.category) then

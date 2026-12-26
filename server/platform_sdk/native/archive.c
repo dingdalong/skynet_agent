@@ -689,7 +689,11 @@ static int open_tar_gz_writer(lua_State *L) {
         if (!lua_isnil(L, -1)) {
             size_t plen = 0;
             const char *p = luaL_checklstring(L, -1, &plen);
-            if (plen >= sizeof(prefix_buf) || strchr(p, '/') != NULL || strcmp(p, "..") == 0) {
+            if (plen >= sizeof(prefix_buf)
+                || memchr(p, '\0', plen) != NULL
+                || memchr(p, '/', plen) != NULL
+                || strcmp(p, ".") == 0
+                || strcmp(p, "..") == 0) {
                 lua_pop(L, 1);
                 return push_err_triplet(L, "归档前缀名无效", "EINVAL");
             }

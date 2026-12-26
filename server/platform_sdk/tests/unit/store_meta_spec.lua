@@ -1,11 +1,17 @@
 local StoreMeta = require("platform.store_meta")
 
-local function make_png(width, height)
-    return "\137PNG\r\n\26\n"
-        .. string.pack(">I4", 13)
-        .. "IHDR"
-        .. string.pack(">I4I4", width, height)
-        .. string.rep("\0", 5)
+local function make_png(width, height, extra_chunks)
+    local ihdr_body = string.pack(">I4I4", width, height) .. string.rep("\0", 5)
+    local base = "\137PNG\r\n\26\n" .. string.pack(">I4", 13) .. "IHDR" .. ihdr_body
+    if not extra_chunks then
+        return base
+    end
+    local parts = { base, string.rep("\0", 4) } -- 4 字节 IHDR CRC 占位
+    for _, chunk in ipairs(extra_chunks) do
+        local body = chunk.body or ""
+        parts[#parts + 1] = string.pack(">I4", #body) .. chunk.type .. body .. string.rep("\0", 4)
+    end
+    return table.concat(parts)
 end
 
 local function make_webp_vp8(width, height)
@@ -74,6 +80,19 @@ describe("platform.store_meta 上架展示资料与图片魔数校验", function
         local anim, anim_err = StoreMeta.inspect_image(make_webp_vp8x(512, 512, 0x02))
         assert.is_nil(anim)
         assert.matches("动态 WebP", anim_err)
+
+        local static_png_chunks = assert(StoreMeta.inspect_image(make_png(512, 512, {
+            { type = "pHYs", body = string.rep("\0", 9) },
+            { type = "IDAT", body = "data" },
+        })))
+        assert.are.same({ format = "png", mime = "image/png", width = 512, height = 512 }, static_png_chunks)
+
+        local apng, apng_err = StoreMeta.inspect_image(make_png(512, 512, {
+            { type = "acTL", body = string.pack(">I4I4", 2, 0) },
+            { type = "IDAT", body = "data" },
+        }))
+        assert.is_nil(apng)
+        assert.matches("APNG", apng_err)
 
         local svg, svg_err = StoreMeta.inspect_image("<svg xmlns='http://www.w3.org/2000/svg'></svg>")
         assert.is_nil(svg)
@@ -194,5 +213,41 @@ describe("platform.store_meta 上架展示资料与图片魔数校验", function
         assert.is_false(StoreMeta.valid_store_path("ui/icon.png"))
         assert.is_false(StoreMeta.valid_store_path("store/../icon.png"))
         assert.is_true(StoreMeta.valid_store_path("store/icon.webp"))
+    end)
+
+    it("check_release_ready 拒绝非 table 错类型、含首尾换行的 description 及超长首尾空白", function()
+        local nil_ok, nil_missing = StoreMeta.check_release_ready(nil)
+        assert.is_true(nil_ok)
+        assert.are.same({}, nil_missing)
+
+        for _, bad_meta in ipairs({ false, "invalid", 123 }) do
+            local ok, missing = StoreMeta.check_release_ready(bad_meta)
+            assert.is_false(ok)
+            assert.is_true(#missing >= 1)
+        end
+
+        local base = {
+            description = "轻量云端便签应用，支持多端同步。",
+            category = "productivity",
+            introduction = "随时记录灵感与待办事项，支持标签检索与多端同步。",
+            release_notes = "首次正式发布。",
+            icon = "store/icon.png",
+            screenshots = { "store/screenshots/01.png" },
+        }
+        assert.is_true(StoreMeta.check_release_ready(base))
+
+        local nl_meta = {}
+        for k, v in pairs(base) do nl_meta[k] = v end
+        nl_meta.description = "\n合法一句话简介\n"
+        local nl_ok, nl_missing = StoreMeta.check_release_ready(nl_meta)
+        assert.is_false(nl_ok)
+        assert.matches("一句话简介", nl_missing[1])
+
+        local pad_meta = {}
+        for k, v in pairs(base) do pad_meta[k] = v end
+        pad_meta.description = string.rep(" ", 110) .. "合法一句话简介" .. string.rep(" ", 10)
+        local pad_ok, pad_missing = StoreMeta.check_release_ready(pad_meta)
+        assert.is_false(pad_ok)
+        assert.matches("一句话简介", pad_missing[1])
     end)
 end)

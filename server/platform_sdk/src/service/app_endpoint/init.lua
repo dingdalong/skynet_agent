@@ -2,7 +2,7 @@ local class = require("class")
 local cluster = require("skynet.cluster")
 local skynet = require("skynet")
 local config = require("etc.cfg")
-local crypt = require("skynet.crypt")
+local crypto = require("helper.crypto")
 local Pool = require("helper.service_pool")
 local Protocol = require("network.protocol")
 local nodes = require("network.nodes")
@@ -62,7 +62,8 @@ local HTTP_UNSUPPORTED_RESPONSE = {
 
 ---@param key any
 local function check_key(key)
-    assert(config.application and config.application.key and key == config.application.key, "无效的应用凭据")
+    local expected = config.application and config.application.key
+    assert(type(expected) == "string" and expected ~= "" and crypto.equals(key, expected), "无效的应用凭据")
 end
 
 function Endpoint:ctor()
@@ -134,6 +135,12 @@ function Endpoint:_sender_step()
         end
         local gateway, endpoint = self.gateway, self.gateway_endpoint
         self.sending = true
+        local _sending_guard <close> = setmetatable({}, {
+            __close = function()
+                self.sending = false
+            end,
+        })
+        local _ = _sending_guard
         local code, accepted = rpc.call_timeout(PUBLISH_TIMEOUT_TICKS, gateway, "publish_batch",
             self.app, self.generation, config.application.key, batch, self.slot)
         self.sending = false
@@ -189,7 +196,7 @@ function Endpoint:init(params)
     self.app = params.app
     self.slot = (config.application and config.application.slot) or "prod"
     self.version = require("helper.node_version").read()
-    self.generation = crypt.hexencode(crypt.randomkey() .. crypt.randomkey())
+    self.generation = crypto.random_hex(16)
     self.workers = Pool:new(params.workers)
     self.codec:init(self.app)
     self.codec:validate()
@@ -200,7 +207,12 @@ function Endpoint:init(params)
     skynet.fork(function()
         while not self.closed do
             local ok, err = pcall(self._sender_step, self)
-            if not ok then log.failure("app_endpoint", "sender", err) end
+            if not ok then
+                log.failure("app_endpoint", "sender", err)
+                if not self.closed then
+                    skynet.sleep(100)
+                end
+            end
         end
     end)
     skynet.fork(function()
