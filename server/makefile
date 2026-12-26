@@ -186,6 +186,7 @@ test-integration: dev-image
 
 check-basic: format-changed check-format
 	@python3 "$(REPOSITORY)/server/skynet_base/.agents/skills/skynet-base/scripts/check_base_sdk.py"
+	@python3 -B "$(REPOSITORY)/.agents/skills/skynet-platform-sdk/scripts/test_check_platform_sdk.py"
 	@python3 "$(REPOSITORY)/.agents/skills/skynet-platform-sdk/scripts/check_platform_sdk.py"
 	@$(MAKE) test
 check: check-basic test-integration
