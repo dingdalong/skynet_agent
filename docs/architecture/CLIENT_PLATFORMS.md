@@ -8,8 +8,13 @@
 | 目录 | 职责 |
 | --- | --- |
 | `client/packages/workspace` | Astryx 桌面、Dock、后台、分屏与几何预览 |
+| `client/packages/ui` | 共享轻量 UI 原语、InfoPopover 与可选 S1 液态玻璃材质入口 |
 | `client/packages/host-bridge` | 与 UI 框架无关的通信接口、快照缓存、订阅租约 |
 | `client/packages/contracts` | 命令、快照、能力与子应用协作契约 |
+| `client/packages/app-sdk` | Web 表现桥接、快照订阅、协议帧编解码、Astryx 主题与错误边界 |
+| `client/packages/app-runtime` | 同步 Actor 运行时抽象定义 |
+| `client/packages/agent-client` | Agent 二进制协议、会话、流式任务与恢复状态机 |
+| `client/packages/tokens` | 单一设计令牌源与生成的主题样式 |
 | `client/native/core` | 平台无关的 C++ 状态规则与 C ABI |
 | `client/native/apple` | 苹果平台资源所有者与 Actor，macOS 进程及 iOS 内置 VM 适配 |
 | `client/packages/web-host` | 浏览器宿主 Worker、IndexedDB、网关与应用运行时 |

@@ -125,7 +125,7 @@ Web 启动、状态检查、停止与真实验收沿用平台的 `APP_PROJECT`�
 ./server/control.sh status
 ./server/control.sh stop
 ./server/control.sh force-stop
-./server/control.sh hotfix <gateway|app-center|app-builder|sandbox-manager|应用ID> <源码文件>...
+./server/control.sh hotfix <gateway|app-center|sandbox-manager|平台应用ID> <源码文件>...
 ```
 
 `hotfix` 的用法见[不停服热修](#不停服热修)。
@@ -134,7 +134,7 @@ Web 启动、状态检查、停止与真实验收沿用平台的 `APP_PROJECT`�
 
 单独重启或重建 Gateway Pod 会断开现有 WebSocket 连接，但已落盘的登录会话仍然有效，客户端会自动免登录重连（`web-client` 经 CoreDNS 动态解析无需重启），运行中的 Agent 也不会因此停止。Agent 重启会中断在途任务，用户再次访问时恢复已保存的历史，不自动续跑任务。
 
-`stop` 让 App Center 在 Gateway 在线期间排空并缩容全部应用，随后停服并将平台工作负载缩容至 0（保留 PVC 与 Secret 数据）。
+`stop` 分四步有序停服：先停入口、`app-builder`、`sandbox-manager` 与 `app-center`（在 `app-center` 90 秒宽限期且 Gateway 与 MongoDB 在线的窗口内尽量排空并缩容应用），随后兜底缩容剩余应用并清理残留沙盒，再依次停止 Gateway 与 MongoDB（全程保留 PVC 与 Secret 数据）。
 `force-stop` 强制缩容并删除本项目运行中的 Pod。使用自定义 `APP_PROJECT` 时，管理命令使用相同的项目前缀。
 
 日志输出取决于各项目 `etc/config` 的 logger 配置；网关错误输出到 stdout/stderr。
@@ -165,14 +165,14 @@ Agent 的沙盒服务和临时容器如何协作，见[工具执行与权限](ar
 
 ## 接入新应用
 
-新应用的目录布局、三检规范以及平台配置入口见 [通用底座使用指南](../server/skynet_base/README.md) 与 [平台扩展层说明](../server/platform_sdk/README.md)（`/opt/skynet/deploy.json` 字段与双槽配额规范见[配置说明](CONFIGURATION.md#应用部署清单与双槽编排)）。外部手工镜像导入通道已移除，所有独立业务应用统一经以下平台闭环交付：
+新应用的目录布局、三检规范以及平台配置入口见 [通用底座使用指南](../server/skynet_base/README.md) 与 [平台扩展层说明](../server/platform_sdk/README.md)（`/opt/skynet/deploy.json` 字段与双槽配额规范见[配置说明](CONFIGURATION.md#应用部署清单与双槽编排)）。所有独立业务应用统一经以下平台闭环交付：
 
-1. **立项审批（双入口同通道）**：在「应用中心 → 服务管理 → 新建应用」填写 `app_id`、名称与简介，或由 Agent 调用 `deploy_test_app`（须过独立权限裁判）自动触发立项申请（同一待审申请幂等复用）。管理员批准立项后，申请人自动获得该应用管理员权限（仅管理员在 UI 手动新建时自动批准；Agent 发起的立项一律须人工批准）。
+1. **立项审批（双入口同通道）**：在「应用中心 → 服务管理 → 新建应用」填写 `app_id`、名称与简介，或由 Agent 调用 `deploy_test_app`（须过独立权限裁判）自动触发立项申请（同一待审申请幂等复用）。普通用户与管理员经两处入口新建应用均须经应用中心人工批准立项；批准后申请人自动获得该应用管理员权限。
 2. **工作区开发与离线自检**：在 Agent 云端项目工作区中使用内置 `skynet-app` 命令（`skynet-app init` / `skynet-app check` / `skynet-app pack`）基于只读 `skynet-platform-sdk-app` 底座树与 `skynet-client-toolchain` 离线完成脚手架初始化、协议/模块/Busted/TS/Astryx 自检与归档打包。
 3. **无特权构建、测试额度审批与测试槽验证**：Agent 调用 `deploy_test_app`（须过独立权限裁判）获取一次性 `build_ticket`，将 `.tar.gz` 归档上传至独立 `App Builder` 完成校验、测试槽额度预检（超默认基线即返回 `pending_test_quota` 等管理员在应用中心批准后再重试）与 `crane append` 叠层推镜，并直报不可变 `@sha256` 摘要。若存在未配置的必填/机密测试参数（`test_settings` 与正式槽完全隔离），测试槽先登记镜像并返回 `needs_test_settings`，由应用管理员在「应用中心 → 服务管理 → 应用详情 → 隔离测试槽」保存后自动启动。App Center 拉起测试槽并返回一次性测试子域链接 `http://skynet-test-<12-hex>-<port>.localhost:<port>/#test-ticket=...`：Agent 浏览器沙盒直连测试子域验收；开发者也可在应用详情点击「打开测试版」（经宿主动作 `apps.openTest` 打开独立测试子域，不顶掉主站登录与正式版数据），通过 `get_test_logs` 查看测试槽日志或带 `reset: true` 清库重测。
 4. **晋升正式发布审批**：测试通过后调用 `submit_release`（须过独立权限裁判）提交正式发布待审申请。用应用中心管理员账号打开「应用中心 → 服务管理」，核对镜像、`@sha256` 摘要、`deploy.json` 摘要和可选客户端包（如有必填运行参数需在审批页填齐）。首次获批分配正式专属库和账号并默认启用；后续更新与修改运行参数不影响测试槽并沿用正式库、PVC 与既有参数（内部编排、不可变哈希 Secret 与建库机制见[节点编排与数据库分配](architecture/AGENT_GATEWAY.md#节点编排与数据库分配)）。
 
-如需同时分发客户端，将编译后的 `.skapp` 目录放入归档的 `client/`（叠层映射到镜像 `/opt/skynet/client/`），确保对应位置直接包含 `manifest.json`。包 ID 和名称必须与申请一致。镜像仍需包含会按协议注册的服务。清单上限为 64 KiB，单文件上限为 16 MiB，整包上限为 64 MiB。完整清单摘要用于下载，前 12 位是界面显示的构建短码。
+如需同时分发客户端，将编译后的 `.skapp` 目录放入归档的 `client/`（叠层映射到镜像 `/opt/skynet/client/`），确保对应位置直接包含 `manifest.json`。包 ID 和名称必须与申请一致。镜像仍需包含会按协议注册的服务。清单上限为 64 KiB，单文件上限为 16 MiB，整包上限为 64 MiB。完整清单摘要用于下载与包校验，前 12 位作为构建短码记录在宿主日志与服务管理详情中（「设置 → 关于」界面仅展示发布号）。
 构建器与 App Center 按宿主的安装规则校验：`actions`、`files` 和 `sessionDefaults` 须为 JSON 对象，动作 schema 使用宿主支持的封闭子集。包内路径只用字母、数字和 `._@+~-`，忽略大小写后不能重名，也不能与目录同名。
 
 分发与安全边界的回归由 `make check-full` 覆盖：服务端离线单元测试完整覆盖构建器、客户端包格式与大小校验、双槽与测试会话规则，K8s 验收在独立双 Namespace 项目中经真实 `App Builder` 验证双入口立项、票据防重放、非平台应用拒访、代表性非法包拒绝且暂存目录零残留、双槽隔离与测试槽日志权限、目录分页、重启后的包保留、固定 192 KiB 分块下载完整文件、按 [wire.json](../common/proto/wire.json) 边界的直发与透明分片重组，以及 VAP 准入拦截、全出网 `NetworkPolicy`、浏览器沙盒 `internalTargets: ["platform_web"]` 仅放行测试子域并阻断主域、Landlock ABI 6、Gateway 重建无重启恢复和真实 Chromium Web 宿主动态获取/运行/升级/卸载与 `apps.openTest` 测试子域隔离验收。Mac 原生集成与 Web Chromium 夹具另外覆盖获取、更新、卸载重装、`apps.openTest` 宿主边界、超时与中途退出不提交，以及跨分发来源被拒。界面验收用 `make macos-test-app` 或 Web 客户端连接日常 Gateway，在「应用中心」获取、更新、打开测试版和卸载应用，在「服务管理」核对立项与发布审批记录，「设置 → 应用」只读查看。iOS 只验证浏览、隐藏「打开测试版」入口和无法动态安装的说明。
@@ -195,11 +195,11 @@ Kubernetes 平台节点和 App Center 启动的应用都把源码打在镜像里
 ./server/control.sh hotfix agent server/agent/src/service/agent/handler.lua server/platform_sdk/src/lualib/network/frame.lua server/skynet_base/src/lualib/base/rpc.lua
 ```
 
-目标取 `gateway`、`app-center`、`app-builder`、`sandbox-manager` 或应用 ID。文件写仓库内的相对路径，只能是 `server/skynet_base/src`、`server/platform_sdk/src` 或该节点项目 `src` 下、容器里已有的 Lua 文件。脚本先校验全部文件并备份 Pod 里的原文件，再用 `kubectl cp` 拷入目标容器（拷入的文件统一改为所有用户可读，非 root 运行的应用也能加载），随后单次进入容器写入请求文件并等待节点回写结果。全部生效时打印「已生效」。
+目标仅支持可写根文件系统的平台节点（`gateway`、`app-center`、`sandbox-manager`）与平台应用（如 `agent`）；启用只读根文件系统（`readOnlyRootFilesystem: true`）的 `app-builder` 与非平台独立业务应用不支持 `control.sh hotfix`，需通过重新构建或发版更新。文件写仓库内的相对路径，只能是 `server/skynet_base/src`、`server/platform_sdk/src` 或该节点项目 `src` 下、容器里已有的 Lua 文件。脚本先校验全部文件并备份 Pod 里的原文件，再用 `kubectl cp` 拷入目标容器（拷入的文件统一改为所有用户可读，非 root 运行的应用也能加载），随后单次进入容器写入请求文件并等待节点回写结果。全部生效时打印「已生效」。
 
 没有全部生效时，命令打印原因并以非 0 退出，同时恢复容器里的原文件，坏文件不会留到下次重启。请求被节点拒绝时（文件不支持热修、语法预检查失败、节点正在关闭），各服务没有变化，只恢复文件；派发后出现运行错误或部分服务更新失败时，脚本再发一次热修，把已更新的服务换回原代码；这次也失败会提示查看节点日志，必要时重启该 Pod。等待结果超时不做恢复，需要按节点日志处理。
 
-拷入的文件保存在当前 Pod 容器的可写层。Pod 被重建后恢复镜像中的源码，例如 `control.sh stop` 后重新启动，或在应用中心重新启用、升级应用。所以同一修改要随后发布新镜像。「关于」中的构建短码仍是镜像的，热修记录见节点日志中的 `answer_hotfix_request`。
+拷入的文件保存在当前 Pod 容器的可写层。Pod 被重建后恢复镜像中的源码，例如 `control.sh stop` 后重新启动，或在应用中心重新启用、升级应用。所以同一修改要随后发布新镜像。镜像构建短码（记录在容器 `VERSION` 与宿主/节点日志中）保持不变，热修记录见节点日志中的 `answer_hotfix_request`。
 
 在线与本地集群统一通过上述 `control.sh hotfix`（节点控制文件 `skynet-hotfix`）触发批次热修；在启用了 `skynet_console` 的测试容器中，也可通过 `inject <addr> <file>` 向指定实例注入 Lua 脚本（例如 `inject .main <script>`）执行验证或调试。
 

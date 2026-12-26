@@ -18,7 +18,7 @@ flowchart LR
 
 - `builtins/agent/src/view.tsx` 负责表现和临时编辑输入，草稿变更立即提交所属业务状态。
 - `packages/agent-client` 包含环境无关的协议、会话状态和命令转换；选择器与类型可单独供 UI 引用。
-- `@skynet/app-sdk/protocol` 提供公共帧及按应用选择的编解码器。宿主 `gateway.js` 包含用户管理和应用中心协议，Agent 业务包另带自己的 `agent/schema.proto` 描述。
+- `@skynet/app-sdk/protocol` 提供公共帧及按应用选择的编解码器。苹果原生宿主通过独立打包的 `gateway.js`、Web 端通过打入 `host-worker.js` 的宿主协议包含用户管理和应用中心协议，Agent 业务包另带自己的 `agent/schema.proto` 描述。
   在 `client` 下运行 `pnpm protocol:generate` 生成描述，`pnpm protocol:check` 检测漂移。
 - 宿主持有唯一一条已鉴权 WebSocket 连接及重连退避，Agent 声明 `gateway` 权限并通过 `gateway.request` 与 `$gateway` 复用该连接。
 - iPhone/iPad 复用同一业务协议，以进程内 JSC VM 运行可信内置 Agent，统一操作服务端云端项目。

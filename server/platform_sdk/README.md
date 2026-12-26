@@ -16,7 +16,7 @@
 | 控制面 K8s 命名、`kubectl` 与 `crane` | `k8s.names`、`k8s.kubectl`、`k8s.crane` | [names.lua](src/lualib/k8s/names.lua) · [kubectl.lua](src/lualib/k8s/kubectl.lua) · [crane.lua](src/lualib/k8s/crane.lua) |
 | 非阻塞子进程执行器（基于跨端 `agent_runtime`） | `require("helper.process_runner")` | [process_runner.lua](src/lualib/helper/process_runner.lua) |
 | 跨端原生 C 扩展与镜像归档解包 | `agent_process`、`agent_filesystem`、`agent_archive` | [process.c](native/process.c) · [filesystem.c](native/filesystem.c) · [archive.c](native/archive.c) |
-| 构建期协议前缀校验 | `deploy/check_protocol.lua` | [check_protocol.lua](deploy/check_protocol.lua) |
+| 构建期协议前缀校验与独立应用 CLI | `deploy/check_protocol.lua` · `deploy/app_cli/skynet-app` | [check_protocol.lua](deploy/check_protocol.lua) · [skynet-app](deploy/app_cli/skynet-app) |
 | 平台集成测试脚手架 | `testkit.platform_support`、`testkit.gateway_socket`、`testkit.wire_protocol` | [platform_support.lua](tests/testkit/platform_support.lua) · [gateway_socket.lua](tests/testkit/gateway_socket.lua) · [wire_protocol.lua](tests/testkit/wire_protocol.lua) |
 
 ## `.app_endpoint` 可选流式 HTTP 回调契约
