@@ -58,6 +58,7 @@ make dev
 
 - 面向开发者的构建、测试、热修与新应用接入见[开发指南](docs/DEVELOPMENT.md)。
 - 环境变量与部署项见[配置说明](docs/CONFIGURATION.md)。
+- 通过同机反代或 Cloudflare Tunnel 开启外网 HTTPS 访问见[外网安全访问部署指南](docs/EXTERNAL_ACCESS.md)。
 - 架构与更多专题见[文档索引](docs/README.md)。
 
 ## 许可证

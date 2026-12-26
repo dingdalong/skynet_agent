@@ -25,6 +25,9 @@ Kubernetes 部署清单位于 `deploy/k8s/`（`base`、`components/{builtin-mong
 | `GATEWAY_PORT` | 本地 `local-entry` 转发到 Gateway 的主机回环端口，默认 18787 |
 | `WEB_CLIENT_PORT` | 本地 `local-entry` 与 `web-client` 对外 Web 页面及同源 `/agent` 代理端口，默认 18788 |
 | `GITEA_REGISTRY_ENTRY_PORT` | `local` 模式下 `local-entry` 转发到内置 Gitea OCI 镜像仓的回环端口（默认 18790），配合 k3s `/etc/rancher/k3s/registries.yaml` 供节点拉取业务子应用镜像 |
+| `PUBLIC_ORIGIN` | 可选外网单一 HTTPS 访问来源（如 `https://skynet.example.com` 或 `https://skynet.example.com:8443`，默认留空即纯本机模式；域名自动规范小写并去掉 `:443`，拒绝 `http://`、路径、通配符与回环地址）；`./server/setup-ui.sh` 重跑时自动无损保留 |
+| `REAL_IP_HEADER` | `PUBLIC_ORIGIN` 非空时 `web-client` 还原客户端真实 IP 的请求头：默认 `X-Forwarded-For`，可选 `CF-Connecting-IP`（拒绝 `X-Real-IP` 等其他值）；`./server/setup-ui.sh` 重跑时自动无损保留 |
+| `LOCAL_ENTRY_CIDR` | K8s 中 `local-entry` 到达 `web-client` 与 `gateway` 的精确单主机 IPv4 `/32` 来源地址（默认 `10.42.0.1/32`，启动期拒绝宽网段与非 IPv4）；`./server/setup-ui.sh` 重跑时自动无损保留 |
 | `MONGO_EGRESS_CIDRS` / `GITEA_EGRESS_CIDRS` | `external-local` 模式必填的外部 MongoDB 与外部 Gitea 稳定 IPv4/CIDR 列表（单 IP 自动转 `/32`），用于放行业务应用/构建器/Agent 主容器出网并将外部 Gitea 网段从沙盒公网白名单 `except` 中排除 |
 
 ### k3s 节点进程数限额（pod-max-pids）
@@ -85,7 +88,7 @@ Skynet 线程与启动配置位于各项目的 `etc/config`，平台搜索路径
 | `database.service` | 本节点启动的数据库服务名（通用默认 `database.base`，业务应用默认 `database.app`） |
 | `cluster.{auth,bind_host,port,peers,key_file,exposed}` | 平台经 `platform.config.load` 强制要求 `cluster.auth == "allowlist"`，绑定地址/端口/对端地址/只读共享密钥与暴露白名单见各节点配置 |
 | `protocol.agent_gateway_schema_dir` | 公共 protobuf schema 目录路径 |
-| `agent_gateway.{socket,pod_ip,handshake_timeout_ticks}` | 明文监听地址仅允许回环地址或 K8s 注入的 `pod_ip`（禁止通配符 `0.0.0.0`/`::`），`socket.path` 以 `/` 开头；`handshake_timeout_ticks` 覆盖 HTTP 请求头读取超时 |
+| `agent_gateway.{socket,pod_ip,handshake_timeout_ticks,ping_interval_ticks,pong_timeout_ticks}` | 明文监听地址仅允许回环地址或 K8s 注入的 `pod_ip`（禁止通配符 `0.0.0.0`/`::`），`socket.path` 以 `/` 开头；`handshake_timeout_ticks` 覆盖 HTTP 请求头读取超时；`ping_interval_ticks`（默认 `2500`，`0` 关闭）与 `pong_timeout_ticks`（默认 `6000`，须大于心跳间隔）控制协议层 WebSocket 心跳与半开僵尸连接回收 |
 | `app_center.{project,core_namespace,apps_namespace,user_authdb,client_package_root,client_package_timeout_ticks,sandbox_manager_addr,platform_apps}` | 平台项目前缀与双 Namespace、业务账号认证库（`app_credentials`）、客户端包存储安全绝对路径与提取超时、Sandbox Manager 地址及启动自动对账批准的 `platform_apps` 清单 |
 | `sandbox_manager.{listen_host,port,apps_namespace}` | 监听地址允许回环、`0.0.0.0` 或 `POD_IP`（K8s 清单默认部署为 `0.0.0.0`）；`apps_namespace` 留空时自动按 `APP_PROJECT` 派生 `<project>-apps` |
 | `application.instances` | 每个应用节点的业务实例数；可在镜像 `/opt/skynet/deploy.json` 的 `settings` 声明 `APP_INSTANCES` 并在应用中心调整 |
@@ -181,5 +184,5 @@ macOS 宿主将数据保存在 Application Support 下的 `Skynet Agent` 目录�
 模型密钥保存在 Agent 专属库中，管理员表单仅支持写入。
 
 Gateway 使用密码认证，限制密码尝试，并在服务端校验系统角色和应用管理权限。
-密码尝试限流与回环 `web-client` Nginx 的 `limit_req`（本机或 SSH 隧道流量均显示为 `127.0.0.1`、共享同一份入口配额）都不是公网按客户端 IP 隔离的连接配额；面向公网或远程多客户端部署时，按客户端 IP 对 `/auth/` 与 `/agent` 限流应配置在终结 TLS、直连 Gateway 的外部反向代理上，并补齐防滥用措施与安全审计。
+未配置 `PUBLIC_ORIGIN` 时，系统处于纯本机模式，所有非本机域名在 `web-client` 入口直接返回 `403`。开启外网访问时，推荐由同机第三方反向代理或 Cloudflare Tunnel 终结 TLS 后转发至 `127.0.0.1:18788`：`web-client` 结合 `LOCAL_ENTRY_CIDR` 强制隔离沙盒 Pod 与主域/外网域，依据 `REAL_IP_HEADER`（`X-Forwarded-For` 或 `CF-Connecting-IP`，关闭 `real_ip_recursive`）还原真实来访地址，并按单 IPv4 与 IPv6 `/64` 网段对 `/auth/login`、`/auth/register` 施加严格限流（`12r/m`，`burst=6`）；详细部署步骤与安全核对单见[外网安全访问部署指南](EXTERNAL_ACCESS.md)。
 账号与登录会话保存在平台库（`user_sessions` 仅存令牌 SHA-256 摘要），Agent 聊天记录和偏好按用户 ID 保存在 Agent 专属 MongoDB 库。项目文件与聊天记录独立保存。
