@@ -1041,4 +1041,61 @@ describe("任务 3.2：Landlock 影子 Git 检查点、Diff 汇总与一键回�
         no_crypt_scope:restore()
         assert(ok3, err3)
     end)
+
+    it("使用独立状态模块保存 repo_locks 与 GC 计数，对 agent.git_checkpoint 执行真实 hotfix.reload 不拆锁", function()
+        local key = string.rep("e", 32)
+        local proj = Workspace.create(tmp_root, "alice", key)
+        local repo = Workspace.checkpoint_repo(tmp_root, "alice", key)
+        write_text(proj .. "/a.txt", "v1\n")
+
+        local held_locks = {}
+        local lock_calls = 0
+        local hf_scope = Scope.new({
+            skynet = {
+                error = function() end,
+                pack = table.pack,
+                ret = function() end,
+            },
+            ["skynet.debug"] = {
+                reg_debugcmd = function() end,
+            },
+            ["skynet.queue"] = function()
+                local lock = function(fn, ...)
+                    lock_calls = lock_calls + 1
+                    return fn(...)
+                end
+                held_locks[#held_locks + 1] = lock
+                return lock
+            end,
+            ["skynet.crypt"] = TestConfig.crypt("hf"),
+            hotfix = false,
+            ["agent.git_checkpoint"] = false,
+            ["agent.git_checkpoint_state"] = false,
+        })
+        local ok, err = pcall(function()
+            local GC = require("agent.git_checkpoint")
+            local state = require("agent.git_checkpoint_state")
+            GC.create(proj, repo, "cp-1000000000001-hf000001", opts)
+            luassert.are.equal(1, #held_locks)
+            local lock_before = held_locks[1]
+            luassert.are.equal(lock_before, state.repo_locks[repo])
+            local create_before = GC.create
+
+            local hotfix = require("hotfix")
+            local reloaded, rerr, report = hotfix.reload({ "agent.git_checkpoint" }, { skip_cache_clear = true })
+            luassert.is_true(reloaded, tostring(rerr))
+            luassert.are.same({ "agent.git_checkpoint" }, report.updated)
+            luassert.are.equal(lock_before, state.repo_locks[repo])
+            luassert.are_not.equal(create_before, GC.create)
+
+            -- 热修后继续创建检查点沿用同一把仓库锁，不发生拆锁
+            local cp2 = GC.create(proj, repo, "cp-1000000000002-hf000002", opts)
+            luassert.are.equal("cp-1000000000002-hf000002", cp2.checkpoint_id)
+            luassert.are.equal(1, #held_locks)
+            luassert.are.equal(2, lock_calls)
+            luassert.are.equal(lock_before, state.repo_locks[repo])
+        end)
+        hf_scope:restore()
+        assert(ok, err)
+    end)
 end)

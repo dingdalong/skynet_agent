@@ -908,4 +908,35 @@ describe("阶段 3：统一两层任务监控、独立模型/思考深度、误�
         browser_mon:stop()
         luassert.are.equal(0, h.Monitor.active_count())
     end)
+
+    it("使用独立状态模块与导出 Handle 类，运行中对 agent.monitor 执行真实 hotfix.reload 不丢计数且热更生效", function()
+        local h = setup_env()
+        local hotfix = require("hotfix")
+        local state = require("agent.monitor_state")
+        local mon = h.Monitor.attach({
+            kind = "command",
+            task_id = "task-hotfix",
+            title = "hotfix-check",
+            run = h.parent_run,
+            parent_run = h.parent_run,
+            scheduler = h.parent_run.scheduler,
+            session = h.session,
+            templates = h.templates,
+        })
+        luassert.are.equal(1, h.Monitor.active_count())
+        luassert.are.equal(h.Monitor.Handle, getmetatable(mon))
+        local seq_before = state.next_seq
+        local stop_before = h.Monitor.Handle.stop
+
+        local ok, err, report = hotfix.reload({ "agent.monitor" }, { skip_cache_clear = true })
+        luassert.is_true(ok, tostring(err))
+        luassert.are.same({ "agent.monitor" }, report.updated)
+        luassert.are.equal(seq_before, state.next_seq)
+        luassert.are.equal(1, h.Monitor.active_count())
+        luassert.are_not.equal(stop_before, h.Monitor.Handle.stop)
+        luassert.are.equal(h.Monitor.Handle.stop, mon.stop)
+
+        mon:stop()
+        luassert.are.equal(0, h.Monitor.active_count())
+    end)
 end)

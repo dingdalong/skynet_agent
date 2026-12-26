@@ -132,6 +132,37 @@ describe("Agent 提示词装配", function()
         end)
     end)
 
+    it("permissions.md 完整覆盖所有已注册内置工具及 apply_patch 受审规则", function()
+        local templates = Prompts.load_templates()
+        local discover_scope = Scope.new({
+            skynet = {
+                now = function() return 0 end,
+                sleep = function() end,
+                fork = function() end,
+                timeout = function() end,
+            },
+            ["skynet.socket"] = {},
+            ["skynet.cluster"] = {},
+            log = { info = function() end, failure = function() end },
+            ["agent.tools"] = false,
+        })
+        local ok, err = pcall(function()
+            local Tools = require("agent.tools")
+            local registry = Tools.discover()
+            assert.are.equal(19, #registry.specs)
+            for _, spec in ipairs(registry.specs) do
+                assert.is_not_nil(
+                    templates.permissions:find("`" .. spec.name .. "`", 1, true),
+                    "permissions.md 缺少内置工具说明: " .. spec.name
+                )
+            end
+            assert.is_not_nil(templates.permissions:find("Move to", 1, true))
+            assert.is_not_nil(templates.permissions:find(".git", 1, true))
+        end)
+        discover_scope:restore()
+        assert.is_true(ok, tostring(err))
+    end)
+
     it("模板缺失、读取失败、空白、非法编码与关闭失败均使初始化失败", function()
         local original = io.open
         for _, scenario in ipairs({ "missing", "read", "empty", "utf8", "nul", "close" }) do

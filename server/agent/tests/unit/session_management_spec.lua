@@ -556,6 +556,7 @@ describe("任务 1.2 会话管理、自动标题、锁外检索与流式导出",
     it("Database:search_history 走部分索引一次查重发、只按 created_at 排序、作废不占 500 预算且不吞同会话有效命中", function()
         local db_scope = Scope.new({
             database = false,
+            log = { info = function() end, failure = function() end },
             ["database.base"] = {
                 ctor = function() end,
                 commands = {},
@@ -664,5 +665,188 @@ describe("任务 1.2 会话管理、自动标题、锁外检索与流式导出",
         end)
         db_scope:restore()
         luassert.is_true(ok, tostring(err))
+    end)
+
+    it("Database:init 复用 ensure_indexes，search_history 跳过损坏 rewind_to 会话并留痕，session_export 留痕并保持全量导出", function()
+        local failures = {}
+        local ensured = {}
+        local db_scope = Scope.new({
+            database = false,
+            log = {
+                info = function() end,
+                failure = function(tag, action, err)
+                    failures[#failures + 1] = { tag = tag, action = action, err = err }
+                end,
+            },
+            ["database.base"] = {
+                ctor = function() end,
+                init = function() end,
+                commands = {},
+                ensure_collection = function() end,
+                ensure_indexes = function(_, col, specs)
+                    ensured[col] = specs
+                end,
+                get_collection = function(db, name) return db[name] end,
+                collect = function(cursor)
+                    local out = {}
+                    while cursor:hasNext() do out[#out + 1] = cursor:next() end
+                    return out
+                end,
+            },
+            bson = {
+                encode_order = function(...) return { ... } end,
+            },
+        })
+        local ok, err = pcall(function()
+            local Database = require("database")
+            local db_obj = Database:new()
+            db_obj.db = {}
+            db_obj:init()
+            luassert.is_table(ensured.sessions)
+            luassert.is_table(ensured.history)
+            luassert.is_table(ensured.settings)
+            luassert.is_table(ensured.usage_daily)
+            luassert.is_table(ensured.history[4].partialFilterExpression)
+
+            -- 构造损坏的 rewind_to（rewind_to >= seq）与正常会话 s_ok
+            local function make_cursor(rows)
+                local idx = 0
+                return {
+                    sort = function(self) return self end,
+                    limit = function(self) return self end,
+                    hasNext = function() return idx < #rows end,
+                    next = function()
+                        idx = idx + 1
+                        return rows[idx]
+                    end,
+                    close = function() end,
+                }
+            end
+            db_obj.db = {
+                history = {
+                    find = function(_, filter)
+                        if type(filter.rewind_to) == "table" and filter.rewind_to["$exists"] == true then
+                            return make_cursor({
+                                { session_id = "s-corrupt", seq = 3, rewind_to = 3 },
+                            })
+                        end
+                        return make_cursor({
+                            { session_id = "s-corrupt", seq = 1, created_at = 2000, search_text = "目标关键词 在损坏会话" },
+                            { session_id = "s-ok", seq = 1, created_at = 1000, search_text = "目标关键词 在健康会话" },
+                        })
+                    end,
+                },
+                sessions = {
+                    find = function()
+                        return make_cursor({
+                            { _id = "u-alice/s-ok", session_id = "s-ok", title = "健康会话", cloud_project = "" },
+                        })
+                    end,
+                },
+            }
+            local hits = db_obj:search_history(nil, "u-alice", "目标关键词", 10)
+            luassert.are.equal(1, #hits)
+            luassert.are.equal("s-ok", hits[1].session_id)
+            luassert.are.equal(1, #failures)
+            luassert.is_truthy(failures[1].action:find("s-corrupt", 1, true))
+        end)
+        db_scope:restore()
+        luassert.is_true(ok, tostring(err))
+
+        -- session_export 遇到损坏 rewind_to 时保持全量导出兜底并记录 log.failure
+        local export_failures = {}
+        local env = setup_env()
+        local log_mod = require("log")
+        local orig_failure = log_mod.failure
+        log_mod.failure = function(tag, action, reason)
+            export_failures[#export_failures + 1] = { tag = tag, action = action, reason = reason }
+        end
+        local chat = env.req("AgentChatReq", { cloud_project = "演示项目", text = "原始导出提问" }, "alice")
+        local sid = chat.chat_session.session.id
+        luassert.is_true(coroutine.resume(env.tasks[1]))
+        env.db_history[#env.db_history + 1] = {
+            _id = "u-alice/" .. sid .. "/4",
+            user_id = "u-alice",
+            session_id = sid,
+            seq = 4,
+            schema_version = 1,
+            kind = "ask",
+            rewind_to = 4, -- 损坏：rewind_to >= seq
+            created_at = 1700000010000,
+            payload = cjson.encode({
+                run = "r-bad",
+                message = "a-bad",
+                user_message = "u-bad",
+                text = "损坏重发记录",
+                model_id = "p1/m1",
+                cloud_project = "演示项目",
+                time = 1700000010000,
+            }),
+        }
+        local opened = env.service:handle_http_open(
+            { source = 10 },
+            { username = "alice", user_id = "u-alice" },
+            "stream-export-corrupt",
+            { method = "GET", path = "/sessions/export", query = "session_id=" .. sid, content_length = 0 }
+        )
+        luassert.are.equal(200, opened.status)
+        local chunks = {}
+        while true do
+            local r = env.service:handle_http_read({ source = 10 }, "stream-export-corrupt")
+            luassert.is_nil(r.error)
+            if r.chunk then chunks[#chunks + 1] = r.chunk end
+            if r.eof then break end
+        end
+        log_mod.failure = orig_failure
+        local md = table.concat(chunks)
+        luassert.is_not_nil(md:find("原始导出提问", 1, true))
+        luassert.is_not_nil(md:find("损坏重发记录", 1, true))
+        luassert.are.equal(1, #export_failures)
+        luassert.is_truthy(export_failures[1].action:find(sid, 1, true))
+    end)
+
+    it("Store.append 清洗 search_text 中的 NUL 与非法 UTF-8；build_rewind_session 回到 0 时重置 title_auto_generated", function()
+        local env = setup_env()
+        local Store = require("agent.persistence")
+        local chat = env.req("AgentChatReq", { cloud_project = "演示项目", text = "初始化会话" }, "alice")
+        local sid = chat.chat_session.session.id
+        luassert.is_true(coroutine.resume(env.tasks[1]))
+        local app = env.service.users["alice"]
+        local session = app.sessions[sid]
+
+        -- 含前导 NUL、内嵌 NUL 与非法 UTF-8 字节的文本必须被安全清洗后再写入 search_text
+        local before_count = #env.db_history
+        Store.append(session, "response", {
+            run = "r-san",
+            text = "\0\255前缀\0有效正文\254",
+            calls = {},
+            items = {},
+        })
+        local inserted = env.db_history[before_count + 1]
+        luassert.is_string(inserted.search_text)
+        luassert.is_nil(inserted.search_text:find("%z"))
+        luassert.is_not_nil(utf8.len(inserted.search_text))
+        luassert.is_not_nil(inserted.search_text:find("有效正文", 1, true))
+
+        -- 仅含 NUL 和空白时不写 search_text
+        Store.append(session, "response", {
+            run = "r-empty",
+            text = "\0\0   \t\n",
+            calls = {},
+            items = {},
+        })
+        luassert.is_nil(env.db_history[before_count + 2].search_text)
+
+        -- keep_seq == 0 且未锁定标题时，title_auto_generated 必须重置为 false（修复 and false or 死分支）
+        session.title_locked = false
+        session.title_auto_generated = true
+        local temp_unlocked = Store.build_rewind_session(app, session, 0, {})
+        luassert.is_false(temp_unlocked.title_auto_generated)
+
+        -- 标题已锁定时保留原有 title_auto_generated
+        session.title_locked = true
+        session.title_auto_generated = true
+        local temp_locked = Store.build_rewind_session(app, session, 0, {})
+        luassert.is_true(temp_locked.title_auto_generated)
     end)
 end)

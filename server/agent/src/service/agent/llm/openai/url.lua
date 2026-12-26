@@ -44,13 +44,15 @@ function url.parse(value)
 
     if authority:sub(1, 1) == "[" then
         local port_text
-        host, port_text = authority:match("^%[([^%]]+)%]:?(%d*)$")
-        if not host then
-            return nil, "URL 的 IPv6 host 无效"
-        end
-        if port_text ~= "" then
+        host, port_text = authority:match("^%[([^%]]+)%]:(%d+)$")
+        if host then
             port = tonumber(port_text)
             explicit_port = true
+        else
+            host = authority:match("^%[([^%]]+)%]$")
+            if not host then
+                return nil, "URL 的 IPv6 host 无效"
+            end
         end
         host_for_url = "[" .. host .. "]"
     else

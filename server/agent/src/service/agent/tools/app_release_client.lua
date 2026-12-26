@@ -152,11 +152,17 @@ end
 ---@param app_id string
 ---@param archive_path string
 ---@param timeout_ticks integer?
+---@param reader userdata|table? 已按 O_NOFOLLOW 打开的安全只读句柄
 ---@return table
-function Client.upload_to_builder(builder_addr, build_ticket, app_id, archive_path, timeout_ticks)
-    local attr = assert(lfs.symlinkattributes(archive_path), "产物归档不存在: " .. tostring(archive_path))
-    assert(attr.mode == "file", "产物归档必须是普通文件")
-    local archive_bytes = assert(math.tointeger(attr.size), "产物归档大小无效")
+function Client.upload_to_builder(builder_addr, build_ticket, app_id, archive_path, timeout_ticks, reader)
+    local archive_bytes
+    if reader ~= nil then
+        archive_bytes = assert(math.tointeger(reader:size()), "产物归档大小无效")
+    else
+        local attr = assert(lfs.symlinkattributes(archive_path), "产物归档不存在: " .. tostring(archive_path))
+        assert(attr.mode == "file", "产物归档必须是普通文件")
+        archive_bytes = assert(math.tointeger(attr.size), "产物归档大小无效")
+    end
     assert(archive_bytes > 0 and archive_bytes <= Wire.MAX_ARCHIVE_BYTES, "产物归档大小超过 64 MiB 上限")
 
     local sid = connect_tcp(builder_addr)
@@ -172,6 +178,7 @@ function Client.upload_to_builder(builder_addr, build_ticket, app_id, archive_pa
             pcall(socket.close, sid)
         end,
     })
+    local _ = guard
 
     local handshake = Wire.encode_handshake({
         build_ticket = build_ticket,
@@ -180,11 +187,20 @@ function Client.upload_to_builder(builder_addr, build_ticket, app_id, archive_pa
     })
     assert(socket.write(sid, handshake), "发送构建握手失败")
 
-    local file <close> = assert(io.open(archive_path, "rb"))
-    while true do
-        local chunk = file:read(CHUNK_BYTES)
-        if not chunk or #chunk == 0 then break end
-        assert(socket.write(sid, Wire.encode_frame(Wire.KIND_CHUNK, chunk)), "上传产物分块失败")
+    if reader ~= nil then
+        while true do
+            local chunk, read_err = reader:read(CHUNK_BYTES)
+            assert(read_err == nil, "读取产物归档失败: " .. tostring(read_err))
+            if not chunk or #chunk == 0 then break end
+            assert(socket.write(sid, Wire.encode_frame(Wire.KIND_CHUNK, chunk)), "上传产物分块失败")
+        end
+    else
+        local file <close> = assert(io.open(archive_path, "rb"))
+        while true do
+            local chunk = file:read(CHUNK_BYTES)
+            if not chunk or #chunk == 0 then break end
+            assert(socket.write(sid, Wire.encode_frame(Wire.KIND_CHUNK, chunk)), "上传产物分块失败")
+        end
     end
     assert(socket.write(sid, Wire.encode_frame(Wire.KIND_EOF, "")), "发送产物结束帧失败")
 

@@ -66,6 +66,7 @@ local MESSAGE_OVERHEAD = 6
 ---@field project_loaded boolean 会话是否已完成过首轮项目规则加载
 ---@field saved_context llm.Message[]
 ---@field storage_failed boolean
+---@field _rolling_back boolean
 local AgentSession = class()
 
 local function make_id(prefix)
@@ -297,6 +298,7 @@ function AgentSession:ctor(owner, model_id, existing_id, cloud_project, reasonin
     self.project_loaded = false
     self.saved_context = {}
     self.storage_failed = false
+    self._rolling_back = false
     self.title = "新的会话"
     self.pinned = false
     self.title_locked = false
@@ -1090,6 +1092,9 @@ function AgentSession:_prepare_turn(args)
         end
         attachments = inspected
     end
+    if self.owner and self.owner.closed then
+        return nil, failure(error_code.server_busy, "应用服务已下线", true)
+    end
     return { text = text, attachments = attachments }, nil
 end
 
@@ -1369,9 +1374,13 @@ function AgentSession:rollback_workspace(checkpoint_id, expected_tree_id, rollba
         end
     end
 
+    if self.owner and self.owner.closed then
+        return failure(error_code.server_busy, "应用服务已下线", true)
+    end
+
     self._rolling_back = true
     local _rb_guard <close> = setmetatable({}, {
-        __close = function() self._rolling_back = nil end,
+        __close = function() self._rolling_back = false end,
     })
     local _ = _rb_guard
 

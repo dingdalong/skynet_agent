@@ -1687,5 +1687,71 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
             luassert.is_nil(bad_t)
             luassert.is_truthy(bad_e)
         end)
+
+        it("closed 态下 _prepare_turn（含编辑重发）、fork_session 与 rollback_workspace 均在副作用前干净拒绝", function()
+            local env = setup_service()
+            local chat = env.req("AgentChatReq", { cloud_project = "分叉项目", text = "第一轮提问" }, "alice")
+            local sid = chat.chat_session.session.id
+            luassert.is_true(coroutine.resume(env.tasks[1]))
+
+            local app = env.service.users["alice"]
+            local session = app.sessions[sid]
+            local user_msg_id = session.messages[1].id
+
+            -- 1. owner.closed 时编辑重发在 _prepare_turn 返回前干净拒绝，不误置原会话 storage_failed
+            app.closed = true
+            local rw_res = session:rewind_and_resend({
+                session_id = sid,
+                anchor_message_id = user_msg_id,
+                mode = "edit",
+                text = "关服期间重发",
+            })
+            luassert.are.equal(error_code.server_busy, rw_res.ret)
+            luassert.is_false(session.storage_failed)
+
+            -- 普通提问同样在 _prepare_turn 拒绝
+            local send_res = session:send_message({ text = "关服期间提问" })
+            luassert.are.equal(error_code.server_busy, send_res.ret)
+
+            -- 2. fork_session 在 locate_fork_cutoff 让出期间变为 closed 时，不得调用 Store.fork_session 写库
+            app.closed = false
+            local Store = require("agent.persistence")
+            local orig_locate = Store.locate_fork_cutoff
+            local orig_fork = Store.fork_session
+            local fork_called = false
+            Store.locate_fork_cutoff = function(...)
+                app.closed = true
+                return orig_locate(...)
+            end
+            Store.fork_session = function(...)
+                fork_called = true
+                return orig_fork(...)
+            end
+            local fork_res = app:fork_session({
+                session_id = sid,
+                anchor_message_id = user_msg_id,
+                mode = "after",
+            })
+            Store.locate_fork_cutoff = orig_locate
+            Store.fork_session = orig_fork
+            luassert.are.equal(error_code.server_busy, fork_res.ret)
+            luassert.is_false(fork_called)
+
+            -- 3. rollback_workspace 在 owner.closed 时于 GitCheckpoint.rollback 动盘前拒绝
+            local GitCheckpoint = require("agent.git_checkpoint")
+            local orig_rb = GitCheckpoint.rollback
+            local rb_called = false
+            GitCheckpoint.rollback = function(...)
+                rb_called = true
+                return orig_rb(...)
+            end
+            local rb_res = session:rollback_workspace("cp-1000000000001-aaaa1111", string.rep("a", 40), {
+                require_expected_tree = true,
+            })
+            GitCheckpoint.rollback = orig_rb
+            luassert.are.equal(error_code.server_busy, rb_res.ret)
+            luassert.is_false(rb_called)
+            luassert.is_false(session._rolling_back)
+        end)
     end)
 end)

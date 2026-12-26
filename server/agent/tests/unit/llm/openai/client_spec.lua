@@ -79,6 +79,11 @@ describe("agent.llm.openai.client", function()
             luassert.are.equal("::1", parsed.host)
             luassert.are.equal(8443, parsed.port)
             luassert.are.equal("[::1]:8443", parsed.authority)
+
+            local default_v6 = assert(url.parse("http://[::1]/v1"))
+            luassert.are.equal("::1", default_v6.host)
+            luassert.are.equal(80, default_v6.port)
+            luassert.are.equal("[::1]", default_v6.authority)
         end)
 
         it("拒绝无效 URL", function()
@@ -87,6 +92,14 @@ describe("agent.llm.openai.client", function()
             luassert.matches("不支持的协议", assert(err))
 
             parsed, err = url.parse("https://::1/responses")
+            luassert.is_nil(parsed)
+            luassert.matches("IPv6", assert(err))
+
+            parsed, err = url.parse("http://[::1]80/v1")
+            luassert.is_nil(parsed)
+            luassert.matches("IPv6", assert(err))
+
+            parsed, err = url.parse("http://[::1]:/v1")
             luassert.is_nil(parsed)
             luassert.matches("IPv6", assert(err))
         end)

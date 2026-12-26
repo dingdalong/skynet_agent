@@ -94,8 +94,21 @@ local function validate_url(raw)
     assert(scheme == "http" or scheme == "https", "仅支持 http 或 https 网址")
     local authority = trimmed:match("^[%a][%w%+%-%.]*://([^/%?#]+)")
     assert(authority, "网址格式无效")
-    local host, port_text = authority:match("^%[([^%]]+)%]:?(%d*)$")
-    if not host then host, port_text = authority:match("^([^:]+):?(%d*)$") end
+    assert(not authority:find("@", 1, true), "网址不允许携带用户名或密码")
+    local host, port_text
+    if authority:sub(1, 1) == "[" then
+        host, port_text = authority:match("^%[([^%]]+)%]:(%d+)$")
+        if not host then
+            host = authority:match("^%[([^%]]+)%]$")
+            port_text = ""
+        end
+    else
+        host, port_text = authority:match("^([^:]+):(%d+)$")
+        if not host then
+            assert(not authority:find(":", 1, true), "网址端口格式无效")
+            host, port_text = authority, ""
+        end
+    end
     assert(host and host ~= "", "网址缺少主机名")
     local port = port_text ~= "" and math.tointeger(port_text) or (scheme == "https" and 443 or 80)
     assert(port and port >= 1 and port <= 65535, "网址端口无效")

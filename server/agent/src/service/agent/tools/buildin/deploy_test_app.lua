@@ -1,4 +1,4 @@
-local lfs = require("lfs")
+local filesystem = require("agent_filesystem")
 local Frame = require("network.frame")
 local Workspace = require("agent.workspace")
 
@@ -37,10 +37,17 @@ local function validate_relative_dir(dir)
     end
     assert(type(dir) == "string" and #dir <= 256 and dir:sub(1, 1) ~= "/" and not dir:find("\\", 1, true)
         and not dir:find("%z"), "app_dir 必须是工作区内相对路径")
+    local parts = {}
     for seg in dir:gmatch("[^/]+") do
         assert(seg ~= ".." and seg ~= "", "app_dir 不能越出工作区根目录")
+        if seg ~= "." then
+            parts[#parts + 1] = seg
+        end
     end
-    return dir
+    if #parts == 0 then
+        return "."
+    end
+    return table.concat(parts, "/")
 end
 
 function DeployTestApp.prepare(action)
@@ -107,15 +114,17 @@ function DeployTestApp.execute(action, runtime, run, record)
     local cwd = runtime:project_result({ kind = "cwd", cwd = action.app_dir }, run).cwd
     local archive_name = ".skynet-tasks/.skynet-pack-" .. tostring(ticket_res.build_id) .. ".tar.gz"
     local project_root = Workspace.resolve(runtime.config.workspace_root) .. "/" .. runtime.binding.directory
-    local app_host_dir = action.app_dir == "." and project_root or Workspace.resolve(action.app_dir, project_root)
-    assert(Workspace.inside(app_host_dir, project_root), "应用目录超出工作区")
-    Workspace.mkdir(app_host_dir .. "/.skynet-tasks")
-    local archive_path = app_host_dir .. "/" .. archive_name
+    local app_rel_dir = action.app_dir == "." and "" or action.app_dir
+    local archive_rel_path = app_rel_dir == "" and archive_name or (app_rel_dir .. "/" .. archive_name)
+    local ok_mkdir, mkdir_err = filesystem.mkdir_in_root(project_root, app_rel_dir, ".skynet-tasks", { exist_ok = true })
+    assert(ok_mkdir, "无法准备应用打包目录: " .. tostring(mkdir_err or ""))
+    local archive_path = project_root .. "/" .. archive_rel_path
     local cleanup_archive <close> = setmetatable({}, {
         __close = function()
-            pcall(os.remove, archive_path)
+            pcall(filesystem.remove_in_root, project_root, archive_rel_path)
         end,
     })
+    local _ = cleanup_archive
 
     local pack_res = runtime:run_argv(
         { "skynet-app", "pack", "--out", archive_name, "." },
@@ -142,8 +151,16 @@ function DeployTestApp.execute(action, runtime, run, record)
         }
     end
 
-    assert(lfs.symlinkattributes(archive_path, "mode") == "file", "未找到打包生成的归档文件")
-    local built = release.upload_to_builder(builder_addr, ticket_res.build_ticket, args.app_id, archive_path)
+    local reader <close>, open_err = filesystem.open_read(project_root, archive_rel_path)
+    assert(reader, "未找到打包生成的归档文件: " .. tostring(open_err or ""))
+    local built = release.upload_to_builder(
+        builder_addr,
+        ticket_res.build_ticket,
+        args.app_id,
+        archive_path,
+        nil,
+        reader
+    )
     if type(built) ~= "table" or built.ok ~= true then
         local msg = type(built) == "table" and built.error or "应用构建或部署测试槽失败"
         record.status = "failed"

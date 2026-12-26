@@ -2,6 +2,7 @@ local bson = require("bson")
 local class = require("class")
 local Base = require("database.base")
 local RewindFilter = require("rewind_filter")
+local log = require("log")
 
 local SEARCH_SCAN_LIMIT = 500
 local SEARCH_RAW_SCAN_LIMIT = 5000
@@ -9,6 +10,7 @@ local SEARCH_SNIPPET_BEFORE_CHARS = 24
 local SEARCH_SNIPPET_AFTER_CHARS = 64
 
 ---@class agent.Database: database.Base
+---@field new fun(self: agent.Database): agent.Database
 local Database = setmetatable(class(), { __index = Base })
 
 Database.commands = setmetatable({
@@ -68,33 +70,29 @@ end
 function Database:init()
     Base.init(self)
     self:ensure_collection(self.db, "sessions")
-    local sessions = self.db:runCommand("createIndexes", "sessions", "indexes", {
+    self:ensure_indexes("sessions", {
         { key = { user_id = 1 }, name = "user_id" },
-    }, "writeConcern", { w = 1, j = true })
-    assert(sessions.ok == 1 and not sessions.writeConcernError, "无法创建会话元数据索引")
+    })
     self:ensure_collection(self.db, "history")
-    local history = self.db:runCommand("createIndexes", "history", "indexes", {
-        { key = bson.encode_order("user_id", 1, "session_id", 1, "_id", 1), name = "user_session_id" },
-        { key = bson.encode_order("user_id", 1, "session_id", 1, "seq", 1), name = "user_session_seq" },
-        { key = bson.encode_order("user_id", 1, "created_at", -1),          name = "user_created_at_desc" },
+    self:ensure_indexes("history", {
+        { keys = { { "user_id", 1 }, { "session_id", 1 }, { "_id", 1 } }, name = "user_session_id" },
+        { keys = { { "user_id", 1 }, { "session_id", 1 }, { "seq", 1 } }, name = "user_session_seq" },
+        { keys = { { "user_id", 1 }, { "created_at", -1 } }, name = "user_created_at_desc" },
         {
-            key = bson.encode_order("user_id", 1, "session_id", 1, "seq", 1, "rewind_to", 1),
+            keys = { { "user_id", 1 }, { "session_id", 1 }, { "seq", 1 }, { "rewind_to", 1 } },
             name = "user_session_rewind_seq",
             partialFilterExpression = { rewind_to = { ["$exists"] = true } },
         },
-    }, "writeConcern", { w = 1, j = true })
-    assert(history.ok == 1 and not history.writeConcernError, "无法创建会话历史索引")
+    })
     self:ensure_collection(self.db, "settings")
-    local settings = self.db:runCommand("createIndexes", "settings", "indexes", {
+    self:ensure_indexes("settings", {
         { key = { user_id = 1 }, name = "user_id" },
-    }, "writeConcern", { w = 1, j = true })
-    assert(settings.ok == 1 and not settings.writeConcernError, "无法创建用户设置索引")
+    })
     self:ensure_collection(self.db, "usage_daily")
-    local usage_daily = self.db:runCommand("createIndexes", "usage_daily", "indexes", {
-        { key = bson.encode_order("date", 1, "user_id", 1),  name = "date_user_id" },
-        { key = bson.encode_order("user_id", 1, "date", -1), name = "user_date_desc" },
-    }, "writeConcern", { w = 1, j = true })
-    assert(usage_daily.ok == 1 and not usage_daily.writeConcernError, "无法创建用量统计索引")
+    self:ensure_indexes("usage_daily", {
+        { keys = { { "date", 1 }, { "user_id", 1 } }, name = "date_user_id" },
+        { keys = { { "user_id", 1 }, { "date", -1 } }, name = "user_date_desc" },
+    })
 end
 
 ---同一条记录可以重试，内容冲突由唯一主键拒绝。
@@ -203,10 +201,14 @@ function Database:search_history(_, user_id, query, limit)
         end
     end
     local ranges_by_session = {}
+    local corrupted_sessions = {}
     for sid, list in pairs(rewinds_by_session) do
-        local ranges = RewindFilter.compute_ranges(list)
+        local ranges, rw_err = RewindFilter.compute_ranges(list)
         if ranges then
             ranges_by_session[sid] = ranges
+        else
+            corrupted_sessions[sid] = true
+            log.failure("agent.database", "search_history_rewind user=" .. user_id .. " session=" .. sid, rw_err)
         end
     end
 
@@ -230,7 +232,7 @@ function Database:search_history(_, user_id, query, limit)
         local row = cursor:next()
         local sid = type(row.session_id) == "string" and row.session_id or nil
         local seq = math.tointeger(row.seq)
-        if sid then
+        if sid and not corrupted_sessions[sid] then
             local ranges = ranges_by_session[sid]
             local effective = (not ranges) or (seq ~= nil and RewindFilter.is_effective(ranges, seq))
             if effective then

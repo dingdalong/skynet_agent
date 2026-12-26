@@ -149,7 +149,7 @@ return Service
 关键约束：
 - **用户归属与三路径清理防泄漏**：只有 `handle_http_open` 能拿到 `identity`，后续 4 个回调只有 `stream_id`；必须在 `open` 时按 `stream_id` 把归属用户与流状态记在 `self` 上（同一用户的请求固定路由到同一 worker）。网关**只在异常中断时**才调用 `handle_http_abort`，正常结束不会通知应用，因此必须在 **`done`（`open`/`write`/`finish`）、`eof`（`read`）、`abort`** 三种结束路径都删除 `self` 上该 `stream_id` 的记录与临时文件。
 - **提前拒收与持久化**：`open` 或 `write` 均可直接返回 `{ done = true, status, headers, body }` 提前拒收请求（例如超限时返回 `413`）。上传的文件若需跨重启长期保存，须写入第 5 节声明的 `main.volume.mountPath` 目录或存入应用数据库，否则容器重启后会丢失。
-- **并发、大小与超时**：每用户同时最多 `4` 条流、全局最多 `32` 条（超限返回 `429`）；单次上传上限 `64 MiB`；仅允许 `GET`、`POST`、`PUT`、`DELETE`；每个回调必须在 **30 秒**内返回（网关 RPC 超时）。
+- **并发、大小与超时**：每用户同时最多 `4` 条流、全局最多 `32` 条（超限返回 `429`）；单次上传上限 `64 MiB`；仅允许 `GET`、`POST`、`PUT`、`DELETE`；普通流式回调（`open`/`write`/`finish`/`read`）必须在 **30 秒**内返回，`handle_http_abort` 必须在 **5 秒**内返回（网关 RPC 超时）。
 - **请求头/响应头白名单与沙盒 CSP**：请求头仅转发 `content-type`、`accept`、`if-none-match`、`if-modified-since`；响应头仅保留 `content-type`、`content-disposition`、`cache-control`、`etag`、`last-modified`（自定义响应头会被丢弃，下载文件名须通过 `content-disposition` 指定；未设 `cache-control` 时网关自动补 `private, no-store`）。网关对所有响应统一附加 `content-security-policy: sandbox`，该通道仅适合传文件、图片和 JSON，不能用来放可运行的网页。
 
 ## 7. Lua 代码质量与单测

@@ -69,6 +69,8 @@ test("validateNavigationUrl 校验协议、外部白名单端口、沙盒回环�
         "http://169.254.169.254/latest/meta-data/",
         "http://10.0.0.2/",
         "https://example.com:8443/",
+        "http://user:pass@127.0.0.1:5173/",
+        "http://@example.com/",
     ]) {
         assert.throws(() => validateNavigationUrl(bad, opts), `应拒绝 ${bad}`);
     }
@@ -207,6 +209,29 @@ test("startBrowserProxy 校验代理鉴权、路由沙盒回环端口与 CONNECT
             "Proxy-Authorization": authHeader,
         });
         assert.equal(ssrf.status, 403);
+
+        const userinfoHttp = await proxyGet(`http://user:pass@127.0.0.1:${devPort}/hello`, {
+            "Proxy-Authorization": authHeader,
+        });
+        assert.equal(userinfoHttp.status, 400);
+
+        const userinfoConnect = await new Promise((resolve, reject) => {
+            const sock = connect({ host: "127.0.0.1", port: proxy.port });
+            let buf = "";
+            sock.on("connect", () => {
+                sock.write(
+                    `CONNECT user@127.0.0.1:${devPort} HTTP/1.1\r\n` +
+                        `Host: 127.0.0.1:${devPort}\r\n` +
+                        `Proxy-Authorization: ${authHeader}\r\n\r\n`,
+                );
+            });
+            sock.on("data", (chunk) => {
+                buf += chunk.toString("utf8");
+            });
+            sock.on("end", () => resolve(buf));
+            sock.on("error", reject);
+        });
+        assert.match(userinfoConnect, /^HTTP\/1\.1 400 /);
 
         const tunnelReply = await new Promise((resolve, reject) => {
             const sock = connect({ host: "127.0.0.1", port: proxy.port });

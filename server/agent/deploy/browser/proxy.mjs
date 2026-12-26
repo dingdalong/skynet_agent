@@ -53,6 +53,10 @@ export function validateNavigationUrl(rawUrl, options = {}) {
     if (!ALLOWED_SCHEMES.has(parsed.protocol)) {
         throw new Error(`不支持的网址协议: ${parsed.protocol}`);
     }
+    const rawAuthority = text.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#]*)/)?.[1] ?? "";
+    if (parsed.username || parsed.password || rawAuthority.includes("@")) {
+        throw new Error("网址不允许携带用户名或密码");
+    }
     if (!parsed.hostname) throw new Error("网址缺少主机名");
     const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -141,7 +145,7 @@ export async function resolveProxyTarget(hostname, port, options = {}) {
 
 function parseAuthority(authority) {
     const value = String(authority ?? "").trim();
-    if (!value) return null;
+    if (!value || value.includes("@")) return null;
     if (value.startsWith("[")) {
         const end = value.indexOf("]");
         if (end === -1) return null;
@@ -216,6 +220,12 @@ export async function startBrowserProxy(options = {}) {
         if (parsed.protocol !== "http:") {
             res.writeHead(403);
             res.end("Unsupported Scheme");
+            return;
+        }
+        const rawAuthority = String(req.url ?? "").match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#]*)/)?.[1] ?? "";
+        if (parsed.username || parsed.password || rawAuthority.includes("@")) {
+            res.writeHead(400);
+            res.end("Userinfo Not Allowed");
             return;
         }
         const port = parsed.port ? Number(parsed.port) : 80;

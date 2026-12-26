@@ -222,17 +222,35 @@ describe("任务 3.1：web_fetch 串行过审与官方 web_search / url_citation
         luassert.is_table(wf)
         luassert.is_false(wf.supports_parallel)
 
-        -- 参数校验拒绝本地回环与非法协议
-        local bad_ok = pcall(function()
-            local action = { name = "web_fetch", args = { url = "http://127.0.0.1:8080/" } }
-            wf.prepare(action)
-        end)
-        luassert.is_false(bad_ok)
-        local file_ok = pcall(function()
-            local action = { name = "web_fetch", args = { url = "file:///etc/passwd" } }
-            wf.prepare(action)
-        end)
-        luassert.is_false(file_ok)
+        -- 参数校验拒绝本地回环、非法协议、userinfo 与缺冒号 IPv6 端口
+        for _, bad_url in ipairs({
+            "http://127.0.0.1:8080/",
+            "file:///etc/passwd",
+            "https://[2606:4700::1]443/",
+            "https://example.com:/",
+            "https://user:pass@example.com/",
+        }) do
+            local bad_ok = pcall(function()
+                local action = { name = "web_fetch", args = { url = bad_url } }
+                wf.prepare(action)
+            end)
+            luassert.is_false(bad_ok, "web_fetch 应拒绝: " .. bad_url)
+        end
+
+        -- browser.navigate 同样拒绝 userinfo 与缺冒号 IPv6 端口
+        local br = registry.by_name["browser"]
+        for _, bad_url in ipairs({
+            "http://user:pass@127.0.0.1:8080/",
+            "http://@127.0.0.1:8080/",
+            "http://[::1]80/",
+            "http://127.0.0.1:/",
+        }) do
+            local bad_ok = pcall(function()
+                local action = { name = "browser", workspace = "/workspace", args = { action = "navigate", url = bad_url } }
+                br.prepare(action)
+            end)
+            luassert.is_false(bad_ok, "browser 应拒绝: " .. bad_url)
+        end
 
         -- 模拟单裁判客户端：若并发进入就会报 llm_client_busy；验证同轮两次 web_fetch 串行全部成功
         local Agent = require("agent.agent")

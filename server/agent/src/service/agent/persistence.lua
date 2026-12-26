@@ -175,6 +175,35 @@ function Store.find_session_max_seq(user_id, session_id)
     return first and math.tointeger(first.seq) or 0
 end
 
+---剥离 NUL 并规范化非法 UTF-8 字节，避免远端模型异常字节触发 Skynet BSON 编码失败锁死会话。
+---@param raw string
+---@return string
+local function sanitize_bson_text(raw)
+    local clean = raw:gsub("%z", "")
+    if utf8.len(clean) then
+        return clean
+    end
+    local out = {}
+    local idx, len = 1, #clean
+    while idx <= len do
+        local b = clean:byte(idx)
+        local width = b < 128 and 1
+            or (b >= 194 and b <= 223) and 2
+            or (b >= 224 and b <= 239) and 3
+            or (b >= 240 and b <= 244) and 4
+            or 1
+        local seg = clean:sub(idx, idx + width - 1)
+        if #seg == width and utf8.len(seg) then
+            out[#out + 1] = seg
+            idx = idx + width
+        else
+            out[#out + 1] = "\u{FFFD}"
+            idx = idx + 1
+        end
+    end
+    return table.concat(out)
+end
+
 ---@param kind string
 ---@param data table
 ---@return string?
@@ -183,13 +212,17 @@ local function extract_search_text(kind, data)
         return nil
     end
     local raw = type(data) == "table" and data.text or nil
-    if type(raw) ~= "string" or not raw:match("%S") then
+    if type(raw) ~= "string" then
         return nil
     end
-    if #raw <= MAX_SEARCH_TEXT_BYTES then
-        return raw
+    local clean = sanitize_bson_text(raw)
+    if not clean:match("%S") then
+        return nil
     end
-    return require("agent.tools").truncate_utf8(raw, MAX_SEARCH_TEXT_BYTES)
+    if #clean <= MAX_SEARCH_TEXT_BYTES then
+        return clean
+    end
+    return require("agent.tools").truncate_utf8(clean, MAX_SEARCH_TEXT_BYTES)
 end
 
 ---@param session agent.session.AgentSession
@@ -1681,7 +1714,11 @@ function Store.build_rewind_session(app, old, keep_seq, ranges)
     temp.title = old.title
     temp.pinned = old.pinned == true
     temp.title_locked = old.title_locked == true
-    temp.title_auto_generated = keep_seq == 0 and not old.title_locked and false or (old.title_auto_generated == true)
+    if keep_seq == 0 and not old.title_locked then
+        temp.title_auto_generated = false
+    else
+        temp.title_auto_generated = (old.title_auto_generated == true)
+    end
     temp.forked_from = normalize_forked_from(old.forked_from)
     temp.has_session_meta = old.has_session_meta == true
     temp.write_lock = old.write_lock

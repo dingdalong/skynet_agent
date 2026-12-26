@@ -326,6 +326,9 @@ function App:fork_session(args)
     local inherit_model_id = (self.model_provider and Provider.contains(self.model_provider, parent.model_id))
         and parent.model_id or nil
     local inherit_effort = inherit_model_id and parent:effective_reasoning_effort() or nil
+    if self.closed then
+        return failure(error_code.server_busy, "应用服务已下线", true)
+    end
     local ok_fork, forked = pcall(Store.fork_session, self, parent.id, dst_session_id, cutoff_seq, {
         title = make_fork_title(parent.title),
         forked_from = {

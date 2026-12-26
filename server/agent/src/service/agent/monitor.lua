@@ -1,10 +1,12 @@
 local skynet = require("skynet")
 local cjson = require("cjson")
+local class = require("class")
 local Base = require("agent.llm.base")
 local Prompts = require("agent.prompts")
 local Run = require("agent.run")
 local TaskFiles = require("agent.task_files")
 local Usage = require("agent.usage")
+local state = require("agent.monitor_state")
 local log = require("log")
 
 local DEFAULT_CFG = {
@@ -59,19 +61,14 @@ local Monitor = {
     MONITOR_DECISION_FORMAT = MONITOR_DECISION_FORMAT,
 }
 
-local next_seq = 0
-local active_handles = {}
-local active_count = 0
-local in_flight_count = 0
-
 ---@return integer
 function Monitor.active_count()
-    return active_count
+    return state.active_count
 end
 
 ---@return integer
 function Monitor.in_flight_count()
-    return in_flight_count
+    return state.in_flight_count
 end
 
 ---@param text any
@@ -160,8 +157,101 @@ local NOOP_HANDLE = setmetatable({
     __close = function() end,
 })
 
-local Handle = {}
-Handle.__index = Handle
+---@class agent.monitor.Handle
+---@field new fun(self: agent.monitor.Handle, spec: table, id: string, now: integer, silent_ticks: integer?, base_periodic_ticks: integer, max_periodic_ticks: integer, base_cooldown_ticks: integer): agent.monitor.Handle
+---@field id string
+---@field kind "main"|"subagent"|"command"|"tool"
+---@field task_id string?
+---@field title string
+---@field run agent.Run
+---@field parent_run agent.Run
+---@field scheduler agent.Scheduler?
+---@field session agent.session.AgentSession?
+---@field templates agent.PromptTemplates?
+---@field identity table?
+---@field process table?
+---@field snapshot_state (fun(): table)?
+---@field started_at integer
+---@field last_activity_ticks integer
+---@field silent_ticks integer?
+---@field silent_alerted boolean
+---@field base_periodic_ticks integer
+---@field current_periodic_ticks integer
+---@field max_periodic_ticks integer
+---@field next_periodic_at integer
+---@field base_cooldown_ticks integer
+---@field cooldown_until integer
+---@field interventions_sent integer
+---@field tail_lines string[]
+---@field tail_bytes integer
+---@field line_buf string
+---@field norm_ring { norm: string, at: integer }[]
+---@field spam_streak_started_at integer?
+---@field total_bytes integer
+---@field window_start_ticks integer
+---@field window_bytes integer
+---@field surge_alerted boolean
+---@field log_truncated_alerted boolean
+---@field step_count integer
+---@field recent_steps string[]
+---@field last_fail_sig string?
+---@field fail_streak integer
+---@field history table[]
+---@field in_flight boolean
+---@field in_flight_run agent.Run?
+---@field check_seq integer
+---@field last_notice string
+---@field stopped boolean
+---@field _output_cb (fun(bytes: string))?
+local Handle = class()
+Monitor.Handle = Handle
+
+function Handle:ctor(spec, id, now, silent_ticks, base_periodic_ticks, max_periodic_ticks, base_cooldown_ticks)
+    self.id = id
+    self.kind = spec.kind
+    self.task_id = spec.task_id
+    self.title = spec.title or spec.kind
+    self.run = spec.run
+    self.parent_run = spec.parent_run or spec.run
+    self.scheduler = spec.scheduler
+    self.session = spec.session
+    self.templates = spec.templates
+    self.identity = spec.identity
+    self.process = spec.process
+    self.snapshot_state = spec.snapshot_state
+    self.started_at = now
+    self.last_activity_ticks = now
+    self.silent_ticks = silent_ticks
+    self.silent_alerted = false
+    self.base_periodic_ticks = base_periodic_ticks
+    self.current_periodic_ticks = base_periodic_ticks
+    self.max_periodic_ticks = max_periodic_ticks
+    self.next_periodic_at = now + base_periodic_ticks
+    self.base_cooldown_ticks = base_cooldown_ticks
+    self.cooldown_until = 0
+    self.interventions_sent = 0
+    self.tail_lines = {}
+    self.tail_bytes = 0
+    self.line_buf = ""
+    self.norm_ring = {}
+    self.spam_streak_started_at = nil
+    self.total_bytes = 0
+    self.window_start_ticks = now
+    self.window_bytes = 0
+    self.surge_alerted = false
+    self.log_truncated_alerted = false
+    self.step_count = 0
+    self.recent_steps = {}
+    self.last_fail_sig = nil
+    self.fail_streak = 0
+    self.history = {}
+    self.in_flight = false
+    self.in_flight_run = nil
+    self.check_seq = 0
+    self.last_notice = ""
+    self.stopped = false
+    self._output_cb = nil
+end
 
 function Handle:__close()
     self:stop()
@@ -200,9 +290,9 @@ end
 function Handle:stop()
     if self.stopped then return end
     self.stopped = true
-    if active_handles[self.id] then
-        active_handles[self.id] = nil
-        active_count = math.max(0, active_count - 1)
+    if state.active_handles[self.id] then
+        state.active_handles[self.id] = nil
+        state.active_count = math.max(0, state.active_count - 1)
     end
     if self.run and type(self.run.unregister_monitor) == "function" then
         self.run:unregister_monitor(self.id, self)
@@ -550,7 +640,7 @@ function Handle:_trigger(trigger_reason)
     local evidence = self:_build_evidence(trigger_reason)
     self.in_flight = true
     self.check_seq = self.check_seq + 1
-    in_flight_count = in_flight_count + 1
+    state.in_flight_count = state.in_flight_count + 1
     if self.scheduler and type(self.scheduler.begin_monitor_flight) == "function" then
         self.scheduler:begin_monitor_flight()
     end
@@ -563,7 +653,7 @@ function Handle:_trigger(trigger_reason)
                 g.handle = nil
                 h.in_flight = false
                 h.in_flight_run = nil
-                in_flight_count = math.max(0, in_flight_count - 1)
+                state.in_flight_count = math.max(0, state.in_flight_count - 1)
                 if h.scheduler and type(h.scheduler.end_monitor_flight) == "function" then
                     h.scheduler:end_monitor_flight()
                 end
@@ -716,55 +806,20 @@ function Monitor.attach(spec)
         silent_ticks = nil
     end
 
-    next_seq = next_seq + 1
+    state.next_seq = state.next_seq + 1
     local now = skynet.now()
-    local handle = setmetatable({
-        id = kind .. ":" .. tostring(next_seq),
-        kind = kind,
-        task_id = spec.task_id,
-        title = spec.title or kind,
-        run = spec.run,
-        parent_run = spec.parent_run or spec.run,
-        scheduler = spec.scheduler,
-        session = spec.session,
-        templates = spec.templates,
-        identity = spec.identity,
-        process = spec.process,
-        snapshot_state = spec.snapshot_state,
-        started_at = now,
-        last_activity_ticks = now,
-        silent_ticks = silent_ticks,
-        silent_alerted = false,
-        base_periodic_ticks = base_periodic_ticks,
-        current_periodic_ticks = base_periodic_ticks,
-        max_periodic_ticks = max_periodic_ticks,
-        next_periodic_at = now + base_periodic_ticks,
-        base_cooldown_ticks = base_cooldown_ticks,
-        cooldown_until = 0,
-        interventions_sent = 0,
-        tail_lines = {},
-        tail_bytes = 0,
-        line_buf = "",
-        norm_ring = {},
-        total_bytes = 0,
-        window_start_ticks = now,
-        window_bytes = 0,
-        surge_alerted = false,
-        log_truncated_alerted = false,
-        step_count = 0,
-        recent_steps = {},
-        last_fail_sig = nil,
-        fail_streak = 0,
-        history = {},
-        in_flight = false,
-        in_flight_run = nil,
-        check_seq = 0,
-        last_notice = "",
-        stopped = false,
-    }, Handle)
+    local handle = Handle:new(
+        spec,
+        kind .. ":" .. tostring(state.next_seq),
+        now,
+        silent_ticks,
+        base_periodic_ticks,
+        max_periodic_ticks,
+        base_cooldown_ticks
+    )
 
-    active_handles[handle.id] = handle
-    active_count = active_count + 1
+    state.active_handles[handle.id] = handle
+    state.active_count = state.active_count + 1
     if type(spec.run.register_monitor) == "function" then
         spec.run:register_monitor(handle.id, handle)
     end

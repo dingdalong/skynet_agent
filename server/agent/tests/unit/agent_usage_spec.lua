@@ -49,6 +49,7 @@ describe("Token 用量统计（单次无重发写入、7 类用途、管理员�
     it("Database:inc_usage 与 query_usage 覆盖全部 7 类用途（含 ai_review/subagent/monitor）并维护最新 username 排行", function()
         scope = Scope.new({
             database = false,
+            log = { info = function() end, failure = function() end },
             ["database.base"] = {
                 ctor = function() end,
                 commands = {},

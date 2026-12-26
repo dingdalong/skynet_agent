@@ -28,10 +28,13 @@ local KIND_ERROR = 6
 ---@field closed boolean
 
 ---@class agent.tools.Runtime
+---@field new fun(self: agent.tools.Runtime, options: agent.Options): agent.tools.Runtime
 ---@field root string
+---@field project_root string?
 ---@field config agent.ToolConfig
 ---@field skill_registry agent.SkillRegistry?
----@field app_release table
+---@field app_release table?
+---@field prompt_templates agent.PromptTemplates?
 ---@field app_id string
 ---@field binding table?
 ---@field owner agent.session.AgentSession?

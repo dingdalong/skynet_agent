@@ -224,8 +224,7 @@ local function is_accessible_dir(abs_path)
     return unistd.access(abs_path, "rx") == 0
 end
 
-local repo_locks = setmetatable({}, { __mode = "v" })
-local prune_gc_counters = {}
+local state = require("agent.git_checkpoint_state")
 
 ---@param repo_dir string
 ---@param fn fun(): ...
@@ -233,10 +232,10 @@ local prune_gc_counters = {}
 local function with_repo_lock(repo_dir, fn)
     local queue_mod = require("skynet.queue")
     assert(type(queue_mod) == "function", "skynet.queue 不可用")
-    local lock = repo_locks[repo_dir]
+    local lock = state.repo_locks[repo_dir]
     if not lock then
         lock = queue_mod()
-        repo_locks[repo_dir] = lock
+        state.repo_locks[repo_dir] = lock
     end
     return lock(fn)
 end
@@ -908,9 +907,9 @@ local function prune_old_checkpoints(project_root, repo_dir, opts)
             launcher = opts and opts.launcher,
         })
     end
-    local count = (prune_gc_counters[repo_dir] or 0) + excess
+    local count = (state.prune_gc_counters[repo_dir] or 0) + excess
     if count >= 10 or (type(opts) == "table" and opts.force_gc == true) then
-        prune_gc_counters[repo_dir] = 0
+        state.prune_gc_counters[repo_dir] = 0
         run_git(project_root, repo_dir, { "gc", "--prune=now", "--quiet" }, {
             with_work_tree = false,
             git_sandbox = opts and opts.git_sandbox,
@@ -918,7 +917,7 @@ local function prune_old_checkpoints(project_root, repo_dir, opts)
             launcher = opts and opts.launcher,
         })
     else
-        prune_gc_counters[repo_dir] = count
+        state.prune_gc_counters[repo_dir] = count
     end
 end
 
@@ -1419,7 +1418,7 @@ end
 function GitCheckpoint.remove_repo(repo_dir)
     if type(repo_dir) ~= "string" or repo_dir == "" then return end
     with_repo_lock(repo_dir, function()
-        prune_gc_counters[repo_dir] = nil
+        state.prune_gc_counters[repo_dir] = nil
         if lfs.symlinkattributes(repo_dir) then
             remove_tree(repo_dir)
         end

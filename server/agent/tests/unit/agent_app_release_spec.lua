@@ -534,4 +534,77 @@ describe("Agent 独立应用发布内置工具", function()
         client_scope:restore()
         assert.is_true(ok, tostring(err))
     end)
+
+    it("deploy_test_app 使用 agent_filesystem 防护符号链接目录与符号链接归档", function()
+        local outside = os.tmpname()
+        os.remove(outside)
+        assert(lfs.mkdir(outside))
+        local secret = outside .. "/secret.txt"
+        do
+            local f <close> = assert(io.open(secret, "wb"))
+            assert(f:write("outside-secret"))
+        end
+
+        local ok, err = pcall(function()
+            local registry = Tools.discover({ "agent.tools.buildin.deploy_test_app" })
+            local upload_called = false
+            local release_mock = {
+                issue_build_ticket = function()
+                    return {
+                        ok = true,
+                        status = "ticket_issued",
+                        build_ticket = string.rep("s", 64),
+                        build_id = string.rep("e", 32),
+                    }
+                end,
+                upload_to_builder = function()
+                    upload_called = true
+                    return { ok = true, status = "running" }
+                end,
+            }
+
+            -- 1. .skynet-tasks 被掉包为指向工作区外的软链接：mkdir_in_root (O_NOFOLLOW) 必须直接拒绝
+            assert(lfs.link(outside, project_dir .. "/.skynet-tasks", true))
+            local tools1 = Tools:new({
+                tool_registry = registry,
+                workspace = "/workspace",
+                tools = {},
+                permission = {},
+                runtime = make_runtime(release_mock),
+            }, {})
+            local res1 = tools1:execute({
+                id = "sym1",
+                name = "deploy_test_app",
+                arguments = cjson.encode({ app_id = "notes", name = "Notes" }),
+            }, {}, {}, { id = "sym1", name = "deploy_test_app" })
+            assert.is_false(res1.ok)
+            assert.is_false(upload_called)
+            assert(os.remove(project_dir .. "/.skynet-tasks"))
+
+            -- 2. 打包产物被替换为指向外部文件的软链接：open_read (O_NOFOLLOW) 必须拒绝，不调用上传
+            local tools2 = Tools:new({
+                tool_registry = registry,
+                workspace = "/workspace",
+                tools = {},
+                permission = {},
+                runtime = make_runtime(release_mock, function(argv)
+                    local out_name = argv[4]
+                    assert(lfs.link(secret, project_dir .. "/" .. out_name, true))
+                    return { exit_code = 0, output = '{"ok":true}' }
+                end),
+            }, {})
+            local res2 = tools2:execute({
+                id = "sym2",
+                name = "deploy_test_app",
+                arguments = cjson.encode({ app_id = "notes", name = "Notes" }),
+            }, {}, {}, { id = "sym2", name = "deploy_test_app" })
+            assert.is_false(res2.ok)
+            assert.is_false(upload_called)
+            assert.are.equal("file", lfs.symlinkattributes(secret, "mode"))
+        end)
+
+        pcall(os.remove, secret)
+        pcall(lfs.rmdir, outside)
+        assert.is_true(ok, tostring(err))
+    end)
 end)

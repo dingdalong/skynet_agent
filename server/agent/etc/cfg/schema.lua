@@ -49,7 +49,7 @@ function Schema.validate(config, loader)
         loader.endpoint_field(tools.app_builder_addr, "agent.tools.app_builder_addr")
     end
     loader.string_field(tools.sandbox_template, "agent.tools.sandbox_template")
-    loader.string_field(tools.workspace_root, "agent.tools.workspace_root")
+    loader.safe_absolute_path(tools.workspace_root, "agent.tools.workspace_root")
     loader.integer_field(tools.timeout_ms, "agent.tools.timeout_ms", 1, 3600000)
     loader.integer_field(tools.background_timeout_ms, "agent.tools.background_timeout_ms", 1, 3600000)
     assert(tools.background_timeout_ms >= tools.timeout_ms,

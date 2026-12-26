@@ -48,7 +48,11 @@ local MAX_OTHER_TEXT_BYTES = 4096
 ---@field session_id string?
 ---@field owner agent.session.AgentSession?
 ---@field message_id string?
+---@field user_message agent.session.Message?
 ---@field assistant agent.session.Message
+---@field _partial_mark table?
+---@field _replies_by_key table<string, table>?
+---@field _reasoning_by_key table<string, table>?
 ---@field close_error string?
 ---@field stage string 当前执行阶段，只用于服务端诊断
 ---@field message_position integer
@@ -159,7 +163,11 @@ function Run:ctor()
     self.id = nil
     self.session_id = nil
     self.message_id = nil
+    self.user_message = nil
     self.assistant = { reasoning = {}, tool_calls = {}, replies = {}, compactions = {}, steers = {}, tasks = {} }
+    self._partial_mark = nil
+    self._replies_by_key = nil
+    self._reasoning_by_key = nil
     self.owner = nil
     self.message_position = 0
     self.context_count = nil
