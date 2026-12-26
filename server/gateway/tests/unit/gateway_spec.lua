@@ -5,8 +5,9 @@ local error_code = require("error_code")
 local cjson = require("cjson")
 
 describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade 鉴权与转发）", function()
-    local scope, service, http_responses, ws_writes, ws_closes, socket_closes, socket_shutdowns, timeouts, routed
-    local listen_cb, http_request, ws_accept_fn, auth_store_mock, router_mock, open_conn_calls
+    local scope, service, http_responses, ws_writes, ws_pings, ws_closes, socket_closes, socket_shutdowns, timeouts, routed
+    local listen_cb, http_request, ws_accept_fn, ws_ping_fn, auth_store_mock, router_mock, open_conn_calls
+    local fake_now, gateway_cfg, scheduled_timeouts, keepalive_timers
 
     local function ws_headers(extra)
         local headers = {
@@ -23,9 +24,16 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
     end
 
     before_each(function()
-        http_responses, ws_writes, ws_closes, socket_closes, socket_shutdowns, timeouts, routed =
-            {}, {}, {}, {}, {}, {}, {}
-        listen_cb, http_request, ws_accept_fn, open_conn_calls = nil, nil, nil, 0
+        http_responses, ws_writes, ws_pings, ws_closes, socket_closes, socket_shutdowns, timeouts, scheduled_timeouts, keepalive_timers, routed =
+            {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
+        listen_cb, http_request, ws_accept_fn, ws_ping_fn, open_conn_calls = nil, nil, nil, nil, 0
+        fake_now = 10000
+        gateway_cfg = {
+            socket = { host = "127.0.0.1", port = 18787, path = "/agent" },
+            handshake_timeout_ticks = 1000,
+            ping_interval_ticks = 2500,
+            pong_timeout_ticks = 6000,
+        }
 
         auth_store_mock = {
             init = function() end,
@@ -139,15 +147,19 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
             ["gateway.app_router"] = { new = function() return router_mock end },
             ["helper.node_version"] = { read = function() return "1.5.2" end },
             ["etc.cfg"] = {
-                agent_gateway = {
-                    socket = { host = "127.0.0.1", port = 18787, path = "/agent" },
-                    handshake_timeout_ticks = 1000,
-                },
+                agent_gateway = gateway_cfg,
             },
             log = { info = function() end, failure = function() end },
             skynet = {
+                now = function() return fake_now end,
                 fork = function(fn) fn() end,
-                timeout = function(_, fn) timeouts[#timeouts + 1] = fn end,
+                timeout = function(ticks, fn)
+                    timeouts[#timeouts + 1] = fn
+                    scheduled_timeouts[#scheduled_timeouts + 1] = { ticks = ticks, fn = fn }
+                    if ticks == gateway_cfg.ping_interval_ticks then
+                        keepalive_timers[#keepalive_timers + 1] = fn
+                    end
+                end,
             },
             ["skynet.socket"] = {
                 listen = function(host, port)
@@ -214,6 +226,12 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
                 write = function(fd, payload, fmt)
                     ws_writes[#ws_writes + 1] = { fd = fd, payload = payload, fmt = fmt }
                 end,
+                ping = function(fd)
+                    ws_pings[#ws_pings + 1] = fd
+                    if ws_ping_fn then
+                        return ws_ping_fn(fd)
+                    end
+                end,
                 close = function(fd, code, reason)
                     ws_closes[#ws_closes + 1] = { fd = fd, code = code, reason = reason }
                 end,
@@ -249,6 +267,28 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
         assert.is_truthy(cookie:find("Path=/;", 1, true))
         assert.is_truthy(cookie:find("HttpOnly", 1, true))
         assert.is_truthy(cookie:find("SameSite=Strict", 1, true))
+        assert.is_nil(cookie:find("Secure", 1, true))
+
+        -- 携带 X-Forwarded-Proto: https 时必须附带 Secure 标记。
+        http_request = {
+            code = 200,
+            url = "/auth/login",
+            method = "POST",
+            header = {
+                host = "skynet.example.com",
+                origin = "https://skynet.example.com",
+                ["x-forwarded-proto"] = "https",
+                ["x-skynet-auth"] = "1",
+            },
+            body = cjson.encode({ username = "alice", password = "secret", remember_me = true }),
+        }
+        listen_cb(11, "127.0.0.1:50002")
+        assert.are.equal(2, #http_responses)
+        assert.are.equal(200, http_responses[2].status)
+        local secure_cookie = http_responses[2].headers["set-cookie"]
+        assert.is_truthy(secure_cookie:find("HttpOnly", 1, true))
+        assert.is_truthy(secure_cookie:find("SameSite=Strict", 1, true))
+        assert.is_truthy(secure_cookie:find("Secure", 1, true))
     end)
 
     it("WS Upgrade 在握手前拒绝无凭证、跨站与浏览器 Bearer 请求并返回 401/403", function()
@@ -589,5 +629,249 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
         assert.is_true(coroutine.resume(co2))
         assert.are.equal("dead", coroutine.status(co2))
         assert.same({ 99, 81 }, socket_closes)
+    end)
+
+    it("每 25s 稳定全量发 Ping（含 Pong RTT 延迟不退化为 50s），仅入站帧刷新活跃时间并回收单向下行失联连接", function()
+        local valid_token = string.rep("a", 64)
+        local handles = {}
+        local function attach_ws(fd)
+            http_request = {
+                code = 200,
+                url = "/agent",
+                method = "GET",
+                header = ws_headers({ authorization = "Bearer " .. valid_token }),
+                body = "",
+            }
+            ws_accept_fn = function(_, handle)
+                handle.handshake()
+                handles[fd] = handle
+                return true
+            end
+            -- 保持连接挂在 self.connections 中模拟持续在线。
+            local orig_detach = service._detach
+            service._detach = function() return false end
+            listen_cb(fd, "127.0.0.1:" .. tostring(51000 + fd))
+            service._detach = orig_detach
+        end
+
+        -- 初始化时已注册首轮 2500 厘秒心跳定时器。
+        assert.are.equal(1, #scheduled_timeouts)
+        assert.are.equal(2500, scheduled_timeouts[1].ticks)
+
+        attach_ws(101)
+        attach_ws(102)
+        local conn102 = nil
+        for _, c in pairs(service.connections) do
+            if c.fd == 102 then conn102 = c end
+        end
+        assert.is_not_nil(conn102)
+
+        -- 第 1 轮（+25s）：两连接均收到 Ping；101 在 300ms RTT 后回 Pong，102 静默（仅服务端下行发帧不续命）。
+        fake_now = fake_now + 2500
+        keepalive_timers[#keepalive_timers]()
+        assert.are.equal(2, #ws_pings)
+        fake_now = fake_now + 30
+        handles[101].pong()
+        service:write_frame(conn102, 0, "agent", Frame.notification, "downstream-delta")
+
+        -- 第 2 轮（再 +24.7s，总计 50s）：尽管 101 仅空闲 24.7s，仍准时收到 Ping（不跳轮成 50s）；101 再以 50ms RTT 回 Pong。
+        ws_pings = {}
+        fake_now = fake_now + 2470
+        keepalive_timers[#keepalive_timers]()
+        assert.are.equal(2, #ws_pings)
+        fake_now = fake_now + 5
+        handles[101].pong()
+
+        -- 第 3 轮（再 +24.95s，总计 75s，102 已静默 75s >= 60s）：101 收到 Ping 且存活，102 被回收。
+        ws_pings = {}
+        fake_now = fake_now + 2495
+        keepalive_timers[#keepalive_timers]()
+        assert.same({ 101 }, ws_pings)
+        assert.same({ 102 }, socket_shutdowns)
+        local alive_fds = {}
+        for _, c in pairs(service.connections) do
+            alive_fds[c.fd] = true
+        end
+        assert.is_true(alive_fds[101])
+        assert.is_nil(alive_fds[102])
+    end)
+
+    it("回收写库挂起期间：健康连接每轮照常收 Ping、恢复连接不被误踢、跨多周期单飞不重叠且并发新连接接入不崩", function()
+        local valid_token = string.rep("a", 64)
+        local handles = {}
+        local orig_open = auth_store_mock.open_connection
+        auth_store_mock.open_connection = function(self, token)
+            if token ~= valid_token then return { ret = error_code.fail } end
+            local sid = "sess-" .. tostring(open_conn_calls + 1)
+            open_conn_calls = open_conn_calls + 1
+            local session = {
+                id = sid,
+                identity = { username = "u" .. tostring(open_conn_calls), user_id = "id-" .. tostring(open_conn_calls) },
+                persistent = true,
+                absolute_expires_at = os.time() + 86400,
+                count = 1,
+            }
+            self.sessions[sid] = session
+            return {
+                ret = error_code.succ,
+                session = session,
+                identity = session.identity,
+                permissions = { system_role = "user" },
+            }
+        end
+
+        local function attach_ws(fd)
+            http_request = {
+                code = 200,
+                url = "/agent",
+                method = "GET",
+                header = ws_headers({ authorization = "Bearer " .. valid_token }),
+                body = "",
+            }
+            ws_accept_fn = function(_, handle)
+                handle.handshake()
+                handles[fd] = handle
+                return true
+            end
+            local orig_detach = service._detach
+            service._detach = function() return false end
+            listen_cb(fd, "127.0.0.1:" .. tostring(52000 + fd))
+            service._detach = orig_detach
+        end
+
+        attach_ws(201) -- 超时待回收 A（将在写库处挂起）
+        attach_ws(202) -- 超时候选 B（A 写库挂起期间恢复回 Pong）
+        attach_ws(203) -- 保持健康连接
+
+        -- 推进 65s，期间 203 在 50s 时回过 Pong，201 与 202 均已超时。
+        fake_now = fake_now + 5000
+        handles[203].pong()
+        fake_now = fake_now + 1500
+
+        local active_reclaims = 0
+        local max_concurrent_reclaims = 0
+        local orig_reclaim = service._reclaim_connections
+        service._reclaim_connections = function(self, failed, expired)
+            active_reclaims = active_reclaims + 1
+            if active_reclaims > max_concurrent_reclaims then
+                max_concurrent_reclaims = active_reclaims
+            end
+            local _ <close> = setmetatable({}, {
+                __close = function() active_reclaims = active_reclaims - 1 end,
+            })
+            return orig_reclaim(self, failed, expired)
+        end
+
+        local yielded_once = false
+        auth_store_mock.close_connection = function(self, sid)
+            self.sessions[sid] = nil
+            if not yielded_once then
+                yielded_once = true
+                coroutine.yield("db_touch_blocked")
+            end
+        end
+
+        -- 启动第 1 轮回收协程：先同步 Ping 203，随后在回收首个超时连接时挂起。
+        local tick1 = keepalive_timers[#keepalive_timers]
+        local co = coroutine.create(tick1)
+        local ok, tag = coroutine.resume(co)
+        assert.is_true(ok)
+        assert.are.equal("db_touch_blocked", tag)
+        assert.same({ 203 }, ws_pings)
+        assert.is_true(service.keepalive_reclaiming)
+
+        -- 写库阻塞期间：201/202 中尚未被摘除的那条收到 Pong 恢复；同时大批新连接接入触发 self.connections 扩容。
+        local recovered_fd
+        for _, c in pairs(service.connections) do
+            if c.fd == 201 or c.fd == 202 then
+                recovered_fd = c.fd
+                handles[c.fd].pong()
+            end
+        end
+        assert.is_not_nil(recovered_fd)
+        for new_fd = 301, 316 do
+            attach_ws(new_fd)
+        end
+
+        -- 阻塞跨越 2 个 25s 心跳周期：健康连接与新连接每轮照常收到 Ping，但不会重入启动第 2 轮回收。
+        ws_pings = {}
+        fake_now = fake_now + 2500
+        keepalive_timers[#keepalive_timers]()
+        assert.is_true(#ws_pings >= 17)
+        assert.are.equal(1, max_concurrent_reclaims)
+
+        -- 203 与 recovered_fd 再回一次 Pong 保持活跃，再跨 1 轮。
+        handles[203].pong()
+        handles[recovered_fd].pong()
+        ws_pings = {}
+        fake_now = fake_now + 2500
+        keepalive_timers[#keepalive_timers]()
+        assert.is_true(#ws_pings >= 17)
+        assert.are.equal(1, max_concurrent_reclaims)
+
+        -- 恢复第 1 轮协程写库完成：恢复的 recovered_fd 不被误踢，且 keepalive_reclaiming 归零。
+        assert.is_true(coroutine.resume(co))
+        assert.are.equal("dead", coroutine.status(co))
+        assert.is_false(service.keepalive_reclaiming)
+        local remaining = {}
+        for _, c in pairs(service.connections) do
+            remaining[c.fd] = true
+        end
+        assert.is_true(remaining[203])
+        assert.is_true(remaining[recovered_fd])
+        assert.is_true(remaining[301])
+        assert.is_true(remaining[316])
+        local evicted_fd = recovered_fd == 201 and 202 or 201
+        assert.is_nil(remaining[evicted_fd])
+        assert.same({ evicted_fd }, socket_shutdowns)
+        auth_store_mock.open_connection = orig_open
+    end)
+
+    it("回收中途抛异常时 <close> 守卫正确释放单飞标记，Ping 失败连接被清理，且 ping_interval_ticks=0 不注册定时器", function()
+        local valid_token = string.rep("a", 64)
+        local function attach_ws(fd)
+            http_request = {
+                code = 200,
+                url = "/agent",
+                method = "GET",
+                header = ws_headers({ authorization = "Bearer " .. valid_token }),
+                body = "",
+            }
+            ws_accept_fn = function(_, handle)
+                handle.handshake()
+                return true
+            end
+            local orig_detach = service._detach
+            service._detach = function() return false end
+            listen_cb(fd, "127.0.0.1:" .. tostring(53000 + fd))
+            service._detach = orig_detach
+        end
+
+        -- 1. Ping 抛错且回收写库抛异常 -> keepalive_reclaiming 仍由 <close> 守卫复位为 false。
+        attach_ws(401)
+        ws_ping_fn = function() error("broken pipe") end
+        auth_store_mock.close_connection = function() error("db crash") end
+        local ok_err = pcall(keepalive_timers[#keepalive_timers])
+        assert.is_false(ok_err)
+        assert.is_false(service.keepalive_reclaiming)
+
+        -- 2. 恢复正常 close_connection 后，下一轮可继续回收 Ping 失败的连接。
+        auth_store_mock.close_connection = function(self, sid) self.sessions[sid] = nil end
+        attach_ws(402)
+        socket_shutdowns = {}
+        keepalive_timers[#keepalive_timers]()
+        assert.same({ 402 }, socket_shutdowns)
+        assert.is_false(service.keepalive_reclaiming)
+
+        -- 3. ping_interval_ticks = 0 时初始化绝不注册定时器。
+        scheduled_timeouts = {}
+        keepalive_timers = {}
+        timeouts = {}
+        gateway_cfg.ping_interval_ticks = 0
+        local svc_disabled = require("gateway"):new()
+        svc_disabled:init()
+        assert.are.equal(0, #scheduled_timeouts)
+        svc_disabled:_keepalive_tick()
+        assert.are.equal(0, #scheduled_timeouts)
     end)
 end)

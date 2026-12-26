@@ -31,6 +31,8 @@ defaults.agent_gateway = {
         path = "/agent",
     },
     handshake_timeout_ticks = 1000,
+    ping_interval_ticks = 2500,
+    pong_timeout_ticks = 6000,
 }
 
 return defaults

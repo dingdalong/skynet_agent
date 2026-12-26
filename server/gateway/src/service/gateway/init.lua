@@ -29,6 +29,7 @@ local MAX_WRITE_BUFFER_KB = 16 * 1024
 ---@field in_flight integer 当前在途请求数
 ---@field targets table<string, string> 已访问应用的代次绑定
 ---@field fragment network.FragmentState 正在拼装的入站分片状态
+---@field last_activity_at integer 最近一次入站帧时间戳（厘秒，用于心跳保活与失联判定）
 ---@field detached boolean 是否已完成断线回收
 
 ---@class gateway.UserState
@@ -51,6 +52,7 @@ local MAX_WRITE_BUFFER_KB = 16 * 1024
 ---@field users table<string, gateway.UserState> 按 username 隔离的在线用户状态
 ---@field auth_store gateway.AuthStore
 ---@field app_router gateway.AppRouter
+---@field keepalive_reclaiming boolean 是否有心跳超时回收在途（防止跨周期重叠回收）
 ---@field closing boolean
 local Gateway = class()
 
@@ -77,6 +79,7 @@ function Gateway:ctor()
     self.users = {}
     self.auth_store = AuthStore:new(self)
     self.app_router = AppRouter:new(self)
+    self.keepalive_reclaiming = false
     self.closing = false
 end
 
@@ -89,7 +92,106 @@ function Gateway:init()
     socket.start(self.listen_id, function(fd, addr)
         self:accept(fd, addr)
     end)
+    self:_start_keepalive_loop()
     log.info("gateway", "init", "host=%s port=%d", config.socket.host, config.socket.port)
+end
+
+---@param connection gateway.Connection
+function Gateway:_touch_activity(connection)
+    if not self.closing and self.connections[connection.id] == connection then
+        connection.last_activity_at = skynet.now()
+    end
+end
+
+function Gateway:_start_keepalive_loop()
+    local interval = config.ping_interval_ticks
+    if self.closing or interval <= 0 then
+        return
+    end
+    skynet.timeout(interval, function()
+        self:_keepalive_tick()
+    end)
+end
+
+---@param failed gateway.Connection[]
+---@param expired gateway.Connection[]
+function Gateway:_reclaim_connections(failed, expired)
+    if self.keepalive_reclaiming then
+        return
+    end
+    self.keepalive_reclaiming = true
+    local _ <close> = setmetatable({}, {
+        __close = function()
+            self.keepalive_reclaiming = false
+        end,
+    })
+    local timeout_ticks = config.pong_timeout_ticks
+    for _, connection in ipairs(failed) do
+        if self.closing then
+            break
+        end
+        if not connection.detached and self.connections[connection.id] == connection then
+            if self:_detach(connection) then
+                socket.shutdown(connection.fd)
+            end
+        end
+    end
+    for _, connection in ipairs(expired) do
+        if self.closing then
+            break
+        end
+        if not connection.detached and self.connections[connection.id] == connection then
+            local idle = skynet.now() - connection.last_activity_at
+            if idle >= timeout_ticks then
+                log.info(
+                    "gateway",
+                    "keepalive_timeout",
+                    "connection=%s user=%s idle_ticks=%d",
+                    connection.id,
+                    connection.username,
+                    idle
+                )
+                if self:_detach(connection) then
+                    socket.shutdown(connection.fd)
+                end
+            end
+        end
+    end
+end
+
+function Gateway:_keepalive_tick()
+    local interval = config.ping_interval_ticks
+    if self.closing or interval <= 0 then
+        return
+    end
+    -- 先注册下一轮定时器再处理本轮，避免单次异常导致心跳永久停摆。
+    skynet.timeout(interval, function()
+        self:_keepalive_tick()
+    end)
+    local now = skynet.now()
+    local timeout_ticks = config.pong_timeout_ticks
+    local to_ping, expired = {}, {}
+    for _, connection in pairs(self.connections) do
+        if now - connection.last_activity_at >= timeout_ticks then
+            expired[#expired + 1] = connection
+        else
+            to_ping[#to_ping + 1] = connection
+        end
+    end
+    -- 先同步发完所有健康连接的 Ping，避免后续回收写库阻塞拖延心跳导致健康连接被误踢。
+    local failed = {}
+    for _, connection in ipairs(to_ping) do
+        if not self.closing and not connection.detached and self.connections[connection.id] == connection then
+            local ok, err = pcall(websocket.ping, connection.fd)
+            if not ok then
+                log.failure("gateway", "ping connection=" .. connection.id, err)
+                failed[#failed + 1] = connection
+            end
+        end
+    end
+    if (#failed > 0 or #expired > 0) and not self.keepalive_reclaiming then
+        self:_reclaim_connections(failed, expired)
+    end
 end
 
 function Gateway:_next_connection_id()
@@ -253,6 +355,7 @@ function Gateway:_handle_message(connection, message, message_type)
     if self.closing or self.connections[connection.id] ~= connection then
         return
     end
+    self:_touch_activity(connection)
     if message_type ~= "binary" then
         log.info("gateway", "message", "拒绝非二进制消息 connection=%s", connection.id)
         self:_close(connection, error_code.websocket_unsupported_data, "仅支持二进制帧")
@@ -593,6 +696,7 @@ function Gateway:_serve(fd, addr)
         in_flight = 0,
         targets = {},
         fragment = {},
+        last_activity_at = skynet.now(),
         detached = false,
     }
     local handle = {}
@@ -612,9 +716,18 @@ function Gateway:_serve(fd, addr)
         elseif opened.permissions then
             user.permissions = opened.permissions
         end
+        connection.last_activity_at = skynet.now()
         user.connections[connection.id] = connection
         self.connections[connection.id] = connection
         log.info("gateway", "handshake", "connection=%s user=%s addr=%s", connection.id, connection.username, addr)
+    end
+
+    function handle.ping()
+        self:_touch_activity(connection)
+    end
+
+    function handle.pong()
+        self:_touch_activity(connection)
     end
 
     function handle.warning(_, size_kb)

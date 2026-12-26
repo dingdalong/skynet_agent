@@ -57,6 +57,14 @@ function Schema.validate(config, loader)
         error("服务器配置 agent_gateway.socket.path 必须以 / 开头")
     end
     loader.integer_field(gateway.handshake_timeout_ticks, "agent_gateway.handshake_timeout_ticks", 1)
+    local ping_interval = loader.integer_field(gateway.ping_interval_ticks, "agent_gateway.ping_interval_ticks", 0)
+    local pong_timeout = loader.integer_field(gateway.pong_timeout_ticks, "agent_gateway.pong_timeout_ticks", 1)
+    if ping_interval > 0 then
+        assert(
+            pong_timeout > ping_interval,
+            "服务器配置 agent_gateway.pong_timeout_ticks 必须大于 ping_interval_ticks"
+        )
+    end
 end
 
 return Schema
