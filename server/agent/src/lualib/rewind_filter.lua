@@ -36,7 +36,7 @@ function RewindFilter.is_effective(ranges, seq)
     return false
 end
 
----在线性时间内计算首个损坏重发事件之前的可信有效区间前缀，供只读恢复与损坏会话分叉共用。
+---按 `seq` 排序后单趟扫描（时间复杂度 O(R log R)，R 为重发事件数），计算首个损坏重发事件之前的可信有效区间前缀，供只读恢复与损坏会话分叉共用。
 ---若全部重发事件合法，返回值中 `corrupted = false`；
 ---若存在非法、重复或指向已作废序号的重发事件，在首个损坏点前截断且不复活此前已作废的历史。
 ---@param rewinds { seq: integer, rewind_to: integer }[]?
