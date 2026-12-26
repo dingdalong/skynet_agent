@@ -1,6 +1,4 @@
-local filesystem = require("agent_filesystem")
 local Frame = require("network.frame")
-local Workspace = require("agent.workspace")
 
 local DeployTestApp = {}
 
@@ -10,15 +8,16 @@ DeployTestApp.spec = {
     type = "function",
     name = "deploy_test_app",
     description =
-        "将当前工作区中的独立 Skynet 应用打包并部署到隔离测试槽（绝不影响正式槽）。"
+        "将已推送至平台 Gitea 受保护 main 分支的指定提交（commit_sha）交由平台独立构建器全权封闭编译并部署到隔离测试槽（绝不影响正式槽）。"
         .. "若 app_id 尚未立项，会幂等提交新建应用立项申请并提示等待管理员批准；"
-        .. "已立项且当前用户为该应用管理员时，自动执行 skynet-app pack、向 App Center 申领一次性 build_ticket、"
-        .. "流式上传给独立 App Builder 叠层推镜并启动隔离测试槽，返回测试槽不可变摘要与一次性测试子域链接。"
+        .. "已立项时默认要求当前工作区干净且位于 main 分支（自动读取当前 HEAD 作为 commit_sha，也可显式传入已推送的 40 位 commit_sha），"
+        .. "构建超时上限为 480 秒；超时请刷新应用中心测试槽状态核对 build_id/commit_sha。"
         .. "默认不传 reset（保留测试库与测试卷数据），仅在需要彻底清库重测时才显式传 reset=true；支持 as_admin=true/false 切换管理员或普通用户验收视角。",
     parameters = {
         type = "object",
         properties = {
             app_id = { type = "string" },
+            commit_sha = { type = "string" },
             name = { type = "string" },
             description = { type = "string" },
             app_dir = { type = "string" },
@@ -50,9 +49,18 @@ local function validate_relative_dir(dir)
     return table.concat(parts, "/")
 end
 
+local function trim(text)
+    return type(text) == "string" and (text:gsub("^%s+", ""):gsub("%s+$", "")) or ""
+end
+
 function DeployTestApp.prepare(action)
     local args = action.args
     assert(Frame.valid_app(args.app_id) and not Frame.is_reserved_app(args.app_id), "应用 ID 无效")
+    if args.commit_sha ~= nil and args.commit_sha ~= "" then
+        assert(type(args.commit_sha) == "string" and #args.commit_sha == 40
+            and args.commit_sha:match("^[0-9a-f]+$"),
+            "commit_sha 必须是 40 位小写十六进制提交哈希")
+    end
     if args.name ~= nil then
         local len = utf8.len(args.name)
         assert(len and len >= 1 and len <= 128 and not args.name:find("%c"), "应用名称无效")
@@ -76,96 +84,71 @@ function DeployTestApp.execute(action, runtime, run, record)
     local actor = runtime:actor()
     assert(actor and actor.user_id and actor.username, "缺少当前用户身份，无法部署测试槽")
 
+    local commit_sha = (type(args.commit_sha) == "string" and args.commit_sha ~= "") and args.commit_sha or nil
+    if not commit_sha and runtime.binding and runtime.binding.directory then
+        local cwd = runtime:project_result({ kind = "cwd", cwd = action.app_dir }, run).cwd
+        local timeout_ms = math.min(runtime.config and runtime.config.timeout_ms or 30000, 30000)
+        local inside = runtime:run_argv({ "git", "rev-parse", "--is-inside-work-tree" }, cwd, timeout_ms, run)
+        if inside.exit_code == 0 and trim(inside.output) == "true" then
+            local status_res = runtime:run_argv({ "git", "status", "--porcelain" }, cwd, timeout_ms, run)
+            if status_res.exit_code ~= 0 or trim(status_res.output) ~= "" then
+                local msg = "工作区存在未提交改动，请先运行 skynet-app check、git commit 并通过 app_repo(push) 推送到 main 后再部署测试槽"
+                record.status = "failed"
+                record.error = msg
+                return { ok = false, error = msg }
+            end
+            local branch_res = runtime:run_argv({ "git", "rev-parse", "--abbrev-ref", "HEAD" }, cwd, timeout_ms, run)
+            if branch_res.exit_code ~= 0 or trim(branch_res.output) ~= "main" then
+                local msg = "部署测试槽必须基于受保护主分支 main（当前分支=" .. trim(branch_res.output or "未知") .. "）"
+                record.status = "failed"
+                record.error = msg
+                return { ok = false, error = msg }
+            end
+            local head_res = runtime:run_argv({ "git", "rev-parse", "--verify", "HEAD" }, cwd, timeout_ms, run)
+            local sha = trim(head_res.output)
+            if head_res.exit_code == 0 and #sha == 40 and sha:match("^[0-9a-f]+$") then
+                commit_sha = sha
+            end
+        end
+    end
+
     local release = runtime:release_client()
-    local ticket_res = release.issue_build_ticket(actor, {
+    local built = release.build_test_app(actor, {
         app_id = args.app_id,
+        commit_sha = commit_sha,
         name = args.name,
         description = args.description,
         reset = args.reset == true,
         as_admin = args.as_admin ~= false,
     })
-    if type(ticket_res) ~= "table" or ticket_res.ok ~= true then
-        local msg = type(ticket_res) == "table" and ticket_res.error or "签发构建票据失败"
-        record.status = "failed"
-        record.error = msg
-        return { ok = false, error = msg }
-    end
-
-    if ticket_res.status == "pending_create" then
-        local message = "应用尚未完成立项审批，已提交新建应用立项申请（同一申请不会重复创建），请等待应用中心管理员批准后再调用 deploy_test_app 部署测试槽。"
-        record.status = "completed"
-        record.output = message .. "\nrequest_id=" .. tostring(ticket_res.request_id)
-        return {
-            ok = true,
-            status = "pending_create",
-            app_id = args.app_id,
-            name = ticket_res.name,
-            request_id = ticket_res.request_id,
-            message = message,
-        }
-    end
-
-    assert(ticket_res.status == "ticket_issued" and type(ticket_res.build_ticket) == "string",
-        "应用中心未返回有效构建票据")
-    local builder_addr = runtime.config and runtime.config.app_builder_addr
-    assert(type(builder_addr) == "string" and builder_addr ~= "", "当前环境未配置 APP_BUILDER_ADDR，无法上传构建")
-    assert(runtime.binding and runtime.binding.directory, "云端执行缺少项目绑定")
-
-    local cwd = runtime:project_result({ kind = "cwd", cwd = action.app_dir }, run).cwd
-    local archive_name = ".skynet-tasks/.skynet-pack-" .. tostring(ticket_res.build_id) .. ".tar.gz"
-    local project_root = Workspace.resolve(runtime.config.workspace_root) .. "/" .. runtime.binding.directory
-    local app_rel_dir = action.app_dir == "." and "" or action.app_dir
-    local archive_rel_path = app_rel_dir == "" and archive_name or (app_rel_dir .. "/" .. archive_name)
-    local ok_mkdir, mkdir_err = filesystem.mkdir_in_root(project_root, app_rel_dir, ".skynet-tasks", { exist_ok = true })
-    assert(ok_mkdir, "无法准备应用打包目录: " .. tostring(mkdir_err or ""))
-    local archive_path = project_root .. "/" .. archive_rel_path
-    local cleanup_archive <close> = setmetatable({}, {
-        __close = function()
-            pcall(filesystem.remove_in_root, project_root, archive_rel_path)
-        end,
-    })
-    local _ = cleanup_archive
-
-    local pack_res = runtime:run_argv(
-        { "skynet-app", "pack", "--out", archive_name, "." },
-        cwd,
-        runtime.config.timeout_ms or 300000,
-        run
-    )
     if run and run.cancelled then
         record.status = "cancelled"
         return { ok = false, error = "任务已停止" }
     end
-
-    if pack_res.exit_code ~= 0 then
-        local detail = pack_res.output ~= "" and pack_res.output or (pack_res.error or "打包失败")
-        record.status = "failed"
-        record.output = detail
-        record.error = "skynet-app pack 失败"
-        return {
-            ok = false,
-            status = "pack_failed",
-            exit_code = pack_res.exit_code,
-            error = "skynet-app pack 失败，请先修复校验错误后再部署测试槽",
-            output = detail,
-        }
-    end
-
-    local reader <close>, open_err = filesystem.open_read(project_root, archive_rel_path)
-    assert(reader, "未找到打包生成的归档文件: " .. tostring(open_err or ""))
-    local built = release.upload_to_builder(
-        builder_addr,
-        ticket_res.build_ticket,
-        args.app_id,
-        archive_path,
-        nil,
-        reader
-    )
     if type(built) ~= "table" or built.ok ~= true then
-        local msg = type(built) == "table" and built.error or "应用构建或部署测试槽失败"
+        local msg
+        if type(built) == "table" and built.timeout then
+            msg = "等待平台构建与启动测试槽超过 480 秒上限；后台可能仍在收尾，请前往应用中心刷新测试槽状态核对 build_id 与 commit_sha 后再决定是否重试。"
+        else
+            msg = type(built) == "table" and built.error or "应用封闭构建或部署测试槽失败"
+        end
         record.status = "failed"
         record.error = msg
         return { ok = false, error = msg }
+    end
+
+    if built.status == "pending_create" then
+        local message = "应用尚未完成立项审批，已提交新建应用立项申请（同一申请不会重复创建），请等待应用中心管理员批准后再调用 app_repo 与 deploy_test_app。"
+        record.status = "completed"
+        record.output = message .. "\nrequest_id=" .. tostring(built.request_id)
+        return {
+            ok = true,
+            status = "pending_create",
+            app_id = args.app_id,
+            name = built.name,
+            request_id = built.request_id,
+            message = message,
+        }
     end
 
     if built.status == "pending_test_quota" then
@@ -199,59 +182,60 @@ function DeployTestApp.execute(action, runtime, run, record)
         )
         record.status = "completed"
         record.error = nil
-        record.output = message .. "\nimage_id=" .. tostring(built.image_id or "")
+        record.output = message
         return {
             ok = true,
             status = "needs_test_settings",
             app_id = args.app_id,
             build_id = built.build_id,
-            name = built.name,
-            version = built.version,
+            commit_sha = built.commit_sha,
             image = built.image,
             image_id = built.image_id,
+            version = built.version,
+            name = built.name,
             missing_keys = built.missing_keys,
             message = message,
         }
     end
 
     if built.status == "start_failed" then
-        local msg = built.error or "测试槽启动未就绪"
+        local msg = built.error or "测试槽镜像已登记但启动未就绪，请调用 get_test_logs 查看测试槽日志定位问题"
         record.status = "failed"
         record.error = msg
-        record.output = "测试镜像已推送: " .. tostring(built.image_id) .. "\n" .. msg
         return {
             ok = false,
             status = "start_failed",
             app_id = args.app_id,
             build_id = built.build_id,
+            commit_sha = built.commit_sha,
             image = built.image,
             image_id = built.image_id,
-            version = built.version,
             error = msg,
-            hint = "请调用 get_test_logs 查看测试槽 Pod 日志排查启动报错。",
         }
     end
 
+    local message = string.format(
+        "测试槽已部署就绪：%s（commit=%s，image_id=%s），请使用 browser 工具 navigate 打开 test_url 验收。",
+        tostring(built.name or args.app_id),
+        tostring(built.commit_sha or ""),
+        tostring(built.image_id or "")
+    )
     record.status = "completed"
     record.error = nil
-    record.output = string.format(
-        "测试槽已就绪：%s %s\n镜像摘要：%s\n测试链接：%s",
-        tostring(built.name or args.app_id),
-        tostring(built.version or ""),
-        tostring(built.image_id or ""),
-        tostring(built.test_url or "")
-    )
+    record.output = message .. "\ntest_url=" .. tostring(built.test_url or "")
     return {
         ok = true,
         status = "running",
         app_id = args.app_id,
         build_id = built.build_id,
-        name = built.name,
-        version = built.version,
+        commit_sha = built.commit_sha,
         image = built.image,
         image_id = built.image_id,
+        version = built.version,
+        name = built.name,
         test_url = built.test_url,
         as_admin = built.as_admin == true,
+        message = message,
     }
 end
 

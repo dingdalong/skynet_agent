@@ -67,13 +67,14 @@ build: env-images
 	@project="$$(sh deploy/project-name.sh)" && $(MAKE) -C agent APP_PROJECT="$$project" CLIENT_APP_TOOLCHAIN_DEP= build
 	@cd "$(REPOSITORY)" && BUILD_NETWORK=none sh deploy/docker-build.sh --load -f server/gateway/Dockerfile --target gateway -t skynet-platform-gateway:local .
 	@cd "$(REPOSITORY)" && BUILD_NETWORK=none sh deploy/docker-build.sh --load --build-arg PLATFORM_ENV_K8S_TOOLS_IMAGE="$(K8S_TOOLS_IMAGE)" -f server/app_center/Dockerfile --target app-center -t skynet-platform-app-center:local .
-	@cd "$(REPOSITORY)" && BUILD_NETWORK=none sh deploy/docker-build.sh --load --build-arg PLATFORM_ENV_K8S_TOOLS_IMAGE="$(K8S_TOOLS_IMAGE)" -f server/app_builder/Dockerfile --target app-builder -t skynet-platform-app-builder:local .
+	@cd "$(REPOSITORY)" && BUILD_NETWORK=none sh deploy/docker-build.sh --load --build-arg PLATFORM_ENV_K8S_TOOLS_IMAGE="$(K8S_TOOLS_IMAGE)" --build-arg CLIENT_APP_TOOLCHAIN_IMAGE=skynet-client-app-toolchain:local -f server/app_builder/Dockerfile --target app-builder -t skynet-platform-app-builder:local .
 	@cd "$(REPOSITORY)" && BUILD_NETWORK=none sh deploy/docker-build.sh --load --build-arg PLATFORM_ENV_K8S_TOOLS_IMAGE="$(K8S_TOOLS_IMAGE)" -f server/sandbox_manager/Dockerfile --target sandbox-manager -t skynet-platform-sandbox-manager:local .
 
 dev-image:
 	@$(MAKE) -C skynet_base dev-image
 	@$(MAKE) -C env platform-build platform-runtime platform-dev
 	@$(MAKE) -C platform_sdk ENV_IMAGE_DEP= ENV_DEV_DEP= images dev-image
+	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load --provenance=false -f client/Dockerfile --target app-toolchain -t skynet-client-app-toolchain:local .
 	@sh tests/run_parallel.sh \
 		"gateway:dev-image=$(MAKE) -C gateway DEV_IMAGE_DEPS= dev-image" \
 		"app_center:dev-image=$(MAKE) -C app_center DEV_IMAGE_DEPS= dev-image" \

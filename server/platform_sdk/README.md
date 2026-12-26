@@ -10,7 +10,7 @@
 | 平台配置统一加载与校验（继承 `config.loader`） | `require("platform.config").load(schema)` | [config.lua](src/lualib/platform/config.lua) |
 | 业务应用启动、`.app_endpoint` 端点与默认应用库子类 | `require("platform.app_host").start()` · `app_main` · `database.app` | [app_main.lua](src/app_main.lua) · [app_host.lua](src/lualib/platform/app_host.lua) · [app_endpoint/init.lua](src/service/app_endpoint/init.lua) · [database/app.lua](src/service/database/app.lua) |
 | 平台集群密钥与动态应用代理（继承 `network.nodes`） | `require("platform.nodes")` | [nodes.lua](src/lualib/platform/nodes.lua) |
-| 独立构建器流式上传帧协议（`app_builder` 与平台应用共用） | `require("platform.builder_wire")` | [builder_wire.lua](src/lualib/platform/builder_wire.lua) |
+| 子应用源码白名单、文件类型与 Git 对象模式共享校验（`app_builder` 与 `agent` 共用） | `require("platform.app_source_filter")` | [app_source_filter.lua](src/lualib/platform/app_source_filter.lua) |
 | 子应用上架展示资料与图片魔数/像素校验（`app_builder`、`app_center` 与 `skynet-app` 共用） | `require("platform.store_meta")` | [store_meta.lua](src/lualib/platform/store_meta.lua) |
 | 子应用客户端包清单、动作 schema、网络来源与文件完整性共享校验（`app_builder` 与 `app_center` 共用） | `require("platform.client_manifest")` | [client_manifest.lua](src/lualib/platform/client_manifest.lua) |
 | 公共二进制帧、透明分片与协议命名校验 | `network.frame`、`network.fragments`、`network.protocol` | [frame.lua](src/lualib/network/frame.lua) · [fragments.lua](src/lualib/network/fragments.lua) · [protocol.lua](src/lualib/network/protocol.lua) |

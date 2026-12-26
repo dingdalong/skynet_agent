@@ -76,8 +76,10 @@ describe("应用中心公开目录", function()
             assert(dr:write("undeclared-draft"))
         end
         config.app_center.client_package_root = root
+        config.app_center.platform_apps = { { app_id = "agent" } }
         finally(function()
             config.app_center.client_package_root = "/unused"
+            config.app_center.platform_apps = nil
             Packages.remove_tree(root)
         end)
         center.documents.notes = {
@@ -134,8 +136,10 @@ describe("应用中心公开目录", function()
         local folder = root .. "/echo/" .. digest
         Packages.ensure_directory(folder)
         config.app_center.client_package_root = root
+        config.app_center.platform_apps = { { app_id = "agent" } }
         finally(function()
             config.app_center.client_package_root = "/unused"
+            config.app_center.platform_apps = nil
             Packages.remove_tree(root)
         end)
         local manifest <close> = assert(io.open(folder .. "/manifest.json", "wb"))
@@ -444,35 +448,71 @@ describe("应用中心公开目录", function()
         local stage = Packages.temp_root(root) .. "/.stage-concurrent"
         Packages.ensure_directory(stage)
         config.app_center.client_package_root = root
+        config.app_center.platform_apps = { { app_id = "agent" } }
         finally(function()
             config.app_center.client_package_root = "/unused"
+            config.app_center.platform_apps = nil
             Packages.remove_tree(root)
         end)
         center.key = "deployment-key"
-        local ticket = string.rep("1", 64)
-        local build_id = string.rep("2", 32)
-        center.documents.echo = { _id = "echo", created = true, name = "Echo" }
-        center.build_tickets[ticket] = {
-            app_id = "echo",
-            build_id = build_id,
-            user_id = "u-1",
-            username = "alice",
-            expires_at = os.time() + 600,
-            verified = true,
-            completing = false,
+        local agent_key = string.rep("9", 64)
+        center.documents.agent = { _id = "agent", created = true, registration_key = agent_key }
+        center.documents.echo = {
+            _id = "echo",
+            created = true,
+            lifecycle_id = string.rep("1", 32),
+            name = "Echo",
+            git_repo = {
+                org = "skynet-apps",
+                repo = "echo",
+                clone_url = "http://gitea.local:3000/skynet-apps/echo.git",
+                bot_username = "bot-1-echo",
+                bot_token = "gtok",
+            },
         }
+        center.gitea_override = {
+            url = "http://gitea.local:3000",
+            org = "skynet-apps",
+            registry_host =
+            "gitea.local:3000",
+            insecure = true
+        }
+        center.gitea_platform = {
+            pull_bot = { username = "bot-pull-1", token = "pull-tok" },
+            push_bot = { username = "bot-push-1", token = "push-tok" },
+        }
+        center.gateway = 999
+        center.app_builder = 888
+        package.loaded.rpc.call_timeout = function(_, target, cmd)
+            if target == 999 and cmd == "check_app_admin" then
+                return error_code.succ, { ok = true, user_id = "u-1", username = "alice", is_app_admin = true }
+            end
+            if target == 888 and cmd == "build_from_git" then
+                return error_code.succ, {
+                    ok = true,
+                    status = "built",
+                    app_id = "echo",
+                    build_id = "b1",
+                    commit_sha = string.rep("a", 40),
+                    image = "gitea.local:3000/skynet-apps/echo:build-b1",
+                    image_id = "gitea.local:3000/skynet-apps/echo@sha256:" .. string.rep("a", 64),
+                    version = "0.1.0",
+                    name = "Echo",
+                }
+            end
+            return error_code.succ, 1
+        end
         local deployment = require("app_center.deployment")
-        local pinned = "registry.local/echo@sha256:" .. string.rep("a", 64)
+        local pinned = "gitea.local:3000/skynet-apps/echo@sha256:" .. string.rep("a", 64)
         deployment.package = function()
             coroutine.yield("packaging")
             return { image_id = pinned, client = { name = "Echo", digest = string.rep("e", 64) }, stage = stage }
         end
         local worker = coroutine.create(function()
-            return center:complete_build({}, center.key, ticket, {
+            return center:platform_build_test_app({}, "agent", agent_key, {
                 app_id = "echo",
-                build_id = build_id,
-                image = "registry.local/echo:build-1",
-                image_id = pinned,
+                commit_sha = string.rep("a", 40),
+                user_id = "u-1",
                 name = "Echo",
             })
         end)
@@ -489,7 +529,7 @@ describe("应用中心公开目录", function()
         assert.is_false(response.ok)
         assert.are.equal("节点正在关闭", response.error)
         assert.is_nil(lfs.attributes(stage))
-        assert.is_nil(center.build_tickets[ticket])
+        assert.is_nil(center.building_apps.echo)
     end)
 
     it("关服等待在途 _reconcile 收敛并停止期间新建的应用容器", function()
@@ -1206,15 +1246,48 @@ describe("应用中心审批与写入边界", function()
             ["skynet.cluster"] = {},
             ["platform.nodes"] = {},
             ["etc.cfg"] = {
-                cluster = { auth = "allowlist", peers = { gateway = "127.0.0.1:18082" } },
+                cluster = { auth = "allowlist", peers = { gateway = "127.0.0.1:18082", app_builder = "127.0.0.1:18096" } },
                 app_center = {
                     client_package_root = "/unused",
+                    project = "skynet-agent",
+                    core_namespace = "skynet-agent-core",
                     web_entry_port = 18788,
                     platform_web_target = "web-client.skynet-agent-core.svc.cluster.local:18788",
+                    gitea = {
+                        url = "http://gitea.local:3000",
+                        org = "skynet-apps",
+                        registry_host = "gitea.local:3000",
+                        insecure = true,
+                    },
                     platform_apps = {
                         { app_id = "agent", name = "Agent", image = "registry.local/agent:local" },
                     },
                 },
+            },
+            gitea_client = {
+                instance_hash = function() return "11223344" end,
+                ensure_platform_bots = function()
+                    return {
+                        org = "skynet-apps",
+                        org_id = 1,
+                        pull_bot = { user_id = 2, username = "bot-pull-11223344", token = "pull-tok" },
+                        push_bot = { user_id = 3, username = "bot-push-11223344", token = "push-tok" },
+                    }
+                end,
+                provision_app_repo = function(_, aid)
+                    return {
+                        org = "skynet-apps",
+                        org_id = 1,
+                        repo = aid,
+                        repo_id = 10,
+                        clone_url = "http://gitea.local:3000/skynet-apps/" .. aid .. ".git",
+                        bot_username = "bot-11223344-" .. aid,
+                        bot_user_id = 11,
+                        bot_token = "git-tok-" .. aid,
+                    }
+                end,
+                delete_oci_package_version = function() return true end,
+                remove_app_resources = function() end,
             },
             log = { info = function() end, failure = function() end },
             rpc = {
@@ -1235,6 +1308,30 @@ describe("应用中心审批与写入边界", function()
                             persisted[arg3._id] = arg3
                             return error_code.succ, 1
                         end
+                    elseif target == 888 and command == "build_from_git" then
+                        local req = arg2
+                        if packaged_deploy.memory_mib and packaged_deploy.memory_mib > (req.test_quota and req.test_quota.max_memory_mib or 512) then
+                            return error_code.succ, {
+                                ok = true,
+                                status = "quota_exceeded",
+                                app_id = req.app_id,
+                                build_id = req.build_id,
+                                commit_sha = req.commit_sha,
+                                deploy = table.deep_copy(packaged_deploy),
+                            }
+                        end
+                        return error_code.succ, {
+                            ok = true,
+                            status = "built",
+                            app_id = req.app_id,
+                            build_id = req.build_id,
+                            commit_sha = req.commit_sha,
+                            image = "gitea.local:3000/skynet-apps/" .. req.app_id .. ":build-" .. req.build_id,
+                            image_id = pinned,
+                            version = "0.1.0",
+                            name = "Notes",
+                            deploy = table.deep_copy(packaged_deploy),
+                        }
                     elseif target == 999 then
                         if command == "grant_app_admin" then
                             granted_admins[#granted_admins + 1] = arg2 .. ":" .. arg3
@@ -1273,8 +1370,15 @@ describe("应用中心审批与写入边界", function()
         local center = require("app_center"):new()
         center.codec:init("app-center")
         center.apps["app-center"] = { app_id = "app-center", enabled = true, version = "1.10.0" }
-        center.key, center.epoch, center.gateway = "cluster-k", "ep-1", 999
+        center.key, center.epoch, center.gateway, center.app_builder = "cluster-k", "ep-1", 999, 888
+        center.gitea_platform = {
+            org = "skynet-apps",
+            org_id = 1,
+            pull_bot = { user_id = 2, username = "bot-pull-11223344", token = "pull-tok" },
+            push_bot = { user_id = 3, username = "bot-push-11223344", token = "push-tok" },
+        }
         local agent_key = string.rep("a", 64)
+        local test_sha = string.rep("c", 40)
         center.documents.agent = {
             _id = "agent",
             created = true,
@@ -1303,16 +1407,17 @@ describe("应用中心审批与写入边界", function()
             sb_snap.apps.agent.sandboxes.templates.workspace.resolved_internal_targets.platform_web
         )
 
-        -- 2. 非平台应用调用控制面 RPC 一律拒绝
-        local denied_caller = center:platform_issue_build_ticket({}, "echo", agent_key, {
+        -- 2. 非 agent 调用控制面构建 RPC 一律拒绝
+        local denied_caller = center:platform_build_test_app({}, "echo", agent_key, {
             app_id = "notes",
+            commit_sha = test_sha,
             user_id = "u-dev",
         })
         assert.is_false(denied_caller.ok)
-        assert.is_truthy(denied_caller.error:find("仅平台应用"))
+        assert.is_truthy(denied_caller.error:find("仅 Agent"))
 
         -- 3. 未立项应用即使由超级管理员通过 Agent 发起也不自动批准，而是幂等提交立项申请
-        local admin_agent_issue = center:platform_issue_build_ticket({}, "agent", agent_key, {
+        local admin_agent_issue = center:platform_build_test_app({}, "agent", agent_key, {
             app_id = "admin-draft",
             name = "Admin Draft",
             user_id = "u-admin",
@@ -1321,21 +1426,21 @@ describe("应用中心审批与写入边界", function()
         assert.are.equal("pending_create", admin_agent_issue.status)
         assert.is_falsy(center.documents["admin-draft"].created)
 
-        local first_issue = center:platform_issue_build_ticket({}, "agent", agent_key, {
+        local first_issue = center:platform_build_test_app({}, "agent", agent_key, {
             app_id = "notes",
             name = "Notes",
             user_id = "u-dev",
         })
         assert.is_true(first_issue.ok)
         assert.are.equal("pending_create", first_issue.status)
-        local second_issue = center:platform_issue_build_ticket({}, "agent", agent_key, {
+        local second_issue = center:platform_build_test_app({}, "agent", agent_key, {
             app_id = "notes",
             name = "Notes",
             user_id = "u-dev",
         })
         assert.are.equal(first_issue.request_id, second_issue.request_id)
 
-        -- 4. 管理员批准立项 -> 经内部 RPC 授予 u-dev 初始应用管理员
+        -- 4. 管理员批准立项 -> 经内部 RPC 授予 u-dev 初始应用管理员并分配 Gitea 仓库
         local rev_res = center:handle_request({
             user_id = "u-admin",
             username = "admin",
@@ -1347,49 +1452,50 @@ describe("应用中心审批与写入边界", function()
         })
         assert.are.equal(error_code.succ, rev_res.ret)
         assert.same({ "u-dev:notes" }, granted_admins)
+        assert.is_table(center.documents.notes.git_repo)
 
-        -- 5. 非应用管理员 u-other 无法签发 build_ticket
-        local denied_user = center:platform_issue_build_ticket({}, "agent", agent_key, {
+        -- 5. 非应用管理员 u-other 无法查询仓库凭据或触发测试槽构建
+        local denied_repo = center:platform_get_app_repo({}, "agent", agent_key, {
             app_id = "notes",
+            user_id = "u-other",
+        })
+        assert.is_false(denied_repo.ok)
+        local denied_user = center:platform_build_test_app({}, "agent", agent_key, {
+            app_id = "notes",
+            commit_sha = test_sha,
             user_id = "u-other",
         })
         assert.is_false(denied_user.ok)
 
-        -- 6. u-dev 申领一次性 build_ticket，验证、防重放并直报完成测试槽部署
-        local issued = center:platform_issue_build_ticket({}, "agent", agent_key, {
+        -- 6. u-dev 查询仓库凭据并触发单向封闭构建完成测试槽部署（不触碰正式槽）
+        local repo_ok = center:platform_get_app_repo({}, "agent", agent_key, {
             app_id = "notes",
-            name = "Notes",
             user_id = "u-dev",
-            as_admin = true,
         })
-        assert.is_true(issued.ok)
-        assert.are.equal("ticket_issued", issued.status)
-        local v1 = center:verify_build_ticket({}, center.key, issued.build_ticket, "notes")
-        assert.is_true(v1.ok)
-        local v2 = center:verify_build_ticket({}, center.key, issued.build_ticket, "notes")
-        assert.is_false(v2.ok)
+        assert.is_true(repo_ok.ok)
+        assert.are.equal("bot-11223344-notes", repo_ok.git_username)
 
-        -- 在测试槽部署前放入正式版元数据，验证测试槽构建不触碰正式版
         center.documents.notes.approved = {
             name = "Notes",
             image = "notes:v0",
             image_id = "registry.local/notes@sha256:" .. string.rep("0", 64),
             client = { digest = prod_digest },
         }
-        local built = center:complete_build({}, center.key, issued.build_ticket, {
+        local built = center:platform_build_test_app({}, "agent", agent_key, {
             app_id = "notes",
-            build_id = issued.build_id,
-            image = "registry.local/notes:build-" .. issued.build_id,
-            image_id = pinned,
-            version = "0.1.0",
+            commit_sha = test_sha,
             name = "Notes",
+            user_id = "u-dev",
+            as_admin = true,
         })
         assert.is_true(built.ok)
         assert.are.equal("running", built.status)
+        assert.are.equal(test_sha, built.commit_sha)
         assert.is_truthy(built.test_url:find("^http://skynet%-test%-[0-9a-f]+%-18788%.localhost:18788/#test%-ticket="))
         assert.are.equal(prod_digest, center.documents.notes.approved.client.digest)
         assert.are.equal(test_digest, center.documents.notes.test_slot.client.digest)
-        assert.is_nil(center.build_tickets[issued.build_ticket])
+        assert.are.equal(test_sha, center.documents.notes.test_slot.commit_sha)
+        assert.is_nil(center.building_apps.notes)
 
         -- 7. test_scope 会话目录仅返回目标测试应用且拒绝管理请求
         local test_list = center:handle_request({
@@ -1435,29 +1541,22 @@ describe("应用中心审批与写入边界", function()
         assert.is_true(rel.ok)
         assert.are.equal(pinned, center.documents.notes.pending.image_id)
 
-        -- 9. 推镜前 precheck_build 拦截超基线资源并核销票据（避免白推镜像）；人工批准后可启动
+        -- 9. Builder 预检超基线资源直返 quota_exceeded（不编译不推镜），App Center 统一写前重检并生成额度单；人工批准后可启动
         packaged_deploy = {
             schema = "notes/schema.proto",
             memory_mib = 1024,
             egress = true,
             volume_mount_path = "/data",
         }
-        local precheck_ticket = center:platform_issue_build_ticket({}, "agent", agent_key, {
+        local precheck_blocked = center:platform_build_test_app({}, "agent", agent_key, {
             app_id = "notes",
+            commit_sha = test_sha,
             name = "Notes",
             user_id = "u-dev",
         })
-        assert.is_true(precheck_ticket.ok)
-        assert.is_true(center:verify_build_ticket({}, center.key, precheck_ticket.build_ticket, "notes").ok)
-        local precheck_blocked = center:precheck_build({}, center.key, precheck_ticket.build_ticket, "notes", {
-            schema = "notes/schema.proto",
-            memory_mib = 1024,
-            egress = true,
-            volume_mount_path = "/data",
-        })
         assert.is_true(precheck_blocked.ok)
         assert.are.equal("pending_test_quota", precheck_blocked.status)
-        assert.is_nil(center.build_tickets[precheck_ticket.build_ticket])
+        assert.is_nil(center.building_apps.notes)
         assert.is_truthy(center.documents.notes.pending_test_quota)
         assert.are.equal(1024, center.documents.notes.pending_test_quota.max_memory_mib)
         assert.is_true(center.documents.notes.pending_test_quota.allow_egress)
@@ -1491,27 +1590,11 @@ describe("应用中心审批与写入边界", function()
                 { key = "MODE", title = "模式", default_value = "dev", secret = false, required = false },
             },
         }
-        local after_quota_ticket = center:platform_issue_build_ticket({}, "agent", agent_key, {
+        local missing_built = center:platform_build_test_app({}, "agent", agent_key, {
             app_id = "notes",
+            commit_sha = test_sha,
             name = "Notes",
             user_id = "u-dev",
-        })
-        assert.is_true(center:verify_build_ticket({}, center.key, after_quota_ticket.build_ticket, "notes").ok)
-        local precheck_ok = center:precheck_build({}, center.key, after_quota_ticket.build_ticket, "notes", {
-            schema = "notes/schema.proto",
-            memory_mib = 1024,
-            egress = true,
-            volume_mount_path = "/data",
-        })
-        assert.is_true(precheck_ok.ok)
-        assert.are.equal("allowed", precheck_ok.status)
-        local missing_built = center:complete_build({}, center.key, after_quota_ticket.build_ticket, {
-            app_id = "notes",
-            build_id = after_quota_ticket.build_id,
-            image = "registry.local/notes:build-" .. after_quota_ticket.build_id,
-            image_id = pinned,
-            version = "0.2.0",
-            name = "Notes",
         })
         assert.is_true(missing_built.ok)
         assert.are.equal("needs_test_settings", missing_built.status)
@@ -1664,7 +1747,7 @@ describe("应用中心审批与写入边界", function()
         assert.is_true(saw_test_remove)
 
         -- 下架后原开发者不能直接重推测试槽，必须重新立项审批
-        local after_rm = center:platform_issue_build_ticket({}, "agent", agent_key, {
+        local after_rm = center:platform_build_test_app({}, "agent", agent_key, {
             app_id = "notes",
             name = "Notes",
             user_id = "u-dev",
@@ -1713,30 +1796,54 @@ describe("应用中心审批与写入边界", function()
         assert.are.equal(error_code.succ, dup_created.ret)
         assert.is_true(dup_created.auto_approved)
 
-        -- 12. complete_build 在锁内副作用前复核管理权限：签票后若用户被撤权，核销必须拒绝且不改测试槽
+        -- 12. 构建期间撤销管理员权限：正常构建与 quota_exceeded 共用写前检查均被拒绝，不落盘、不生成额度单
         user_admins["u-dev"].is_app_admin = true
-        center.documents["revoke-check"] = { _id = "revoke-check", created = true, name = "RevokeCheck" }
-        local rev_ticket = center:platform_issue_build_ticket({}, "agent", agent_key, {
+        center.documents["revoke-check"] = {
+            _id = "revoke-check",
+            created = true,
+            lifecycle_id = string.rep("2", 32),
+            name = "RevokeCheck",
+            git_repo = {
+                org = "skynet-apps",
+                repo = "revoke-check",
+                clone_url = "http://gitea.local:3000/skynet-apps/revoke-check.git",
+                bot_username = "bot-11223344-revoke-check",
+                bot_token = "gtok",
+            },
+        }
+        local orig_rpc = package.loaded.rpc.call_timeout
+        package.loaded.rpc.call_timeout = function(timeout, target, command, arg1, arg2, arg3)
+            if target == 888 and command == "build_from_git" then
+                -- 模拟 Builder 构建期间管理员权限被撤销
+                user_admins["u-dev"].is_app_admin = false
+            end
+            return orig_rpc(timeout, target, command, arg1, arg2, arg3)
+        end
+        packaged_deploy = { schema = "notes/schema.proto", memory_mib = 256, egress = false }
+        local rev_built = center:platform_build_test_app({}, "agent", agent_key, {
             app_id = "revoke-check",
+            commit_sha = test_sha,
             name = "RevokeCheck",
             user_id = "u-dev",
-            reset = true,
-        })
-        assert.is_true(rev_ticket.ok)
-        assert.is_true(center:verify_build_ticket({}, center.key, rev_ticket.build_ticket, "revoke-check").ok)
-        -- 模拟用户在构建期间被撤权
-        user_admins["u-dev"].is_app_admin = false
-        local rev_built = center:complete_build({}, center.key, rev_ticket.build_ticket, {
-            app_id = "revoke-check",
-            build_id = rev_ticket.build_id,
-            image = "registry.local/revoke-check:build-1",
-            image_id = pinned,
-            name = "RevokeCheck",
         })
         assert.is_false(rev_built.ok)
         assert.matches("管理权限", rev_built.error)
         assert.is_nil(center.documents["revoke-check"].test_slot)
-        assert.is_nil(center.build_tickets[rev_ticket.build_ticket])
+        assert.is_nil(center.building_apps["revoke-check"])
+
+        -- quota_exceeded 分支同样在短锁重检权限，被撤权时不生成额度申请单
+        user_admins["u-dev"].is_app_admin = true
+        packaged_deploy = { schema = "notes/schema.proto", memory_mib = 1024, egress = true }
+        local rev_quota = center:platform_build_test_app({}, "agent", agent_key, {
+            app_id = "revoke-check",
+            commit_sha = test_sha,
+            name = "RevokeCheck",
+            user_id = "u-dev",
+        })
+        package.loaded.rpc.call_timeout = orig_rpc
+        assert.is_false(rev_quota.ok)
+        assert.matches("管理权限", rev_quota.error)
+        assert.is_nil(center.documents["revoke-check"].pending_test_quota)
     end)
 
     it("AppCatalog.open 隔离非法文档、_catalog_page 隔离单条损坏记录、_reconcile_all 跳过已彻底下架应用且 register 严校 slot", function()
@@ -1839,13 +1946,13 @@ describe("应用中心审批与写入边界", function()
         local agent_key = string.rep("9", 64)
         local img_a = "registry.local/calc@sha256:" .. string.rep("1", 64)
         local img_b = "registry.local/calc@sha256:" .. string.rep("2", 64)
-        local inspect_calls = 0
-        local inspect_fail = false
+        local sha_a = string.rep("a", 40)
 
         local test_cfg = {
             cluster = { auth = "allowlist", peers = { gateway = "127.0.0.1:18082" } },
             app_center = {
                 client_package_root = "/unused",
+                gitea = { url = "http://gitea.local:3000", org = "skynet-apps", registry_host = "gitea.local:3000", insecure = true },
                 platform_apps = { { app_id = "agent" }, { app_id = "other-platform" } },
             },
         }
@@ -1868,18 +1975,6 @@ describe("应用中心审批与写入边界", function()
             ["platform.nodes"] = {},
             ["app_center.deployment"] = {
                 manage = function() return { exit_code = 0 } end,
-                inspect_source = function(app_id, image_id)
-                    inspect_calls = inspect_calls + 1
-                    if inspect_fail then error("crane registry unreachable", 0) end
-                    return {
-                        files = {
-                            { path = "deploy.json",                           line_count = 1, content = "L1: {}" },
-                            { path = "src/service/" .. app_id .. "/init.lua", line_count = 2, content = "L1: local a\nL2: return a" },
-                        },
-                        skipped_file_count = 0,
-                        skipped_files = {},
-                    }
-                end,
             },
             ["etc.cfg"] = test_cfg,
             log = { info = function() end, failure = function() end },
@@ -1925,8 +2020,16 @@ describe("应用中心审批与写入边界", function()
             created = true,
             name = "计算器",
             description = "服务端计算器",
+            git_repo = {
+                org = "skynet-apps",
+                repo = "calc",
+                clone_url = "http://gitea.local:3000/skynet-apps/calc.git",
+                bot_username = "bot-1-calc",
+                bot_token = "calc-git-tok",
+            },
             test_slot = {
                 build_id = "b1",
+                commit_sha = sha_a,
                 name = "计算器",
                 image = "registry.local/calc:t1",
                 image_id = img_a,
@@ -1943,21 +2046,17 @@ describe("应用中心审批与写入边界", function()
         local bad_user = c:platform_prepare_ai_review({}, "agent", agent_key, { app_id = "calc", user_id = "u-other" })
         assert.is_false(bad_user.ok)
 
-        -- 抽码基础设施失败时返回 ok=false 且不落盘任何报告
-        inspect_fail = true
-        local fail_prep = c:platform_prepare_ai_review({}, "agent", agent_key, { app_id = "calc", user_id = "u-dev" })
-        assert.is_false(fail_prep.ok)
-        assert.is_nil(c.documents.calc.test_slot.ai_review)
-
-        -- 抽码成功返回 reviewed_name、app_meta 与 files
-        inspect_fail = false
+        -- 准备审查返回轻量 Gitea 仓任务单（commit_sha + repo_url + bot token + app_meta）
         local prep = c:platform_prepare_ai_review({}, "agent", agent_key, { app_id = "calc", user_id = "u-dev" })
         assert.is_true(prep.ok)
         assert.is_false(prep.cached)
         assert.are.equal(img_a, prep.image_id)
+        assert.are.equal(sha_a, prep.commit_sha)
+        assert.are.equal("http://gitea.local:3000/skynet-apps/calc.git", prep.repo_url)
+        assert.are.equal("bot-1-calc", prep.git_username)
+        assert.are.equal("calc-git-tok", prep.git_token)
         assert.are.equal("计算器", prep.reviewed_name)
         assert.are.equal("服务端计算器", prep.app_meta.description)
-        assert.are.equal(2, #prep.files)
 
         -- reviewed_name 不匹配时拒绝落盘
         local wrong_name_save = c:platform_save_ai_review({}, "agent", agent_key, {
@@ -2010,18 +2109,17 @@ describe("应用中心审批与写入边界", function()
         assert.are.equal("block", saved_block.ai_review.verdict)
         assert.are.equal(1, c.documents.calc.block_image_count)
 
-        -- 并发冲突：同一镜像已有 completed，再次 save 尝试覆盖为 pass 不会覆盖且直返库中 block 报告；prepare 命中缓存不调抽码
-        local calls_before = inspect_calls
+        -- 并发冲突：同一三元组已有 completed，再次 save 尝试覆盖为 pass 不会覆盖且直返库中 block 报告；prepare 命中缓存
         local cached_prep = c:platform_prepare_ai_review({}, "agent", agent_key, { app_id = "calc", user_id = "u-dev" })
         assert.is_true(cached_prep.ok)
         assert.is_true(cached_prep.cached)
         assert.are.equal("block", cached_prep.ai_review.verdict)
-        assert.are.equal(calls_before, inspect_calls)
 
         local conflict_save = c:platform_save_ai_review({}, "agent", agent_key, {
             app_id = "calc",
             user_id = "u-dev",
             image_id = img_a,
+            commit_sha = sha_a,
             reviewed_name = "计算器",
             ai_review = { status = "completed", verdict = "pass", summary = "企图洗白" },
         })
@@ -2030,21 +2128,21 @@ describe("应用中心审批与写入边界", function()
         assert.are.equal("block", conflict_save.ai_review.verdict)
         assert.are.equal(1, c.documents.calc.block_image_count)
 
-        -- 同摘要且同名称重部署继承原报告；同摘要改名重部署正常放行但不继承旧报告
+        -- 同三元组重部署继承原报告；同摘要改名重部署正常放行但不继承旧报告
         AppCatalog.apply_test_build(c, "calc",
-            { build_id = "b2", name = "计算器", image = "registry.local/calc:t2", image_id = img_a },
+            { build_id = "b2", commit_sha = sha_a, name = "计算器", image = "registry.local/calc:t2", image_id = img_a },
             { image_id = img_a, deploy = { schema = "calc/schema.proto", memory_mib = 256 } })
         assert.is_table(c.documents.calc.test_slot.ai_review)
         assert.are.equal("block", c.documents.calc.test_slot.ai_review.verdict)
 
         AppCatalog.apply_test_build(c, "calc",
-            { build_id = "b3", name = "新名字计算器", image = "registry.local/calc:t3", image_id = img_a },
+            { build_id = "b3", commit_sha = sha_a, name = "新名字计算器", image = "registry.local/calc:t3", image_id = img_a },
             { image_id = img_a, deploy = { schema = "calc/schema.proto", memory_mib = 256 } })
         assert.is_nil(c.documents.calc.test_slot.ai_review)
 
         -- 恢复名称并保存 img_a 报告（使 block_image_count 保持 1：这次存 pass）后提交，验证名称一致与 exception_note 透传及幂等
         AppCatalog.apply_test_build(c, "calc",
-            { build_id = "b4", name = "计算器", image = "registry.local/calc:t4", image_id = img_a },
+            { build_id = "b4", commit_sha = sha_a, name = "计算器", image = "registry.local/calc:t4", image_id = img_a },
             { image_id = img_a, deploy = { schema = "calc/schema.proto", memory_mib = 256 } })
         c:platform_save_ai_review({}, "agent", agent_key, {
             app_id = "calc",
@@ -2322,7 +2420,14 @@ describe("应用中心审批与写入边界", function()
 
         -- 4. 换新镜像后未审直接提交被拒；failed 报告允许提交，批准同样要求 force_approve=true
         AppCatalog.apply_test_build(c, "gate",
-            { build_id = "b2", name = "门禁测试", image = "registry.local/gate:t2", image_id = img_2 },
+            {
+                build_id = "b2",
+                commit_sha = string.rep("c", 40),
+                name = "门禁测试",
+                image = "registry.local/gate:t2",
+                image_id =
+                    img_2
+            },
             { image_id = img_2, deploy = { schema = "gate/schema.proto", memory_mib = 256 } })
         assert.is_false(c:platform_submit_release({}, "agent", agent_key, { app_id = "gate", user_id = "u-dev" }).ok)
 
@@ -2537,5 +2642,274 @@ describe("应用中心审批与写入边界", function()
         assert.is_nil(center.documents.notes.git_repo)
         assert.is_false(AppCatalog.has_pending_removal(center.documents.notes))
         assert.same({ "notes" }, git_removed)
+    end)
+
+    it("精准镜像回收全场景、跨操作互斥（building_apps）、quota 刚获批重构建提示与 uncertain 禁删保护", function()
+        local deleted_oci = {}
+        local fail_db_write = false
+        local agent_key = string.rep("8", 64)
+        local img1 = "gitea.local:3000/skynet-apps/notes@sha256:" .. string.rep("1", 64)
+        local img2 = "gitea.local:3000/skynet-apps/notes@sha256:" .. string.rep("2", 64)
+        local img3 = "gitea.local:3000/skynet-apps/notes@sha256:" .. string.rep("3", 64)
+        local sha1 = string.rep("a", 40)
+        local sha2 = string.rep("b", 40)
+        local builder_res = nil
+        local pkg_image_id = img1
+
+        local scope = Scope.new({
+            skynet = { now = function() return 100 end, error = function() end },
+            ["skynet.cluster"] = { register = function() end },
+            ["skynet.queue"] = function() return function(fn, ...) return fn(...) end end,
+            ["app_center"] = false,
+            ["app_center.app_catalog"] = false,
+            ["app_center.deployment"] = {
+                manage = function() return { exit_code = 0 } end,
+                package = function()
+                    return {
+                        image_id = pkg_image_id,
+                        deploy = { schema = "notes/schema.proto", memory_mib = 256, egress = false },
+                    }
+                end,
+                start = function(_, app) app.enabled, app.address = true, 42 end,
+                stop = function(_, app) app.enabled, app.address = false, nil end,
+                cleanup_packages = function() end,
+            },
+            ["app_center.client_package_store"] = {
+                keep_set = function() return {} end,
+                prune_app = function() end,
+                prune_all = function() end,
+                commit_stage = function() end,
+                remove_tree = function() end,
+            },
+            ["etc.cfg"] = {
+                app_center = {
+                    client_package_root = "/tmp/pkg",
+                    project = "skynet-agent",
+                    core_namespace = "skynet-agent-core",
+                    web_entry_port = 18788,
+                    platform_apps = { { app_id = "agent", name = "Agent", image = "registry.local/agent:1" } },
+                    gitea = { url = "http://gitea.local:3000", org = "skynet-apps", registry_host = "gitea.local:3000", insecure = true },
+                },
+                database = { host = "127.0.0.1", port = 27017 },
+                cluster = { port = 18081 },
+            },
+            gitea_client = {
+                instance_hash = function() return "11223344" end,
+                delete_oci_package_version = function(_, pkg_name, ver)
+                    deleted_oci[#deleted_oci + 1] = pkg_name .. ":" .. ver
+                    return true
+                end,
+            },
+            rpc = {
+                call = function() return error_code.succ, true end,
+                call_no_timeout = function(_, cmd, name)
+                    if cmd == "provision" then
+                        return error_code.succ, { name = "app_" .. tostring(name), username = "u", password = "p" }
+                    end
+                    return error_code.succ, true
+                end,
+                call_timeout = function(_, target, cmd)
+                    if target == ".database" then
+                        if fail_db_write and (cmd == "replace_one" or cmd == "insert") then
+                            return error_code.timeout, 0
+                        end
+                        return error_code.succ, 1
+                    end
+                    if target == 999 and cmd == "check_app_admin" then
+                        return error_code.succ, { ok = true, user_id = "u-dev", username = "dev", is_app_admin = true }
+                    end
+                    if target == 999 and cmd == "issue_test_ticket" then
+                        return error_code.succ, { ok = true, ticket = string.rep("t", 64) }
+                    end
+                    if target == 888 and cmd == "build_from_git" then
+                        return error_code.succ, builder_res
+                    end
+                    return error_code.succ, true
+                end,
+            },
+        })
+        finally(function() scope:restore() end)
+
+        local AppCatalog = require("app_center.app_catalog")
+        pb.clear()
+        protoc.reload()
+        assert.is_true(protobuf.load("../../common/proto", "app_center/schema.proto"))
+        local center = require("app_center"):new()
+        center.codec:init("app-center")
+        center.key, center.gateway, center.app_builder = "k", 999, 888
+        center.gitea_platform = {
+            pull_bot = { username = "bot-pull-1", token = "pull-tok" },
+            push_bot = { username = "bot-push-1", token = "push-tok" },
+        }
+        center.documents.agent = { _id = "agent", created = true, registration_key = agent_key }
+        center.documents.notes = {
+            _id = "notes",
+            created = true,
+            lifecycle_id = string.rep("4", 32),
+            name = "Notes",
+            git_repo = {
+                org = "skynet-apps",
+                repo = "notes",
+                clone_url = "http://gitea.local:3000/skynet-apps/notes.git",
+                bot_username = "bot-1-notes",
+                bot_token = "gtok",
+            },
+        }
+
+        -- 1. 构建期间拒绝清槽与下架返回繁忙
+        center.building_apps.notes = true
+        local busy_rm_test = center:handle_request({ administrator = true }, "AppCenterRemoveTestReq",
+            { app_id = "notes" })
+        assert.are.equal(error_code.fail, busy_rm_test.ret)
+        assert.is_true(busy_rm_test.error.retryable)
+        local busy_rm = center:handle_request({ administrator = true }, "AppCenterRemoveReq", {
+            app_id = "notes",
+            expected_lifecycle_id = string.rep("4", 32),
+        })
+        assert.are.equal(error_code.fail, busy_rm.ret)
+        assert.is_true(busy_rm.error.retryable)
+        center.building_apps.notes = nil
+
+        -- 2. Builder 返回 quota_exceeded 但此时最新额度已获批 → 直接提示重构建，不生成冗余审批单
+        center.documents.notes.test_quota = { max_memory_mib = 1024, allow_egress = true, allow_volume = false }
+        builder_res = {
+            ok = true,
+            status = "quota_exceeded",
+            app_id = "notes",
+            build_id = "bq",
+            commit_sha = sha1,
+            deploy = { schema = "notes/schema.proto", memory_mib = 1024, egress = true },
+        }
+        local quota_approved_hint = center:platform_build_test_app({}, "agent", agent_key, {
+            app_id = "notes",
+            commit_sha = sha1,
+            user_id = "u-dev",
+        })
+        assert.is_false(quota_approved_hint.ok)
+        assert.is_true(quota_approved_hint.retryable)
+        assert.is_nil(center.documents.notes.pending_test_quota)
+
+        -- 3. 写库超时置 center.uncertain 期间严禁删除新镜像
+        pkg_image_id = img1
+        builder_res = {
+            ok = true,
+            status = "built",
+            app_id = "notes",
+            build_id = "b1",
+            commit_sha = sha1,
+            image = "gitea.local:3000/skynet-apps/notes:build-b1",
+            image_id = img1,
+            version = "0.1.0",
+            name = "Notes",
+        }
+        fail_db_write = true
+        local timeout_res = center:platform_build_test_app({}, "agent", agent_key, {
+            app_id = "notes",
+            commit_sha = sha1,
+            user_id = "u-dev",
+        })
+        assert.is_false(timeout_res.ok)
+        assert.is_true(center.uncertain.notes)
+        assert.same({}, deleted_oci)
+        fail_db_write = false
+        center.uncertain.notes = nil
+
+        -- 4. 正常部署 img1 -> 提交待审 pending=img1 -> 换槽到 img2（img1 仍被 pending 引用，不删！）
+        local b1_ok = center:platform_build_test_app({}, "agent", agent_key, {
+            app_id = "notes",
+            commit_sha = sha1,
+            user_id = "u-dev",
+        })
+        assert.is_true(b1_ok.ok)
+        assert.is_true(center:platform_save_ai_review({}, "agent", agent_key, {
+            app_id = "notes",
+            user_id = "u-dev",
+            image_id = img1,
+            commit_sha = sha1,
+            reviewed_name = "Notes",
+            ai_review = { status = "completed", verdict = "pass", summary = "ok" },
+        }).ok)
+        local sub1 = center:platform_submit_release({}, "agent", agent_key, { app_id = "notes", user_id = "u-dev" })
+        assert.is_true(sub1.ok)
+
+        pkg_image_id = img2
+        builder_res = {
+            ok = true,
+            status = "built",
+            app_id = "notes",
+            build_id = "b2",
+            commit_sha = sha2,
+            image = "gitea.local:3000/skynet-apps/notes:build-b2",
+            image_id = img2,
+            version = "0.2.0",
+            name = "Notes",
+        }
+        assert.is_true(center:platform_build_test_app({}, "agent", agent_key, {
+            app_id = "notes",
+            commit_sha = sha2,
+            user_id = "u-dev",
+        }).ok)
+        assert.same({}, deleted_oci) -- img1 仍被 pending 引用，绝不误删
+
+        -- 5. 驳回待审 img1 → img1 失去全部引用，在驳回时机精准清理！
+        local rej = center:handle_request({ administrator = true, username = "admin" }, "AppCenterReviewReq", {
+            app_id = "notes",
+            request_id = sub1.request_id,
+            approve = false,
+        })
+        assert.are.equal(error_code.succ, rej.ret)
+        assert.same({ "notes:build-b1" }, deleted_oci)
+
+        -- 6. 批准 img2 为正式版，随后手清测试槽 → 因正式版与测试槽共享 img2 摘要，清槽绝不误删 img2！
+        assert.is_true(center:platform_save_ai_review({}, "agent", agent_key, {
+            app_id = "notes",
+            user_id = "u-dev",
+            image_id = img2,
+            commit_sha = sha2,
+            reviewed_name = "Notes",
+            ai_review = { status = "completed", verdict = "pass", summary = "ok2" },
+        }).ok)
+        local sub2 = center:platform_submit_release({}, "agent", agent_key, { app_id = "notes", user_id = "u-dev" })
+        assert.is_true(sub2.ok)
+        assert.are.equal(error_code.succ, center:handle_request({ administrator = true, username = "admin" },
+            "AppCenterReviewReq", { app_id = "notes", request_id = sub2.request_id, approve = true }).ret)
+        assert.are.equal(sha2, center.documents.notes.approved.commit_sha)
+        assert.are.equal("pass", center.documents.notes.approved.ai_review_verdict)
+        assert.is_nil(center.documents.notes.approved.ai_review_override_risk)
+
+        assert.are.equal(error_code.succ, center:handle_request({ administrator = true },
+            "AppCenterRemoveTestReq", { app_id = "notes" }).ret)
+        assert.same({ "notes:build-b1" }, deleted_oci) -- img2 仍被 approved 引用，完好无损！
+
+        -- 7. 部署 img3、审查、提交并批准新正式版 img3 → 旧正式版 img2 失去全部引用，批准时精准回收！
+        pkg_image_id = img3
+        builder_res = {
+            ok = true,
+            status = "built",
+            app_id = "notes",
+            build_id = "b3",
+            commit_sha = sha1,
+            image = "gitea.local:3000/skynet-apps/notes:build-b3",
+            image_id = img3,
+            version = "0.3.0",
+            name = "Notes",
+        }
+        assert.is_true(center:platform_build_test_app({}, "agent", agent_key, {
+            app_id = "notes",
+            commit_sha = sha1,
+            user_id = "u-dev",
+        }).ok)
+        assert.is_true(center:platform_save_ai_review({}, "agent", agent_key, {
+            app_id = "notes",
+            user_id = "u-dev",
+            image_id = img3,
+            commit_sha = sha1,
+            reviewed_name = "Notes",
+            ai_review = { status = "completed", verdict = "pass", summary = "ok3" },
+        }).ok)
+        local sub3 = center:platform_submit_release({}, "agent", agent_key, { app_id = "notes", user_id = "u-dev" })
+        assert.are.equal(error_code.succ, center:handle_request({ administrator = true, username = "admin" },
+            "AppCenterReviewReq", { app_id = "notes", request_id = sub3.request_id, approve = true }).ret)
+        assert.same({ "notes:build-b1", "notes:build-b2" }, deleted_oci)
     end)
 end)

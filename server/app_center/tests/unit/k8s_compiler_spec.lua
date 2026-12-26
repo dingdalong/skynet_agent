@@ -215,7 +215,6 @@ describe("k8s_compiler", function()
             database = { host = "mongodb", port = 27017, name = "app_test_1", username = "app_test_1", password = "pw", authdb = "app_credentials" },
             registration_key = string.rep("c", 64),
             center_addr = "app-center.skynet-agent-core.svc:18081",
-            app_builder_addr = "app-builder.skynet-agent-core.svc:18095",
         })
         assert.are.equal("test", test_env.APP_SLOT)
         assert.is_nil(test_env.APP_BUILDER_ADDR)
@@ -270,7 +269,6 @@ describe("k8s_compiler", function()
             image = digest_img,
             core_namespace = "skynet-agent-core",
             apps_namespace = "skynet-agent-apps",
-            app_builder_addr = "app-builder.skynet-agent-core.svc:18095",
             internal_targets = { platform_web = "web-client.skynet-agent-core.svc.cluster.local:18788" },
             deploy = {
                 schema = "agent/schema.proto",
@@ -290,10 +288,10 @@ describe("k8s_compiler", function()
         for _, rule in ipairs(agent_np.spec.egress) do
             local pod_sel = rule.to[1].podSelector
             if pod_sel and pod_sel.matchLabels["skynet.io/component"] == "app-builder" then
-                saw_builder = rule.ports[1].port == 18095
+                saw_builder = true
             end
         end
-        assert.is_true(saw_builder)
+        assert.is_false(saw_builder)
 
         local sb_policies = compiler.sandbox_network_policies(agent_opts)
         assert.are.equal(1, #sb_policies)

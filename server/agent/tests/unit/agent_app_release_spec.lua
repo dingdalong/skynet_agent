@@ -15,6 +15,7 @@ describe("Agent 独立应用发布内置工具", function()
         judge_allow = true
         scope = Scope.new({
             ["agent.tools"] = false,
+            ["agent.tools.buildin.app_repo"] = false,
             ["agent.tools.buildin.deploy_test_app"] = false,
             ["agent.tools.buildin.get_test_logs"] = false,
             ["agent.tools.buildin.submit_release"] = false,
@@ -55,11 +56,10 @@ describe("Agent 独立应用发布内置工具", function()
         if work_root then remove_dir(work_root) end
     end)
 
-    local function make_runtime(release_mock, pack_handler)
+    local function make_runtime(release_mock, cmd_handler)
         return {
             config = {
                 workspace_root = work_root,
-                app_builder_addr = "app-builder.skynet-agent-core.svc:18095",
                 timeout_ms = 30000,
             },
             binding = { directory = "proj", project_id = "p1", project_name = "demo" },
@@ -70,13 +70,20 @@ describe("Agent 独立应用发布内置工具", function()
                 return { ok = true, cwd = "/workspace" }
             end,
             run_argv = function(_, argv)
-                if pack_handler then return pack_handler(argv) end
-                local out_name = argv[4]
-                local parent = (project_dir .. "/" .. out_name):match("^(.*)/[^/]+$")
-                if parent then lfs.mkdir(parent) end
-                local f <close> = assert(io.open(project_dir .. "/" .. out_name, "wb"))
-                assert(f:write("fake-tar-gz"))
-                return { exit_code = 0, output = '{"ok":true}' }
+                if cmd_handler then return cmd_handler(argv) end
+                if argv[1] == "git" and argv[2] == "rev-parse" and argv[3] == "--is-inside-work-tree" then
+                    return { exit_code = 0, output = "true\n" }
+                end
+                if argv[1] == "git" and argv[2] == "status" then
+                    return { exit_code = 0, output = "" }
+                end
+                if argv[1] == "git" and argv[2] == "rev-parse" and argv[3] == "--abbrev-ref" then
+                    return { exit_code = 0, output = "main\n" }
+                end
+                if argv[1] == "git" and argv[2] == "rev-parse" and argv[3] == "--verify" then
+                    return { exit_code = 0, output = string.rep("c", 40) .. "\n" }
+                end
+                return { exit_code = 0, output = "" }
             end,
             prepare = function(self, tool, action, run, record)
                 tool.prepare(action, self, run, record)
@@ -89,32 +96,24 @@ describe("Agent 独立应用发布内置工具", function()
         }
     end
 
-    it("deploy_test_app 未立项返回 pending_create；已立项后打包上传并清理临时归档", function()
+    it("deploy_test_app 未立项返回 pending_create；已立项校验工作区干净并提交 40 位 commit_sha 交平台封闭构建", function()
         local calls = {}
         local release_mock = {
-            issue_build_ticket = function(actor, args)
-                calls[#calls + 1] = { "ticket", actor.user_id, args.app_id, args.reset, args.as_admin }
+            build_test_app = function(actor, args)
+                calls[#calls + 1] = { actor.user_id, args.app_id, args.commit_sha, args.reset, args.as_admin }
                 if #calls == 1 then
                     return { ok = true, status = "pending_create", request_id = "req-1", name = "Notes" }
                 end
                 return {
                     ok = true,
-                    status = "ticket_issued",
-                    build_ticket = string.rep("t", 64),
-                    build_id = string.rep("b", 32),
-                }
-            end,
-            upload_to_builder = function(addr, ticket, app_id, archive_path)
-                calls[#calls + 1] = { "upload", addr, ticket, app_id, lfs.attributes(archive_path, "mode"), archive_path }
-                return {
-                    ok = true,
                     status = "running",
                     build_id = string.rep("b", 32),
-                    app_id = app_id,
+                    commit_sha = args.commit_sha,
+                    app_id = args.app_id,
                     name = "Notes",
                     version = "0.1.0",
-                    image = "registry.local/notes:build-1",
-                    image_id = "registry.local/notes@sha256:" .. string.rep("a", 64),
+                    image = "gitea.local:3000/skynet-apps/notes:build-1",
+                    image_id = "gitea.local:3000/skynet-apps/notes@sha256:" .. string.rep("a", 64),
                     test_url = "http://skynet-test-0123456789ab-18788.localhost:18788/#test-ticket=xyz",
                     as_admin = false,
                 }
@@ -151,40 +150,50 @@ describe("Agent 独立应用发布内置工具", function()
         }, {}, {}, rec2)
         assert.is_true(res2.ok)
         assert.are.equal("running", res2.status)
+        assert.are.equal(string.rep("c", 40), res2.commit_sha)
         assert.is_false(res2.as_admin)
         assert.is_truthy(res2.test_url:find("skynet%-test%-"))
-        assert.are.equal("file", calls[3][5])
-        -- 临时打包文件应写入硬排除目录 .skynet-tasks/ 并在上传完成后自动删除，不污染工作区快照
-        assert.is_nil(lfs.attributes(project_dir .. "/.skynet-pack-" .. string.rep("b", 32) .. ".tar.gz"))
-        assert.is_nil(lfs.attributes(project_dir .. "/.skynet-tasks/.skynet-pack-" .. string.rep("b", 32) .. ".tar.gz"))
-        assert.is_truthy(calls[3][4])
-        assert.is_truthy(calls[3][6]:find("/%.skynet%-tasks/%.skynet%-pack%-"))
-        -- deploy_test_app 必须经过独立权限裁判审查
         assert.are.equal(2, #judge_calls)
         assert.are.equal("deploy_test_app", judge_calls[1].name)
-        assert.are.equal("deploy_test_app", judge_calls[2].name)
+
+        -- 工作区脏时直接拒绝，不发起平台构建
+        local dirty_tools = Tools:new({
+            tool_registry = registry,
+            workspace = "/workspace",
+            tools = {},
+            permission = {},
+            runtime = make_runtime(release_mock, function(argv)
+                if argv[1] == "git" and argv[2] == "rev-parse" and argv[3] == "--is-inside-work-tree" then
+                    return { exit_code = 0, output = "true\n" }
+                end
+                if argv[1] == "git" and argv[2] == "status" then
+                    return { exit_code = 0, output = " M server/VERSION\n" }
+                end
+                return { exit_code = 0, output = "" }
+            end),
+        }, {})
+        local dirty_res = dirty_tools:execute({
+            id = "c-dirty",
+            name = "deploy_test_app",
+            arguments = cjson.encode({ app_id = "notes" }),
+        }, {}, {}, { id = "c-dirty", name = "deploy_test_app" })
+        assert.is_false(dirty_res.ok)
+        assert.matches("未提交改动", dirty_res.error)
     end)
 
-    it("deploy_test_app 与 submit_release 受权限裁判拦截保护，并透传 pending_test_quota", function()
+    it("deploy_test_app 与 submit_release 受权限裁判拦截保护，透传 pending_test_quota、needs_test_settings 与 480s 超时提示", function()
         local called_backend = false
+        local next_build_res = {
+            ok = true,
+            status = "pending_test_quota",
+            request_id = "quota-1",
+            message = "超出测试槽资源基线",
+            requested = { max_memory_mib = 1024, allow_egress = true, allow_volume = false },
+        }
         local release_mock = {
-            issue_build_ticket = function()
+            build_test_app = function()
                 called_backend = true
-                return {
-                    ok = true,
-                    status = "ticket_issued",
-                    build_ticket = string.rep("q", 64),
-                    build_id = string.rep("d", 32),
-                }
-            end,
-            upload_to_builder = function()
-                return {
-                    ok = true,
-                    status = "pending_test_quota",
-                    request_id = "quota-1",
-                    message = "超出测试槽资源基线",
-                    requested = { max_memory_mib = 1024, allow_egress = true, allow_volume = false },
-                }
+                return next_build_res
             end,
             submit_release = function()
                 called_backend = true
@@ -232,14 +241,12 @@ describe("Agent 独立应用发布内置工具", function()
         assert.are.equal("pending_test_quota", quota_res.status)
         assert.are.equal("quota-1", quota_res.request_id)
 
-        release_mock.upload_to_builder = function()
-            return {
-                ok = true,
-                status = "needs_test_settings",
-                missing_keys = { "API_KEY" },
-                message = "测试槽缺少必填参数",
-            }
-        end
+        next_build_res = {
+            ok = true,
+            status = "needs_test_settings",
+            missing_keys = { "API_KEY" },
+            message = "测试槽缺少必填参数",
+        }
         local settings_res = tools:execute({
             id = "d4",
             name = "deploy_test_app",
@@ -248,6 +255,15 @@ describe("Agent 独立应用发布内置工具", function()
         assert.is_true(settings_res.ok)
         assert.are.equal("needs_test_settings", settings_res.status)
         assert.same({ "API_KEY" }, settings_res.missing_keys)
+
+        next_build_res = { ok = false, timeout = true, error = "等待应用中心响应超时" }
+        local timeout_res = tools:execute({
+            id = "d5",
+            name = "deploy_test_app",
+            arguments = cjson.encode({ app_id = "notes" }),
+        }, {}, {}, { id = "d5", name = "deploy_test_app" })
+        assert.is_false(timeout_res.ok)
+        assert.matches("480 秒", timeout_res.error)
     end)
 
     it("get_test_logs 与 submit_release 正常调用且 get_test_logs 免审支持并发", function()
@@ -484,10 +500,8 @@ describe("Agent 独立应用发布内置工具", function()
                     return 0, { ok = true, status = "pending_create", request_id = "req-99" }
                 end,
             },
-            error_code = { succ = 0 },
-            ["helper.dns"] = {},
+            error_code = { succ = 0, timeout = 18 },
             ["platform.nodes"] = {},
-            ["platform.builder_wire"] = { MAX_ARCHIVE_BYTES = 64 * 1024 * 1024 },
             ["etc.cfg"] = {
                 application = {
                     id = "agent",
@@ -497,32 +511,39 @@ describe("Agent 独立应用发布内置工具", function()
         })
         local ok, err = pcall(function()
             local Client = require("agent.tools.app_release_client")
-            local res = Client.issue_build_ticket(
+            local res = Client.build_test_app(
                 { user_id = "u-1", username = "dev" },
-                { app_id = "memo", name = "云端便签", description = "测试" }
+                { app_id = "memo", commit_sha = string.rep("f", 40), name = "云端便签", description = "测试" }
             )
             assert.is_true(res.ok)
             assert.are.equal("pending_create", res.status)
             assert.are.equal("center", captured.peer)
             assert.are.equal("@center", captured.proxy_name)
-            assert.are.equal("platform_issue_build_ticket", captured.command)
+            assert.are.equal("platform_build_test_app", captured.command)
+            assert.are.equal(48000, captured.ticks)
             assert.are.equal("agent", captured.caller_app_id)
             assert.are.equal(string.rep("a", 64), captured.caller_key)
             assert.are.equal("memo", captured.args.app_id)
 
+            Client.get_app_repo({ user_id = "u-1", username = "dev" }, { app_id = "memo", create_if_missing = true })
+            assert.are.equal("platform_get_app_repo", captured.command)
+            assert.is_true(captured.args.create_if_missing)
+
             Client.prepare_ai_review({ user_id = "u-1", username = "dev" }, { app_id = "memo" })
             assert.are.equal("platform_prepare_ai_review", captured.command)
-            assert.are.equal(7500, captured.ticks)
+            assert.are.equal(3000, captured.ticks)
 
             Client.save_ai_review({ user_id = "u-1", username = "dev" }, {
                 app_id = "memo",
                 image_id = "img@sha256:" .. string.rep("1", 64),
+                commit_sha = string.rep("f", 40),
                 reviewed_name = "云端便签",
                 ai_review = { status = "completed", verdict = "pass" },
             })
             assert.are.equal("platform_save_ai_review", captured.command)
             assert.are.equal(3000, captured.ticks)
             assert.are.equal("云端便签", captured.args.reviewed_name)
+            assert.are.equal(string.rep("f", 40), captured.args.commit_sha)
 
             Client.submit_release({ user_id = "u-1", username = "dev" }, {
                 app_id = "memo",
@@ -535,7 +556,7 @@ describe("Agent 独立应用发布内置工具", function()
         assert.is_true(ok, tostring(err))
     end)
 
-    it("deploy_test_app 使用 agent_filesystem 防护符号链接目录与符号链接归档", function()
+    it("app_repo 空仓直接 git init -b main，并通过 agent_filesystem 防护符号链接目录攻击", function()
         local outside = os.tmpname()
         os.remove(outside)
         assert(lfs.mkdir(outside))
@@ -546,61 +567,65 @@ describe("Agent 独立应用发布内置工具", function()
         end
 
         local ok, err = pcall(function()
-            local registry = Tools.discover({ "agent.tools.buildin.deploy_test_app" })
-            local upload_called = false
+            local registry = Tools.discover({ "agent.tools.buildin.app_repo" })
             local release_mock = {
-                issue_build_ticket = function()
+                get_app_repo = function()
                     return {
                         ok = true,
-                        status = "ticket_issued",
-                        build_ticket = string.rep("s", 64),
-                        build_id = string.rep("e", 32),
+                        status = "ready",
+                        repo_url = "http://gitea.local:3000/skynet-apps/notes.git",
+                        git_username = "bot-1-notes",
+                        git_token = "tok",
                     }
-                end,
-                upload_to_builder = function()
-                    upload_called = true
-                    return { ok = true, status = "running" }
                 end,
             }
 
-            -- 1. .skynet-tasks 被掉包为指向工作区外的软链接：mkdir_in_root (O_NOFOLLOW) 必须直接拒绝
-            assert(lfs.link(outside, project_dir .. "/.skynet-tasks", true))
+            -- 1. 远端空仓库 clone -> 直接沙盒 git init -b main（不生成空 bundle）
+            local ran_cmds = {}
+            local rt_empty = make_runtime(release_mock, function(argv)
+                ran_cmds[#ran_cmds + 1] = table.concat(argv, " ")
+                return { exit_code = 0, output = "" }
+            end)
+            rt_empty.git_sync = {
+                fetch_bundle_to_workspace = function()
+                    return { empty = true }
+                end,
+            }
+            local tools_empty = Tools:new({
+                tool_registry = registry,
+                workspace = "/workspace",
+                tools = {},
+                permission = {},
+                runtime = rt_empty,
+            }, {})
+            local res_empty = tools_empty:execute({
+                id = "empty-clone",
+                name = "app_repo",
+                arguments = cjson.encode({ action = "clone", app_id = "notes" }),
+            }, {}, {}, { id = "empty-clone", name = "app_repo" })
+            assert.is_true(res_empty.ok)
+            assert.is_true(res_empty.empty)
+            assert.same({ "git init -b main" }, ran_cmds)
+
+            -- 2. .skynet-tasks 被掉包为指向工作区外的软链接：mkdir_in_root (O_NOFOLLOW) 必须直接拒绝且目标文件完好
+            local rm_tasks = project_dir .. "/.skynet-tasks"
+            pcall(lfs.rmdir, rm_tasks)
+            assert(lfs.link(outside, rm_tasks, true))
             local tools1 = Tools:new({
                 tool_registry = registry,
                 workspace = "/workspace",
                 tools = {},
                 permission = {},
-                runtime = make_runtime(release_mock),
+                runtime = rt_empty,
             }, {})
             local res1 = tools1:execute({
                 id = "sym1",
-                name = "deploy_test_app",
-                arguments = cjson.encode({ app_id = "notes", name = "Notes" }),
-            }, {}, {}, { id = "sym1", name = "deploy_test_app" })
+                name = "app_repo",
+                arguments = cjson.encode({ action = "push", app_id = "notes" }),
+            }, {}, {}, { id = "sym1", name = "app_repo" })
             assert.is_false(res1.ok)
-            assert.is_false(upload_called)
-            assert(os.remove(project_dir .. "/.skynet-tasks"))
-
-            -- 2. 打包产物被替换为指向外部文件的软链接：open_read (O_NOFOLLOW) 必须拒绝，不调用上传
-            local tools2 = Tools:new({
-                tool_registry = registry,
-                workspace = "/workspace",
-                tools = {},
-                permission = {},
-                runtime = make_runtime(release_mock, function(argv)
-                    local out_name = argv[4]
-                    assert(lfs.link(secret, project_dir .. "/" .. out_name, true))
-                    return { exit_code = 0, output = '{"ok":true}' }
-                end),
-            }, {})
-            local res2 = tools2:execute({
-                id = "sym2",
-                name = "deploy_test_app",
-                arguments = cjson.encode({ app_id = "notes", name = "Notes" }),
-            }, {}, {}, { id = "sym2", name = "deploy_test_app" })
-            assert.is_false(res2.ok)
-            assert.is_false(upload_called)
-            assert.are.equal("file", lfs.symlinkattributes(secret, "mode"))
+            assert.are.equal("outside-secret", assert(io.open(secret, "rb")):read("a"))
+            assert(os.remove(rm_tasks))
         end)
 
         pcall(os.remove, secret)

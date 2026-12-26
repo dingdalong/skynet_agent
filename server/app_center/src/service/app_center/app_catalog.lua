@@ -55,7 +55,7 @@ local function normalize_exception_note(note)
     return note
 end
 
-local function sanitize_ai_review(raw, image_id)
+local function sanitize_ai_review(raw, image_id, commit_sha)
     assert(type(raw) == "table", "AI 审查报告格式无效")
     assert(type(image_id) == "string" and image_id:find("@sha256:", 1, true), "AI 审查镜像摘要无效")
     local status = raw.status
@@ -67,6 +67,13 @@ local function sanitize_ai_review(raw, image_id)
         image_id = image_id,
         reviewed_at = os.time(),
     }
+    local norm_sha = (type(commit_sha) == "string" and #commit_sha == 40 and commit_sha:match("^[0-9a-f]+$") and commit_sha)
+        or
+        (type(raw.commit_sha) == "string" and #raw.commit_sha == 40 and raw.commit_sha:match("^[0-9a-f]+$") and raw.commit_sha)
+        or nil
+    if norm_sha then
+        clean.commit_sha = norm_sha
+    end
     if raw.reviewer_model ~= nil and raw.reviewer_model ~= "" then
         assert(valid_utf8_bytes(raw.reviewer_model, 1, 256, false), "AI 审查模型标识无效")
         clean.reviewer_model = raw.reviewer_model
@@ -704,17 +711,24 @@ function AppCatalog.apply_test_build(center, id, report, packaged, opts)
         doc.test_settings_revision = (doc.test_settings_revision or 0) + 1
     end
     local prev_reset = doc.test_slot and doc.test_slot.reset_revision or 0
-    -- 仅当同摘要且应用名称完全未变时继承当前测试槽已有 AI 审查报告；改名重部署正常放行，但不继承旧报告。
+    local prev_image_id = doc.test_slot and doc.test_slot.image_id or nil
+    local prev_image = doc.test_slot and doc.test_slot.image or nil
+    local report_sha = (type(report.commit_sha) == "string" and #report.commit_sha == 40
+        and report.commit_sha:match("^[0-9a-f]+$")) and report.commit_sha or nil
+    -- 仅当 (commit_sha, image_id, reviewed_name) 三元组完全未变时继承当前测试槽已有 AI 审查报告；改名或换提交不继承旧报告。
     local inherited_ai_review
     if type(doc.test_slot) == "table"
         and doc.test_slot.image_id == packaged.image_id
+        and (doc.test_slot.commit_sha or "") == (report_sha or "")
         and (doc.test_slot.name or doc.name or id) == name
         and type(doc.test_slot.ai_review) == "table"
-        and doc.test_slot.ai_review.image_id == packaged.image_id then
+        and doc.test_slot.ai_review.image_id == packaged.image_id
+        and (not report_sha or doc.test_slot.ai_review.commit_sha == report_sha) then
         inherited_ai_review = table.deep_copy(doc.test_slot.ai_review)
     end
     doc.test_slot = {
         build_id = report.build_id,
+        commit_sha = report_sha,
         name = name,
         image = report.image,
         image_id = packaged.image_id,
@@ -730,7 +744,9 @@ function AppCatalog.apply_test_build(center, id, report, packaged, opts)
     doc.test_desired = #missing_required == 0
     doc.name = doc.name or name
     save(center, doc)
-    return doc.test_slot, nil, (#missing_required > 0 and missing_required or nil)
+    local replaced_id = (prev_image_id and prev_image_id ~= packaged.image_id) and prev_image_id or nil
+    local replaced_image = replaced_id and prev_image or nil
+    return doc.test_slot, nil, (#missing_required > 0 and missing_required or nil), replaced_id, replaced_image
 end
 
 ---配置隔离测试槽的独立运行参数（与正式槽 settings 彻底隔离），满足全部必填参数后自动拉起或重启测试槽。
@@ -761,6 +777,8 @@ end
 ---@param id string
 function AppCatalog.purge_test_slot(center, id)
     local doc = table.deep_copy(assert(center.documents[id], "应用未登记"))
+    local old_image_id = doc.test_slot and doc.test_slot.image_id or nil
+    local old_image = doc.test_slot and doc.test_slot.image or nil
     if doc.test_database then
         local revoke_code = rpc.call_no_timeout(".database", "revoke", doc.test_database.name)
         if revoke_code ~= error_code.succ then retryable_error("测试库账号撤销未完成，请重试") end
@@ -771,12 +789,13 @@ function AppCatalog.purge_test_slot(center, id)
     doc.test_slot, doc.test_desired, doc.test_registration_key = nil, nil, nil
     doc.test_settings, doc.test_secret_keys, doc.test_settings_revision = nil, nil, nil
     save(center, doc)
+    return old_image_id, old_image
 end
 
----保存测试槽不可变镜像对应的 AI 辅助审查报告（同镜像已 completed 时不覆盖直接返回库版）。
+---保存测试槽不可变镜像对应的 AI 辅助审查报告（同 (commit_sha, image_id, reviewed_name) 已 completed 时不覆盖直接返回库版）。
 ---@param center app_center.Service
 ---@param id string
----@param args { image_id: string, reviewed_name: string, ai_review: table }
+---@param args { image_id: string, commit_sha?: string, reviewed_name: string, ai_review: table }
 ---@return table report
 ---@return boolean saved
 function AppCatalog.save_ai_review(center, id, args)
@@ -790,6 +809,10 @@ function AppCatalog.save_ai_review(center, id, args)
     local slot = assert(doc.test_slot, "当前没有已部署的测试槽")
     assert(type(args.image_id) == "string" and slot.image_id == args.image_id,
         "测试槽镜像已变更，本次 AI 审查结果已过期")
+    if type(slot.commit_sha) == "string" and slot.commit_sha ~= "" then
+        assert(args.commit_sha == nil or args.commit_sha == slot.commit_sha,
+            "测试槽提交版本已变更，本次 AI 审查结果已过期")
+    end
     local current_name = slot.name or doc.name or id
     assert(type(args.reviewed_name) == "string" and current_name == args.reviewed_name,
         "测试槽应用名称已变更，本次 AI 审查结果已过期")
@@ -797,10 +820,11 @@ function AppCatalog.save_ai_review(center, id, args)
         "该镜像已提交待审，审查结果随申请冻结；如需重审请等待管理员驳回")
     if type(slot.ai_review) == "table"
         and slot.ai_review.image_id == args.image_id
+        and (not slot.commit_sha or slot.ai_review.commit_sha == slot.commit_sha)
         and slot.ai_review.status == enum.ai_review_status.completed then
         return table.deep_copy(slot.ai_review), false
     end
-    local clean = sanitize_ai_review(args.ai_review, args.image_id)
+    local clean = sanitize_ai_review(args.ai_review, args.image_id, slot.commit_sha or args.commit_sha)
     slot.ai_review = clean
     if clean.status == enum.ai_review_status.completed and clean.verdict == enum.ai_review_verdict.block then
         doc.block_image_count = (math.tointeger(doc.block_image_count) or 0) + 1
@@ -832,13 +856,15 @@ function AppCatalog.submit_release(center, id, args)
     if slot.client ~= nil then
         StoreMeta.assert_release_ready(slot.client)
     end
-    assert(type(slot.ai_review) == "table" and slot.ai_review.image_id == slot.image_id,
+    assert(type(slot.ai_review) == "table" and slot.ai_review.image_id == slot.image_id
+        and (not slot.commit_sha or slot.ai_review.commit_sha == slot.commit_sha),
         "提交正式发布前必须先对当前测试槽镜像完成上架前 AI 辅助审查（ai_review_release）")
     local exception_note = normalize_exception_note(type(args) == "table" and args.exception_note or nil)
     local ai_review = table.deep_copy(slot.ai_review)
     local block_count = math.tointeger(doc.block_image_count) or 0
     local candidate = {
         name = name,
+        commit_sha = slot.commit_sha,
         image = slot.image,
         image_id = slot.image_id,
         client = slot.client and table.deep_copy(slot.client) or nil,
@@ -871,7 +897,10 @@ function AppCatalog.review(center, id, args, reviewer)
     if AppCatalog.has_pending_removal(doc) then retryable_error("下架清理未完成，请重试") end
     local pending = doc.pending
     local audit_entry
+    local prune_image_id, prune_image
     if accepted then
+        local prev_approved_id = doc.approved and doc.approved.image_id or nil
+        local prev_approved_image = doc.approved and doc.approved.image or nil
         if pending.client ~= nil then
             StoreMeta.assert_release_ready(pending.client)
         end
@@ -930,10 +959,15 @@ function AppCatalog.review(center, id, args, reviewer)
         approved_version.exception_note = nil
         approved_version.block_count = nil
         approved_version.override_risk = nil
+        approved_version.ai_review_verdict = ai_review.verdict
+        approved_version.ai_review_override_risk = override_risk == true or nil
         local deducted = math.max(0,
             (math.tointeger(doc.block_image_count) or 0) - (math.tointeger(pending.block_count) or 0))
         doc.block_image_count = deducted > 0 and deducted or nil
         doc.approved, doc.removed, doc.pending = approved_version, nil, nil
+        if prev_approved_id and prev_approved_id ~= pending.image_id then
+            prune_image_id, prune_image = prev_approved_id, prev_approved_image
+        end
         if override_risk then
             audit_entry = {
                 request_id = pending.request_id,
@@ -948,6 +982,7 @@ function AppCatalog.review(center, id, args, reviewer)
             local code = rpc.call_no_timeout(".database", "revoke", "app_" .. pending.request_id)
             if code ~= error_code.succ then retryable_error("清理应用数据库账号未完成，请重试") end
         end
+        prune_image_id, prune_image = pending.image_id, pending.image
         doc.last = decision(pending, false, reviewer)
         doc.pending = nil
     end
@@ -959,6 +994,7 @@ function AppCatalog.review(center, id, args, reviewer)
             tostring(audit_entry.image_id or ""), tostring(audit_entry.ai_status or ""),
             tostring(audit_entry.ai_verdict or ""), audit_entry.block_count)
     end
+    return prune_image_id, prune_image
 end
 
 function AppCatalog.set_settings(center, id, inputs)

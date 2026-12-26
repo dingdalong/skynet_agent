@@ -112,18 +112,21 @@ function Schema.env(loader)
     local center_addr = loader.cluster_peer("APP_CENTER_ADDR", "APP_CENTER_PORT")
     local gateway_cluster_addr = loader.cluster_peer("GATEWAY_CLUSTER_ADDR", "GATEWAY_CLUSTER_PORT")
     local sandbox_cluster_addr = loader.cluster_peer("SANDBOX_MANAGER_CLUSTER_ADDR", "SANDBOX_MANAGER_CLUSTER_PORT")
+    local builder_cluster_addr = loader.cluster_peer("APP_BUILDER_CLUSTER_ADDR", "APP_BUILDER_CLUSTER_PORT")
     local key_file = loader.env("CLUSTER_KEY_FILE")
-    if bind_host or center_port or center_addr or gateway_cluster_addr or sandbox_cluster_addr or key_file then
+    if bind_host or center_port or center_addr or gateway_cluster_addr or sandbox_cluster_addr
+        or builder_cluster_addr or key_file then
         env.cluster = {
             bind_host = bind_host,
             port = center_port and (tonumber(center_port) or center_port) or nil,
             key_file = key_file,
         }
-        if center_addr or gateway_cluster_addr or sandbox_cluster_addr then
+        if center_addr or gateway_cluster_addr or sandbox_cluster_addr or builder_cluster_addr then
             env.cluster.peers = {
                 center = center_addr,
                 gateway = gateway_cluster_addr,
                 sandbox_manager = sandbox_cluster_addr,
+                app_builder = builder_cluster_addr,
             }
         end
     end
@@ -132,7 +135,6 @@ function Schema.env(loader)
     local core_namespace = loader.env("CORE_NAMESPACE")
     local apps_namespace = loader.env("APPS_NAMESPACE")
     local sandbox_addr = loader.cluster_peer("SANDBOX_MANAGER_ADDR", "SANDBOX_MANAGER_PORT")
-    local builder_addr = loader.cluster_peer("APP_BUILDER_ADDR", "APP_BUILDER_PORT")
     local platform_web_target = loader.env("PLATFORM_WEB_TARGET")
     local web_entry_port = loader.env("WEB_ENTRY_PORT")
     local deployer = loader.env("APP_DEPLOYER")
@@ -155,7 +157,7 @@ function Schema.env(loader)
         gitea_cidrs = gitea_dir_cidrs
     end
     local platform_apps = env_json_array(loader, "APP_CENTER_PLATFORM_APPS")
-    if package_root or project or core_namespace or apps_namespace or sandbox_addr or builder_addr
+    if package_root or project or core_namespace or apps_namespace or sandbox_addr
         or platform_web_target or web_entry_port or deployer
         or crane_insecure ~= nil or crane_platform or storage_class or volume_access_mode or volume_size
         or deploy_mode or mongo_cidrs ~= nil or gitea_cidrs ~= nil or gitea_cfg ~= nil
@@ -166,7 +168,6 @@ function Schema.env(loader)
             core_namespace = core_namespace,
             apps_namespace = apps_namespace,
             sandbox_manager_addr = sandbox_addr,
-            app_builder_addr = builder_addr,
             platform_web_target = platform_web_target,
             web_entry_port = web_entry_port and (tonumber(web_entry_port) or web_entry_port) or nil,
             deployer = deployer,
@@ -199,8 +200,9 @@ function Schema.normalize(config)
         if center.platform_web_target == nil or center.platform_web_target == "" then
             center.platform_web_target = "web-client." .. center.core_namespace .. ".svc.cluster.local:" .. port
         end
-        if center.app_builder_addr == nil or center.app_builder_addr == "" then
-            center.app_builder_addr = "app-builder." .. center.core_namespace .. ".svc.cluster.local:18095"
+        if type(config.cluster) == "table" and type(config.cluster.peers) == "table"
+            and (config.cluster.peers.app_builder == nil or config.cluster.peers.app_builder == "") then
+            config.cluster.peers.app_builder = "app-builder." .. center.core_namespace .. ".svc:18096"
         end
         if center.deploy_mode == nil or center.deploy_mode == "" then
             center.deploy_mode = "local"
@@ -239,7 +241,6 @@ function Schema.validate(config, loader)
     valid_namespace(center.core_namespace, "app_center.core_namespace", loader)
     valid_namespace(center.apps_namespace, "app_center.apps_namespace", loader)
     loader.endpoint_field(center.sandbox_manager_addr, "app_center.sandbox_manager_addr")
-    loader.endpoint_field(center.app_builder_addr, "app_center.app_builder_addr")
     loader.endpoint_field(center.platform_web_target, "app_center.platform_web_target")
     loader.integer_field(center.web_entry_port, "app_center.web_entry_port", 1, 65535)
     loader.string_field(center.deployer, "app_center.deployer")

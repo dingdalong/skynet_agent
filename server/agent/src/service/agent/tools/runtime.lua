@@ -661,8 +661,17 @@ function Runtime:release_client()
 end
 
 function Runtime:review_release(prepared, run)
+    local effective = prepared
+    if type(prepared) == "table" and prepared.files == nil and type(prepared.repo_url) == "string" then
+        local git_source = require("agent.review_git_source")
+        local collected = git_source.collect(prepared, { skynet = skynet })
+        effective = table.copy(prepared)
+        effective.files = collected.files
+        effective.skipped_file_count = collected.skipped_file_count
+        effective.skipped_files = collected.skipped_files
+    end
     local provider = self.owner and self.owner.owner and self.owner.owner.model_provider or nil
-    return require("agent.ai_review").run(prepared, {
+    return require("agent.ai_review").run(effective, {
         run = run,
         templates = self.prompt_templates,
         provider = provider,

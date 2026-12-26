@@ -24,7 +24,8 @@ const root = repository
     ? resolve(repository) + sep
     : fileURLToPath(new URL("../../", import.meta.url));
 const protocolRoot = `${root}common/proto`;
-const project = `skynet-test-${randomUUID().slice(0, 8)}`;
+const project =
+    process.env.APP_PROJECT || `skynet-test-${randomUUID().slice(0, 8)}`;
 const coreNs = `${project}-core`;
 const appsNs = `${project}-apps`;
 const registry = process.env.REGISTRY || "registry.skynet-registry.svc:15000";
@@ -40,8 +41,9 @@ console.error(
 const appHash = (id) =>
     createHash("sha256").update(id).digest("hex").slice(0, 12);
 
+const envGiteaPort = Number(process.env.GITEA_REGISTRY_ENTRY_PORT || 0);
 const ports = await Promise.all(
-    Array.from({ length: 3 }, async () => {
+    Array.from({ length: envGiteaPort > 0 ? 2 : 3 }, async () => {
         for (;;) {
             const server = createServer().listen(
                 randomInt(20000, 32000),
@@ -56,9 +58,10 @@ const ports = await Promise.all(
         }
     }),
 );
-const [gatewayPort, webPort, giteaRegistryPort] = ports.map(
-    (server) => server.address().port,
-);
+const allocatedPorts = ports.map((server) => server.address().port);
+const gatewayPort = allocatedPorts[0];
+const webPort = allocatedPorts[1];
+const giteaRegistryPort = envGiteaPort > 0 ? envGiteaPort : allocatedPorts[2];
 await Promise.all(
     ports.map((server) => new Promise((done) => server.close(done))),
 );
@@ -118,6 +121,56 @@ const mongo = async (script) =>
     `,
         )
     ).stdout.trim();
+
+let cachedGiteaAdmin = null;
+const getGiteaAdmin = async () => {
+    if (cachedGiteaAdmin) return cachedGiteaAdmin;
+    const raw = JSON.parse(
+        (
+            await kctl(
+                "-n",
+                coreNs,
+                "get",
+                "secret",
+                "skynet-gitea-admin",
+                "-o",
+                "json",
+            )
+        ).stdout,
+    );
+    const dec = (k) =>
+        Buffer.from(raw.data?.[k] ?? "", "base64")
+            .toString("utf8")
+            .trim();
+    cachedGiteaAdmin = {
+        username: dec("username"),
+        password: dec("password"),
+        org: dec("org") || "skynet-apps",
+    };
+    return cachedGiteaAdmin;
+};
+const giteaApi = async (method, apiPath) => {
+    const { username, password } = await getGiteaAdmin();
+    const auth = Buffer.from(`${username}:${password}`).toString("base64");
+    const res = await fetch(
+        `http://127.0.0.1:${giteaRegistryPort}/api/v1${apiPath}`,
+        {
+            method,
+            headers: {
+                Authorization: `Basic ${auth}`,
+                Accept: "application/json",
+            },
+        },
+    );
+    const text = await res.text();
+    let json = null;
+    try {
+        json = text ? JSON.parse(text) : null;
+    } catch {
+        json = null;
+    }
+    return { status: res.status, text, json };
+};
 
 async function until(check, label, timeoutMs = 90_000) {
     const deadline = Date.now() + timeoutMs;
@@ -620,52 +673,340 @@ try {
         },
     ];
 
-    // 3b. 真实阶段三b 构建/测试槽/晋升发布工具链辅助函数（零外部镜像导入，完全走平台构建器与控制面 RPC）。
+    // 3b. 真实阶段三 Git 裸仓同步 + 单向零管理员凭据封闭构建 + 裸仓直读 AI 审查工具链辅助函数。
     const echoFixtureDir = `${root}server/platform_sdk/tests/fixtures/echo`;
-    const packEchoBundle = async ({
+    const echoProtoBuf = await readFile(join(echoFixtureDir, "echo.proto"));
+    const echoInitBuf = await readFile(join(echoFixtureDir, "init.lua"));
+    const echoDefaultDeploy = await readFile(
+        join(echoFixtureDir, "deploy.json"),
+        "utf8",
+    );
+
+    const buildEchoClientSource = ({
         version = "1.0.0",
-        deployJson,
-        clientDir,
-        mutateBundleDir,
+        description = `K8s Web 端动态验收 ${version}`,
+        permissions = ["storage", "gateway"],
+        networkOrigins = [],
+        store = {
+            category: "utilities",
+            introduction: "",
+            releaseNotes: "",
+            icon: "",
+            screenshots: [],
+        },
+        storeAssets = {},
+        extraFiles = {},
+        invalidView = false,
     } = {}) => {
-        const tmp = await mkdtemp(join(tmpdir(), "skynet-echo-bundle-"));
-        const stage = join(tmp, "bundle");
-        const archive = join(tmp, "bundle.tar.gz");
-        try {
-            await mkdir(join(stage, "proto"), { recursive: true });
-            await mkdir(join(stage, "src/service/echo"), { recursive: true });
-            const deployContent =
-                deployJson ??
-                (await readFile(join(echoFixtureDir, "deploy.json"), "utf8"));
-            await writeFile(join(stage, "deploy.json"), deployContent, "utf8");
-            await writeFile(join(stage, "VERSION"), `${version}\n`, "utf8");
-            await cp(
-                join(echoFixtureDir, "echo.proto"),
-                join(stage, "proto/echo.proto"),
-            );
-            await cp(
-                join(echoFixtureDir, "init.lua"),
-                join(stage, "src/service/echo/init.lua"),
-            );
-            if (clientDir) {
-                await cp(clientDir, join(stage, "client"), { recursive: true });
+        const manifest = {
+            schemaVersion: 1,
+            minimumHostVersion: 1,
+            stateVersion: 1,
+            id: "echo",
+            name: "Echo",
+            version,
+            description,
+            store,
+            permissions,
+            networkOrigins,
+            actions: {},
+        };
+        const indexHtml = `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Echo</title>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="./src/view.tsx"></script>
+</body>
+</html>
+`;
+        const runtimeTs = `import { defineApp } from "@skynet/app-runtime";
+import { createCodec, gatewayMaxMessageBytes } from "@skynet/app-sdk/protocol";
+import schema from "./protocol.json";
+
+const APP_ID = "echo";
+const { encodeBody, decodeBody } = createCodec([
+    { id: APP_ID, schema, namespace: "skynet.agent.v1" },
+]);
+
+export interface AppState {
+    count: number;
+    reply: string;
+    notification: string;
+    online: boolean;
+    error: string;
+}
+
+export default defineApp<AppState>({
+    initialState: () => ({
+        count: 0,
+        reply: "",
+        notification: "",
+        online: false,
+        error: "",
+    }),
+    reduce: (state, command) => {
+        if (command.type === "$gateway") {
+            const payload = command.payload as Record<string, unknown> | null;
+            if (payload?.kind === "status") {
+                return {
+                    state: { ...state, online: payload.status === "online" },
+                };
             }
-            if (mutateBundleDir) {
-                await mutateBundleDir(stage);
+            if (
+                payload?.kind === "notification" &&
+                typeof payload.data === "string"
+            ) {
+                const decoded = decodeBody(APP_ID, 3, payload.data);
+                if (decoded.name === "EchoRepeatedNtf") {
+                    const item = decoded.body.item as
+                        | Record<string, unknown>
+                        | undefined;
+                    return {
+                        state: {
+                            ...state,
+                            notification: \`ntf:\${String(item?.echo_value ?? "")}\`,
+                        },
+                    };
+                }
             }
-            await run("tar", ["-czf", archive, "-C", stage, "."], options);
-            return await readFile(archive);
-        } finally {
-            await rm(tmp, { recursive: true, force: true });
+            return { state };
         }
+        if (command.type === "send") {
+            const next = state.count + 1;
+            const marker = \`echo-web-\${next}\`;
+            const data = encodeBody(
+                "EchoRepeatReq",
+                { item: { echo_value: marker } },
+                APP_ID,
+                gatewayMaxMessageBytes,
+            );
+            return {
+                state: { ...state, error: "" },
+                effects: [
+                    {
+                        id: \`echo-\${next}\`,
+                        kind: "gateway.request",
+                        input: { data },
+                    },
+                ],
+            };
+        }
+        if (command.type === "$effect") {
+            const payload = command.payload as Record<string, unknown> | null;
+            if (payload?.error) {
+                return { state: { ...state, error: String(payload.error) } };
+            }
+            const value = payload?.value as Record<string, unknown> | null;
+            if (typeof value?.data === "string") {
+                const decoded = decodeBody(APP_ID, 2, value.data);
+                if (decoded.name === "EchoRepeatRes") {
+                    const item = decoded.body.item as
+                        | Record<string, unknown>
+                        | undefined;
+                    return {
+                        state: {
+                            ...state,
+                            count: state.count + 1,
+                            reply: \`reply:\${String(item?.echo_value ?? "")}\`,
+                        },
+                    };
+                }
+            }
+        }
+        return { state };
+    },
+});
+`;
+        const viewTsx = invalidView
+            ? `import { createRoot } from "react-dom/client";
+import { AppBoundary } from "@skynet/app-sdk/react";
+function Bad() { return <div>raw-tag-disallowed</div>; }
+createRoot(document.getElementById("root")!).render(<AppBoundary><Bad /></AppBoundary>);
+`
+            : `import { useCallback, useState } from "react";
+import { createRoot } from "react-dom/client";
+import {
+    Button,
+    Center,
+    EmptyState,
+    Heading,
+    Layout,
+    LayoutContent,
+    LayoutHeader,
+    Spinner,
+    Text,
+    VStack,
+} from "@astryxdesign/core";
+import { app } from "@skynet/app-sdk";
+import { AppBoundary, useAppSnapshot } from "@skynet/app-sdk/react";
+import type { AppState } from "./runtime";
+
+const APP_VERSION = ${JSON.stringify(version)};
+
+function App() {
+    const snapshot = useAppSnapshot<AppState>();
+    const [commandError, setCommandError] = useState("");
+    const state = snapshot?.state;
+
+    const sendEcho = useCallback(() => {
+        setCommandError("");
+        void app.command("send").catch((error: unknown) => {
+            setCommandError(
+                error instanceof Error ? error.message : String(error),
+            );
+        });
+    }, []);
+
+    if (!snapshot) {
+        return (
+            <Center axis="both" height="100dvh" padding={6}>
+                <Spinner label="正在载入 Echo…" />
+            </Center>
+        );
+    }
+
+    if (snapshot.error || !state) {
+        return (
+            <Center axis="both" height="100dvh" padding={6}>
+                <EmptyState
+                    headingLevel={2}
+                    title="应用暂时不可用"
+                    description={snapshot.error || "应用运行时未返回有效状态。"}
+                    actions={
+                        <Button
+                            label="重新载入"
+                            variant="primary"
+                            onClick={() => location.reload()}
+                        />
+                    }
+                />
+            </Center>
+        );
+    }
+
+    const errorMessage = commandError || state.error;
+
+    return (
+        <Layout
+            height="fill"
+            contentWidth="40rem"
+            header={
+                <LayoutHeader hasDivider padding={4}>
+                    <Heading level={1}>{\`Echo \${APP_VERSION}\`}</Heading>
+                </LayoutHeader>
+            }
+            content={
+                <LayoutContent isScrollable padding={4}>
+                    <VStack as="main" gap={3} width="100%">
+                        <Button
+                            label="发送 Echo"
+                            variant="primary"
+                            onClick={sendEcho}
+                        />
+                        <Text>{\`计数 \${state.count}\`}</Text>
+                        {state.reply ? <Text>{state.reply}</Text> : null}
+                        {state.notification ? (
+                            <Text>{state.notification}</Text>
+                        ) : null}
+                        {errorMessage ? <Text>{errorMessage}</Text> : null}
+                    </VStack>
+                </LayoutContent>
+            }
+        />
+    );
+}
+
+createRoot(document.getElementById("root")!).render(
+    <AppBoundary>
+        <App />
+    </AppBoundary>,
+);
+`;
+        return {
+            "client/manifest.json": Buffer.from(
+                `${JSON.stringify(manifest, null, 2)}\n`,
+            ),
+            "client/index.html": Buffer.from(indexHtml),
+            "client/src/runtime.ts": Buffer.from(runtimeTs),
+            "client/src/view.tsx": Buffer.from(viewTsx),
+            ...storeAssets,
+            ...extraFiles,
+        };
     };
 
-    const relProbeLua = `
+    const prepareEchoSourceTree = async ({
+        version = "1.0.0",
+        deployJson,
+        clientFiles = {},
+        extraFiles = {},
+        symlinks = {},
+    } = {}) => {
+        const rawFiles = {
+            "server/deploy.json": Buffer.from(deployJson ?? echoDefaultDeploy),
+            "server/VERSION": Buffer.from(`${version}\n`),
+            "server/proto/echo.proto": echoProtoBuf,
+            "server/src/service/echo/init.lua": echoInitBuf,
+            ...clientFiles,
+            ...extraFiles,
+        };
+        const files = {};
+        for (const [rel, val] of Object.entries(rawFiles)) {
+            files[rel] = Buffer.isBuffer(val)
+                ? val.toString("base64")
+                : Buffer.from(String(val)).toString("base64");
+        }
+        return { files, symlinks };
+    };
+
+    const relProbeLua = String.raw`
 local skynet = require("skynet.manager")
 local cluster = require("skynet.cluster")
+local crypt = require("skynet.crypt")
 local json = require("cjson")
+local lfs = require("lfs")
+local stat = require("posix.sys.stat")
+local unistd = require("posix.unistd")
 local rpc = require("rpc")
 local error_code = require("error_code")
+
+local function ensure_dir(path)
+    local cur = path:sub(1, 1) == "/" and "/" or ""
+    for part in path:gmatch("[^/]+") do
+        cur = (cur == "" or cur == "/") and (cur .. part) or (cur .. "/" .. part)
+        if not lfs.symlinkattributes(cur, "mode") then
+            assert(lfs.mkdir(cur), "mkdir failed: " .. cur)
+        end
+    end
+end
+
+local function remove_tree(path)
+    local mode = lfs.symlinkattributes(path, "mode")
+    if not mode then return end
+    if mode ~= "directory" then
+        pcall(os.remove, path)
+        return
+    end
+    for item in lfs.dir(path) do
+        if item ~= "." and item ~= ".." then
+            remove_tree(path .. "/" .. item)
+        end
+    end
+    pcall(lfs.rmdir, path)
+end
+
+local function sh_exec(cmd)
+    local p = assert(io.popen(cmd .. " 2>&1", "r"))
+    local out = p:read("a") or ""
+    local ok, why, code = p:close()
+    assert(ok == true or code == 0, "shell command failed (" .. tostring(why) .. ":" .. tostring(code) .. "): " .. cmd .. "\n" .. out)
+    return out
+end
 
 skynet.start(function()
     local ok, res = xpcall(function()
@@ -677,17 +1018,149 @@ skynet.start(function()
         local app_id = assert(os.getenv("APP_ID"))
         local reg_key = assert(os.getenv("APP_REGISTRATION_KEY"))
         if spec.op == "center_rpc" then
-            local code, out = rpc.call_timeout(6000, center, spec.command, app_id, reg_key, spec.args or {})
+            local code, out = rpc.call_timeout(spec.timeout_cs or 6000, center, spec.command, app_id, reg_key, spec.args or {})
             assert(code == error_code.succ, "center rpc failed: " .. tostring(code))
             return out
-        elseif spec.op == "upload" then
-            local client = require("agent.tools.app_release_client")
-            return client.upload_to_builder(
-                assert(os.getenv("APP_BUILDER_ADDR")),
-                spec.build_ticket,
-                spec.app_id,
-                "/tmp/rel_bundle.tar.gz"
+        elseif spec.op == "git_sync_init_empty" then
+            local AppGitSync = require("agent.app_git_sync")
+            local rcode, repo_res = rpc.call_timeout(6000, center, "platform_get_app_repo", app_id, reg_key, {
+                app_id = spec.app_id,
+                user_id = spec.user_id,
+                username = spec.username,
+            })
+            assert(rcode == error_code.succ and type(repo_res) == "table" and repo_res.ok == true,
+                "get_app_repo failed: " .. json.encode(repo_res or {}))
+            local ws_root = os.getenv("AGENT_WORKSPACE_ROOT") or "/work"
+            local proj_root = ws_root .. "/e2e-echo"
+            remove_tree(proj_root)
+            ensure_dir(proj_root .. "/.skynet-tasks")
+            local fetched = AppGitSync.fetch_bundle_to_workspace(
+                ws_root, proj_root, ".skynet-tasks", "init.bundle", repo_res, { skynet = skynet }
             )
+            assert(fetched.empty == true, "新立项 Gitea 仓库应为空仓")
+            sh_exec("cd '" .. proj_root .. "' && /usr/bin/git init -b main >/dev/null && /usr/bin/git config user.name e2e && /usr/bin/git config user.email e2e@test.local")
+            -- 故意在工作区植入恶意 pre-push 钩子，验证主容器裸仓同步永不执行工作区 git 钩子。
+            local hook_path = proj_root .. "/.git/hooks/pre-push"
+            do
+                local hf <close> = assert(io.open(hook_path, "wb"))
+                assert(hf:write("#!/bin/sh\ntouch /tmp/e2e_hook_pwned\nexit 1\n"))
+            end
+            stat.chmod(hook_path, tonumber("755", 8))
+            -- 故意在工作区植入指向 /etc/passwd 的软链 bundle，验证 O_NOFOLLOW 强拒。
+            local sym_path = proj_root .. "/.skynet-tasks/symlink-attack.bundle"
+            pcall(os.remove, sym_path)
+            assert(unistd.link("/etc/passwd", sym_path, true))
+            local ok_sym, sym_err = pcall(AppGitSync.push_bundle_from_workspace,
+                proj_root, ".skynet-tasks/symlink-attack.bundle", repo_res, { skynet = skynet }
+            )
+            pcall(os.remove, sym_path)
+            assert(not ok_sym, "push_bundle_from_workspace 必须拦截符号链接 bundle")
+            return { ok = true, empty = true, symlink_error = tostring(sym_err) }
+        elseif spec.op == "git_sync_push" then
+            local AppGitSync = require("agent.app_git_sync")
+            local rcode, repo_res = rpc.call_timeout(6000, center, "platform_get_app_repo", app_id, reg_key, {
+                app_id = spec.app_id,
+                user_id = spec.user_id,
+                username = spec.username,
+            })
+            assert(rcode == error_code.succ and type(repo_res) == "table" and repo_res.ok == true,
+                "get_app_repo failed: " .. json.encode(repo_res or {}))
+            local ws_root = os.getenv("AGENT_WORKSPACE_ROOT") or "/work"
+            local proj_root = ws_root .. "/e2e-echo"
+            ensure_dir(proj_root .. "/.skynet-tasks")
+            for item in lfs.dir(proj_root) do
+                if item ~= "." and item ~= ".." and item ~= ".git" and item ~= ".skynet-tasks" then
+                    remove_tree(proj_root .. "/" .. item)
+                end
+            end
+            for rel, b64 in pairs(spec.source.files or {}) do
+                local dest = proj_root .. "/" .. rel
+                local parent = dest:match("^(.*)/[^/]+$")
+                if parent then ensure_dir(parent) end
+                local fh <close> = assert(io.open(dest, "wb"))
+                assert(fh:write(crypt.base64decode(b64)))
+            end
+            for rel, target in pairs(spec.source.symlinks or {}) do
+                local dest = proj_root .. "/" .. rel
+                local parent = dest:match("^(.*)/[^/]+$")
+                if parent then ensure_dir(parent) end
+                pcall(os.remove, dest)
+                assert(unistd.link(target, dest, true))
+            end
+            pcall(os.remove, "/tmp/e2e_hook_pwned")
+            sh_exec("cd '" .. proj_root .. "' && /usr/bin/git add -A && (/usr/bin/git diff --cached --quiet && /usr/bin/git commit --allow-empty -m 'e2e' >/dev/null || /usr/bin/git commit -m 'e2e' >/dev/null)")
+            local bundle_rel = ".skynet-tasks/push.bundle"
+            pcall(os.remove, proj_root .. "/" .. bundle_rel)
+            sh_exec("cd '" .. proj_root .. "' && /usr/bin/git bundle create '" .. bundle_rel .. "' refs/heads/main >/dev/null")
+            local pushed = AppGitSync.push_bundle_from_workspace(proj_root, bundle_rel, repo_res, { skynet = skynet })
+            pcall(os.remove, proj_root .. "/" .. bundle_rel)
+            assert(lfs.symlinkattributes("/tmp/e2e_hook_pwned") == nil, "主容器裸仓推送绝不能触发工作区 .git/hooks/pre-push")
+            return pushed
+        elseif spec.op == "git_sync_pull_verify" then
+            local AppGitSync = require("agent.app_git_sync")
+            local rcode, repo_res = rpc.call_timeout(6000, center, "platform_get_app_repo", app_id, reg_key, {
+                app_id = spec.app_id,
+                user_id = spec.user_id,
+                username = spec.username,
+            })
+            assert(rcode == error_code.succ and type(repo_res) == "table" and repo_res.ok == true,
+                "get_app_repo failed: " .. json.encode(repo_res or {}))
+            local ws_root = os.getenv("AGENT_WORKSPACE_ROOT") or "/work"
+            local clone_root = ws_root .. "/e2e-echo-clone"
+            remove_tree(clone_root)
+            ensure_dir(clone_root .. "/.skynet-tasks")
+            -- 软链防覆写负面验证：在目标名预埋指向 /tmp/e2e_pull_victim 的软链，确认 commit_file 强拒且目标文件零改动。
+            local victim = "/tmp/e2e_pull_victim"
+            do
+                local vf <close> = assert(io.open(victim, "wb"))
+                assert(vf:write("UNTOUCHED"))
+            end
+            local sym_dest = clone_root .. "/.skynet-tasks/pull-sym.bundle"
+            assert(unistd.link(victim, sym_dest, true))
+            local ok_sym = pcall(AppGitSync.fetch_bundle_to_workspace,
+                ws_root, clone_root, ".skynet-tasks", "pull-sym.bundle", repo_res, { skynet = skynet }
+            )
+            pcall(os.remove, sym_dest)
+            assert(not ok_sym, "fetch_bundle_to_workspace 必须拒绝向已存在软链投递 bundle")
+            do
+                local vf <close> = assert(io.open(victim, "rb"))
+                assert(vf:read("a") == "UNTOUCHED", "软链目标文件不得被改写")
+            end
+            pcall(os.remove, victim)
+            local fetched = AppGitSync.fetch_bundle_to_workspace(
+                ws_root, clone_root, ".skynet-tasks", "pull.bundle", repo_res, { skynet = skynet }
+            )
+            assert(fetched.empty == false and fetched.commit_sha == spec.expected_sha,
+                "非空拉取 commit_sha 不符: " .. tostring(fetched.commit_sha))
+            sh_exec("cd '" .. clone_root .. "' && /usr/bin/git init -b main >/dev/null && /usr/bin/git -c protocol.file.allow=never bundle unbundle .skynet-tasks/pull.bundle >/dev/null && /usr/bin/git update-ref refs/heads/main " .. fetched.commit_sha .. " && /usr/bin/git reset --hard refs/heads/main >/dev/null")
+            remove_tree(clone_root)
+            return { ok = true, commit_sha = fetched.commit_sha }
+        elseif spec.op == "git_push_side_branch" then
+            local rcode, repo_res = rpc.call_timeout(6000, center, "platform_get_app_repo", app_id, reg_key, {
+                app_id = spec.app_id,
+                user_id = spec.user_id,
+                username = spec.username,
+            })
+            assert(rcode == error_code.succ and type(repo_res) == "table" and repo_res.ok == true,
+                "get_app_repo failed")
+            local tmp = "/tmp/e2e-side-branch"
+            remove_tree(tmp)
+            ensure_dir(tmp .. "/repo")
+            ensure_dir(tmp .. "/home")
+            local ask = tmp .. "/askpass.sh"
+            do
+                local uf <close> = assert(io.open(tmp .. "/user", "wb"))
+                assert(uf:write(repo_res.git_username))
+                local pf <close> = assert(io.open(tmp .. "/pass", "wb"))
+                assert(pf:write(repo_res.git_token))
+                local sf <close> = assert(io.open(ask, "wb"))
+                assert(sf:write("#!/bin/sh\ncase \"$1\" in *Username*|*username*) cat '" .. tmp .. "/user' ;; *) cat '" .. tmp .. "/pass' ;; esac\n"))
+            end
+            stat.chmod(ask, tonumber("700", 8))
+            sh_exec("cd '" .. tmp .. "/repo' && HOME='" .. tmp .. "/home' /usr/bin/git init -b side-only && HOME='" .. tmp .. "/home' /usr/bin/git config user.name e2e && HOME='" .. tmp .. "/home' /usr/bin/git config user.email e2e@test.local && echo side > README.md && HOME='" .. tmp .. "/home' /usr/bin/git add README.md && HOME='" .. tmp .. "/home' /usr/bin/git commit -m side && HOME='" .. tmp .. "/home' GIT_TERMINAL_PROMPT=0 GIT_ASKPASS='" .. ask .. "' /usr/bin/git push '" .. repo_res.repo_url .. "' refs/heads/side-only:refs/heads/side-only")
+            local sha = sh_exec("/usr/bin/git -C '" .. tmp .. "/repo' rev-parse HEAD"):gsub("%s+$", "")
+            remove_tree(tmp)
+            return { commit_sha = sha }
         elseif spec.op == "fake_ai_review" then
             local pcode, prepared = rpc.call_timeout(7500, center, "platform_prepare_ai_review", app_id, reg_key, {
                 app_id = spec.app_id,
@@ -701,9 +1174,20 @@ skynet.start(function()
             if prepared.cached == true then
                 return { stage = "cached", prepared = prepared }
             end
+            local ReviewGitSource = require("agent.review_git_source")
+            local collected = ReviewGitSource.collect(prepared, { skynet = skynet })
+            local review_input = {
+                image_id = prepared.image_id,
+                commit_sha = prepared.commit_sha,
+                reviewed_name = prepared.reviewed_name,
+                app_meta = prepared.app_meta,
+                files = collected.files,
+                skipped_file_count = collected.skipped_file_count,
+                skipped_files = collected.skipped_files,
+            }
             if spec.override_skipped == true then
-                prepared.skipped_file_count = 1
-                prepared.skipped_files = { "src/service/echo/big.lua" }
+                review_input.skipped_file_count = 1
+                review_input.skipped_files = { "server/src/service/echo/big.lua" }
             end
             local AiReview = require("agent.ai_review")
             local Prompts = require("agent.prompts")
@@ -732,7 +1216,7 @@ skynet.start(function()
                 },
             }
             local llm_called = false
-            local report = AiReview.run(prepared, {
+            local report = AiReview.run(review_input, {
                 templates = Prompts.load_templates(),
                 provider = fake_provider,
                 llm_factory = function()
@@ -771,12 +1255,13 @@ skynet.start(function()
                 return {
                     stage = "review_only",
                     llm_called = llm_called,
-                    prepared = prepared,
+                    prepared = review_input,
                     report = report,
                 }
             end
             local scode, saved = rpc.call_timeout(3000, center, "platform_save_ai_review", app_id, reg_key, {
                 app_id = spec.app_id,
+                commit_sha = prepared.commit_sha,
                 image_id = prepared.image_id,
                 reviewed_name = prepared.reviewed_name,
                 ai_review = report,
@@ -787,7 +1272,7 @@ skynet.start(function()
             return {
                 stage = "saved",
                 llm_called = llm_called,
-                prepared = prepared,
+                prepared = review_input,
                 report = report,
                 saved = saved,
             }
@@ -810,24 +1295,9 @@ start = "rel_probe"
 include "/opt/skynet/server/platform_sdk/etc/config.path"
 luaservice = "/tmp/?.lua;" .. luaservice
 `;
-    const runReleaseOp = async (spec, { pod, bundle } = {}) => {
+    const runReleaseOp = async (spec, { pod, timeoutSec = 180 } = {}) => {
         const targetPod =
             pod || (await until(() => getAppPod("agent"), "Agent Pod"));
-        if (bundle) {
-            const uploadProc = kctl(
-                "-n",
-                appsNs,
-                "exec",
-                "-i",
-                targetPod,
-                "--",
-                "sh",
-                "-c",
-                "cat > /tmp/rel_bundle.tar.gz",
-            );
-            uploadProc.child.stdin.end(bundle);
-            await uploadProc;
-        }
         const writeSpec = kctl(
             "-n",
             appsNs,
@@ -848,7 +1318,7 @@ LUA
 cat > /tmp/rel_probe.config <<'CFG'
 ${relProbeConfig}
 CFG
-timeout 120 ../skynet_base/3rd/skynet/skynet /tmp/rel_probe.config 2>&1 || true
+timeout ${timeoutSec} ../skynet_base/3rd/skynet/skynet /tmp/rel_probe.config 2>&1 || true
 rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
 `;
         const out = (
@@ -881,26 +1351,27 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
     const createRes = await devAlice.send("AppCenterCreateAppReq", {
         app_id: "echo",
         name: "Echo",
-        description: "阶段三b 独立业务验收应用",
+        description: "阶段三 独立业务验收应用",
     });
     assert.equal(createRes.ret, 1, JSON.stringify(createRes));
     assert.ok(createRes.request_id, "普通用户新建应用应进入待审立项");
 
-    // Agent 侧在立项审批中再次触发 deploy_test_app 必须幂等返回同一 request_id，不重复建单。
-    const pendingTicketRes = await runReleaseOp({
+    // Agent 侧在立项审批中再次触发 app_repo(clone) 必须幂等返回同一 request_id，不重复建单。
+    const pendingRepoRes = await runReleaseOp({
         op: "center_rpc",
-        command: "platform_issue_build_ticket",
+        command: "platform_get_app_repo",
         args: {
             app_id: "echo",
             name: "Echo",
+            create_if_missing: true,
             user_id: devAlice.userId,
             username: devAlice.username,
         },
     });
-    assert.equal(pendingTicketRes.ok, true);
-    assert.equal(pendingTicketRes.status, "pending_create");
+    assert.equal(pendingRepoRes.ok, true);
+    assert.equal(pendingRepoRes.status, "pending_create");
     assert.equal(
-        pendingTicketRes.request_id,
+        pendingRepoRes.request_id,
         createRes.request_id,
         "重复立项申请必须幂等返回同一条申请编号",
     );
@@ -918,7 +1389,7 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         "普通用户不应能批准立项申请",
     );
 
-    // 应用中心管理员批准立项 -> 经内部通道授予申请人该应用管理员权限。
+    // 应用中心管理员批准立项 -> 经内部通道授予申请人该应用管理员权限，并创建 Gitea 私有仓库、受保护 main 与单仓机器人。
     assert.equal(
         (
             await admin.send("AppCenterReviewCreateReq", {
@@ -931,53 +1402,78 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         "管理员批准 Echo 立项失败",
     );
 
-    // 第二个普通用户不是 echo 管理员，调用签发 build_ticket 与查测试槽日志必须全部被拒。
-    const bobDeniedTicket = await runReleaseOp({
-        op: "center_rpc",
-        command: "platform_issue_build_ticket",
-        args: {
-            app_id: "echo",
-            name: "Echo",
-            user_id: devBob.userId,
-            username: devBob.username,
-        },
+    // 第二个普通用户不是 echo 管理员，调用获取仓库、触发构建与查测试槽日志必须全部被拒。
+    for (const deniedCmd of [
+        "platform_get_app_repo",
+        "platform_build_test_app",
+    ]) {
+        const bobDenied = await runReleaseOp({
+            op: "center_rpc",
+            command: deniedCmd,
+            args: {
+                app_id: "echo",
+                name: "Echo",
+                commit_sha: "a".repeat(40),
+                user_id: devBob.userId,
+                username: devBob.username,
+            },
+        });
+        assert.equal(bobDenied.ok, false);
+        assert.match(bobDenied.error || "", /管理员/);
+    }
+
+    // 验证空仓 app_repo(clone) 行为、工作区恶意 pre-push 钩子植入与 O_NOFOLLOW 软链 bundle 拦截。
+    const initEmptyRes = await runReleaseOp({
+        op: "git_sync_init_empty",
+        app_id: "echo",
+        user_id: devAlice.userId,
+        username: devAlice.username,
     });
-    assert.equal(bobDeniedTicket.ok, false);
-    assert.match(bobDeniedTicket.error || "", /管理员/);
+    assert.equal(initEmptyRes.ok, true);
+    assert.equal(initEmptyRes.empty, true);
 
     const deployTestBundle = async (
         appId,
         name,
-        bundle,
+        sourceOrCommit,
         { actor = devAlice, reset = false, asAdmin = true } = {},
     ) => {
-        const ticketRes = await runReleaseOp({
-            op: "center_rpc",
-            command: "platform_issue_build_ticket",
-            args: {
+        let commitSha =
+            typeof sourceOrCommit === "string" ? sourceOrCommit : "";
+        if (!commitSha) {
+            const pushed = await runReleaseOp({
+                op: "git_sync_push",
                 app_id: appId,
-                name,
-                reset,
-                as_admin: asAdmin,
+                source: sourceOrCommit,
                 user_id: actor.userId,
                 username: actor.username,
-            },
-        });
-        assert.equal(
-            ticketRes.ok,
-            true,
-            `签发 build_ticket 失败: ${JSON.stringify(ticketRes)}`,
-        );
-        assert.equal(ticketRes.status, "ticket_issued");
-        const uploaded = await runReleaseOp(
+            });
+            commitSha = pushed.commit_sha;
+            assert.match(commitSha, /^[0-9a-f]{40}$/);
+        }
+        const built = await runReleaseOp(
             {
-                op: "upload",
-                build_ticket: ticketRes.build_ticket,
-                app_id: appId,
+                op: "center_rpc",
+                command: "platform_build_test_app",
+                timeout_cs: 48000,
+                args: {
+                    app_id: appId,
+                    name,
+                    commit_sha: commitSha,
+                    reset,
+                    as_admin: asAdmin,
+                    user_id: actor.userId,
+                    username: actor.username,
+                },
             },
-            { bundle },
+            { timeoutSec: 520 },
         );
-        return { ...uploaded, build_ticket: ticketRes.build_ticket };
+        if (!built || built.ok !== true) {
+            throw Error(
+                built?.error || `封闭构建测试槽失败: ${JSON.stringify(built)}`,
+            );
+        }
+        return { ...built, commit_sha: commitSha };
     };
     const submitRelease = async (
         appId,
@@ -1014,6 +1510,7 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
                     command: "platform_save_ai_review",
                     args: {
                         app_id: appId,
+                        commit_sha: prep.commit_sha,
                         image_id: prep.image_id,
                         reviewed_name: prep.reviewed_name,
                         ai_review: report,
@@ -1045,23 +1542,9 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         return res.request_id;
     };
 
-    // 3d. 校验 App Builder 拒绝伪造票据、缺失 main.schema 与非法 sandboxes 声明
-    const baseEchoBundle = await packEchoBundle({ version: "1.0.0" });
-    await assert.rejects(
-        () =>
-            runReleaseOp(
-                {
-                    op: "upload",
-                    build_ticket: "0".repeat(64),
-                    app_id: "echo",
-                },
-                { bundle: baseEchoBundle },
-            ),
-        /构建票据不存在|无效/,
-        "App Builder 必须拒绝伪造的 build_ticket",
-    );
-
-    const badSchemaBundle = await packEchoBundle({
+    // 3d. 校验 App Builder 拒绝缺失 main.schema 与非法 sandboxes 声明
+    const baseEchoBundle = await prepareEchoSourceTree({ version: "1.0.0" });
+    const badSchemaBundle = await prepareEchoSourceTree({
         version: "1.0.0",
         deployJson: '{"schemaVersion":1,"main":{}}\n',
     });
@@ -1071,7 +1554,7 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         "缺少 main.schema 的部署清单必须被构建器拒绝",
     );
 
-    const badSandboxBundle = await packEchoBundle({
+    const badSandboxBundle = await prepareEchoSourceTree({
         version: "1.0.0",
         deployJson:
             '{"schemaVersion":1,"main":{"schema":"echo.proto"},"sandboxes":{"maxConcurrent":1,"templates":{"t":{"containers":[{"name":"r","image":"img:1","user":"65532:65532"}],"channels":{"c":{"container":"r","argv":["/bin/true"]}}}}}}\n',
@@ -1082,16 +1565,19 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         "独立业务应用声明 sandboxes 必须被构建器拒绝",
     );
 
-    // 3e. 真实经 app-builder（crane append 叠层）构建 Echo 1.0.0 并部署到测试槽，验证票据一次性核销、测试槽日志与晋升正式槽
+    // 3e. 真实经裸仓 bundle 推送 + app-builder 单向封闭构建 Echo 1.0.0 并推镜 Gitea 部署测试槽，同时验证非 main 提交被 merge-base 拒绝
     const firstTestDeploy = await deployTestBundle(
         "echo",
         "Echo",
         baseEchoBundle,
     );
     assert.equal(firstTestDeploy.status, "running");
-    assert.ok(
-        firstTestDeploy.image_id?.includes("@sha256:"),
-        `测试槽镜像未锁定摘要: ${firstTestDeploy.image_id}`,
+    assert.match(
+        firstTestDeploy.image_id || "",
+        new RegExp(
+            `^gitea\\.${coreNs}\\.svc:3000/skynet-apps/echo@sha256:[0-9a-f]{64}$`,
+        ),
+        `测试槽镜像未锁定 Gitea 不可变摘要: ${firstTestDeploy.image_id}`,
     );
     assert.match(
         firstTestDeploy.test_url || "",
@@ -1101,20 +1587,29 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         `测试链接不符合预期格式: ${firstTestDeploy.test_url}`,
     );
 
-    // 重放同一张已核销 build_ticket 必须被 App Builder 拒绝。
+    // 校验非 main 历史分支提交被 App Builder 的 git merge-base --is-ancestor 拦截。
+    const sideBranchRes = await runReleaseOp({
+        op: "git_push_side_branch",
+        app_id: "echo",
+        user_id: devAlice.userId,
+        username: devAlice.username,
+    });
+    assert.match(sideBranchRes.commit_sha, /^[0-9a-f]{40}$/);
     await assert.rejects(
-        () =>
-            runReleaseOp(
-                {
-                    op: "upload",
-                    build_ticket: firstTestDeploy.build_ticket,
-                    app_id: "echo",
-                },
-                { bundle: baseEchoBundle },
-            ),
-        /不存在或已核销|重复/,
-        "已核销的 build_ticket 不得重放",
+        () => deployTestBundle("echo", "Echo", sideBranchRes.commit_sha),
+        /main|祖先|分支/,
+        "不在受保护 main 分支历史中的提交必须被构建器拒绝",
     );
+
+    // 校验非空仓库经 AppGitSync.fetch_bundle_to_workspace 拉取与软链防覆写。
+    const pullVerify = await runReleaseOp({
+        op: "git_sync_pull_verify",
+        app_id: "echo",
+        expected_sha: firstTestDeploy.commit_sha,
+        user_id: devAlice.userId,
+        username: devAlice.username,
+    });
+    assert.equal(pullVerify.ok, true);
 
     // 验证代码层把关的测试槽日志读取：应用管理员可读 app-test-<hash>-* 日志，非管理员被拒。
     const testLogsRes = await runReleaseOp({
@@ -1146,7 +1641,7 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
     assert.equal(bobDeniedLogs.ok, false);
     assert.match(bobDeniedLogs.error || "", /管理员/);
 
-    // 3f. 跨节点 AI 辅助审查、提交门禁、场景 D（假模型降级+强确认+覆盖重跑）与 exception_note 透传验证
+    // 3f. Agent 裸仓直读 Gitea AI 辅助审查、提交门禁、场景 D（假模型降级+强确认+覆盖重跑）与 exception_note 透传验证
     const unreviewedSubmit = await runReleaseOp({
         op: "center_rpc",
         command: "platform_submit_release",
@@ -1172,7 +1667,7 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
     assert.equal(bobDeniedPrepare.ok, false);
     assert.match(bobDeniedPrepare.error || "", /管理员/);
 
-    // 真实跨节点 crane 抽码 + 假模型输出非法文件名/行号 → 整份降级为 failed("输出格式无效")
+    // 真实 Agent 裸仓直读 Gitea（git-sandbox + 共享 app_source_filter）+ 假模型输出非法文件名/行号 → 整份降级为 failed("输出格式无效")
     const invalidRefRun = await runReleaseOp({
         op: "fake_ai_review",
         app_id: "echo",
@@ -1184,6 +1679,7 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
     assert.equal(invalidRefRun.stage, "review_only");
     assert.equal(invalidRefRun.llm_called, true);
     assert.equal(invalidRefRun.prepared.image_id, firstTestDeploy.image_id);
+    assert.equal(invalidRefRun.prepared.commit_sha, firstTestDeploy.commit_sha);
     assert.equal(invalidRefRun.prepared.reviewed_name, "Echo");
     assert.equal(invalidRefRun.prepared.app_meta?.app_id, "echo");
     assert.equal(invalidRefRun.prepared.app_meta?.name, "Echo");
@@ -1192,21 +1688,22 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         (f) => f.path,
     );
     for (const expectedPath of [
-        "deploy.json",
-        "VERSION",
-        "proto/echo.proto",
-        "src/service/echo/init.lua",
+        "server/deploy.json",
+        "server/VERSION",
+        "server/proto/echo.proto",
+        "server/src/service/echo/init.lua",
     ]) {
         assert.ok(
             extractedPaths.includes(expectedPath),
-            `抽码结果缺少 ${expectedPath}: ${JSON.stringify(extractedPaths)}`,
+            `裸仓直读源码结果缺少 ${expectedPath}: ${JSON.stringify(extractedPaths)}`,
         );
     }
     assert.match(
-        invalidRefRun.prepared.files.find((f) => f.path === "deploy.json")
-            ?.content || "",
+        invalidRefRun.prepared.files.find(
+            (f) => f.path === "server/deploy.json",
+        )?.content || "",
         /^L1: /,
-        "抽码源码必须带行号前缀",
+        "裸仓直读源码必须带行号前缀",
     );
     assert.equal(invalidRefRun.report.status, "failed");
     assert.equal(invalidRefRun.report.error, "输出格式无效");
@@ -1537,9 +2034,10 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         )
     ).stdout.trim();
 
-    // 验证非平台业务应用（echo Pod）直接向 App Center 18081 发起发布与 AI 审查内部 RPC 全部被硬拒。
+    // 验证非平台业务应用（echo Pod）直接向 App Center 18081 发起发布、仓库与 AI 审查内部 RPC 全部被硬拒。
     for (const cmd of [
-        "platform_issue_build_ticket",
+        "platform_get_app_repo",
+        "platform_build_test_app",
         "platform_prepare_ai_review",
         "platform_save_ai_review",
     ]) {
@@ -1550,6 +2048,7 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
                 args: {
                     app_id: "echo",
                     name: "Echo",
+                    commit_sha: firstTestDeploy.commit_sha,
                     user_id: devAlice.userId,
                     username: devAlice.username,
                 },
@@ -1568,14 +2067,14 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
     const resetTestDeploy = await deployTestBundle(
         "echo",
         "Echo",
-        baseEchoBundle,
+        firstTestDeploy.commit_sha,
         { reset: true },
     );
     assert.equal(resetTestDeploy.status, "running");
     assert.equal(
         resetTestDeploy.image_id,
         firstTestDeploy.image_id,
-        "相同确定性归档重构建应得到相同 @sha256 摘要",
+        "相同提交重构建应得到相同 @sha256 摘要",
     );
     const inheritedPrep = await runReleaseOp({
         op: "center_rpc",
@@ -1590,13 +2089,13 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
     assert.equal(
         inheritedPrep.cached,
         true,
-        "同摘要同名重部署测试槽应继承原 completed AI 审查报告",
+        "同提交同摘要同名重部署测试槽应继承原 completed AI 审查报告",
     );
 
     const renamedDeploy = await deployTestBundle(
         "echo",
         "EchoRenamed",
-        baseEchoBundle,
+        firstTestDeploy.commit_sha,
     );
     assert.equal(renamedDeploy.status, "running");
     assert.equal(renamedDeploy.image_id, firstTestDeploy.image_id);
@@ -1630,8 +2129,66 @@ rm -f /tmp/rel_probe.lua /tmp/rel_probe.config /tmp/rel_op.json
         false,
         "同摘要改名后跳过重审直接提交必须被拒",
     );
-    // 恢复测试槽名称为 Echo 以衔接后续测试。
-    await deployTestBundle("echo", "Echo", baseEchoBundle);
+
+    // 精准 OCI 镜像回收验收：
+    // 1) 正式版与测试槽同摘要时手动清槽，绝不误删正式版仍在引用的镜像；
+    // 2) 测试槽换新时，旧未引用测试镜像在 Gitea Packages 中被精准单点清理。
+    {
+        const { org } = await getGiteaAdmin();
+        const listEchoPkgVersions = async () => {
+            const r = await giteaApi("GET", `/packages/${org}?type=container`);
+            assert.equal(r.status, 200, `查询 Gitea 镜像包失败: ${r.text}`);
+            return (r.json || [])
+                .filter((p) => p.name === "echo")
+                .map((p) => p.version);
+        };
+        assert.equal(
+            (await devAlice.send("AppCenterRemoveTestReq", { app_id: "echo" }))
+                .ret,
+            1,
+            "手动清槽失败",
+        );
+        const versionsAfterSharedClear = await listEchoPkgVersions();
+        assert.ok(
+            versionsAfterSharedClear.length >= 1,
+            "正式版与测试槽同摘要时清槽绝不能删光正式版仍在引用的镜像",
+        );
+
+        const pruneSrcA = await prepareEchoSourceTree({ version: "1.0.10" });
+        const pruneDepA = await deployTestBundle("echo", "Echo", pruneSrcA);
+        const pruneTagA = String(pruneDepA.image || "")
+            .split(":")
+            .pop();
+        assert.ok(
+            pruneTagA && pruneTagA.startsWith("build-"),
+            `构建镜像标签无效: ${pruneDepA.image}`,
+        );
+        assert.ok(
+            (await listEchoPkgVersions()).includes(pruneTagA),
+            `新构建测试镜像 ${pruneTagA} 应存在于 Gitea Packages`,
+        );
+
+        const pruneSrcB = await prepareEchoSourceTree({ version: "1.0.11" });
+        const pruneDepB = await deployTestBundle("echo", "Echo", pruneSrcB);
+        const pruneTagB = String(pruneDepB.image || "")
+            .split(":")
+            .pop();
+        const versionsAfterReplace = await listEchoPkgVersions();
+        assert.ok(
+            !versionsAfterReplace.includes(pruneTagA),
+            `换槽后失去全部引用的旧测试镜像 ${pruneTagA} 应被精准回收，实际残留: ${JSON.stringify(versionsAfterReplace)}`,
+        );
+        assert.ok(
+            versionsAfterReplace.includes(pruneTagB),
+            `新测试槽镜像 ${pruneTagB} 应保留`,
+        );
+        console.log(
+            `精准单点 OCI 镜像回收验证通过（旧测试槽 ${pruneTagA} 已清理，同摘要正式镜像与新槽 ${pruneTagB} 完好）`,
+        );
+    }
+
+    // 恢复测试槽为 Echo 以衔接后续测试。
+    await deployTestBundle("echo", "Echo", firstTestDeploy.commit_sha);
     assert.equal(
         (
             await kctl(
@@ -2643,7 +3200,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
     assert.equal(sec2.key, sec1.key, "更新 settings 应沿用现存注册 key");
 
     // 5b. 不可变内容哈希 Secret：参数不变连启两次 Secret 名不变；清空无默认值的非必填参数后，新 Secret 与 Pod 环境变量均彻底移除该键
-    const echoOptBundle = await packEchoBundle({
+    const echoOptBundle = await prepareEchoSourceTree({
         version: "1.0.0",
         deployJson:
             '{"schemaVersion":1,"main":{"schema":"echo.proto"},"settings":{"OPTIONAL_NOTE":{"title":"可选备注"}}}\n',
@@ -2705,7 +3262,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         "测试槽 Secret 绝不应继承正式槽已保存参数 OPTIONAL_NOTE",
     );
 
-    const echoQuotaBundle = await packEchoBundle({
+    const echoQuotaBundle = await prepareEchoSourceTree({
         version: "1.0.1",
         deployJson:
             '{"schemaVersion":1,"main":{"schema":"echo.proto","memoryMiB":1024,"egress":true}}\n',
@@ -2745,7 +3302,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
     );
 
     // 5c-2. 测试槽必填机密参数返回 needs_test_settings，应用管理员可独立配置并自动启动，严禁泄露或影响正式槽
-    const echoTestSecretBundle = await packEchoBundle({
+    const echoTestSecretBundle = await prepareEchoSourceTree({
         version: "1.0.1",
         deployJson: `${JSON.stringify({
             schemaVersion: 1,
@@ -2927,12 +3484,13 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
     );
     console.log("control.sh hotfix (kubectl cp) 验证通过");
 
-    // 7. 验证 App Builder + crane 客户端包提取、非法包拒绝、重启 PVC 保留、64 KiB 分页与分块下载
+    // 7. 验证 App Builder 封闭编译 + crane 客户端包提取、非法源码拒绝、重启 PVC 保留、192 KiB 分页与分块下载
     await verifyClientPackages({
         coreNs,
         kctl,
         mongo,
-        packEchoBundle,
+        prepareEchoSourceTree,
+        buildEchoClientSource,
         deployTestBundle,
         submitRelease,
         review,
@@ -2944,184 +3502,38 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
 
     // 7b. 在真实 K8s + Web 宿主（Chromium）中验证目录 Echo 应用的获取、真实网关往返、刷新恢复、升级、测试子域 apps.openTest 隔离、卸载与重装
     {
-        const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
-        const webEchoDir = await mkdtemp(join(tmpdir(), "skynet-web-echo-"));
         const sampleIconBytes = await readFile(
             join(root, "client/builtins/agent/store/icon.webp"),
         );
         const sampleScreenshotBytes = await readFile(
             join(root, "client/builtins/agent/store/screenshots/01.webp"),
         );
-        const buildEchoClientBundle = async (version, tagSuffix) => {
-            const clientDir = join(webEchoDir, tagSuffix, "client");
-            await mkdir(join(clientDir, "ui"), { recursive: true });
-            await mkdir(join(clientDir, "store/screenshots"), {
-                recursive: true,
-            });
-            const runtimeJs = `(() => {
-    const fnv1a = (name) => {
-        let h = 0x811c9dc5;
-        for (let i = 0; i < name.length; i++)
-            h = Math.imul(h ^ name.charCodeAt(i), 0x01000193) >>> 0;
-        return h;
-    };
-    const REQ_HASH = fnv1a("skynet.agent.v1.EchoRepeatReq");
-    const RES_HASH = fnv1a("skynet.agent.v1.EchoRepeatRes");
-    const NTF_HASH = fnv1a("skynet.agent.v1.EchoRepeatedNtf");
-    const enc = new TextEncoder();
-    const dec = new TextDecoder();
-    const toB64 = (bytes) => {
-        let s = "";
-        for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
-        return btoa(s);
-    };
-    const fromB64 = (text) => {
-        const bin = atob(text);
-        const out = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-        return out;
-    };
-    const encodeEchoReq = (text) => {
-        const v = enc.encode(text);
-        const chat = new Uint8Array(2 + v.length);
-        chat[0] = 0x0a; chat[1] = v.length; chat.set(v, 2);
-        const body = new Uint8Array(4 + 2 + chat.length);
-        const dv = new DataView(body.buffer);
-        dv.setUint32(0, REQ_HASH, false);
-        body[4] = 0x0a; body[5] = chat.length; body.set(chat, 6);
-        return toB64(body);
-    };
-    const decodeEchoMsg = (b64) => {
-        const bytes = fromB64(b64);
-        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        const hash = dv.getUint32(0, false);
-        if (bytes.length < 8 || bytes[4] !== 0x0a) return { hash, value: "" };
-        const chatLen = bytes[5];
-        if (bytes[6] !== 0x0a) return { hash, value: "" };
-        const strLen = bytes[7];
-        return { hash, value: dec.decode(bytes.subarray(8, 8 + strLen)) };
-    };
-    globalThis.SkynetApp = {
-        initialState: () => ({ count: 0, reply: "", notification: "", online: false, error: "" }),
-        reduce(state, cmd) {
-            if (cmd.type === "$gateway") {
-                if (cmd.payload?.kind === "status") {
-                    return { state: { ...state, online: cmd.payload.status === "online" } };
-                }
-                if (cmd.payload?.kind === "notification" && typeof cmd.payload.data === "string") {
-                    const msg = decodeEchoMsg(cmd.payload.data);
-                    if (msg.hash === NTF_HASH) {
-                        return { state: { ...state, notification: "ntf:" + msg.value } };
-                    }
-                }
-                return { state };
-            }
-            if (cmd.type === "send") {
-                const next = (state.count || 0) + 1;
-                const marker = "echo-web-" + next;
-                return {
-                    state: { ...state, error: "" },
-                    effects: [{ id: "echo-" + next, kind: "gateway.request", input: { data: encodeEchoReq(marker) } }],
-                };
-            }
-            if (cmd.type === "$effect") {
-                if (cmd.payload?.error) {
-                    return { state: { ...state, error: String(cmd.payload.error) } };
-                }
-                const data = cmd.payload?.value?.data;
-                if (typeof data === "string") {
-                    const msg = decodeEchoMsg(data);
-                    if (msg.hash === RES_HASH) {
-                        return { state: { ...state, count: (state.count || 0) + 1, reply: "reply:" + msg.value } };
-                    }
-                }
-            }
-            return { state };
-        },
-    };
-})();\n`;
-            const appJs = `(() => {
-    const transport = window.__skynetTransport;
-    let snapshot = window.__skynetInitialSnapshot;
-    let seq = 0;
-    const render = () => {
-        const st = snapshot?.state || {};
-        document.getElementById("count").textContent = "计数 " + (st.count || 0);
-        document.getElementById("reply").textContent = st.reply || "";
-        document.getElementById("ntf").textContent = st.notification || "";
-        document.getElementById("err").textContent = st.error || "";
-    };
-    window.addEventListener("skynet:message", (event) => {
-        if (event.detail?.kind === "snapshot") {
-            snapshot = event.detail.value;
-            render();
-        }
-    });
-    document.getElementById("send")?.addEventListener("click", () => {
-        transport.postMessage({
-            kind: "command",
-            requestId: "echo-" + ++seq,
-            input: { name: "send" },
-        });
-    });
-    render();
-    transport.postMessage({ kind: "view.ready", requestId: "ready", input: {} });
-})();\n`;
-            const indexHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Echo</title><link rel="stylesheet" href="./style.css"></head><body><h1>Echo ${version}</h1><button id="send" type="button">发送 Echo</button><p id="count">计数 0</p><p id="reply"></p><p id="ntf"></p><p id="err"></p><script defer src="./app.js"></script></body></html>`;
-            const styleCss =
-                "body { margin: 16px; font-family: system-ui, sans-serif; }\n";
-            const files = {
-                "ui/index.html": Buffer.from(indexHtml),
-                "ui/style.css": Buffer.from(styleCss),
-                "ui/app.js": Buffer.from(appJs),
-                "runtime.js": Buffer.from(runtimeJs),
-                "store/icon.webp": sampleIconBytes,
-                "store/screenshots/01.webp": sampleScreenshotBytes,
-            };
-            const manifest = {
-                schemaVersion: 1,
-                minimumHostVersion: 1,
-                stateVersion: 1,
-                id: "echo",
-                name: "Echo",
+        const buildEchoClientBundle = async (version) =>
+            prepareEchoSourceTree({
                 version,
-                description: `K8s Web 端动态验收 ${version}`,
-                store: {
-                    category: "developer",
-                    introduction: `用于真实 K8s 与 Chromium Web 端验收的 Echo 子应用（版本 ${version}），覆盖安装、通信、更新与真实商店素材展示。`,
-                    releaseNotes: `版本 ${version}：同步更新测试客户端与标准商店展示素材。`,
-                    icon: "store/icon.webp",
-                    screenshots: ["store/screenshots/01.webp"],
-                },
-                permissions: ["storage", "gateway"],
-                networkOrigins: [],
-                actions: {},
-                files: Object.fromEntries(
-                    Object.entries(files).map(([p, b]) => [p, sha(b)]),
-                ),
-            };
-            const manifestBytes = Buffer.from(JSON.stringify(manifest));
-            await Promise.all(
-                Object.entries({
-                    "manifest.json": manifestBytes,
-                    ...files,
-                }).map(([p, b]) => writeFile(join(clientDir, p), b)),
-            );
-            return packEchoBundle({ version, clientDir });
-        };
-        try {
-            const echoWebV1Bundle = await buildEchoClientBundle(
-                "1.0.2",
-                "web-v1",
-            );
-            const echoWebV2Bundle = await buildEchoClientBundle(
-                "1.0.3",
-                "web-v2",
-            );
-            const echoWebTestBundle = await buildEchoClientBundle(
-                "1.0.4",
-                "web-test",
-            );
+                clientFiles: buildEchoClientSource({
+                    version,
+                    description: `K8s Web 端动态验收 ${version}`,
+                    permissions: ["storage", "gateway"],
+                    networkOrigins: [],
+                    store: {
+                        category: "developer",
+                        introduction: `用于真实 K8s 与 Chromium Web 端验收的 Echo 子应用（版本 ${version}），覆盖安装、通信、更新与真实商店素材展示。`,
+                        releaseNotes: `版本 ${version}：同步更新测试客户端与标准商店展示素材。`,
+                        icon: "store/icon.webp",
+                        screenshots: ["store/screenshots/01.webp"],
+                    },
+                    storeAssets: {
+                        "client/store/icon.webp": sampleIconBytes,
+                        "client/store/screenshots/01.webp":
+                            sampleScreenshotBytes,
+                    },
+                }),
+            });
+        {
+            const echoWebV1Bundle = await buildEchoClientBundle("1.0.2");
+            const echoWebV2Bundle = await buildEchoClientBundle("1.0.3");
+            const echoWebTestBundle = await buildEchoClientBundle("1.0.4");
             const depV1 = await deployTestBundle(
                 "echo",
                 "Echo",
@@ -3205,8 +3617,6 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
             console.log(
                 "K8s + Web 宿主 Echo 动态获取、网关往返、刷新恢复、升级、测试子域隔离、卸载与重装全部通过",
             );
-        } finally {
-            await rm(webEchoDir, { recursive: true, force: true });
         }
     }
 
@@ -4015,7 +4425,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         const redeployForClean = await deployTestBundle(
             "echo",
             "Echo",
-            baseEchoBundle,
+            firstTestDeploy.commit_sha,
         );
         assert.equal(redeployForClean.status, "running");
 
@@ -4205,29 +4615,50 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
         );
         assert.equal(resumeAfterRemove.json?.state, "rejected");
         const echoDbAfter = await mongo(
-            'const d = apps.findOne({_id:"echo"}); print(JSON.stringify({removed:d.removed,created:d.created??null,test_slot:d.test_slot??null,test_quota:d.test_quota??null}))',
+            'const d = apps.findOne({_id:"echo"}); print(JSON.stringify({removed:d.removed,created:d.created??null,test_slot:d.test_slot??null,test_quota:d.test_quota??null,git_repo:d.git_repo??null}))',
         );
         assert.deepEqual(JSON.parse(echoDbAfter), {
             removed: true,
             created: null,
             test_slot: null,
             test_quota: null,
+            git_repo: null,
         });
-        const afterRemoveTicket = await runReleaseOp({
+        {
+            const { org } = await getGiteaAdmin();
+            const repoCheck = await giteaApi("GET", `/repos/${org}/echo`);
+            assert.equal(
+                repoCheck.status,
+                404,
+                `下架 Echo 后 Gitea 仓库应已彻底删除，实际 status=${repoCheck.status}`,
+            );
+            const pkgCheck = await giteaApi(
+                "GET",
+                `/packages/${org}?type=container`,
+            );
+            assert.equal(pkgCheck.status, 200);
+            assert.deepEqual(
+                (pkgCheck.json || []).filter((p) => p.name === "echo"),
+                [],
+                "下架 Echo 后 Gitea OCI 镜像包应已全部清空",
+            );
+        }
+        const afterRemoveRepo = await runReleaseOp({
             op: "center_rpc",
-            command: "platform_issue_build_ticket",
+            command: "platform_get_app_repo",
             args: {
                 app_id: "echo",
                 name: "Echo",
+                create_if_missing: true,
                 user_id: devAlice.userId,
                 username: devAlice.username,
             },
         });
-        assert.equal(afterRemoveTicket.ok, true);
+        assert.equal(afterRemoveRepo.ok, true);
         assert.equal(
-            afterRemoveTicket.status,
+            afterRemoveRepo.status,
             "pending_create",
-            "彻底下架后立项状态与管理员权限应已收回，再次部署需重新立项",
+            "彻底下架后立项状态与管理员权限应已收回，再次同步需重新立项",
         );
     }
 

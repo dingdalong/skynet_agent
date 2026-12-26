@@ -83,17 +83,24 @@ function AiReviewRelease.execute(action, runtime, run, record)
         }
     end
 
-    -- Step 2: 由 Agent 服务端可信代码在独立无状态上下文执行审查（覆盖不完整直接构造 failed，不浪费调模型）
-    local report, cancel_err = runtime:review_release(prep, run)
+    -- Step 2: 由 Agent 服务端可信代码直读 Gitea 裸仓源码并在独立无状态上下文执行审查
+    local ok_rev, report, cancel_err = pcall(runtime.review_release, runtime, prep, run)
+    if not ok_rev then
+        local msg = (tostring(report):match("([^\n]+)") or "读取待审源码或执行审查失败"):gsub("^.-:%d+: ", "")
+        record.status = "failed"
+        record.error = msg
+        return { ok = false, retryable = true, error = msg }
+    end
     if cancel_err or (run and run.cancelled) then
         record.status = "cancelled"
         return { ok = false, error = cancel_err or "任务已停止" }
     end
 
-    -- Step 3: 交回 App Center 绑定 image_id 与 reviewed_name 持久化，始终以服务端返回的权威版本为准
+    -- Step 3: 交回 App Center 绑定 commit_sha、image_id 与 reviewed_name 持久化，始终以服务端返回的权威版本为准
     local saved = client.save_ai_review(actor, {
         app_id = args.app_id,
         image_id = prep.image_id,
+        commit_sha = prep.commit_sha,
         reviewed_name = prep.reviewed_name,
         ai_review = report,
     })

@@ -12,7 +12,6 @@ defaults.agent = {
         sandbox_addr = "127.0.0.1:18091",
         sandbox_token = nil,
         sandbox_template = "workspace",
-        app_builder_addr = nil,
         workspace_root = "/work",
         timeout_ms = 300000,
         background_timeout_ms = 1800000,

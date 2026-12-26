@@ -6,24 +6,29 @@ defaults.cluster = {
     auth = "allowlist",
     bind_host = "127.0.0.1",
     port = 18096,
-    peers = {
-        center = "127.0.0.1:18081",
-    },
+    peers = {},
     key_file = "/cluster/gateway.key",
-    exposed = {},
+    exposed = {
+        [".app_builder"] = {
+            commands = {
+                build_from_git = true,
+            },
+        },
+    },
 }
 defaults.app_builder = {
-    listen_host = "127.0.0.1",
-    port = 18095,
     project = "skynet-agent",
     base_image = "registry.skynet-registry.svc:15000/skynet-platform-sdk-app:local",
-    target_registry = "registry.skynet-registry.svc:15000",
     sdk_app_root = "/opt/skynet-sdk-app",
+    client_toolchain_root = "/opt/skynet/client",
+    client_toolchain_bin = "/usr/local/bin/skynet-client-toolchain",
+    git_sandbox_bin = "/usr/local/libexec/git-sandbox",
     crane_insecure = false,
     crane_platform = nil,
-    max_archive_bytes = 64 * 1024 * 1024,
-    handshake_timeout_ticks = 1500,
-    build_timeout_ticks = 12000,
+    max_concurrent_builds = 2,
+    build_timeout_ms = 180000,
+    git_timeout_ms = 60000,
+    compile_timeout_ms = 120000,
 }
 
 return defaults

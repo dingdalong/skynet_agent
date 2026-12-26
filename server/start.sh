@@ -89,6 +89,7 @@ if [ "$skip_build" != "1" ]; then
         -t "${push_registry}/skynet-platform-app-center:local" .
     BUILD_NETWORK=none sh deploy/docker-build.sh --load \
         --build-arg "PLATFORM_ENV_K8S_TOOLS_IMAGE=${k8s_tools_image}" \
+        --build-arg "CLIENT_APP_TOOLCHAIN_IMAGE=skynet-client-app-toolchain:local" \
         -f server/app_builder/Dockerfile --target app-builder \
         -t "${push_registry}/skynet-platform-app-builder:local" .
     BUILD_NETWORK=none sh deploy/docker-build.sh --load \
@@ -226,6 +227,122 @@ rendered=$(kubectl kustomize "$overlay_dir" | sed \
     -e "s#10\.42\.0\.1/32#${entry_cidr}#g")
 
 printf '%s\n' "$rendered" | kctl apply -f - >/dev/null
+
+# 外部模式为 app-builder 补充仅指向外部 Gitea CIDR 与端口的附加 Egress NetworkPolicy；内置模式清理该附加策略。
+sync_app_builder_external_egress() {
+    if [ "$deploy_mode" != "external-local" ]; then
+        kctl -n "$core_ns" delete --ignore-not-found networkpolicy/app-builder-external-gitea-egress >/dev/null 2>&1 || true
+        return 0
+    fi
+    gitea_url=$(kctl -n "$core_ns" get secret skynet-gitea-admin -o jsonpath='{.data.url}' 2>/dev/null | base64 -d | tr -d '\r\n' || true)
+    raw_cidrs=$(kctl -n "$core_ns" get secret skynet-gitea-admin -o jsonpath='{.data.egress_cidrs}' 2>/dev/null | base64 -d | tr -d '\r\n' || true)
+    if [ -z "$raw_cidrs" ]; then
+        raw_cidrs="${GITEA_EGRESS_CIDRS:-}"
+    fi
+    if [ -z "$raw_cidrs" ]; then
+        echo "external-local 模式缺少外部 Gitea 稳定 IP/CIDR（skynet-gitea-admin/egress_cidrs 或 GITEA_EGRESS_CIDRS）" >&2
+        exit 1
+    fi
+    gitea_port=$(printf '%s' "$gitea_url" | sed -n 's#^https\{0,1\}://[^/:]*:\([0-9][0-9]*\).*#\1#p')
+    if [ -z "$gitea_port" ]; then
+        case "$gitea_url" in
+            https://*) gitea_port=443 ;;
+            *) gitea_port=80 ;;
+        esac
+    fi
+    to_yaml=""
+    for entry in $(printf '%s' "$raw_cidrs" | tr ',' ' '); do
+        case "$entry" in
+            */*) cidr="$entry" ;;
+            *) cidr="${entry}/32" ;;
+        esac
+        to_yaml="${to_yaml}        - ipBlock:
+            cidr: ${cidr}
+"
+    done
+    kctl apply -f - >/dev/null <<EOF
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: app-builder-external-gitea-egress
+  namespace: ${core_ns}
+  labels:
+    skynet.io/project: ${project}
+spec:
+  podSelector:
+    matchLabels:
+      skynet.io/component: app-builder
+  policyTypes: [Egress]
+  egress:
+    - to:
+${to_yaml}      ports:
+        - protocol: TCP
+          port: ${gitea_port}
+EOF
+}
+sync_app_builder_external_egress
+
+# 平台基础镜像仓（例如本机 k3s hostNetwork registry）的 Pod IP 可能是宿主机 IP，namespaceSelector 无法匹配；
+# 按实际 Service Endpoints / ClusterIP（或显式 REGISTRY_EGRESS_CIDRS）精确放行单端口 TCP 出网。
+sync_app_builder_registry_egress() {
+    reg_host="${registry%%:*}"
+    reg_port="${registry##*:}"
+    if [ "$reg_port" = "$registry" ] || [ -z "$reg_port" ]; then
+        reg_port=443
+    fi
+    reg_cidrs="${REGISTRY_EGRESS_CIDRS:-}"
+    if [ -z "$reg_cidrs" ]; then
+        case "$reg_host" in
+            *.svc|*.svc.cluster.local)
+                reg_svc="${reg_host%%.*}"
+                reg_rest="${reg_host#*.}"
+                reg_ns="${reg_rest%%.*}"
+                ep_ips=$(kctl -n "$reg_ns" get endpoints "$reg_svc" -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null || true)
+                svc_ip=$(kctl -n "$reg_ns" get service "$reg_svc" -o jsonpath='{.spec.clusterIP}' 2>/dev/null || true)
+                for ip in $ep_ips $svc_ip; do
+                    case "$ip" in
+                        ""|None) ;;
+                        *) reg_cidrs="${reg_cidrs} ${ip}/32" ;;
+                    esac
+                done
+                ;;
+        esac
+    fi
+    if [ -z "$(printf '%s' "$reg_cidrs" | tr -d ' \t\r\n')" ]; then
+        kctl -n "$core_ns" delete --ignore-not-found networkpolicy/app-builder-registry-egress >/dev/null 2>&1 || true
+        return 0
+    fi
+    reg_to_yaml=""
+    for entry in $(printf '%s' "$reg_cidrs" | tr ',' ' '); do
+        case "$entry" in
+            */*) cidr="$entry" ;;
+            *) cidr="${entry}/32" ;;
+        esac
+        reg_to_yaml="${reg_to_yaml}        - ipBlock:
+            cidr: ${cidr}
+"
+    done
+    kctl apply -f - >/dev/null <<EOF
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: app-builder-registry-egress
+  namespace: ${core_ns}
+  labels:
+    skynet.io/project: ${project}
+spec:
+  podSelector:
+    matchLabels:
+      skynet.io/component: app-builder
+  policyTypes: [Egress]
+  egress:
+    - to:
+${reg_to_yaml}      ports:
+        - protocol: TCP
+          port: ${reg_port}
+EOF
+}
+sync_app_builder_registry_egress
 
 # 若此前通过 control.sh stop 缩容为 0，启动时恢复副本数；内置模式先确保 MongoDB 与 Gitea 就绪。
 if [ "$deploy_mode" = "local" ]; then

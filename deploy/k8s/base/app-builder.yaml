@@ -11,9 +11,9 @@ spec:
   selector:
     skynet.io/component: app-builder
   ports:
-    - name: upload
-      port: 18095
-      targetPort: 18095
+    - name: cluster
+      port: 18096
+      targetPort: 18096
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -44,23 +44,17 @@ spec:
           image: registry.skynet-registry.svc:15000/skynet-platform-app-builder:local
           imagePullPolicy: Always
           ports:
-            - name: upload
-              containerPort: 18095
+            - name: cluster
+              containerPort: 18096
           env:
             - name: APP_PROJECT
               value: skynet-agent
             - name: CLUSTER_BIND_HOST
               value: 0.0.0.0
-            - name: APP_BUILDER_LISTEN_HOST
-              value: 0.0.0.0
-            - name: APP_BUILDER_PORT
-              value: "18095"
+            - name: APP_BUILDER_CLUSTER_PORT
+              value: "18096"
             - name: APP_BUILDER_BASE_IMAGE
               value: registry.skynet-registry.svc:15000/skynet-platform-sdk-app:local
-            - name: APP_BUILDER_TARGET_REGISTRY
-              value: registry.skynet-registry.svc:15000
-            - name: APP_CENTER_ADDR
-              value: app-center.skynet-agent-core.svc:18081
             - name: CLUSTER_KEY_FILE
               value: /cluster/gateway.key
             - name: DOCKER_CONFIG
@@ -88,9 +82,9 @@ spec:
             periodSeconds: 2
           resources:
             requests:
-              memory: 64Mi
+              memory: 128Mi
             limits:
-              memory: 512Mi
+              memory: 2Gi
       volumes:
         - name: cluster-key
           secret:
@@ -102,4 +96,4 @@ spec:
             defaultMode: 0400
         - name: tmp
           emptyDir:
-            sizeLimit: 512Mi
+            sizeLimit: 1Gi

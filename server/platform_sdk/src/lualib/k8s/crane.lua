@@ -9,11 +9,6 @@ M.CRANE_BIN = "/usr/local/bin/crane"
 M.DEFAULT_TIMEOUT_MS = 45000
 M.DEFAULT_MAX_FILES = 2048
 M.DEFAULT_MAX_BYTES = 32 * 1024 * 1024
-M.REVIEW_MAX_FILE_BYTES = 128 * 1024
-M.REVIEW_MAX_FILES = 128
-M.REVIEW_MAX_BYTES = 2 * 1024 * 1024
-M.REVIEW_MAX_SKIPPED_SAMPLES = 10
-M.REVIEW_MAX_SKIPPED_PATH_BYTES = 128
 
 local function ensure_dir(path)
     local current = path:sub(1, 1) == "/" and "/" or ""
@@ -197,35 +192,6 @@ local function match_allowed_target(raw_path)
     return "client/" .. rel, true
 end
 
-local function match_review_source(raw_path)
-    local path = normalize_tar_path(raw_path)
-    if path == "opt/skynet/deploy.json" then
-        return "deploy.json", true
-    end
-    if path == "opt/skynet/server/app/VERSION" then
-        return "VERSION", true
-    end
-    if path == "opt/skynet/client/manifest.json" then
-        return "client/manifest.json", true
-    end
-    local proto_rel = path:match("^opt/skynet/common/proto/(.+%.proto)$")
-    if proto_rel then
-        assert_safe_segments(proto_rel, raw_path, "镜像内源码路径非法: ")
-        return "proto/" .. proto_rel, true
-    end
-    local service_rel = path:match("^opt/skynet/server/app/src/service/(.+%.lua)$")
-    if service_rel then
-        assert_safe_segments(service_rel, raw_path, "镜像内源码路径非法: ")
-        return "src/service/" .. service_rel, true
-    end
-    local lualib_rel = path:match("^opt/skynet/server/app/src/lualib/(.+%.lua)$")
-    if lualib_rel then
-        assert_safe_segments(lualib_rel, raw_path, "镜像内源码路径非法: ")
-        return "src/lualib/" .. lualib_rel, true
-    end
-    return nil, false
-end
-
 local function write_entry_to_file(reader, dest, size)
     local parent = dest:match("^(.*)/[^/]+$")
     if parent then ensure_dir(parent) end
@@ -363,60 +329,6 @@ function M.export_paths(pinned_image, out_dir, opts)
         end
     end)
 
-    return stats
-end
-
----流式调用 crane export 导出供 AI 审查的明文源码与配置清单（跳过 client/ui 与 client/runtime.js），
----单文件或总量超限时跳过并计数留样，不中断整次导出。
----@param pinned_image string
----@param out_dir string
----@param opts table?
----@return { files: integer, bytes: integer, paths: string[], skipped_file_count: integer, skipped_files: string[] }
-function M.export_review_sources(pinned_image, out_dir, opts)
-    opts = opts or {}
-    local max_file_bytes = opts.max_file_bytes or M.REVIEW_MAX_FILE_BYTES
-    local max_files = opts.max_files or M.REVIEW_MAX_FILES
-    local max_bytes = opts.max_bytes or M.REVIEW_MAX_BYTES
-    local max_samples = opts.max_skipped_samples or M.REVIEW_MAX_SKIPPED_SAMPLES
-    local max_path_bytes = opts.max_skipped_path_bytes or M.REVIEW_MAX_SKIPPED_PATH_BYTES
-    local seen = {}
-    local stats = {
-        files = 0,
-        bytes = 0,
-        paths = {},
-        skipped_file_count = 0,
-        skipped_files = {},
-    }
-
-    local function record_skipped(rel)
-        stats.skipped_file_count = stats.skipped_file_count + 1
-        if #stats.skipped_files < max_samples then
-            stats.skipped_files[#stats.skipped_files + 1] = M.truncate_path(rel, max_path_bytes)
-        end
-    end
-
-    stream_export(pinned_image, out_dir, opts, function(reader, path, kind, size)
-        local target_rel, matched = match_review_source(path)
-        if not matched or kind == "dir" then
-            reader:skip()
-        elseif kind == "file" then
-            assert(not seen[target_rel], "镜像内存在重复路径: " .. target_rel)
-            seen[target_rel] = true
-            if size > max_file_bytes or stats.files + 1 > max_files or stats.bytes + size > max_bytes then
-                reader:skip()
-                record_skipped(target_rel)
-                return
-            end
-            stats.files = stats.files + 1
-            stats.bytes = stats.bytes + size
-            stats.paths[#stats.paths + 1] = target_rel
-            write_entry_to_file(reader, out_dir .. "/" .. target_rel, size)
-        else
-            error("镜像目标路径仅允许普通文件: " .. path)
-        end
-    end)
-
-    table.sort(stats.paths)
     return stats
 end
 

@@ -18,6 +18,7 @@ local CHECKPOINT_TOOLS = {
 ---内置工具静态注册列表（按名称排序，避免运行时扫描目录）。
 local builtin_modules = {
     "agent.tools.buildin.ai_review_release",
+    "agent.tools.buildin.app_repo",
     "agent.tools.buildin.apply_patch",
     "agent.tools.buildin.ask_user",
     "agent.tools.buildin.browser",
@@ -51,7 +52,6 @@ local READONLY_SUBAGENT_TOOLS = {
 ---@field sandbox_addr string?
 ---@field sandbox_token string?
 ---@field sandbox_template string?
----@field app_builder_addr string?
 ---@field app_id string?
 ---@field workspace_root string
 ---@field timeout_ms integer

@@ -19,8 +19,7 @@ local Packages = require("app_center.client_package_store")
 local StoreMeta = require("platform.store_meta")
 
 local HEARTBEAT_TIMEOUT_TICKS = 500
-local BUILD_TICKET_TTL_SECONDS = 900
-local MAX_PENDING_BUILD_TICKETS = 256
+local BUILDER_RPC_TIMEOUT_TICKS = 21000
 
 ---@class app_center.Service
 ---@field apps table<string, table>
@@ -29,12 +28,13 @@ local MAX_PENDING_BUILD_TICKETS = 256
 ---@field epoch string?
 ---@field gateway integer?
 ---@field sandbox_manager integer?
+---@field app_builder integer?
 ---@field documents table<string, table>
 ---@field locks table
 ---@field reconciling table
 ---@field platform_syncing table<string, boolean>
 ---@field uncertain table
----@field build_tickets table<string, table>
+---@field building_apps table<string, boolean>
 ---@field revision integer
 ---@field closed boolean
 ---@field freezing boolean
@@ -48,14 +48,12 @@ Center.commands = {
     register = true,
     request = true,
     platform_create_app = true,
-    platform_issue_build_ticket = true,
+    platform_get_app_repo = true,
+    platform_build_test_app = true,
     platform_get_test_logs = true,
     platform_submit_release = true,
     platform_prepare_ai_review = true,
     platform_save_ai_review = true,
-    verify_build_ticket = true,
-    precheck_build = true,
-    complete_build = true,
 }
 Center.closing_commands = {
     directory = true,
@@ -66,10 +64,10 @@ Center.closing_commands = {
 function Center:ctor()
     self.apps = {}
     self.test_apps = {}
-    self.key, self.epoch, self.gateway, self.sandbox_manager = nil, nil, nil, nil
+    self.key, self.epoch, self.gateway, self.sandbox_manager, self.app_builder = nil, nil, nil, nil, nil
     self.documents, self.locks, self.reconciling, self.uncertain = {}, {}, {}, {}
     self.platform_syncing = {}
-    self.build_tickets = {}
+    self.building_apps = {}
     self.gitea_platform = nil
     self.gitea_override = nil
     self.gitea_pull_secret_synced = false
@@ -216,6 +214,84 @@ function Center:_remove_app_git_resources(app_id, git_repo)
     log.info("app_center", "gitea_removed", "app=%s repo=%s/%s",
         tostring(app_id), tostring(git_repo.org), tostring(git_repo.repo))
     return true
+end
+
+local function extract_oci_version_key(candidate_image, candidate_image_id)
+    if type(candidate_image) == "string" and candidate_image ~= "" then
+        local last_slash = candidate_image:match("^.*()/") or 0
+        local last_colon = candidate_image:match("^.*():") or 0
+        if last_colon > last_slash then
+            local tag = candidate_image:sub(last_colon + 1)
+            if tag ~= "" and not tag:find("@", 1, true) then
+                return tag
+            end
+        end
+    end
+    if type(candidate_image_id) == "string" then
+        return candidate_image_id:match("@(sha256:[0-9a-f]+)$")
+    end
+    return nil
+end
+
+---精准单点回收已失去全部引用（approved / pending / test_slot）的 Gitea OCI 镜像版本。
+---严格受 center.uncertain[app_id] 保护；删除失败仅记录日志，不阻断主流程。
+---@param app_id string
+---@param candidate_image_id string?
+---@param candidate_image string?
+---@return boolean deleted
+function Center:_prune_unreferenced_image(app_id, candidate_image_id, candidate_image)
+    if type(candidate_image_id) ~= "string" or not candidate_image_id:find("@sha256:", 1, true) then
+        return false
+    end
+    if self.uncertain[app_id] then
+        return false
+    end
+    local gitea_cfg = self:_gitea_config()
+    if not gitea_cfg or type(gitea_cfg.registry_host) ~= "string" or gitea_cfg.registry_host == ""
+        or type(gitea_cfg.org) ~= "string" or gitea_cfg.org == "" then
+        return false
+    end
+    local prefix = gitea_cfg.registry_host .. "/" .. gitea_cfg.org .. "/" .. app_id .. "@"
+    if candidate_image_id:sub(1, #prefix) ~= prefix then
+        return false
+    end
+    local doc = self.documents[app_id]
+    if doc then
+        if doc.removed then
+            return false
+        end
+        if (type(doc.approved) == "table" and doc.approved.image_id == candidate_image_id)
+            or (type(doc.pending) == "table" and doc.pending.image_id == candidate_image_id)
+            or (type(doc.test_slot) == "table" and doc.test_slot.image_id == candidate_image_id) then
+            return false
+        end
+    end
+    local version_key = extract_oci_version_key(candidate_image, candidate_image_id)
+    if not version_key or version_key == "" then
+        return false
+    end
+    local ok, deleted = pcall(GiteaClient.delete_oci_package_version, gitea_cfg, app_id, version_key)
+    if not ok then
+        log.failure("app_center", "prune_oci app=" .. tostring(app_id) .. " version=" .. tostring(version_key), deleted)
+        return false
+    end
+    return deleted == true
+end
+
+function Center:_call_app_builder(command, ...)
+    if not self.app_builder then
+        local ok, proxy = pcall(cluster.proxy, "app_builder", "@app_builder")
+        if ok and proxy then
+            self.app_builder = proxy
+        else
+            return error_code.call_fail, "无法连接应用构建器"
+        end
+    end
+    local code, res = rpc.call_timeout(BUILDER_RPC_TIMEOUT_TICKS, self.app_builder, command, self.key, ...)
+    if code ~= error_code.succ and nodes.reconnect then
+        nodes.reconnect("app_builder")
+    end
+    return code, res
 end
 
 function Center:_call_gateway(command, ...)
@@ -373,7 +449,10 @@ function Center:_teardown_test_slot(id)
         or "placeholder@sha256:" .. string.rep("0", 64)
     Deployment.manage({ app_id = id, image = test_img, slot = "test" }, "remove")
     if self.freezing then return failure("节点正在关闭，请稍后重试", true) end
-    AppCatalog.purge_test_slot(self, id)
+    local old_image_id, old_image = AppCatalog.purge_test_slot(self, id)
+    if not doc.removed then
+        self:_prune_unreferenced_image(id, old_image_id, old_image)
+    end
     return nil
 end
 
@@ -490,11 +569,21 @@ function Center:_reconcile(id)
     return prod_result
 end
 
+local function is_configured_platform_app(app_id)
+    for _, spec in ipairs(config.app_center.platform_apps or {}) do
+        if spec.app_id == app_id then
+            return true
+        end
+    end
+    return false
+end
+
 function Center:_reconcile_all()
     if self.freezing or self.closed then return end
     local ids = table.copy(self.uncertain)
     for id in pairs(self.documents) do ids[id] = true end
     for id in pairs(self.test_apps) do ids[id] = true end
+    local gitea_ready = self:_gitea_config() == nil or self.gitea_pull_secret_synced == true
     for id in pairs(ids) do
         local doc = self.documents[id]
         local retired = doc ~= nil and doc.removed == true
@@ -503,7 +592,8 @@ function Center:_reconcile_all()
             and self.test_apps[id] == nil
             and not self.uncertain[id]
         local awaiting_platform_sync = self.platform_syncing[id] and not (doc and doc.removed)
-        if not retired and not self.reconciling[id] and not awaiting_platform_sync then
+        local awaiting_gitea = (not gitea_ready) and not is_configured_platform_app(id)
+        if not retired and not self.reconciling[id] and not awaiting_platform_sync and not awaiting_gitea then
             self.reconciling[id] = true
             skynet.fork(function()
                 local ok, err = pcall(AppCatalog.lock(self, id), self._reconcile, self, id)
@@ -585,6 +675,7 @@ function Center:init()
                             self.gitea_platform.pull_bot.username),
                         tostring(self.gitea_platform and self.gitea_platform.push_bot and
                             self.gitea_platform.push_bot.username))
+                    self:_reconcile_all()
                     return
                 end
                 log.failure("app_center", "gitea_platform", err)
@@ -791,24 +882,6 @@ function Center:_manage(id, operation, ...)
     return type(result) == "table" and result or { ret = error_code.succ, request_id = result }
 end
 
-function Center:_prune_build_tickets(now)
-    local count = 0
-    local oldest_key, oldest_at
-    for ticket, info in pairs(self.build_tickets) do
-        if not info.completing and now >= info.expires_at then
-            self.build_tickets[ticket] = nil
-        else
-            count = count + 1
-            if not info.completing and (not oldest_at or info.created_at < oldest_at) then
-                oldest_key, oldest_at = ticket, info.created_at
-            end
-        end
-    end
-    if count >= MAX_PENDING_BUILD_TICKETS and oldest_key then
-        self.build_tickets[oldest_key] = nil
-    end
-end
-
 ---平台应用内部 RPC：代用户发起新建应用立项申请（与前端应用中心立项走同一通道且幂等）。
 function Center:platform_create_app(_, caller_app_id, caller_key, args)
     local ok_caller, caller_err = self:_verify_platform_caller(caller_app_id, caller_key)
@@ -844,8 +917,84 @@ function Center:platform_create_app(_, caller_app_id, caller_key, args)
     return res
 end
 
----平台应用内部 RPC：未立项则幂等提立项；已立项且校验用户为应用管理员后签发一次性 build_ticket。
-function Center:platform_issue_build_ticket(_, caller_app_id, caller_key, args)
+---平台应用内部 RPC：仅限 agent 调用，鉴权并返回指定应用 Gitea 私有仓地址与单仓读写机器人凭据（供主容器裸仓同步）。
+function Center:platform_get_app_repo(_, caller_app_id, caller_key, args)
+    if caller_app_id ~= "agent" then
+        return { ok = false, error = "仅 Agent 平台应用可查询应用仓库凭据" }
+    end
+    local ok_caller, caller_err = self:_verify_platform_caller(caller_app_id, caller_key)
+    if not ok_caller then return { ok = false, error = caller_err } end
+    if self.freezing or self.closed then return { ok = false, error = "应用中心正在关闭" } end
+    if type(args) ~= "table" or not Frame.valid_app(args.app_id) or Frame.is_reserved_app(args.app_id) then
+        return { ok = false, error = "应用 ID 无效" }
+    end
+    if AppCatalog.is_platform_app(args.app_id) then
+        return { ok = false, error = "平台内置应用不托管于子应用 Gitea 仓库" }
+    end
+    local app_id = args.app_id
+    local perm = self:_check_user_permission(args.user_id, app_id)
+    if not perm.ok then return { ok = false, error = perm.error or "用户身份无效" } end
+
+    local ok, res = pcall(AppCatalog.lock(self, app_id), function()
+        assert(not self.freezing and not self.closed, "节点正在关闭")
+        AppCatalog.refresh(self, app_id)
+        local doc = self.documents[app_id]
+        if not AppCatalog.is_created(doc) then
+            if args.create_if_missing == true then
+                local name = (type(args.name) == "string" and args.name ~= "" and args.name) or app_id
+                local create_res = AppCatalog.request_create(self, app_id, {
+                    name = name,
+                    description = args.description or "",
+                }, {
+                    user_id = perm.user_id,
+                    username = perm.username,
+                })
+                if create_res.status == "pending_create" then
+                    return {
+                        ok = true,
+                        status = "pending_create",
+                        app_id = app_id,
+                        name = create_res.name,
+                        request_id = create_res.request_id,
+                    }
+                end
+            end
+            error("应用尚未完成立项审批", 0)
+        end
+        if AppCatalog.has_pending_removal(doc) then
+            error("应用下架清理未完成，请稍后重试", 0)
+        end
+        if not perm.is_app_admin then
+            error("当前用户不是该应用的管理员，无权访问应用仓库", 0)
+        end
+        local gitea_cfg = assert(self:_gitea_config(), "当前环境未配置 Gitea 服务")
+        assert(type(doc.git_repo) == "table" and type(doc.git_repo.clone_url) == "string"
+            and type(doc.git_repo.bot_username) == "string" and type(doc.git_repo.bot_token) == "string",
+            "该应用尚未分配 Gitea 仓库（如为旧测试应用请先下架后重新立项）")
+        return {
+            ok = true,
+            status = "ready",
+            app_id = app_id,
+            repo_url = doc.git_repo.clone_url,
+            git_username = doc.git_repo.bot_username,
+            git_token = doc.git_repo.bot_token,
+            gitea_insecure = gitea_cfg.insecure == true,
+            org = doc.git_repo.org,
+            repo = doc.git_repo.repo,
+        }
+    end)
+    if not ok then
+        return { ok = false, error = extract_error_message(res, "获取应用仓库凭据失败") }
+    end
+    return res
+end
+
+---平台应用内部 RPC：单向调度 App Builder 从受保护 main 历史 commit_sha 执行封闭构建，
+---由 App Center 持有整链互斥 building_apps、统一写前短锁重检与精准单点镜像回收。
+function Center:platform_build_test_app(_, caller_app_id, caller_key, args)
+    if caller_app_id ~= "agent" then
+        return { ok = false, error = "仅 Agent 平台应用可触发平台封闭构建" }
+    end
     local ok_caller, caller_err = self:_verify_platform_caller(caller_app_id, caller_key)
     if not ok_caller then return { ok = false, error = caller_err } end
     if self.freezing or self.closed then return { ok = false, error = "应用中心正在关闭" } end
@@ -862,12 +1011,28 @@ function Center:platform_issue_build_ticket(_, caller_app_id, caller_key, args)
     local perm = self:_check_user_permission(args.user_id, app_id)
     if not perm.ok then return { ok = false, error = perm.error or "用户身份无效" } end
 
-    local ok, res = pcall(AppCatalog.lock(self, app_id), function()
+    if self.building_apps[app_id] then
+        return { ok = false, busy = true, error = "该应用已有构建正在进行中，请稍后重试" }
+    end
+    self.building_apps[app_id] = true
+    local _building_guard <close> = setmetatable({}, {
+        __close = function()
+            self.building_apps[app_id] = nil
+        end,
+    })
+    local _ = _building_guard
+
+    local as_admin = args.as_admin ~= false
+    local reset = args.reset == true
+    local req_name = (type(args.name) == "string" and args.name ~= "") and args.name or nil
+
+    -- 1. 短锁 1：未立项则幂等提立项；已立项则核对权限、Gitea 仓与推镜机器人并快照构建上下文。
+    local ok_snap, snap = pcall(AppCatalog.lock(self, app_id), function()
         assert(not self.freezing and not self.closed, "节点正在关闭")
         AppCatalog.refresh(self, app_id)
         local doc = self.documents[app_id]
         if not AppCatalog.is_created(doc) then
-            local name = (type(args.name) == "string" and args.name ~= "" and args.name) or app_id
+            local name = req_name or app_id
             local create_res = AppCatalog.request_create(self, app_id, {
                 name = name,
                 description = args.description or "",
@@ -877,180 +1042,153 @@ function Center:platform_issue_build_ticket(_, caller_app_id, caller_key, args)
             })
             if create_res.status == "pending_create" then
                 return {
-                    ok = true,
-                    status = "pending_create",
-                    app_id = app_id,
-                    name = create_res.name,
-                    request_id = create_res.request_id,
+                    pending_create = {
+                        ok = true,
+                        status = "pending_create",
+                        app_id = app_id,
+                        name = create_res.name,
+                        request_id = create_res.request_id,
+                    },
                 }
             end
+            doc = self.documents[app_id]
         end
+        assert(not AppCatalog.has_pending_removal(doc), "下架清理未完成，请重试")
         if not perm.is_app_admin then
             error("当前用户不是该应用的管理员，无权部署测试槽", 0)
         end
-        local now = os.time()
-        self:_prune_build_tickets(now)
-        local ticket = crypto.random_hex(32)
-        local build_id = crypto.random_hex(16)
-        local as_admin = true
-        if args.as_admin ~= nil then
-            as_admin = args.as_admin
+        local commit_sha = args.commit_sha
+        assert(type(commit_sha) == "string" and #commit_sha == 40 and commit_sha:match("^[0-9a-f]+$"),
+            "缺少有效的 40 位十六进制 commit_sha，请先通过 app_repo(push) 推送代码到 main 分支")
+        local gitea_cfg = assert(self:_gitea_config(), "当前环境未配置 Gitea 服务")
+        assert(type(doc.git_repo) == "table" and type(doc.git_repo.clone_url) == "string"
+            and type(doc.git_repo.bot_username) == "string" and type(doc.git_repo.bot_token) == "string",
+            "该应用尚未分配 Gitea 仓库（如为旧测试应用请先下架后重新立项）")
+        if not self.gitea_platform then
+            self:_ensure_gitea_platform()
         end
-        self.build_tickets[ticket] = {
-            app_id = app_id,
-            build_id = build_id,
-            user_id = perm.user_id,
-            username = perm.username,
-            name = type(args.name) == "string" and args.name ~= "" and args.name or nil,
-            reset = args.reset == true,
-            as_admin = as_admin,
-            created_at = now,
-            expires_at = now + BUILD_TICKET_TTL_SECONDS,
-            verified = false,
-            completing = false,
-        }
+        local push_bot = type(self.gitea_platform) == "table" and self.gitea_platform.push_bot or nil
+        assert(type(push_bot) == "table" and type(push_bot.username) == "string" and type(push_bot.token) == "string",
+            "Gitea 推镜机器人凭据尚未就绪，请稍后重试")
         return {
-            ok = true,
-            status = "ticket_issued",
-            app_id = app_id,
-            build_id = build_id,
-            build_ticket = ticket,
-            expires_in = BUILD_TICKET_TTL_SECONDS,
+            build_id = crypto.random_hex(16),
+            commit_sha = commit_sha,
+            expected_lifecycle_id = doc.lifecycle_id,
+            test_quota = AppCatalog.effective_test_quota(doc),
+            repo_url = doc.git_repo.clone_url,
+            org = doc.git_repo.org or gitea_cfg.org,
+            registry_host = gitea_cfg.registry_host,
+            gitea_insecure = gitea_cfg.insecure == true,
+            git_username = doc.git_repo.bot_username,
+            git_token = doc.git_repo.bot_token,
+            push_username = push_bot.username,
+            push_token = push_bot.token,
         }
     end)
-    if not ok then
-        local msg = extract_error_message(res, "签发构建票据失败")
-        return { ok = false, error = msg }
+    if not ok_snap then
+        return { ok = false, error = extract_error_message(snap, "准备构建上下文失败") }
     end
-    return res
-end
+    if snap.pending_create then
+        return snap.pending_create
+    end
 
----App Builder 内部 RPC：上传开始前回查验证一次性 build_ticket，拒绝无效/过期/重放票据。
-function Center:verify_build_ticket(_, key, ticket, app_id)
-    assert_cluster_key(self.key, key)
-    if self.freezing or self.closed then return { ok = false, error = "应用中心正在关闭" } end
-    if type(ticket) ~= "string" or #ticket ~= 64 then
-        return { ok = false, error = "无效构建票据" }
+    -- 2. 锁外单向调用 App Builder 集群 RPC（210s），不占用应用锁。
+    local b_code, built = self:_call_app_builder("build_from_git", {
+        app_id = app_id,
+        build_id = snap.build_id,
+        commit_sha = snap.commit_sha,
+        repo_url = snap.repo_url,
+        registry_host = snap.registry_host,
+        org = snap.org,
+        git_username = snap.git_username,
+        git_token = snap.git_token,
+        push_username = snap.push_username,
+        push_token = snap.push_token,
+        gitea_insecure = snap.gitea_insecure,
+        test_quota = snap.test_quota,
+    })
+    if b_code ~= error_code.succ or type(built) ~= "table" then
+        return { ok = false, error = type(built) == "string" and built or "调用应用构建器失败或超时，请刷新测试槽状态确认结果" }
     end
-    local info = self.build_tickets[ticket]
-    if not info then
-        return { ok = false, error = "构建票据不存在或已核销" }
+    if built.ok ~= true then
+        return {
+            ok = false,
+            busy = built.busy == true or nil,
+            error = built.error or "应用构建失败",
+        }
     end
-    if os.time() >= info.expires_at then
-        self.build_tickets[ticket] = nil
-        return { ok = false, error = "构建票据已过期" }
-    end
-    if info.app_id ~= app_id then
-        return { ok = false, error = "构建票据与应用 ID 不匹配" }
-    end
-    if info.verified or info.completing then
-        return { ok = false, error = "构建票据不可重复使用" }
-    end
-    info.verified = true
-    return { ok = true, build_id = info.build_id, app_id = info.app_id }
-end
 
----App Builder 内部 RPC：在 crane append 推镜之前预检测试槽资源额度，超额直接提交审批并核销票据，避免推送废镜像。
-function Center:precheck_build(_, key, ticket, app_id, deploy)
-    assert_cluster_key(self.key, key)
-    if self.freezing or self.closed then return { ok = false, error = "应用中心正在关闭" } end
-    if type(ticket) ~= "string" or type(app_id) ~= "string" then
-        return { ok = false, error = "无效构建预检参数" }
-    end
-    local info = self.build_tickets[ticket]
-    if not info or not info.verified or info.completing then
-        return { ok = false, error = "构建票据未校验或已核销" }
-    end
-    if os.time() >= info.expires_at then
-        self.build_tickets[ticket] = nil
-        return { ok = false, error = "构建票据已过期" }
-    end
-    if info.app_id ~= app_id then
-        return { ok = false, error = "构建票据与应用 ID 不匹配" }
-    end
-    local ok_check, result = pcall(AppCatalog.lock(self, app_id), function()
-        assert(not self.freezing and not self.closed, "节点正在关闭")
-        AppCatalog.refresh(self, app_id)
-        local quota_pending = AppCatalog.check_or_request_test_quota(self, app_id, deploy, {
-            user_id = info.user_id,
-            username = info.username,
-        })
-        if quota_pending then
-            self.build_tickets[ticket] = nil
-            self:_sync()
-            return {
-                ok = true,
-                status = "pending_test_quota",
-                app_id = app_id,
-                request_id = quota_pending.request_id,
-                requested = quota_pending.requested,
-                approved = quota_pending.approved,
-            }
+    -- 3. 正常构建分支：锁外持 bot-pull 抽客户端包并校清单；失败时确定未落库，精准清理孤儿镜像。
+    local packaged
+    local stage_cleanup
+    if built.status == "built" then
+        if type(built.image_id) ~= "string" or not built.image_id:find("@sha256:", 1, true) then
+            return { ok = false, error = "构建器未返回不可变 @sha256 镜像摘要" }
         end
-        return { ok = true, status = "allowed" }
-    end)
-    if not ok_check then
-        local msg = extract_error_message(result, "测试槽资源额度预检失败")
-        return { ok = false, error = msg }
+        local ok_pkg, pkg_res = pcall(Deployment.package, { app_id = app_id, image = built.image_id },
+            self:_package_opts_for_image(built.image_id, { allow_sandboxes = false }))
+        if not ok_pkg then
+            self:_prune_unreferenced_image(app_id, built.image_id, built.image)
+            return { ok = false, error = extract_error_message(pkg_res, "提取测试镜像产物失败") }
+        end
+        packaged = pkg_res
+        stage_cleanup = setmetatable({}, {
+            __close = function()
+                if packaged and packaged.stage then
+                    local removed, err = pcall(Packages.remove_tree, packaged.stage)
+                    if not removed then log.failure("app_center", "cleanup test stage " .. app_id, err) end
+                end
+            end,
+        })
+    elseif built.status ~= "quota_exceeded" then
+        return { ok = false, error = "构建器返回未知状态: " .. tostring(built.status) }
     end
-    return result
-end
+    local _stage_guard <close> = stage_cleanup
+    local _ = _stage_guard
 
----App Builder 内部 RPC：持同一 build_ticket 直报不可变 @sha256 镜像摘要、核销票据并启动测试槽。
-function Center:complete_build(_, key, ticket, report)
-    assert_cluster_key(self.key, key)
-    if self.freezing or self.closed then return { ok = false, error = "应用中心正在关闭" } end
-    if type(ticket) ~= "string" or type(report) ~= "table" then
-        return { ok = false, error = "无效构建回报" }
-    end
-    local info = self.build_tickets[ticket]
-    if not info or not info.verified or info.completing then
-        return { ok = false, error = "构建票据未校验或已核销" }
-    end
-    if os.time() >= info.expires_at then
-        self.build_tickets[ticket] = nil
-        return { ok = false, error = "构建票据已过期" }
-    end
-    if report.app_id ~= info.app_id or report.build_id ~= info.build_id then
-        return { ok = false, error = "构建回报与应用或构建标识不匹配" }
-    end
-    if type(report.image_id) ~= "string" or not report.image_id:find("@sha256:", 1, true) then
-        return { ok = false, error = "构建回报缺少不可变 @sha256 摘要" }
-    end
-
-    info.completing = true
-    local ticket_guard <close> = setmetatable({}, {
-        __close = function()
-            self.build_tickets[ticket] = nil
-        end,
-    })
-
-    local app_id = info.app_id
-    local ok_pkg, packaged = pcall(Deployment.package, { app_id = app_id, image = report.image_id },
-        self:_package_opts_for_image(report.image_id, { allow_sandboxes = false }))
-    if not ok_pkg then
-        local msg = extract_error_message(packaged, "提取测试镜像产物失败")
-        return { ok = false, error = msg }
-    end
-    local stage_guard <close> = setmetatable({}, {
-        __close = function()
-            if packaged.stage then
-                local removed, err = pcall(Packages.remove_tree, packaged.stage)
-                if not removed then log.failure("app_center", "cleanup test stage " .. app_id, err) end
-            end
-        end,
-    })
-
+    -- 4. 正常构建与 quota_exceeded 共用同一短锁写前检查（refresh + lifecycle_id / 未下架 / 当前管理员权限 / 最新额度）。
+    local committed_new_image = false
+    local old_image_id, old_image = nil, nil
     local ok_apply, result = pcall(AppCatalog.lock(self, app_id), function()
         assert(not self.freezing and not self.closed, "节点正在关闭")
         AppCatalog.refresh(self, app_id)
-        local perm = self:_check_user_permission(info.user_id, app_id)
-        if not perm.ok or not perm.is_app_admin then
-            error(perm.error or "当前用户已失去该应用管理权限，无法部署测试槽", 0)
+        local doc = assert(self.documents[app_id], "应用已不存在")
+        assert(AppCatalog.is_created(doc) and not AppCatalog.has_pending_removal(doc),
+            "应用状态已变更或正在下架，拒绝更新测试槽")
+        assert(doc.lifecycle_id == snap.expected_lifecycle_id,
+            "应用生命周期已变更（可能已下架并重新立项），拒绝更新测试槽")
+
+        local latest_perm = self:_check_user_permission(perm.user_id, app_id)
+        if not latest_perm.ok or not latest_perm.is_app_admin then
+            error(latest_perm.error or "当前用户已失去该应用管理权限，拒绝执行测试部署与额度申请", 0)
         end
+
+        if built.status == "quota_exceeded" then
+            local quota_pending = AppCatalog.check_or_request_test_quota(self, app_id, built.deploy, {
+                user_id = perm.user_id,
+                username = perm.username,
+            })
+            if quota_pending then
+                self:_sync()
+                return {
+                    ok = true,
+                    status = "pending_test_quota",
+                    app_id = app_id,
+                    request_id = quota_pending.request_id,
+                    requested = quota_pending.requested,
+                    approved = quota_pending.approved,
+                }
+            end
+            return {
+                ok = false,
+                retryable = true,
+                error = "测试资源额度已获批放行，请重新触发构建以完成编译与部署",
+            }
+        end
+
         local quota_pending = AppCatalog.check_or_request_test_quota(self, app_id, packaged.deploy, {
-            user_id = info.user_id,
-            username = info.username,
+            user_id = perm.user_id,
+            username = perm.username,
         })
         if quota_pending then
             self:_sync()
@@ -1063,7 +1201,8 @@ function Center:complete_build(_, key, ticket, report)
                 approved = quota_pending.approved,
             }
         end
-        if info.reset then
+
+        if reset then
             local running = self.test_apps[app_id]
             if running then
                 local stopped = self:_change(running, false)
@@ -1072,19 +1211,27 @@ function Center:complete_build(_, key, ticket, report)
                 end
                 self.test_apps[app_id] = nil
             end
-            Deployment.manage({ app_id = app_id, image = report.image_id, slot = "test" }, "remove")
+            Deployment.manage({ app_id = app_id, image = built.image_id, slot = "test" }, "remove")
             self:_sync()
         end
-        local merged_report = table.copy(report)
-        if not merged_report.name and info.name then
-            merged_report.name = info.name
-        end
-        local slot, pending_quota, missing_required = AppCatalog.apply_test_build(self, app_id, merged_report, packaged,
+
+        local merged_report = {
+            app_id = app_id,
+            build_id = snap.build_id,
+            commit_sha = snap.commit_sha,
+            image = built.image,
+            image_id = built.image_id,
+            version = built.version,
+            name = built.name or req_name,
+        }
+        local slot, pending_quota, missing_required, replaced_id, replaced_img = AppCatalog.apply_test_build(
+            self, app_id, merged_report, packaged,
             {
-                reset = info.reset,
-                updated_by = info.username,
-                user_id = info.user_id,
-            })
+                reset = reset,
+                updated_by = perm.username,
+                user_id = perm.user_id,
+            }
+        )
         if not slot and pending_quota then
             self:_sync()
             return {
@@ -1096,7 +1243,10 @@ function Center:complete_build(_, key, ticket, report)
                 approved = pending_quota.approved,
             }
         end
+        committed_new_image = true
+        old_image_id, old_image = replaced_id, replaced_img
         AppCatalog.prune_packages(self, app_id)
+
         if missing_required and #missing_required > 0 then
             if self.test_apps[app_id] and self.test_apps[app_id].enabled then
                 self:_change(self.test_apps[app_id], false)
@@ -1106,7 +1256,8 @@ function Center:complete_build(_, key, ticket, report)
                 ok = true,
                 status = "needs_test_settings",
                 app_id = app_id,
-                build_id = info.build_id,
+                build_id = snap.build_id,
+                commit_sha = snap.commit_sha,
                 image = slot.image,
                 image_id = slot.image_id,
                 version = slot.version,
@@ -1123,7 +1274,8 @@ function Center:complete_build(_, key, ticket, report)
                 ok = true,
                 status = "start_failed",
                 app_id = app_id,
-                build_id = info.build_id,
+                build_id = snap.build_id,
+                commit_sha = snap.commit_sha,
                 image = slot.image,
                 image_id = slot.image_id,
                 version = slot.version,
@@ -1131,7 +1283,7 @@ function Center:complete_build(_, key, ticket, report)
                 error = start_res.error and start_res.error.message or "测试槽启动未就绪",
             }
         end
-        local test_url, url_err = self:_issue_test_url(info.user_id, info.username, app_id, info.as_admin)
+        local test_url, url_err = self:_issue_test_url(perm.user_id, perm.username, app_id, as_admin)
         if not test_url then
             return { ok = false, error = url_err }
         end
@@ -1139,18 +1291,28 @@ function Center:complete_build(_, key, ticket, report)
             ok = true,
             status = "running",
             app_id = app_id,
-            build_id = info.build_id,
+            build_id = snap.build_id,
+            commit_sha = snap.commit_sha,
             image = slot.image,
             image_id = slot.image_id,
             version = slot.version,
             name = slot.name,
             test_url = test_url,
-            as_admin = info.as_admin == true,
+            as_admin = as_admin,
         }
     end)
+
+    -- 5. 锁外精准镜像回收（center.uncertain[app_id] 期间严禁删除任何镜像！）
+    if built.status == "built" then
+        if not committed_new_image then
+            self:_prune_unreferenced_image(app_id, built.image_id, built.image)
+        elseif old_image_id then
+            self:_prune_unreferenced_image(app_id, old_image_id, old_image)
+        end
+    end
+
     if not ok_apply then
-        local msg = extract_error_message(result, "部署测试槽失败")
-        return { ok = false, error = msg }
+        return { ok = false, error = extract_error_message(result, "部署测试槽失败") }
     end
     return result
 end
@@ -1209,7 +1371,7 @@ function Center:platform_submit_release(_, caller_app_id, caller_key, args)
     return { ok = true, app_id = app_id, request_id = res.request_id }
 end
 
----平台应用内部 RPC：仅限 agent 调用，鉴权并从当前测试槽不可变 @sha256 镜像抽码供无状态 AI 审查。
+---平台应用内部 RPC：仅限 agent 调用，鉴权并返回轻量 Gitea 直读审查任务单（命中三元组缓存则直接返回）。
 function Center:platform_prepare_ai_review(_, caller_app_id, caller_key, args)
     if caller_app_id ~= "agent" then
         return { ok = false, error = "仅 Agent 平台应用可调用 AI 审查准备接口" }
@@ -1237,23 +1399,36 @@ function Center:platform_prepare_ai_review(_, caller_app_id, caller_key, args)
         local slot = assert(doc.test_slot, "当前没有已部署的测试槽版本可供审查")
         assert(type(slot.image_id) == "string" and slot.image_id:find("@sha256:", 1, true),
             "测试槽镜像缺少不可变 @sha256 摘要")
+        assert(type(slot.commit_sha) == "string" and #slot.commit_sha == 40,
+            "测试槽缺少不可变 commit_sha，请重新通过平台构建部署测试槽")
         assert(not (type(doc.pending) == "table" and doc.pending.image_id == slot.image_id),
             "该镜像已提交待审，审查结果随申请冻结；如需重审请等待管理员驳回")
         local reviewed_name = slot.name or doc.name or app_id
         if type(slot.ai_review) == "table"
             and slot.ai_review.image_id == slot.image_id
+            and slot.ai_review.commit_sha == slot.commit_sha
             and slot.ai_review.status == enum.ai_review_status.completed then
             return {
                 cached = true,
                 image_id = slot.image_id,
+                commit_sha = slot.commit_sha,
                 reviewed_name = reviewed_name,
                 ai_review = table.deep_copy(slot.ai_review),
             }
         end
+        local gitea_cfg = assert(self:_gitea_config(), "当前环境未配置 Gitea 服务")
+        assert(type(doc.git_repo) == "table" and type(doc.git_repo.clone_url) == "string"
+            and type(doc.git_repo.bot_username) == "string" and type(doc.git_repo.bot_token) == "string",
+            "该应用缺少 Gitea 仓库与单仓凭据")
         return {
             cached = false,
             image_id = slot.image_id,
+            commit_sha = slot.commit_sha,
             reviewed_name = reviewed_name,
+            repo_url = doc.git_repo.clone_url,
+            git_username = doc.git_repo.bot_username,
+            git_token = doc.git_repo.bot_token,
+            gitea_insecure = gitea_cfg.insecure == true,
             app_meta = {
                 app_id = app_id,
                 name = reviewed_name,
@@ -1272,31 +1447,28 @@ function Center:platform_prepare_ai_review(_, caller_app_id, caller_key, args)
             ok = true,
             app_id = app_id,
             image_id = snap.image_id,
+            commit_sha = snap.commit_sha,
             reviewed_name = snap.reviewed_name,
             cached = true,
             ai_review = snap.ai_review,
         }
     end
-    -- 在锁外执行耗时的不可变镜像流式抽码；基础设施失败时不落盘报告，交由人工排查。
-    local ok_extract, extracted = pcall(Deployment.inspect_source, app_id, snap.image_id)
-    if not ok_extract or type(extracted) ~= "table" then
-        log.failure("app_center", "inspect_source app=" .. app_id, extracted)
-        return { ok = false, error = "提取待审镜像源码失败: " .. extract_error_message(extracted, "抽码失败") }
-    end
     return {
         ok = true,
         app_id = app_id,
         image_id = snap.image_id,
+        commit_sha = snap.commit_sha,
         reviewed_name = snap.reviewed_name,
         cached = false,
+        repo_url = snap.repo_url,
+        git_username = snap.git_username,
+        git_token = snap.git_token,
+        gitea_insecure = snap.gitea_insecure,
         app_meta = snap.app_meta,
-        files = extracted.files or {},
-        skipped_file_count = extracted.skipped_file_count or 0,
-        skipped_files = extracted.skipped_files or {},
     }
 end
 
----平台应用内部 RPC：仅限 agent 调用，持久化 AI 审查报告并绑定当前测试槽镜像与名称。
+---平台应用内部 RPC：仅限 agent 调用，持久化 AI 审查报告并绑定当前测试槽镜像、提交与名称。
 function Center:platform_save_ai_review(_, caller_app_id, caller_key, args)
     if caller_app_id ~= "agent" then
         return { ok = false, error = "仅 Agent 平台应用可调用 AI 审查保存接口" }
@@ -1315,6 +1487,7 @@ function Center:platform_save_ai_review(_, caller_app_id, caller_key, args)
     local res = self:_manage(app_id, function(center, id)
         local report, saved = AppCatalog.save_ai_review(center, id, {
             image_id = args.image_id,
+            commit_sha = args.commit_sha,
             reviewed_name = args.reviewed_name,
             ai_review = args.ai_review,
         })
@@ -1632,6 +1805,9 @@ function Center:handle_request(identity, name, args)
         if not administrator and not is_identity_app_admin(identity, args.app_id) then
             return failure("需要该应用管理员或应用中心管理员权限")
         end
+        if self.building_apps[args.app_id] then
+            return failure("该应用正在构建测试版本，请等待构建完成后再清理测试槽", true)
+        end
         return self:_manage(args.app_id, function(center, id)
             local err_res = center:_teardown_test_slot(id)
             if err_res then return err_res end
@@ -1678,8 +1854,19 @@ function Center:handle_request(identity, name, args)
             return { ret = error_code.succ }
         end)
     elseif name == "AppCenterReviewReq" then
-        return self:_manage(args.app_id, AppCatalog.review, args, identity.username)
+        local prune_id, prune_img
+        local review_res = self:_manage(args.app_id, function(center, id)
+            prune_id, prune_img = AppCatalog.review(center, id, args, identity.username)
+            return { ret = error_code.succ }
+        end)
+        if review_res.ret == error_code.succ and prune_id then
+            self:_prune_unreferenced_image(args.app_id, prune_id, prune_img)
+        end
+        return review_res
     elseif name == "AppCenterRemoveReq" then
+        if self.building_apps[args.app_id] then
+            return failure("该应用正在构建测试版本，请等待构建完成后再执行下架", true)
+        end
         return self:_manage(args.app_id, function(center, id)
             AppCatalog.remove(center, id, args.expected_lifecycle_id)
             if center.apps[id] then center.apps[id].retry_at = nil end

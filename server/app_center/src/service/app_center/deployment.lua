@@ -178,20 +178,10 @@ function Deployment.logs(app_id, tail_lines)
     }, ACTION_TIMEOUT_TICKS.logs)
 end
 
-function Deployment.inspect_source(app_id, image_id)
-    validate_app({ app_id = app_id, image = image_id })
-    assert(image_id:find("@sha256:", 1, true), "抽码镜像必须锁定 @sha256 摘要")
-    return run_container({
-        action = "inspect-source",
-        app_id = app_id,
-        image = image_id,
-    }, config.app_center.client_package_timeout_ticks)
-end
-
 function Deployment.start(center, app)
     local doc = center.documents[app.app_id]
     local is_test = app.slot == "test"
-    local database, registration_key, deploy, sandbox, app_builder_addr, internal_targets, saved_settings, test_quota
+    local database, registration_key, deploy, sandbox, internal_targets, saved_settings, test_quota
     if is_test then
         database = doc and doc.test_database
         assert(database, "测试槽专属数据库未就绪")
@@ -221,9 +211,6 @@ function Deployment.start(center, app)
                 }
             end
         end
-        if is_platform_app(app.app_id) and config.app_center.app_builder_addr then
-            app_builder_addr = config.app_center.app_builder_addr
-        end
     end
     local gitea_cfg = center._gitea_config and center:_gitea_config() or config.app_center.gitea
     local gitea_port = nil
@@ -237,20 +224,23 @@ function Deployment.start(center, app)
             gitea_port = 80
         end
     end
+    local uses_gitea_image = not is_platform_app(app.app_id)
+        and type(gitea_cfg) == "table"
+        and type(gitea_cfg.registry_host) == "string" and gitea_cfg.registry_host ~= ""
+        and type(app.image) == "string"
+        and app.image:sub(1, #gitea_cfg.registry_host + 1) == gitea_cfg.registry_host .. "/"
     local started = Deployment.manage(app, "start", {
         is_platform_app = is_platform_app(app.app_id),
         deploy = deploy,
         test_quota = test_quota,
         sandbox = sandbox,
-        app_builder_addr = app_builder_addr,
         internal_targets = internal_targets,
         deploy_mode = config.app_center.deploy_mode or "local",
         mongo_port = config.database.port,
         mongo_egress_cidrs = config.app_center.mongo_egress_cidrs,
         gitea_port = gitea_port,
         gitea_egress_cidrs = config.app_center.gitea_egress_cidrs,
-        image_pull_secret = (not is_platform_app(app.app_id) and center.gitea_pull_secret_synced == true)
-            and "skynet-apps-gitea-pull" or nil,
+        image_pull_secret = uses_gitea_image and "skynet-apps-gitea-pull" or nil,
         registration_key = registration_key,
         app_env = AppEnvironment.resolve_env(deploy, saved_settings, { omit_secret_defaults = is_test }),
         database = {

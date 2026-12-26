@@ -812,6 +812,7 @@ export type AssistantPart =
 const RISK_BOUNDARY_TOOLS = new Set([
     "ask_user",
     "apply_patch",
+    "app_repo",
     "deploy_test_app",
     "submit_release",
     "ai_review_release",
@@ -1749,6 +1750,31 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
             target: parsed.name,
             detailCode: {
                 title: "读取内置技能",
+                language: "json",
+                code: JSON.stringify(parsed, null, 2),
+            },
+        };
+    }
+
+    if (
+        tool.name === "app_repo" &&
+        typeof parsed?.app_id === "string" &&
+        typeof parsed?.action === "string"
+    ) {
+        const actionLabel =
+            parsed.action === "clone"
+                ? "克隆应用仓库"
+                : parsed.action === "pull"
+                  ? "拉取应用仓库"
+                  : parsed.action === "push"
+                    ? "推送应用仓库"
+                    : `同步应用仓库(${parsed.action})`;
+        return {
+            ...presentation,
+            node: "应用仓库",
+            target: `${actionLabel} ${parsed.app_id} (main)`,
+            detailCode: {
+                title: "应用仓库同步参数",
                 language: "json",
                 code: JSON.stringify(parsed, null, 2),
             },

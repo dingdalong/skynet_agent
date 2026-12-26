@@ -157,9 +157,6 @@ function M.runtime_env(opts)
         env.SANDBOX_MANAGER_ADDR = assert(opts.sandbox.addr, "缺少沙盒管理器地址")
         env.APP_SANDBOX_TOKEN = assert(opts.sandbox.token, "缺少沙盒鉴权令牌")
     end
-    if slot == "prod" and type(opts.app_builder_addr) == "string" and opts.app_builder_addr ~= "" then
-        env.APP_BUILDER_ADDR = opts.app_builder_addr
-    end
     env.APP_DATABASE_CONFIG = M.canonical_json(database)
     return env
 end
@@ -636,9 +633,6 @@ function M.app_network_policy(opts)
         else
             egress[#egress + 1] = core_egress_rule(core_ns, "gitea", 3000)
         end
-    end
-    if slot == "prod" and type(opts.app_builder_addr) == "string" and opts.app_builder_addr ~= "" then
-        egress[#egress + 1] = core_egress_rule(core_ns, "app-builder", parse_endpoint_port(opts.app_builder_addr, 18095))
     end
     if deploy.egress == true then
         egress[#egress + 1] = {

@@ -39,6 +39,13 @@ export async function buildPresentation(source, output) {
     const insideClient = path.resolve(source).startsWith(path.resolve(root));
     await buildWeb({
         configFile: false,
+        envDir: false,
+        publicDir: false,
+        css: {
+            postcss: {
+                plugins: [],
+            },
+        },
         root: source,
         base: "./",
         cacheDir: insideClient

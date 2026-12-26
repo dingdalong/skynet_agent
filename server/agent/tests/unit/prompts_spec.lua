@@ -149,7 +149,7 @@ describe("Agent 提示词装配", function()
         local ok, err = pcall(function()
             local Tools = require("agent.tools")
             local registry = Tools.discover()
-            assert.are.equal(19, #registry.specs)
+            assert.are.equal(20, #registry.specs)
             for _, spec in ipairs(registry.specs) do
                 assert.is_not_nil(
                     templates.permissions:find("`" .. spec.name .. "`", 1, true),

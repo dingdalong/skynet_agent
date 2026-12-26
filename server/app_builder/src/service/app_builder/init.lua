@@ -1,106 +1,146 @@
 local class = require("class")
 local skynet = require("skynet")
-local socket = require("skynet.socket")
 local cluster = require("skynet.cluster")
 local mkdtemp = require("posix.stdlib").mkdtemp
+local stat = require("posix.sys.stat")
 local nodes = require("platform.nodes")
+local crypto = require("helper.crypto")
 local crane = require("k8s.crane")
 local Frame = require("network.frame")
-local rpc = require("rpc")
-local error_code = require("error_code")
 local log = require("log")
 local config = require("etc.cfg").app_builder
-local Wire = require("platform.builder_wire")
-local ArchiveValidator = require("archive_validator")
+local SourceValidator = require("source_validator")
+local IsolatedCompiler = require("isolated_compiler")
 local LayerBuilder = require("layer_builder")
 
 local CLOSE_WAIT_TICKS = 2000
 
+local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+local function base64_encode(data)
+    local out = {}
+    local len = #data
+    local i = 1
+    while i <= len do
+        local b1 = data:byte(i) or 0
+        local b2 = data:byte(i + 1) or 0
+        local b3 = data:byte(i + 2) or 0
+        local n = (b1 << 16) | (b2 << 8) | b3
+        local rem = len - i + 1
+        out[#out + 1] = B64:sub(((n >> 18) & 63) + 1, ((n >> 18) & 63) + 1)
+        out[#out + 1] = B64:sub(((n >> 12) & 63) + 1, ((n >> 12) & 63) + 1)
+        out[#out + 1] = rem >= 2 and B64:sub(((n >> 6) & 63) + 1, ((n >> 6) & 63) + 1) or "="
+        out[#out + 1] = rem >= 3 and B64:sub((n & 63) + 1, (n & 63) + 1) or "="
+        i = i + 3
+    end
+    return table.concat(out)
+end
+
+local function write_docker_config(dir, server, username, password)
+    SourceValidator.ensure_dir(dir)
+    stat.chmod(dir, tonumber("700", 8))
+    local cfg_path = dir .. "/config.json"
+    local auth_b64 = base64_encode(username .. ":" .. password)
+    local payload = string.format('{"auths":{%q:{"auth":%q}}}\n', server, auth_b64)
+    local f <close> = assert(io.open(cfg_path, "wb"))
+    assert(f:write(payload))
+    assert(f:flush())
+    stat.chmod(cfg_path, tonumber("600", 8))
+    return dir
+end
+
+local function extract_error_message(err, fallback)
+    if type(err) == "table" and type(err.message) == "string" then
+        return err.message
+    end
+    local msg = (tostring(err):match("([^\n]+)") or fallback or "构建失败"):gsub("^.-:%d+: ", "")
+    return msg
+end
+
 ---@class app_builder.Service
 ---@field new fun(self: app_builder.Service, options?: table): app_builder.Service
 ---@field key string? 集群共享凭据（仅核心控制面节点持有）
----@field center integer? App Center 集群代理
----@field listen_id integer? TCP 监听句柄
----@field handshakes table<integer, table>
----@field active_clients table<integer, boolean>
 ---@field active_builds integer
+---@field active_apps table<string, boolean>
 ---@field close_waiter thread?
 ---@field closing boolean
----@field crane_append (fun(base: string, layer: string, tag: string, opts: table): string, string)?
----@field center_call (fun(self: app_builder.Service, command: string, ...): integer, any)?
+---@field fetch_fn function?
+---@field compile_fn function?
+---@field crane_append_to_file function?
+---@field crane_push function?
 local AppBuilder = class()
+
+AppBuilder.commands = {
+    build_from_git = true,
+}
 
 function AppBuilder:ctor(options)
     local opts = type(options) == "table" and options or {}
     self.key = opts.key
-    self.center = opts.center
-    self.listen_id = nil
-    self.handshakes = {}
-    self.active_clients = {}
     self.active_builds = 0
+    self.active_apps = {}
     self.close_waiter = nil
     self.closing = false
-    self.crane_append = opts.crane_append
-    self.center_call = opts.center_call
-end
-
-function AppBuilder:_call_center(command, ...)
-    if self.center_call then
-        return self.center_call(self, command, ...)
-    end
-    if not self.center then
-        local ok, proxy = pcall(cluster.proxy, "center", "@center")
-        if not ok or not proxy then
-            return error_code.call_fail, "无法连接应用中心"
-        end
-        self.center = proxy
-    end
-    local code, result = rpc.call_no_timeout(self.center, command, self.key, ...)
-    if code ~= error_code.succ and nodes.reconnect then
-        nodes.reconnect("center")
-    end
-    return code, result
+    self.fetch_fn = opts.fetch_fn
+    self.compile_fn = opts.compile_fn
+    self.crane_append_to_file = opts.crane_append_to_file
+    self.crane_push = opts.crane_push
 end
 
 function AppBuilder:init()
     self.key = nodes.key()
-    self.listen_id = assert(socket.listen(config.listen_host, config.port))
-    socket.start(self.listen_id, function(fd, addr)
-        self:_accept(fd, addr)
-    end)
-    log.info("app_builder", "init", "host=%s port=%d base=%s",
-        config.listen_host, config.port, config.base_image)
+    cluster.register("app_builder")
+    log.info("app_builder", "init", "base=%s max_concurrent=%d",
+        config.base_image, config.max_concurrent_builds)
 end
 
-function AppBuilder:_accept(fd, addr)
-    if self.closing then
-        socket.close_fd(fd)
-        return
-    end
-    skynet.fork(function()
-        self:_serve(fd, addr)
-    end)
+local function assert_cluster_key(expected, actual)
+    assert(type(expected) == "string" and expected ~= ""
+        and type(actual) == "string" and crypto.equals(actual, expected),
+        "无效的集群构建凭据")
 end
 
-local function make_socket_reader(fd)
-    return function(size)
-        local data = socket.read(fd, size)
-        if not data or #data < size then return nil end
-        return data
-    end
-end
-
----核心构建流水线（便于单测与在线服务复用）：先回查 App Center 校验票据，再校验归档、叠层推镜并直报摘要。
----@param handshake table
----@param receive_archive fun(dest_path: string, expected_bytes: integer)
+---单向受控集群 RPC（仅 App Center 经集群 18096 调用，绝不回连 18081，全程无需 Gitea 管理员凭据）。
+---@param _context table
+---@param key string
+---@param req table
 ---@param opts table?
 ---@return table
-function AppBuilder:process_build(handshake, receive_archive, opts)
+function AppBuilder:build_from_git(_context, key, req, opts)
+    local ok_key, key_err = pcall(assert_cluster_key, self.key, key)
+    if not ok_key then
+        return { ok = false, error = extract_error_message(key_err, "集群凭据无效") }
+    end
+    if self.closing then
+        return { ok = false, busy = true, error = "构建器正在关闭，请稍后重试" }
+    end
+    if type(req) ~= "table" then
+        return { ok = false, error = "构建请求无效" }
+    end
+    local app_id = req.app_id
+    if not Frame.valid_app(app_id) or Frame.is_reserved_app(app_id) then
+        return { ok = false, error = "应用 ID 无效" }
+    end
+    local build_id = req.build_id
+    if type(build_id) ~= "string" or not build_id:match("^[0-9a-zA-Z_-]+$") or #build_id > 64 then
+        return { ok = false, error = "构建 ID 无效" }
+    end
+
     opts = opts or {}
     local cfg = opts.config or config
+    local max_concurrent = cfg.max_concurrent_builds or 2
+    if self.active_apps[app_id] then
+        return { ok = false, busy = true, error = "该应用已有构建正在进行中，请稍后重试" }
+    end
+    if self.active_builds >= max_concurrent then
+        return { ok = false, busy = true, error = "构建器正忙，请稍后重试" }
+    end
+
+    self.active_apps[app_id] = true
     self.active_builds = self.active_builds + 1
-    local _build_guard <close> = setmetatable({}, {
+    local _slot_guard <close> = setmetatable({}, {
         __close = function()
+            self.active_apps[app_id] = nil
             self.active_builds = math.max(0, self.active_builds - 1)
             if self.active_builds == 0 and self.close_waiter then
                 local waiter = self.close_waiter
@@ -109,222 +149,154 @@ function AppBuilder:process_build(handshake, receive_archive, opts)
             end
         end,
     })
-    local _ = _build_guard
-    assert(type(handshake) == "table", "无效构建请求")
-    local ticket = handshake.build_ticket
-    local app_id = handshake.app_id
-    local archive_bytes = handshake.archive_bytes
-    assert(type(ticket) == "string" and #ticket == 64 and ticket:match("^[0-9a-f]+$"), "缺少有效的构建票据")
-    assert(Frame.valid_app(app_id) and not Frame.is_reserved_app(app_id), "应用 ID 无效")
-    assert(math.type(archive_bytes) == "integer" and archive_bytes > 0 and archive_bytes <= cfg.max_archive_bytes,
-        "产物归档大小超出限制")
+    local _ = _slot_guard
 
-    -- 1. 上传开始前即刻回查 App Center 校验构建票据，杜绝未鉴权上传与推镜。
-    local verify_code, verify_res = self:_call_center("verify_build_ticket", ticket, app_id)
-    assert(verify_code == error_code.succ and type(verify_res) == "table" and verify_res.ok == true,
-        type(verify_res) == "table" and verify_res.error or "构建票据校验失败")
-    local build_id = assert(type(verify_res.build_id) == "string" and verify_res.build_id ~= "" and verify_res.build_id,
-        "应用中心未返回有效 build_id")
-
-    local work_dir = assert(mkdtemp("/tmp/skynet-builder-XXXXXX"))
-    local work_guard <close> = setmetatable({}, {
-        __close = function() ArchiveValidator.remove_tree(work_dir) end,
-    })
-
-    -- 2. 流式落盘产物归档至 0600 临时目录。
-    local archive_path = work_dir .. "/upload.tar.gz"
-    receive_archive(archive_path, archive_bytes)
-
-    -- 3. 使用与 skynet-platform-sdk-app 同一棵只读底座树校验归档、deploy.json、协议、模块与 .skapp 摘要。
-    local bundle_dir = work_dir .. "/bundle"
-    local validated = ArchiveValidator.validate_archive(
-        archive_path,
-        bundle_dir,
-        app_id,
-        cfg.sdk_app_root,
-        {
-            skynet = opts.skynet,
-            skip_sdk_checks = opts.skip_sdk_checks,
-            timeout_ms = 30000,
-        }
-    )
-
-    -- 3.5 推镜前先向 App Center 预检测试槽资源额度，超额直接提交审批并结束，避免向仓库推送无用镜像标签。
-    local pre_code, pre_res = self:_call_center("precheck_build", ticket, app_id, validated.deploy)
-    assert(pre_code == error_code.succ and type(pre_res) == "table" and pre_res.ok == true,
-        type(pre_res) == "table" and pre_res.error or "测试槽资源额度预检失败")
-    if pre_res.status == "pending_test_quota" then
-        return pre_res
+    local ok, result = pcall(self._execute_build, self, req, cfg, opts)
+    if not ok then
+        local msg = extract_error_message(result, "应用封闭构建失败")
+        log.failure("app_builder", "build_from_git app=" .. tostring(app_id) .. " build=" .. tostring(build_id), msg)
+        return { ok = false, error = msg }
     end
-
-    -- 4. 打包无特权叠层 tar 并调用 crane append 推镜，获取不可变 @sha256 摘要（无需 crane mutate）。
-    local layer_tar = work_dir .. "/layer.tar"
-    LayerBuilder.build_layer(bundle_dir, layer_tar)
-    local target_registry = cfg.target_registry:gsub("/+$", "")
-    local new_tag = string.format("%s/%s-%s:build-%s", target_registry, cfg.project, app_id, build_id)
-    local append_fn = self.crane_append or crane.append
-    local pinned_image = append_fn(cfg.base_image, layer_tar, new_tag, {
-        insecure = cfg.crane_insecure,
-        platform = cfg.crane_platform,
-        timeout_ms = cfg.build_timeout_ticks * 10,
-        skynet = opts.skynet,
-    })
-
-    -- 5. 持同一 build_ticket 将不可变 @sha256 摘要直接回报给 App Center 并核销票据（绝不经过 Agent/模型）。
-    local report_code, report_res = self:_call_center("complete_build", ticket, {
-        app_id = app_id,
-        build_id = build_id,
-        image = new_tag,
-        image_id = pinned_image,
-        version = validated.version,
-        name = validated.name,
-    })
-    assert(report_code == error_code.succ and type(report_res) == "table" and report_res.ok == true,
-        type(report_res) == "table" and report_res.error or "向应用中心回报构建摘要失败")
-    return report_res
+    return result
 end
 
-function AppBuilder:_serve(fd, addr)
-    if self.closing then
-        socket.close_fd(fd)
-        return
-    end
-    local started, start_err = socket.start(fd)
-    if not started then
-        log.failure("app_builder", "start fd=" .. tostring(fd), start_err)
-        return
-    end
-    if self.closing then
-        socket.close(fd)
-        return
+function AppBuilder:_execute_build(req, cfg, opts)
+    local app_id = req.app_id
+    local build_id = req.build_id
+    local commit_sha = req.commit_sha
+    assert(type(commit_sha) == "string" and #commit_sha == 40 and commit_sha:match("^[0-9a-f]+$"),
+        "commit_sha 必须是 40 位小写十六进制提交哈希")
+    local registry_host = req.registry_host
+    assert(type(registry_host) == "string" and registry_host ~= "" and not registry_host:find("[%s%c/]"),
+        "目标镜像仓库地址无效")
+    local org = req.org
+    assert(type(org) == "string" and org ~= "" and org:match("^[A-Za-z0-9._-]+$"),
+        "目标组织名无效")
+    assert(type(req.push_username) == "string" and req.push_username ~= "", "缺少推镜机器人用户名")
+    assert(type(req.push_token) == "string" and req.push_token ~= "", "缺少推镜机器人令牌")
+
+    local work_dir = assert(mkdtemp("/tmp/skynet-builder-XXXXXX"))
+    stat.chmod(work_dir, tonumber("700", 8))
+    local work_guard <close> = setmetatable({}, {
+        __close = function() SourceValidator.remove_tree(work_dir) end,
+    })
+    local _ = work_guard
+
+    local use_skynet = opts.skynet
+    if use_skynet == nil then
+        use_skynet = skynet
     end
 
-    self.active_clients[fd] = true
-    local closed = false
-    local function close_client()
-        if not closed then
-            closed = true
-            self.active_clients[fd] = nil
-            pcall(socket.close, fd)
-        end
+    -- 1. 持单仓机器人凭据拉取 main、核验 commit_sha 为 main 祖先，并按共享白名单提取原始 Git blob。
+    local fetch_fn = self.fetch_fn or SourceValidator.fetch_and_extract
+    local extracted = fetch_fn(work_dir, req, {
+        git_timeout_ms = cfg.git_timeout_ms,
+        skynet = use_skynet,
+        launcher = opts.launcher,
+    })
+
+    -- 2. 校验 server/VERSION、server/deploy.json、协议文件与服务入口。
+    local meta = SourceValidator.validate_metadata(extracted.src_dir, app_id)
+
+    -- 3. 预检测试槽资源额度：超额直接返回 deploy，不编译、不推镜，由 App Center 统一在短锁内复检并建额度单。
+    if SourceValidator.exceeds_test_quota(meta.deploy, req.test_quota) then
+        return {
+            ok = true,
+            status = "quota_exceeded",
+            app_id = app_id,
+            build_id = build_id,
+            commit_sha = commit_sha,
+            deploy = meta.deploy,
+        }
     end
 
-    local timer = { done = false }
-    self.handshakes[fd] = timer
-    skynet.timeout(config.handshake_timeout_ticks, function()
-        if timer.done then return end
-        timer.done = true
-        if self.handshakes[fd] == timer then
-            self.handshakes[fd] = nil
-            pcall(socket.shutdown, fd)
-        end
-    end)
+    -- 4. 在扩展 git-sandbox（0 TCP + 文件白名单 + 零凭据 env）中校验 Lua/Proto 并封闭编译前端。
+    local compile_dir = work_dir .. "/compile"
+    local compile_fn = self.compile_fn or IsolatedCompiler.compile
+    local compiled = compile_fn(extracted.src_dir, compile_dir, meta, {
+        sdk_app_root = cfg.sdk_app_root,
+        client_toolchain_root = cfg.client_toolchain_root,
+        client_toolchain_bin = cfg.client_toolchain_bin,
+        git_sandbox_bin = cfg.git_sandbox_bin,
+        compile_timeout_ms = cfg.compile_timeout_ms,
+        skip_sdk_checks = opts.skip_sdk_checks,
+        skip_client_build = opts.skip_client_build,
+        fake_client_builder = opts.fake_client_builder,
+        skynet = use_skynet,
+        launcher = opts.launcher,
+    })
 
-    local read_exact = make_socket_reader(fd)
-    local ok_hs, handshake = pcall(Wire.read_handshake, read_exact)
-    local timed_out = timer.done or self.handshakes[fd] ~= timer
-    timer.done = true
-    if self.handshakes[fd] == timer then
-        self.handshakes[fd] = nil
-    end
+    -- 5. 打包无特权 OCI 叠层 tar，并执行两步独立 crane（平台仓叠层 → Gitea bot-push 推镜）。
+    local layer_tar = work_dir .. "/layer.tar"
+    LayerBuilder.build_layer(compiled.bundle_dir, layer_tar)
 
-    if timed_out or self.closing then
-        close_client()
-        return
-    end
-    if not ok_hs or not handshake then
-        if not ok_hs then
-            log.info("app_builder", "handshake", "拒绝无效握手 addr=%s err=%s", tostring(addr), tostring(handshake))
-            pcall(socket.write, fd, Wire.encode_error(handshake))
-        end
-        close_client()
-        return
-    end
+    local new_tag = string.format("%s/%s/%s:build-%s", registry_host, org, app_id, build_id)
+    local out_tar = work_dir .. "/image.tar"
+    local append_fn = self.crane_append_to_file or crane.append_to_file
+    local push_fn = self.crane_push or crane.push
 
-    local function receive_archive(dest_path, expected_bytes)
-        local upload_done = false
-        local upload_timed_out = false
-        skynet.timeout(config.build_timeout_ticks or 30000, function()
-            if upload_done then return end
-            upload_done = true
-            upload_timed_out = true
-            pcall(socket.shutdown, fd)
-        end)
-        local upload_guard <close> = setmetatable({}, {
-            __close = function() upload_done = true end,
-        })
-        local file <close> = assert(io.open(dest_path, "wb"))
-        local received = 0
-        while true do
-            local kind, data = Wire.read_frame(read_exact)
-            assert(not upload_timed_out, "归档上传超时")
-            assert(kind ~= nil, "归档上传连接提前中断")
-            if kind == Wire.KIND_CHUNK then
-                received = received + #data
-                assert(received <= expected_bytes, "上传归档字节数超出声明长度")
-                assert(file:write(data))
-            elseif kind == Wire.KIND_EOF then
-                assert(received == expected_bytes, "上传归档字节数与声明不符")
-                assert(file:flush())
-                return
-            else
-                error("不支持的上传帧类型: " .. tostring(kind))
-            end
-        end
-    end
+    append_fn(cfg.base_image, layer_tar, new_tag, out_tar, {
+        insecure = cfg.crane_insecure == true,
+        platform = cfg.crane_platform,
+        env = { DOCKER_CONFIG = "/registry-auth" },
+        timeout_ms = cfg.build_timeout_ms,
+        skynet = use_skynet,
+        launcher = opts.launcher,
+    })
 
-    local ok_build, result = xpcall(function()
-        return self:process_build(handshake, receive_archive, { skynet = skynet })
-    end, debug.traceback)
-    if ok_build then
-        pcall(socket.write, fd, Wire.encode_result(result))
-    else
-        log.failure("app_builder", "build app=" .. tostring(handshake.app_id), result)
-        pcall(socket.write, fd, Wire.encode_error(result))
+    local push_auth_dir = write_docker_config(
+        work_dir .. "/creds/push-auth",
+        registry_host,
+        req.push_username,
+        req.push_token
+    )
+    local push_insecure = req.gitea_insecure == true
+    if type(req.repo_url) == "string" and req.repo_url:sub(1, 8) == "https://" then
+        assert(not push_insecure, "HTTPS Gitea 禁止跳过 TLS 校验")
     end
-    close_client()
+    local pinned_image = push_fn(out_tar, new_tag, {
+        insecure = push_insecure,
+        env = { DOCKER_CONFIG = push_auth_dir },
+        timeout_ms = cfg.build_timeout_ms,
+        skynet = use_skynet,
+        launcher = opts.launcher,
+    })
+
+    log.info("app_builder", "built", "app=%s build=%s commit=%s image_id=%s",
+        app_id, build_id, commit_sha:sub(1, 12), tostring(pinned_image))
+
+    return {
+        ok = true,
+        status = "built",
+        app_id = app_id,
+        build_id = build_id,
+        commit_sha = commit_sha,
+        image = new_tag,
+        image_id = pinned_image,
+        version = meta.version,
+        name = compiled.name,
+        deploy = meta.deploy,
+    }
+end
+
+function AppBuilder:begin_close()
+    self.closing = true
 end
 
 function AppBuilder:close()
     self.closing = true
-    if self.listen_id then
-        pcall(socket.close, self.listen_id)
-        self.listen_id = nil
-    end
-    while true do
-        local fd, timer = next(self.handshakes)
-        if not fd then break end
-        timer.done = true
-        self.handshakes[fd] = nil
-        pcall(socket.shutdown, fd)
-    end
     if self.active_builds > 0 then
-        local co = coroutine.running()
-        self.close_waiter = co
-        local done = false
-        local timed_out = false
+        self.close_waiter = coroutine.running()
         skynet.timeout(CLOSE_WAIT_TICKS, function()
-            if done then return end
-            timed_out = true
-            if self.close_waiter == co then
+            if self.close_waiter then
+                local waiter = self.close_waiter
                 self.close_waiter = nil
-                skynet.wakeup(co)
+                skynet.wakeup(waiter)
             end
         end)
-        skynet.wait(co)
-        done = true
-        if self.close_waiter == co then
-            self.close_waiter = nil
-        end
-        if timed_out and self.active_builds > 0 then
-            log.failure("app_builder", "close",
-                "等待在途构建超时（20s），剩余=" .. tostring(self.active_builds))
-        end
+        skynet.wait(self.close_waiter)
     end
-    for fd in pairs(self.active_clients) do
-        pcall(socket.shutdown, fd)
-    end
-    return true
+    return self.active_builds == 0
 end
 
 return AppBuilder

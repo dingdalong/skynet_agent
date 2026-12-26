@@ -1,605 +1,401 @@
-local agent_archive = require("agent_archive")
-local crypto = require("helper.crypto")
-local error_code = require("error_code")
-local json = require("cjson")
+local Scope = require("testkit.modules")
 local lfs = require("lfs")
 local mkdtemp = require("posix.stdlib").mkdtemp
-local unistd = require("posix.unistd")
-local Scope = require("testkit.modules")
-local Wire = require("platform.builder_wire")
+local stat = require("posix.sys.stat")
+local process_runner = require("helper.process_runner")
+
+local SourceValidator = require("source_validator")
+local IsolatedCompiler = require("isolated_compiler")
 local LayerBuilder = require("layer_builder")
-local ArchiveValidator = require("archive_validator")
 
 local function write_file(path, content)
     local parent = path:match("^(.+)/[^/]+$")
-    if parent then
-        local cur = parent:sub(1, 1) == "/" and "/" or ""
-        for part in parent:gmatch("[^/]+") do
-            cur = (cur == "" or cur == "/") and (cur .. part) or (cur .. "/" .. part)
-            if not lfs.symlinkattributes(cur, "mode") then
-                assert(lfs.mkdir(cur))
-            end
-        end
-    end
+    if parent then SourceValidator.ensure_dir(parent) end
     local f <close> = assert(io.open(path, "wb"))
     assert(f:write(content))
+    assert(f:flush())
 end
 
-local function build_tar_from_entries(out_path, items)
-    local tmp = assert(mkdtemp("/tmp/skynet-builder-spec-src-XXXXXX"))
-    local guard <close> = setmetatable({}, {
-        __close = function() ArchiveValidator.remove_tree(tmp) end,
+local function git(cwd, args, extra_env)
+    local env = {
+        GIT_AUTHOR_NAME = "Dev",
+        GIT_AUTHOR_EMAIL = "dev@skynet.local",
+        GIT_COMMITTER_NAME = "Dev",
+        GIT_COMMITTER_EMAIL = "dev@skynet.local",
+        GIT_CONFIG_NOSYSTEM = "1",
+        GIT_CONFIG_GLOBAL = "/dev/null",
+    }
+    if extra_env then
+        for k, v in pairs(extra_env) do env[k] = v end
+    end
+    local ok, out, err = process_runner.exec_binary("/usr/bin/git", args, {
+        cwd = cwd,
+        env = env,
+        timeout_ms = 30000,
     })
-    -- 用 POSIX ustar 直接写任意测试条目（便于构造越界路径、非法文件等负面样本）。
-    local BLOCK = 512
-    local function pad(s, n) return #s >= n and s:sub(1, n) or (s .. string.rep("\0", n - #s)) end
-    local function oct(v, n) return string.format("%0" .. tostring(n - 1) .. "o\0", v) end
-    local f <close> = assert(io.open(out_path, "wb"))
-    for _, item in ipairs(items) do
-        local body = item.content or ""
-        local tflag = item.typeflag or "0"
-        local raw = table.concat({
-            pad(item.path, 100), oct(tonumber("644", 8), 8), oct(0, 8), oct(0, 8),
-            oct(#body, 12), oct(0, 12), "        ", tflag,
-            pad(item.linkname or "", 100), "ustar\0", "00",
-            pad("root", 32), pad("root", 32), oct(0, 8), oct(0, 8), pad("", 155), string.rep("\0", 12),
-        })
-        local sum = 0
-        for i = 1, BLOCK do sum = sum + raw:byte(i) end
-        local hdr = raw:sub(1, 148) .. string.format("%06o\0 ", sum) .. raw:sub(157)
-        assert(f:write(hdr))
-        if #body > 0 then
-            assert(f:write(body))
-            local rem = #body % BLOCK
-            if rem ~= 0 then assert(f:write(string.rep("\0", BLOCK - rem))) end
-        end
-    end
-    assert(f:write(string.rep("\0", BLOCK * 2)))
+    assert(ok, "git " .. table.concat(args, " ") .. " failed: " .. tostring(err) .. " " .. tostring(out))
+    return (out:gsub("%s+$", ""))
 end
 
-local function sample_entries(overrides)
-    overrides = overrides or {}
-    local html = "<!doctype html><html><body>ok</body></html>"
-    local runtime = "globalThis.SkynetApp={initialState:()=>({}),reduce:(s)=>({state:s})};\n"
-    local manifest = {
-        schemaVersion = 1,
-        minimumHostVersion = 1,
-        stateVersion = 1,
-        id = overrides.app_id or "notes",
-        name = overrides.name or "便签",
-        version = overrides.version or "0.1.0",
-        description = overrides.description or "测试便签",
-        store = overrides.store,
-        permissions = overrides.permissions or { "storage", "gateway" },
-        networkOrigins = json.empty_array,
-        actions = {},
-        files = {
-            ["ui/index.html"] = overrides.html_hash or crypto.sha256_hex(html),
-            ["runtime.js"] = crypto.sha256_hex(runtime),
-        },
-    }
-    if overrides.client_files then
-        for rel, body in pairs(overrides.client_files) do
-            manifest.files[rel] = crypto.sha256_hex(body)
-        end
-    end
-    local deploy = overrides.deploy or {
-        schemaVersion = 1,
-        main = {
-            schema = "notes/schema.proto",
-            memoryMiB = 256,
-            egress = false,
-        },
-    }
-    local proto = [[syntax = "proto3";
+local function create_valid_app_files(dir, opts)
+    opts = opts or {}
+    local mem = opts.memory_mib or 256
+    local egress = opts.egress == true
+    local volume = opts.volume_mount_path
+    local deploy_json = string.format([[{
+  "schemaVersion": 1,
+  "main": {
+    "schema": "notes/schema.proto",
+    "memoryMiB": %d,
+    "egress": %s%s
+  }
+}
+]], mem, tostring(egress), volume and string.format(',\n    "volume": { "mountPath": %q }', volume) or "")
+    write_file(dir .. "/server/VERSION", "0.1.0\n")
+    write_file(dir .. "/server/deploy.json", deploy_json)
+    write_file(dir .. "/server/proto/notes/schema.proto", [[syntax = "proto3";
 package skynet.agent.v1;
 message NotesPingReq { string text = 1; }
 message NotesPingRes { int32 ret = 1; string text = 2; }
-]]
-    local svc = [[local class = require("class")
+]])
+    write_file(dir .. "/server/src/service/notes/init.lua", [[local class = require("class")
 local error_code = require("error_code")
 local Service = class()
 Service.commands = { handle_request = true, drain = true }
 function Service:ctor() end
 function Service:init() end
-function Service:handle_request(_c, _id, name) return { ret = error_code.succ, text = name } end
+function Service:handle_request(_, _, name, args)
+    if name == "NotesPingReq" then return { ret = error_code.succ, text = args.text or "pong" } end
+    return { ret = error_code.invalid_param }
+end
 function Service:drain() return true end
 return Service
-]]
-    local entries = {
-        { path = "./",                         typeflag = "5" },
-        { path = "./proto/",                   typeflag = "5" },
-        { path = "./src/",                     typeflag = "5" },
-        { path = "./client/",                  typeflag = "5" },
-        { path = "VERSION",                    content = (overrides.version or "0.1.0") .. "\n" },
-        { path = "deploy.json",                content = json.encode(deploy) },
-        { path = "proto/notes/schema.proto",   content = proto },
-        { path = "src/service/notes/init.lua", content = svc },
-        { path = "client/manifest.json",       content = json.encode(manifest) },
-        { path = "client/ui/index.html",       content = html },
-        { path = "client/runtime.js",          content = runtime },
-    }
-    if overrides.client_files then
-        for rel, body in pairs(overrides.client_files) do
-            entries[#entries + 1] = { path = "client/" .. rel, content = body }
-        end
+]])
+    write_file(dir .. "/server/tests/unit/notes_spec.lua", "return true\n")
+    write_file(dir .. "/.gitignore", ".skynet-tasks/\n")
+    write_file(dir .. "/README.md", "# Notes\n")
+    if opts.with_client then
+        write_file(dir .. "/client/manifest.json", [[{
+  "schemaVersion": 1,
+  "minimumHostVersion": 1,
+  "stateVersion": 1,
+  "id": "notes",
+  "name": "云笔记",
+  "version": "0.1.0",
+  "description": "轻量云笔记测试应用",
+  "store": {
+    "category": "utilities",
+    "introduction": "",
+    "releaseNotes": "",
+    "icon": "",
+    "screenshots": []
+  },
+  "permissions": ["gateway"],
+  "networkOrigins": [],
+  "actions": {}
+}
+]])
+        write_file(dir .. "/client/index.html", [[<!doctype html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><title>云笔记</title></head>
+<body><div id="root"></div><script type="module" src="./src/view.tsx"></script></body></html>
+]])
+        write_file(dir .. "/client/src/runtime.ts", [[import { defineApp } from "@skynet/app-runtime";
+import schema from "./protocol.json";
+export default defineApp<{ ok: boolean; schemaKeys: number }>({
+    initialState: () => ({ ok: true, schemaKeys: Object.keys(schema).length }),
+    reduce: (state) => ({ state }),
+});
+]])
+        write_file(dir .. "/client/src/view.tsx", [[import { createRoot } from "react-dom/client";
+import { Text } from "@astryxdesign/core";
+import { AppBoundary } from "@skynet/app-sdk/react";
+function App() { return <Text>云笔记</Text>; }
+createRoot(document.getElementById("root")!).render(<AppBoundary><App /></AppBoundary>);
+]])
+        -- 刻意放入被篡改的 tsconfig.json 与 protocol.json，验证平台忽略仓库副本并重生成
+        write_file(dir .. "/client/tsconfig.json", '{"tampered":true}\n')
+        write_file(dir .. "/client/src/protocol.json", '{"tampered":true,"nested":{}}\n')
     end
-    if overrides.extra then
-        for _, item in ipairs(overrides.extra) do
-            entries[#entries + 1] = item
-        end
-    end
-    return entries
 end
 
-describe("App Builder 独立构建器", function()
-    it("正确编解码构建握手与结果帧", function()
-        local hs_bytes = Wire.encode_handshake({
-            build_ticket = string.rep("a", 64),
-            app_id = "notes",
-            archive_bytes = 123,
-        })
-        local pos = 1
-        local decoded = Wire.read_handshake(function(n)
-            local chunk = hs_bytes:sub(pos, pos + n - 1)
-            pos = pos + n
-            return chunk
-        end)
-        assert.are.equal("notes", decoded.app_id)
-        assert.are.equal(123, decoded.archive_bytes)
+describe("App Builder 封闭构建器与共享源码白名单", function()
+    local root
+    before_each(function()
+        root = assert(mkdtemp("/tmp/app-builder-spec-XXXXXX"))
+    end)
+    after_each(function()
+        SourceValidator.remove_tree(root)
     end)
 
-    it("LayerBuilder 生成可被 libarchive 完整回读的叠层 tar（含超长路径）", function()
-        local tmp = assert(mkdtemp("/tmp/skynet-layer-test-XXXXXX"))
-        local guard <close> = setmetatable({}, {
-            __close = function() ArchiveValidator.remove_tree(tmp) end,
+    it("强制校验 main 祖先关系：拒绝其他分支与悬空提交，放行 main 历史提交", function()
+        local work = root .. "/repo-work"
+        local bare = root .. "/remote.git"
+        SourceValidator.ensure_dir(work)
+        git(root, { "init", "--bare", bare })
+        git(work, { "init", "-b", "main" })
+        create_valid_app_files(work)
+        git(work, { "add", "." })
+        git(work, { "commit", "-m", "main c1" })
+        local main_sha = git(work, { "rev-parse", "HEAD" })
+        git(work, { "remote", "add", "origin", bare })
+        git(work, { "push", "origin", "main" })
+
+        -- 在另一分支构造额外提交并推到 refs/heads/evil（不在 main 祖先中）
+        git(work, { "checkout", "-b", "evil" })
+        write_file(work .. "/server/VERSION", "0.2.0\n")
+        git(work, { "add", "." })
+        git(work, { "commit", "-m", "evil branch commit" })
+        local evil_sha = git(work, { "rev-parse", "HEAD" })
+        git(work, { "push", "origin", "evil" })
+
+        -- 模拟仅拉取 refs/heads/main 的本地裸仓校验
+        local fetched = root .. "/fetched.git"
+        git(root, { "init", "--bare", fetched })
+        git(root, { "--git-dir=" .. fetched, "fetch", "--no-tags", bare, "+refs/heads/main:refs/remotes/origin/main" })
+        local ok_main = process_runner.exec_binary("/usr/bin/git", {
+            "--git-dir=" .. fetched, "merge-base", "--is-ancestor", main_sha, "refs/remotes/origin/main",
         })
-        local bundle = tmp .. "/bundle"
-        local long_sub = "assets/" .. string.rep("segment_", 14) .. "file.txt"
-        write_file(bundle .. "/deploy.json", '{"schemaVersion":1,"main":{"schema":"notes/schema.proto"}}')
-        write_file(bundle .. "/VERSION", "0.1.0\n")
-        write_file(bundle .. "/proto/notes/schema.proto", 'syntax = "proto3";\n')
-        write_file(bundle .. "/src/service/notes/init.lua", "return {}\n")
-        write_file(bundle .. "/client/" .. long_sub, "hello-long-path")
+        assert.is_true(ok_main)
 
-        local tar_path = tmp .. "/layer.tar"
-        local stats = LayerBuilder.build_layer(bundle, tar_path)
-        assert.are.equal(5, stats.files)
-
-        local found = {}
-        local reader <close> = agent_archive.open_file(tar_path)
-        while true do
-            local p, kind, size = reader:next()
-            if not p then break end
-            if kind == "file" then
-                found[p] = reader:read(size)
-            else
-                reader:skip()
-            end
-        end
-        assert.are.equal("0.1.0\n", found["opt/skynet/server/app/VERSION"])
-        assert.are.equal("hello-long-path", found["opt/skynet/client/" .. long_sub])
+        -- 即使把 evil 对象也导入对象库（模拟悬空提交/其他分支对象同在 Gitea 仓对象库），merge-base 仍必须拒绝！
+        git(root, { "--git-dir=" .. fetched, "fetch", "--no-tags", bare, "+refs/heads/evil:refs/remotes/origin/evil" })
+        local ok_evil = process_runner.exec_binary("/usr/bin/git", {
+            "--git-dir=" .. fetched, "merge-base", "--is-ancestor", evil_sha, "refs/remotes/origin/main",
+        })
+        assert.is_false(ok_evil)
     end)
 
-    it("拒绝路径越界、符号链接、sandboxes 声明与被篡改的 .skapp 文件摘要", function()
-        local tmp = assert(mkdtemp("/tmp/skynet-val-test-XXXXXX"))
-        local guard <close> = setmetatable({}, {
-            __close = function() ArchiveValidator.remove_tree(tmp) end,
-        })
+    it("extract_from_bare_repo 拦截白名单外夹带、软链(120000)与非法挂载路径(/mongo-config, /gitea-admin)", function()
+        local work = root .. "/bad-work"
+        SourceValidator.ensure_dir(work)
+        git(work, { "init", "-b", "main" })
+        create_valid_app_files(work)
+        write_file(work .. "/client/package.json", '{"scripts":{"postinstall":"evil"}}\n')
+        git(work, { "add", "." })
+        git(work, { "commit", "-m", "smuggle package.json" })
+        local sha1 = git(work, { "rev-parse", "HEAD" })
 
-        local cases = {
-            {
-                name = "路径越界",
-                entries = sample_entries({ extra = { { path = "../escape.txt", content = "bad" } } }),
-            },
-            {
-                name = "符号链接",
-                entries = sample_entries({
-                    extra = { { path = "src/link.lua", typeflag = "2", linkname = "/etc/passwd" } },
-                }),
-            },
-            {
-                name = "非法声明 sandboxes",
-                entries = sample_entries({
-                    deploy = {
-                        schemaVersion = 1,
-                        main = { schema = "notes/schema.proto" },
-                        sandboxes = { maxConcurrent = 1, templates = {} },
-                    },
-                }),
-            },
-            {
-                name = "被篡改的客户端文件摘要",
-                entries = sample_entries({ html_hash = string.rep("0", 64) }),
-            },
-            {
-                name = "禁止的 host.apps 权限",
-                entries = sample_entries({ permissions = { "host.apps" } }),
-            },
-            {
-                name = "proto 目录夹带非 .proto 文件（wire.json 覆盖尝试）",
-                entries = sample_entries({
-                    extra = { { path = "proto/wire.json", content = '{"max_frame_bytes":1}' } },
-                }),
-            },
-            {
-                name = "src 顶层入口劫持（app_main.lua）",
-                entries = sample_entries({
-                    extra = { { path = "src/app_main.lua", content = "return {}" } },
-                }),
-            },
-        }
-
-        for idx, case in ipairs(cases) do
-            local tar_path = tmp .. "/bad-" .. idx .. ".tar"
-            build_tar_from_entries(tar_path, case.entries)
-            local ok = pcall(ArchiveValidator.validate_archive, tar_path, tmp .. "/out-" .. idx,
-                "notes", "/opt/skynet-sdk-app", { skip_sdk_checks = true })
-            assert.is_false(ok, "未拒绝非法归档: " .. case.name)
-        end
-    end)
-
-    it("测试槽放行合法商店素材，并拦截伪装图标或尺寸不合规范的展示图", function()
-        local tmp = assert(mkdtemp("/tmp/skynet-store-val-XXXXXX"))
-        local guard <close> = setmetatable({}, {
-            __close = function() ArchiveValidator.remove_tree(tmp) end,
-        })
-        local function make_png(w, h)
-            return "\137PNG\r\n\26\n"
-                .. string.pack(">I4", 13)
-                .. "IHDR"
-                .. string.pack(">I4I4", w, h)
-                .. string.rep("\0", 5)
-        end
-
-        -- 合法带完整 store 素材归档通过
-        local good_tar = tmp .. "/good-store.tar"
-        build_tar_from_entries(good_tar, sample_entries({
-            description = "轻量云端便签，支持多端同步。",
-            store = {
-                category = "productivity",
-                introduction = "随时记录灵感与待办事项，支持标签管理与多端实时同步。",
-                releaseNotes = "首次发布：支持创建、编辑和检索便签。",
-                icon = "store/icon.png",
-                screenshots = { "store/screenshots/01.png" },
-            },
-            client_files = {
-                ["store/icon.png"] = make_png(512, 512),
-                ["store/screenshots/01.png"] = make_png(1280, 800),
-            },
-        }))
-        local validated = ArchiveValidator.validate_archive(good_tar, tmp .. "/out-good",
-            "notes", "/opt/skynet-sdk-app", { skip_sdk_checks = true })
-        assert.are.equal("便签", validated.name)
-
-        -- 伪装 SVG 图标被拦截
-        local bad_icon_tar = tmp .. "/bad-icon.tar"
-        build_tar_from_entries(bad_icon_tar, sample_entries({
-            store = { icon = "store/icon.png" },
-            client_files = { ["store/icon.png"] = "<svg></svg>" },
-        }))
-        local ok_bad_icon = pcall(ArchiveValidator.validate_archive, bad_icon_tar, tmp .. "/out-bad-icon",
-            "notes", "/opt/skynet-sdk-app", { skip_sdk_checks = true })
-        assert.is_false(ok_bad_icon)
-
-        -- 非正方形图标被拦截
-        local rect_icon_tar = tmp .. "/rect-icon.tar"
-        build_tar_from_entries(rect_icon_tar, sample_entries({
-            store = { icon = "store/icon.png" },
-            client_files = { ["store/icon.png"] = make_png(512, 256) },
-        }))
-        local ok_rect = pcall(ArchiveValidator.validate_archive, rect_icon_tar, tmp .. "/out-rect",
-            "notes", "/opt/skynet-sdk-app", { skip_sdk_checks = true })
-        assert.is_false(ok_rect)
-    end)
-
-    it("先回查 App Center 校验票据，拒绝无效/重放票据；有效票据用同一底座树校验、crane append 并直报摘要", function()
-        local scope = Scope.new({
-            skynet = { now = function() return 100 end, fork = function(fn) fn() end, timeout = function() end },
-            ["skynet.socket"] = {},
-            ["skynet.cluster"] = {},
-            ["platform.nodes"] = {},
-            ["k8s.crane"] = {},
-            ["etc.cfg"] = { app_builder = {} },
-            log = { info = function() end, failure = function() end },
-            rpc = {},
-            app_builder = false,
-        })
-        finally(function() scope:restore() end)
-        local AppBuilder = require("app_builder")
-        local tmp = assert(mkdtemp("/tmp/skynet-proc-test-XXXXXX"))
-        local guard <close> = setmetatable({}, {
-            __close = function() ArchiveValidator.remove_tree(tmp) end,
-        })
-        local tar_path = tmp .. "/good.tar"
-        build_tar_from_entries(tar_path, sample_entries())
-        local attr = assert(lfs.attributes(tar_path))
-
-        local valid_ticket = string.rep("b", 64)
-        local quota_ticket = string.rep("c", 64)
-        local redeemed = false
-        local reported_artifact = nil
-        local crane_called = false
-        local precheck_calls = 0
-
-        local builder = AppBuilder:new({
-            key = string.rep("k", 64),
-            crane_append = function(base, layer, new_tag)
-                crane_called = true
-                assert.are.equal("registry.local/skynet-platform-sdk-app:local", base)
-                assert.is_truthy(lfs.attributes(layer, "size") > 0)
-                assert.are.equal("registry.local/skynet-agent-notes:build-b1", new_tag)
-                return "registry.local/skynet-agent-notes@sha256:" .. string.rep("9", 64),
-                    "sha256:" .. string.rep("9", 64)
-            end,
-            center_call = function(_, cmd, ticket, arg2, arg3)
-                if cmd == "verify_build_ticket" then
-                    if ticket == quota_ticket and arg2 == "notes" then
-                        return error_code.succ, { ok = true, build_id = "b2", app_id = "notes", user_id = "u1" }
-                    end
-                    if ticket ~= valid_ticket or redeemed or arg2 ~= "notes" then
-                        return error_code.succ, { ok = false, error = "构建票据无效或已使用" }
-                    end
-                    return error_code.succ, { ok = true, build_id = "b1", app_id = "notes", user_id = "u1" }
-                end
-                if cmd == "precheck_build" then
-                    precheck_calls = precheck_calls + 1
-                    assert.are.equal("notes", arg2)
-                    assert.are.equal("notes/schema.proto", arg3.schema)
-                    if ticket == quota_ticket then
-                        assert.are.equal(1024, arg3.memory_mib)
-                        assert.is_true(arg3.egress)
-                        return error_code.succ, {
-                            ok = true,
-                            status = "pending_test_quota",
-                            request_id = "quota-pre-1",
-                            message = "超出测试槽资源基线",
-                            requested = { max_memory_mib = 1024, allow_egress = true, allow_volume = false },
-                        }
-                    end
-                    return error_code.succ, { ok = true, status = "allowed" }
-                end
-                if cmd == "complete_build" then
-                    if ticket ~= valid_ticket or redeemed then
-                        return error_code.succ, { ok = false, error = "构建票据已核销" }
-                    end
-                    redeemed = true
-                    reported_artifact = arg2
-                    return error_code.succ, {
-                        ok = true,
-                        app_id = arg2.app_id,
-                        image = arg2.image,
-                        image_id = arg2.image_id,
-                        test_url = "http://skynet-test-1234567890ab-18788.localhost:18788/#test-ticket=t1",
-                    }
-                end
-                error("unexpected command: " .. tostring(cmd))
-            end,
-        })
-
-        local test_cfg = {
-            project = "skynet-agent",
-            base_image = "registry.local/skynet-platform-sdk-app:local",
-            target_registry = "registry.local",
-            sdk_app_root = "/opt/skynet-sdk-app",
-            crane_insecure = true,
-            max_archive_bytes = 64 * 1024 * 1024,
-            build_timeout_ticks = 6000,
-        }
-        local function copy_archive(dest)
-            local inf <close> = assert(io.open(tar_path, "rb"))
-            local content = assert(inf:read("a"))
-            local outf <close> = assert(io.open(dest, "wb"))
-            assert(outf:write(content))
-        end
-
-        -- 1. 无效票据在接收归档前即被拒绝，绝不调用 crane。
-        local received_on_bad = false
-        local ok_bad = pcall(builder.process_build, builder, {
-            build_ticket = string.rep("f", 64),
-            app_id = "notes",
-            archive_bytes = attr.size,
-        }, function() received_on_bad = true end, { config = test_cfg })
-        assert.is_false(ok_bad)
-        assert.is_false(received_on_bad)
-        assert.is_false(crane_called)
-
-        -- 2. 有效票据在真实底座树校验、叠层推镜并直报 App Center。
-        local res = builder:process_build({
-            build_ticket = valid_ticket,
-            app_id = "notes",
-            archive_bytes = attr.size,
-        }, copy_archive, {
-            config = test_cfg,
-            skip_sdk_checks = lfs.attributes("/opt/skynet-sdk-app/server/skynet_base/bin/lua", "mode") ~= "file",
-        })
-        assert.is_true(crane_called)
-        assert.is_true(redeemed)
-        assert.are.equal("notes", reported_artifact.app_id)
-        assert.are.equal("registry.local/skynet-agent-notes@sha256:" .. string.rep("9", 64), reported_artifact.image_id)
-        assert.are.equal("http://skynet-test-1234567890ab-18788.localhost:18788/#test-ticket=t1", res.test_url)
-
-        -- 3. 重放同一票据必须被拒。
-        local ok_replay = pcall(builder.process_build, builder, {
-            build_ticket = valid_ticket,
-            app_id = "notes",
-            archive_bytes = attr.size,
-        }, copy_archive, { config = test_cfg })
-        assert.is_false(ok_replay)
-        assert.are.equal(1, precheck_calls)
-
-        -- 4. 推镜前 precheck_build 拦截超基线资源时直接返回 pending_test_quota，绝不调用 crane_append 白推镜像。
-        local quota_tar = tmp .. "/quota.tar"
-        build_tar_from_entries(quota_tar, sample_entries({
-            deploy = {
-                schemaVersion = 1,
-                main = {
-                    schema = "notes/schema.proto",
-                    memoryMiB = 1024,
-                    egress = true,
-                },
-            },
-        }))
-        local quota_attr = assert(lfs.attributes(quota_tar))
-        crane_called = false
-        local quota_res = builder:process_build({
-            build_ticket = quota_ticket,
-            app_id = "notes",
-            archive_bytes = quota_attr.size,
-        }, function(dest)
-            local inf <close> = assert(io.open(quota_tar, "rb"))
-            local content = assert(inf:read("a"))
-            local outf <close> = assert(io.open(dest, "wb"))
-            assert(outf:write(content))
-        end, {
-            config = test_cfg,
-            skip_sdk_checks = lfs.attributes("/opt/skynet-sdk-app/server/skynet_base/bin/lua", "mode") ~= "file",
-        })
-        assert.is_true(quota_res.ok)
-        assert.are.equal("pending_test_quota", quota_res.status)
-        assert.are.equal("quota-pre-1", quota_res.request_id)
-        assert.is_false(crane_called)
-        assert.are.equal(2, precheck_calls)
-    end)
-
-    it("启动期校验 listen_host，拒绝非法客户端包 schema/UTF-8，热修 crane.append 生效且 close 有界等待 20s", function()
-        -- 1. schema.validate 拒绝非法 listen_host
-        local loader = require("platform.config")
-        local schema = require("etc.cfg.schema")
-        local cfg_scope = Scope.new({
-            skynet = {
-                getenv = function(key)
-                    if key == "thread" then return "8" end
-                    if key == "common_root" then return "../../common/" end
-                end,
-            },
-            ["etc.cfg"] = false,
-            ["etc.cfg.common"] = false,
-        })
-        local common = require("etc.cfg.common")
-        cfg_scope:restore()
         assert.error_matches(function()
-            loader.build(common, { app_builder = { listen_host = "192.168.1.9" } }, schema)
-        end, "监听地址无效")
+            SourceValidator.extract_from_bare_repo(work .. "/.git", sha1, root .. "/out1")
+        end, "白名单外的文件路径")
 
-        -- 2. archive_validator 前置拦截非法 networkOrigins、非对象 actions / sessionDefaults 与非法 UTF-8 default
-        local tmp = assert(mkdtemp("/tmp/skynet-val-extra-XXXXXX"))
-        local guard <close> = setmetatable({}, {
-            __close = function() ArchiveValidator.remove_tree(tmp) end,
+        -- 移除 package.json，添加符号链接（Git mode 120000）
+        os.remove(work .. "/client/package.json")
+        SourceValidator.ensure_dir(work .. "/server/src/lualib")
+        assert(process_runner.exec_binary("/bin/ln", { "-s", "/etc/passwd", work .. "/server/src/lualib/leak.lua" }))
+        git(work, { "add", "-A" })
+        git(work, { "commit", "-m", "smuggle symlink" })
+        local sha2 = git(work, { "rev-parse", "HEAD" })
+
+        assert.error_matches(function()
+            SourceValidator.extract_from_bare_repo(work .. "/.git", sha2, root .. "/out2")
+        end, "符号链接")
+
+        -- deploy.json 禁止挂载 /mongo-config 与 /gitea-admin
+        assert.error_matches(function()
+            SourceValidator.validate_deploy_json(
+                '{"schemaVersion":1,"main":{"schema":"notes/schema.proto","volume":{"mountPath":"/mongo-config"}}}'
+            )
+        end, "不允许挂载系统或平台目录")
+        assert.error_matches(function()
+            SourceValidator.validate_deploy_json(
+                '{"schemaVersion":1,"main":{"schema":"notes/schema.proto","volume":{"mountPath":"/gitea-admin/sub"}}}'
+            )
+        end, "不允许挂载系统或平台目录")
+    end)
+
+    it("在真实扩展 git-sandbox 中编译全栈应用（重生成 protocol.json 覆盖篡改副本，并阻断读取凭据目录）", function()
+        local work = root .. "/fullstack-work"
+        SourceValidator.ensure_dir(work)
+        git(work, { "init", "-b", "main" })
+        create_valid_app_files(work, { with_client = true })
+        git(work, { "add", "." })
+        git(work, { "commit", "-m", "valid fullstack" })
+        local sha = git(work, { "rev-parse", "HEAD" })
+
+        local src_dir = root .. "/extracted-src"
+        local extracted = SourceValidator.extract_from_bare_repo(work .. "/.git", sha, src_dir)
+        -- 篡改的 client/tsconfig.json 与 client/src/protocol.json 必须留在 ignored，不进入 src_dir！
+        assert.is_nil(lfs.attributes(src_dir .. "/client/tsconfig.json"))
+        assert.is_nil(lfs.attributes(src_dir .. "/client/src/protocol.json"))
+        assert.is_nil(lfs.attributes(src_dir .. "/server/tests"))
+        assert.is_true(#extracted.ignored_files >= 4)
+
+        -- 准备独立凭据目录，验证 git-sandbox 彻底阻断子进程读取该凭据文件与发起 TCP 外连
+        local secret_dir = root .. "/creds"
+        write_file(secret_dir .. "/push.token", "SUPER_SECRET_BOT_TOKEN")
+        local compile_dir = root .. "/compile"
+        SourceValidator.ensure_dir(compile_dir)
+        local env = IsolatedCompiler.sandbox_env(compile_dir)
+        local ok_read_secret = IsolatedCompiler.run_sandboxed(
+            "/usr/local/libexec/git-sandbox",
+            { "/opt/skynet-sdk-app", "/opt/skynet/client" },
+            { compile_dir },
+            { "/bin/cat", secret_dir .. "/push.token" },
+            { cwd = compile_dir, env = env, timeout_ms = 5000 }
+        )
+        assert.is_false(ok_read_secret)
+
+        -- 运行真实服务端协议/模块校验 + 前端 Vite/Astryx 封闭编译（都在 git-sandbox 内完成）
+        local meta = SourceValidator.validate_metadata(src_dir, "notes")
+        local compiled = IsolatedCompiler.compile(src_dir, compile_dir, meta, {
+            sdk_app_root = "/opt/skynet-sdk-app",
+            client_toolchain_root = "/opt/skynet/client",
+            client_toolchain_bin = "/usr/local/bin/skynet-client-toolchain",
+            git_sandbox_bin = "/usr/local/libexec/git-sandbox",
+            compile_timeout_ms = 120000,
         })
-        local html = "<!doctype html><html><body>ok</body></html>"
-        local runtime = "globalThis.SkynetApp={initialState:()=>({}),reduce:(s)=>({state:s})};\n"
-        local function make_manifest_tar(name, patch_manifest, patch_deploy)
-            local entries = sample_entries({ deploy = patch_deploy })
-            for _, item in ipairs(entries) do
-                if item.path == "client/manifest.json" and patch_manifest then
-                    local m = json.decode(item.content)
-                    patch_manifest(m)
-                    item.content = json.encode(m)
-                end
-            end
-            local p = tmp .. "/" .. name .. ".tar"
-            build_tar_from_entries(p, entries)
-            return p
-        end
-        local bad_origin = make_manifest_tar("bad-origin", function(m)
-            m.networkOrigins = { "ws://evil.example:8080" }
-        end)
-        assert.is_false(pcall(ArchiveValidator.validate_archive, bad_origin, tmp .. "/o1", "notes",
-            "/opt/skynet-sdk-app", { skip_sdk_checks = true }))
+        assert.are.equal("云笔记", compiled.name)
+        assert.are.equal("file", lfs.attributes(compiled.bundle_dir .. "/client/runtime.js", "mode"))
+        assert.are.equal("file", lfs.attributes(compiled.bundle_dir .. "/client/ui/index.html", "mode"))
+        -- 校验打包出的 runtime.js 包含真实生成的 NotesPingReq，绝无篡改标记 "tampered"
+        local rt_file <close> = assert(io.open(compiled.bundle_dir .. "/client/runtime.js", "rb"))
+        local rt_code = assert(rt_file:read("a"))
+        assert.is_truthy(rt_code:find("NotesPingReq", 1, true))
+        assert.is_nil(rt_code:find("tampered", 1, true))
 
-        local bad_actions = make_manifest_tar("bad-actions", function(m)
-            m.actions = json.empty_array
-        end)
-        assert.is_false(pcall(ArchiveValidator.validate_archive, bad_actions, tmp .. "/o2", "notes",
-            "/opt/skynet-sdk-app", { skip_sdk_checks = true }))
+        -- 叠层 tar 构建正常
+        local layer_tar = root .. "/layer.tar"
+        local layer_stats = LayerBuilder.build_layer(compiled.bundle_dir, layer_tar)
+        assert.is_true(layer_stats.files >= 6)
+    end)
 
-        local bad_session_defaults = make_manifest_tar("bad-sd", function(m)
-            m.sessionDefaults = json.empty_array
-        end)
-        assert.is_false(pcall(ArchiveValidator.validate_archive, bad_session_defaults, tmp .. "/o3", "notes",
-            "/opt/skynet-sdk-app", { skip_sdk_checks = true }))
-
-        local bad_utf8_default = make_manifest_tar("bad-utf8", nil, {
-            schemaVersion = 1,
-            main = { schema = "notes/schema.proto" },
-            settings = { NOTE = { title = "备注", default = "bad-\255" } },
-        })
-        assert.is_false(pcall(ArchiveValidator.validate_archive, bad_utf8_default, tmp .. "/o4", "notes",
-            "/opt/skynet-sdk-app", { skip_sdk_checks = true }))
-        assert.is_string(html)
-        assert.is_string(runtime)
-
-        -- 3. close() 等待在途构建完成，并在 20s 超时后记录告警安全退出（同时验证不缓存 crane.append）
-        local timers, wait_co, failure_logs, crane_v = {}, nil, {}, 1
-        local mock_crane = {
-            append = function()
-                return "registry.local/skynet-agent-notes@sha256:" .. string.rep(tostring(crane_v), 64)
-            end,
-        }
-        local close_scope = Scope.new({
+    it("AppBuilder:build_from_git 单向 RPC：超额直返不编译不推镜、两步独立 crane 凭据隔离、并发满返回繁忙", function()
+        local scope = Scope.new({
             skynet = {
                 now = function() return 100 end,
-                fork = function(fn) fn() end,
-                timeout = function(ticks, fn) timers[#timers + 1] = { ticks = ticks, fn = fn } end,
-                wait = function(co)
-                    wait_co = co
-                    coroutine.yield("wait_close")
-                end,
-                wakeup = function(co)
-                    if wait_co == co then
-                        wait_co = nil
-                        coroutine.resume(co)
-                    end
-                end,
+                timeout = function() end,
+                wait = function() end,
+                wakeup = function() end,
             },
-            ["skynet.socket"] = { close = function() end, shutdown = function() end },
-            ["skynet.cluster"] = {},
-            ["platform.nodes"] = {},
-            ["k8s.crane"] = mock_crane,
-            ["etc.cfg"] = { app_builder = {} },
-            log = {
-                info = function() end,
-                failure = function(tag, action, detail)
-                    failure_logs[#failure_logs + 1] = { tag = tag, action = action, detail = detail }
-                end,
+            ["skynet.cluster"] = { register = function() end },
+            ["platform.nodes"] = { key = function() return "cluster-secret" end },
+            log = { info = function() end, failure = function() end },
+            ["app_builder"] = false,
+            ["etc.cfg"] = {
+                app_builder = {
+                    project = "skynet-agent",
+                    base_image = "registry.skynet-registry.svc:15000/skynet-platform-sdk-app:local",
+                    sdk_app_root = "/opt/skynet-sdk-app",
+                    client_toolchain_root = "/opt/skynet/client",
+                    client_toolchain_bin = "/usr/local/bin/skynet-client-toolchain",
+                    git_sandbox_bin = "/usr/local/libexec/git-sandbox",
+                    crane_insecure = true,
+                    max_concurrent_builds = 1,
+                    build_timeout_ms = 180000,
+                    git_timeout_ms = 60000,
+                    compile_timeout_ms = 120000,
+                },
             },
-            rpc = {},
-            app_builder = false,
         })
-        finally(function() close_scope:restore() end)
+        finally(function() scope:restore() end)
 
         local AppBuilder = require("app_builder")
-        local b = AppBuilder:new({ key = string.rep("k", 64) })
-        assert.is_nil(b.crane_append) -- 未在 ctor 缓存 crane.append
+        assert.is_true(AppBuilder.commands and AppBuilder.commands.build_from_git)
+        local compile_called = 0
+        local append_calls = {}
+        local push_calls = {}
+        local src_mem = 256
+        local builder = AppBuilder:new({
+            key = "cluster-secret",
+            fetch_fn = function(work_dir)
+                local src_dir = work_dir .. "/src"
+                create_valid_app_files(src_dir, { memory_mib = src_mem })
+                return { src_dir = src_dir, build_files = {}, ignored_files = {}, total_bytes = 100 }
+            end,
+            compile_fn = function(src_dir, compile_dir)
+                compile_called = compile_called + 1
+                local bundle = compile_dir .. "/bundle"
+                SourceValidator.ensure_dir(bundle .. "/proto/notes")
+                SourceValidator.ensure_dir(bundle .. "/src/service/notes")
+                write_file(bundle .. "/deploy.json", io.open(src_dir .. "/server/deploy.json", "rb"):read("a"))
+                write_file(bundle .. "/VERSION", "0.1.0\n")
+                write_file(bundle .. "/proto/notes/schema.proto", "syntax = \"proto3\";\n")
+                write_file(bundle .. "/src/service/notes/init.lua", "return {}\n")
+                return { bundle_dir = bundle, name = "云笔记" }
+            end,
+            crane_append_to_file = function(base, layer, new_tag, out_tar, opts)
+                append_calls[#append_calls + 1] = {
+                    base = base,
+                    new_tag = new_tag,
+                    insecure = opts.insecure,
+                    docker_config = opts.env and opts.env.DOCKER_CONFIG,
+                }
+                write_file(out_tar, "fake-oci-tar")
+                return out_tar
+            end,
+            crane_push = function(_, new_tag, opts)
+                local auth_file = opts.env and opts.env.DOCKER_CONFIG and (opts.env.DOCKER_CONFIG .. "/config.json")
+                local raw_auth = auth_file and assert(io.open(auth_file, "rb")):read("a") or ""
+                push_calls[#push_calls + 1] = {
+                    new_tag = new_tag,
+                    insecure = opts.insecure,
+                    docker_config = opts.env and opts.env.DOCKER_CONFIG,
+                    raw_auth = raw_auth,
+                }
+                return "gitea.example.com/skynet-apps/notes@sha256:" .. string.rep("d", 64)
+            end,
+        })
 
-        -- 3a. 在途构建在 close 等待期间完成 -> 立即唤醒返回
-        b.active_builds = 1
-        local close_res
-        local closer1 = coroutine.create(function() close_res = b:close() end)
-        local ok1, y1 = coroutine.resume(closer1)
-        assert.is_true(ok1)
-        assert.are.equal("wait_close", y1)
-        assert.are.equal(2000, timers[#timers].ticks)
-        b.active_builds = 0
-        local w = b.close_waiter
-        b.close_waiter = nil
-        package.loaded.skynet.wakeup(w)
-        assert.are.equal("dead", coroutine.status(closer1))
-        assert.is_true(close_res)
-        assert.are.equal(0, #failure_logs)
+        local base_req = {
+            app_id = "notes",
+            build_id = "b1",
+            commit_sha = string.rep("a", 40),
+            repo_url = "https://gitea.example.com/skynet-apps/notes.git",
+            registry_host = "gitea.example.com",
+            org = "skynet-apps",
+            git_username = "bot-11223344-notes",
+            git_token = "git-tok",
+            push_username = "bot-push-11223344",
+            push_token = "push-tok",
+            gitea_insecure = false,
+            test_quota = { max_memory_mib = 512, allow_egress = false, allow_volume = false },
+        }
 
-        -- 3b. 在途构建超时 20s -> 触发定时兜底告警并安全返回
-        timers, failure_logs = {}, {}
-        b.active_builds = 1
-        local closer2 = coroutine.create(function() close_res = b:close() end)
-        local ok2, y2 = coroutine.resume(closer2)
-        assert.is_true(ok2)
-        assert.are.equal("wait_close", y2)
-        timers[#timers].fn()
-        assert.are.equal("dead", coroutine.status(closer2))
-        assert.is_true(close_res)
-        assert.are.equal(1, #failure_logs)
-        assert.matches("20s", failure_logs[1].detail)
+        -- 1. 错误集群凭据直接拒绝
+        local bad_key = builder:build_from_git({}, "wrong-key", base_req, { skynet = false })
+        assert.is_false(bad_key.ok)
+
+        -- 2. 超出 test_quota 直返 quota_exceeded，绝不编译、绝不推镜
+        src_mem = 1024
+        local over_res = builder:build_from_git({}, "cluster-secret", base_req, { skynet = false })
+        assert.is_true(over_res.ok)
+        assert.are.equal("quota_exceeded", over_res.status)
+        assert.are.equal(1024, over_res.deploy.memory_mib)
+        assert.are.equal(0, compile_called)
+        assert.are.equal(0, #append_calls)
+        assert.are.equal(0, #push_calls)
+
+        -- 3. 额度充足：平台仓 append_to_file(insecure=true, /registry-auth) 与 Gitea push(insecure=false, bot-push 临时 auth) 彻底隔离
+        src_mem = 256
+        local ok_res = builder:build_from_git({}, "cluster-secret", base_req, { skynet = false })
+        assert.is_true(ok_res.ok)
+        assert.are.equal("built", ok_res.status)
+        assert.are.equal("notes", ok_res.app_id)
+        assert.are.equal("b1", ok_res.build_id)
+        assert.are.equal(string.rep("a", 40), ok_res.commit_sha)
+        assert.are.equal("云笔记", ok_res.name)
+        assert.are.equal(1, #append_calls)
+        assert.are.equal("/registry-auth", append_calls[1].docker_config)
+        assert.is_true(append_calls[1].insecure)
+        assert.are.equal(1, #push_calls)
+        assert.is_false(push_calls[1].insecure)
+        assert.are.not_equal("/registry-auth", push_calls[1].docker_config)
+        assert.matches("gitea.example.com", push_calls[1].raw_auth, 1, true)
+        -- 临时推镜凭据目录构建结束后立即销毁
+        assert.is_nil(lfs.attributes(push_calls[1].docker_config))
+
+        -- 4. HTTPS Gitea 严禁开启 gitea_insecure=true
+        local bad_tls_req = table.deep_copy(base_req)
+        bad_tls_req.gitea_insecure = true
+        local bad_tls = builder:build_from_git({}, "cluster-secret", bad_tls_req, { skynet = false })
+        assert.is_false(bad_tls.ok)
+        assert.matches("禁止跳过 TLS", bad_tls.error)
+
+        -- 5. 达到并发上限直接返回繁忙
+        builder.active_builds = 1
+        local busy_res = builder:build_from_git({}, "cluster-secret", base_req, { skynet = false })
+        assert.is_false(busy_res.ok)
+        assert.is_true(busy_res.busy)
     end)
 end)

@@ -3973,4 +3973,25 @@ describe("agent UI presentation helpers", () => {
         expect(changesSource).toContain("err.status === 409");
         expect(changesSource).toContain('label="刷新改动汇总"');
     });
+
+    it("formats app_repo tool calls and treats app_repo as a risk boundary tool", () => {
+        const cloneTool = makeToolCall({
+            id: "repo-1",
+            name: "app_repo",
+            arguments: JSON.stringify({ action: "clone", app_id: "notes" }),
+        });
+        const pushTool = makeToolCall({
+            id: "repo-2",
+            name: "app_repo",
+            arguments: JSON.stringify({ action: "push", app_id: "notes" }),
+        });
+        expect(isCompressibleSuccessTool(cloneTool)).toBe(false);
+        expect(isCompressibleSuccessTool(pushTool)).toBe(false);
+        const clonePres = presentToolCall(cloneTool);
+        expect(clonePres.node).toBe("应用仓库");
+        expect(clonePres.target).toBe("克隆应用仓库 notes (main)");
+        const pushPres = presentToolCall(pushTool);
+        expect(pushPres.node).toBe("应用仓库");
+        expect(pushPres.target).toBe("推送应用仓库 notes (main)");
+    });
 });

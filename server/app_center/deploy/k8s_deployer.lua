@@ -88,9 +88,6 @@ local function operate()
         require("deploy.client_package_extract").cleanup(project, app ~= "" and app or nil, req.root, req.extract_id)
         return {}
     end
-    if action == "inspect-source" then
-        return require("deploy.review_source_extract").inspect(image)
-    end
 
     if action == "retain" then
         assert(type(image) == "string" and image:find("@sha256:", 1, true), "待批准主镜像必须锁定 @sha256 摘要")
@@ -187,7 +184,6 @@ local function operate()
             registration_key = reg_key,
             center_addr = center_addr,
             sandbox = slot == "prod" and req.sandbox or nil,
-            app_builder_addr = slot == "prod" and req.app_builder_addr or nil,
             app_env = app_env,
         })
 
@@ -206,7 +202,6 @@ local function operate()
             env = desired_env,
             env_hash = env_hash,
             env_secret_name = env_secret_name,
-            app_builder_addr = slot == "prod" and req.app_builder_addr or nil,
             internal_targets = slot == "prod" and req.internal_targets or nil,
             deploy_mode = req.deploy_mode or "local",
             mongo_port = req.mongo_port,

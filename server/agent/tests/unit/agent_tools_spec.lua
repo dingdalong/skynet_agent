@@ -64,14 +64,15 @@ describe("Agent 工作区与内置工具", function()
             local names = {}
             for _, spec in ipairs(registry.specs) do names[#names + 1] = spec.name end
             assert.are.same({
-                "ai_review_release", "apply_patch", "ask_user", "browser", "cancel_task", "deploy_test_app",
-                "exec_command", "find_files", "get_test_logs", "grep_search", "inspect_video", "message_subagent",
-                "read_file", "read_skill", "spawn_subagent", "submit_release", "update_plan", "wait_tasks",
-                "web_fetch",
+                "ai_review_release", "app_repo", "apply_patch", "ask_user", "browser", "cancel_task",
+                "deploy_test_app", "exec_command", "find_files", "get_test_logs", "grep_search", "inspect_video",
+                "message_subagent", "read_file", "read_skill", "spawn_subagent", "submit_release", "update_plan",
+                "wait_tasks", "web_fetch",
             }, names)
             local instance = Tools:new({ tool_registry = registry, workspace = root, tools = {}, permission = {} }, {})
             assert.is_false(instance:supports_parallel("web_fetch"))
             assert.is_false(instance:supports_parallel("ai_review_release"))
+            assert.is_false(instance:supports_parallel("app_repo"))
             assert.is_true(instance:supports_parallel("cancel_task"))
             assert.is_true(instance:supports_parallel("spawn_subagent"))
             assert.is_true(instance:supports_parallel("message_subagent"))
