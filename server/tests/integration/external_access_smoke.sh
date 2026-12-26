@@ -5,7 +5,9 @@ set -eu
 # 1) 验证 server/start.sh 对非法 LOCAL_ENTRY_CIDR / PUBLIC_ORIGIN / REAL_IP_HEADER 启动期 fail-closed；
 # 2) 使用带 skynet-agent 字样的外网域名（防项目名替换误改）在独立测试项目部署真实集群；
 # 3) 验证经 local-entry -> web-client -> 真实 Gateway 的 HTTPS 模拟登录返回 HttpOnly; SameSite=Strict; Secure Cookie、
-#    原生 Bearer 无 Origin 透传 + WSS 建连、Echo 64 MiB 流式上传、以及真实沙盒 Pod 访问外网域与主域返 403。
+#    原生 Bearer 无 Origin 透传 + WSS 建连与真实帧双向收发（Ping/Pong + UserManagementSelfReq/Res）、
+#    Nginx /apps/ 64 MiB 请求体放行与 64 MiB+1 返 413 边界（Echo/Agent 完整流式落盘由 k8s-apps-e2e.mjs 覆盖）、
+#    以及真实沙盒 Pod 访问外网域与主域返 403。
 
 server_root=$(CDPATH= cd -P "$(dirname "$0")/../.." && pwd)
 repo_root=$(CDPATH= cd -P "$server_root/.." && pwd)
@@ -84,9 +86,9 @@ fi
 
 # 3. 经 local-entry (127.0.0.1:WEB_CLIENT_PORT) -> web-client -> 真实 Gateway 执行外网端到端验证：
 #    - Web 首次超管注册与登录：校验 Set-Cookie 含 HttpOnly、SameSite=Strict、Secure；
-#    - 原生无 Origin Bearer 登录 + WS Upgrade 建连；
-#    - 真实沙盒 Pod 直连 web-client Service：访问外网域与本机主域均返回 403；
-#    - Echo 64 MiB 流式 HTTP 上传通过外网入口。
+#    - 原生无 Origin Bearer 登录 + WS Upgrade 建连 + Ping/Pong 与 UserManagementSelfReq/Res 真实帧双向收发；
+#    - Nginx /apps/ 64 MiB 请求体放行与 64 MiB+1 返 413 边界（Echo/Agent 完整流式落盘由 k8s-apps-e2e.mjs 覆盖）；
+#    - 真实沙盒 Pod 直连 web-client Service：访问外网域与本机主域均返回 403、合法测试子域返 200。
 admin_pass=$(openssl rand -hex 16)
 EXT_WEB_PORT="$WEB_CLIENT_PORT" \
 EXT_BOOTSTRAP_KEY="$bootstrap_key" \
@@ -178,7 +180,7 @@ assert.equal(nativeLogin.status, 200, `原生登录失败: ${nativeLogin.text}`)
 assert.equal(typeof nativeLogin.json?.token, "string");
 const bearer = nativeLogin.json.token;
 
-const wsSocket = await new Promise((resolve, reject) => {
+const { socket: wsSocket, head: wsHead } = await new Promise((resolve, reject) => {
     const upgradeReq = http.request({
         host: "127.0.0.1",
         port: webPort,
@@ -195,9 +197,9 @@ const wsSocket = await new Promise((resolve, reject) => {
             "Sec-WebSocket-Version": "13",
         },
     });
-    upgradeReq.once("upgrade", (res, socket) => {
+    upgradeReq.once("upgrade", (res, socket, head) => {
         assert.equal(res.statusCode, 101);
-        resolve(socket);
+        resolve({ socket, head: head ?? Buffer.alloc(0) });
     });
     upgradeReq.once("response", (res) => {
         res.resume();
@@ -206,15 +208,136 @@ const wsSocket = await new Promise((resolve, reject) => {
     upgradeReq.once("error", reject);
     upgradeReq.end();
 });
-console.log("[PASS] 原生端无 Origin Bearer 登录与 WSS 建连通过（HTTP 101）");
 
-// (c) 验证外网 /apps/ 64 MiB 通道边界：
-//     - 精确 64 MiB 到达 Gateway 路由（绝不应被 web-client Nginx 413 截断或 403 拒收；未安装 echo 时 Gateway 提前返 404/503 并关闭连接）；
+// RFC 6455 帧编码/解码工具（验证经 local-entry -> web-client -> 真实 Gateway 的双向帧收发）。
+const fnv1a32 = (str) => {
+    let h = 0x811c9dc5;
+    for (const byte of Buffer.from(str, "utf8")) {
+        h ^= byte;
+        h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h >>> 0;
+};
+const encodeMaskedWsFrame = (opcode, payload) => {
+    const len = payload.length;
+    const mask = randomBytes(4);
+    let header;
+    if (len < 126) {
+        header = Buffer.from([0x80 | opcode, 0x80 | len]);
+    } else if (len < 65536) {
+        header = Buffer.alloc(4);
+        header[0] = 0x80 | opcode;
+        header[1] = 0x80 | 126;
+        header.writeUInt16BE(len, 2);
+    } else {
+        throw new Error(`测试帧过长: ${len}`);
+    }
+    const masked = Buffer.allocUnsafe(len);
+    for (let i = 0; i < len; i++) masked[i] = payload[i] ^ mask[i & 3];
+    return Buffer.concat([header, mask, masked]);
+};
+let wsBuf = Buffer.from(wsHead);
+const tryReadWsFrame = () => {
+    if (wsBuf.length < 2) return null;
+    const opcode = wsBuf[0] & 0x0f;
+    const masked = (wsBuf[1] & 0x80) !== 0;
+    let len = wsBuf[1] & 0x7f;
+    let off = 2;
+    if (len === 126) {
+        if (wsBuf.length < 4) return null;
+        len = wsBuf.readUInt16BE(2);
+        off = 4;
+    } else if (len === 127) {
+        if (wsBuf.length < 10) return null;
+        len = Number(wsBuf.readBigUInt64BE(2));
+        off = 10;
+    }
+    const total = off + (masked ? 4 : 0) + len;
+    if (wsBuf.length < total) return null;
+    let payload = wsBuf.subarray(off + (masked ? 4 : 0), total);
+    if (masked) {
+        const m = wsBuf.subarray(off, off + 4);
+        payload = Buffer.from(payload);
+        for (let i = 0; i < payload.length; i++) payload[i] ^= m[i & 3];
+    } else {
+        payload = Buffer.from(payload);
+    }
+    wsBuf = wsBuf.subarray(total);
+    return { opcode, payload };
+};
+const readWsFrame = (timeoutMs = 10000) =>
+    new Promise((resolve, reject) => {
+        const immediate = tryReadWsFrame();
+        if (immediate) return resolve(immediate);
+        const timer = setTimeout(() => {
+            cleanup();
+            reject(new Error("等待 Gateway WebSocket 帧超时"));
+        }, timeoutMs);
+        const onData = (chunk) => {
+            wsBuf = Buffer.concat([wsBuf, chunk]);
+            const frame = tryReadWsFrame();
+            if (frame) {
+                cleanup();
+                resolve(frame);
+            }
+        };
+        const onError = (err) => {
+            cleanup();
+            reject(err);
+        };
+        const onClose = () => {
+            cleanup();
+            reject(new Error("等待 WebSocket 帧期间连接意外关闭"));
+        };
+        const cleanup = () => {
+            clearTimeout(timer);
+            wsSocket.off("data", onData);
+            wsSocket.off("error", onError);
+            wsSocket.off("close", onClose);
+        };
+        wsSocket.on("data", onData);
+        wsSocket.once("error", onError);
+        wsSocket.once("close", onClose);
+    });
+
+// 1) 协议层 Ping -> Pong 往返。
+const pingBody = Buffer.from("ext-ws-ping", "utf8");
+wsSocket.write(encodeMaskedWsFrame(0x9, pingBody));
+const pongFrame = await readWsFrame();
+assert.equal(pongFrame.opcode, 0xA, `预期 Pong 帧(0xA)，实际 opcode=0x${pongFrame.opcode.toString(16)}`);
+assert.equal(pongFrame.payload.toString("utf8"), "ext-ws-ping");
+
+// 2) 业务层二进制帧 UserManagementSelfReq -> UserManagementSelfRes 往返。
+const appIdBuf = Buffer.from("user-management", "utf8");
+const reqWire = Buffer.alloc(1 + 4 + 1 + appIdBuf.length + 4);
+reqWire.writeUInt8(1, 0); // Frame.request
+reqWire.writeUInt32BE(1, 1); // message_id = 1
+reqWire.writeUInt8(appIdBuf.length, 5);
+appIdBuf.copy(reqWire, 6);
+reqWire.writeUInt32BE(fnv1a32("skynet.agent.v1.UserManagementSelfReq"), 6 + appIdBuf.length);
+wsSocket.write(encodeMaskedWsFrame(0x2, reqWire));
+const resFrame = await readWsFrame();
+assert.equal(resFrame.opcode, 0x2, `预期二进制响应帧(0x2)，实际 opcode=0x${resFrame.opcode.toString(16)}`);
+assert.equal(resFrame.payload.readUInt8(0), 2, "响应帧类别应为 Frame.response(2)");
+assert.equal(resFrame.payload.readUInt32BE(1), 1, "响应消息 ID 应匹配 1");
+const resAppLen = resFrame.payload.readUInt8(5);
+const resAppId = resFrame.payload.subarray(6, 6 + resAppLen).toString("utf8");
+assert.equal(resAppId, "user-management");
+const resTypeHash = resFrame.payload.readUInt32BE(6 + resAppLen);
+assert.equal(resTypeHash, fnv1a32("skynet.agent.v1.UserManagementSelfRes"));
+const resProto = resFrame.payload.subarray(10 + resAppLen).toString("utf8");
+assert.ok(resProto.includes("super_admin"), `UserManagementSelfRes 应返回 super_admin 角色，实际=${resProto}`);
+console.log("[PASS] 原生端无 Origin Bearer 登录、WSS 建连与双向帧收发（Ping/Pong + UserManagementSelfReq/Res）通过");
+
+// (c) 验证外网 Nginx /apps/ 通道请求体大小边界（本轻量冒烟不安装 Echo，Echo/Agent 完整流式落盘由 k8s-apps-e2e.mjs 覆盖）：
+//     - 精确 64 MiB 穿透 web-client Nginx 到达真实 Gateway 路由（绝不被 413 截断或 403 拒收；未安装 echo 时 Gateway 返 404）；
 //     - 64 MiB + 1 字节被 web-client Nginx 立即返回 413。
 const sendSizedProbe = (size) =>
     new Promise((resolve, reject) => {
-        const body = Buffer.alloc(size, 0x61);
+        const chunk = Buffer.alloc(64 * 1024, 0x61);
+        let remaining = size;
         let settled = false;
+        let gotResponse = false;
         const finish = (err, value) => {
             if (settled) return;
             settled = true;
@@ -234,10 +357,11 @@ const sendSizedProbe = (size) =>
                     "X-Skynet-Auth": "1",
                     Authorization: `Bearer ${bearer}`,
                     "Content-Type": "application/octet-stream",
-                    "Content-Length": String(body.length),
+                    "Content-Length": String(size),
                 },
             },
             (res) => {
+                gotResponse = true;
                 const chunks = [];
                 res.on("data", (c) => chunks.push(c));
                 res.on("end", () =>
@@ -246,11 +370,25 @@ const sendSizedProbe = (size) =>
             },
         );
         r.on("error", (err) => {
-            // Gateway 提前拒收 404/503 或 Nginx 提前拒收 413 并关闭连接时，写侧可能触发 EPIPE/ECONNRESET，等待 response 事件即可。
-            if (err?.code === "EPIPE" || err?.code === "ECONNRESET") return;
+            if (gotResponse && (err?.code === "EPIPE" || err?.code === "ECONNRESET")) return;
             finish(err);
         });
-        r.end(body);
+        const pump = () => {
+            if (settled || gotResponse) return;
+            if (remaining <= 0) {
+                r.end();
+                return;
+            }
+            const piece = remaining >= chunk.length ? chunk : chunk.subarray(0, remaining);
+            remaining -= piece.length;
+            if (r.write(piece)) {
+                setImmediate(pump);
+            } else {
+                r.once("drain", pump);
+            }
+        };
+        r.flushHeaders();
+        setTimeout(pump, 20);
     });
 const probe64m = await sendSizedProbe(64 * 1024 * 1024);
 assert.notEqual(probe64m.status, 413, `64 MiB 不应被 Nginx 413 拒收: ${probe64m.text}`);

@@ -743,8 +743,13 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
         attach_ws(202) -- 超时候选 B（A 写库挂起期间恢复回 Pong）
         attach_ws(203) -- 保持健康连接
 
-        -- 推进 65s，期间 203 在 50s 时回过 Pong，201 与 202 均已超时。
-        fake_now = fake_now + 5000
+        -- 204 在 +20s 时接入：到第 1 轮（65s）时仅空闲 45s < 60s（收 Ping），
+        -- 但随后静默，到第 2 轮（90s）时已空闲 70s >= 60s，专门用于实测“挂起期间出现新超时连接时，单飞锁阻止第 2 轮重入回收”。
+        fake_now = fake_now + 2000
+        attach_ws(204)
+
+        -- 推进至总计 65s，期间 203 在 50s 时回过 Pong，201 与 202 均已超时，204 仅空闲 45s。
+        fake_now = fake_now + 3000
         handles[203].pong()
         fake_now = fake_now + 1500
 
@@ -771,16 +776,17 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
             end
         end
 
-        -- 启动第 1 轮回收协程：先同步 Ping 203，随后在回收首个超时连接时挂起。
+        -- 启动第 1 轮回收协程：先同步 Ping 203 与 204，随后在回收首个超时连接时挂起。
         local tick1 = keepalive_timers[#keepalive_timers]
         local co = coroutine.create(tick1)
         local ok, tag = coroutine.resume(co)
         assert.is_true(ok)
         assert.are.equal("db_touch_blocked", tag)
-        assert.same({ 203 }, ws_pings)
+        table.sort(ws_pings)
+        assert.same({ 203, 204 }, ws_pings)
         assert.is_true(service.keepalive_reclaiming)
 
-        -- 写库阻塞期间：201/202 中尚未被摘除的那条收到 Pong 恢复；同时大批新连接接入触发 self.connections 扩容。
+        -- 写库阻塞期间：201/202 中尚未被摘除的那条收到 Pong 恢复；204 保持静默；同时大批新连接接入触发 self.connections 扩容。
         local recovered_fd
         for _, c in pairs(service.connections) do
             if c.fd == 201 or c.fd == 202 then
@@ -793,14 +799,20 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
             attach_ws(new_fd)
         end
 
-        -- 阻塞跨越 2 个 25s 心跳周期：健康连接与新连接每轮照常收到 Ping，但不会重入启动第 2 轮回收。
+        -- 阻塞跨越第 2 轮（+25s，204 已空闲 70s >= 60s 进入 expired 候选）：
+        -- 健康连接与新连接照常收到 Ping；单飞守卫阻止并发重入第 2 轮回收，204 此时仍留在连接表等待上一轮结束。
         ws_pings = {}
         fake_now = fake_now + 2500
         keepalive_timers[#keepalive_timers]()
         assert.is_true(#ws_pings >= 17)
         assert.are.equal(1, max_concurrent_reclaims)
+        local still_waiting_204 = false
+        for _, c in pairs(service.connections) do
+            if c.fd == 204 then still_waiting_204 = true end
+        end
+        assert.is_true(still_waiting_204)
 
-        -- 203 与 recovered_fd 再回一次 Pong 保持活跃，再跨 1 轮。
+        -- 203 与 recovered_fd 再回一次 Pong 保持活跃，再跨第 3 轮（仍阻塞中，204 依然不被并发重入回收）。
         handles[203].pong()
         handles[recovered_fd].pong()
         ws_pings = {}
@@ -819,11 +831,29 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
         end
         assert.is_true(remaining[203])
         assert.is_true(remaining[recovered_fd])
+        assert.is_true(remaining[204])
         assert.is_true(remaining[301])
         assert.is_true(remaining[316])
         local evicted_fd = recovered_fd == 201 and 202 or 201
         assert.is_nil(remaining[evicted_fd])
         assert.same({ evicted_fd }, socket_shutdowns)
+
+        -- 第 1 轮回收结束后，下一轮心跳（第 4 轮）正常接续回收挂起期间超时的 204，不漏收。
+        handles[203].pong()
+        handles[recovered_fd].pong()
+        for new_fd = 301, 316 do
+            handles[new_fd].pong()
+        end
+        fake_now = fake_now + 2500
+        keepalive_timers[#keepalive_timers]()
+        local after_tick4 = {}
+        for _, c in pairs(service.connections) do
+            after_tick4[c.fd] = true
+        end
+        assert.is_true(after_tick4[203])
+        assert.is_true(after_tick4[recovered_fd])
+        assert.is_nil(after_tick4[204])
+        assert.same({ evicted_fd, 204 }, socket_shutdowns)
         auth_store_mock.open_connection = orig_open
     end)
 

@@ -70,6 +70,8 @@ flowchart LR
 
 ## 方案二：Nginx Proxy Manager（NPM）
 
+> **k3s 80/443 端口前置检查（方案二与方案三必看）**：k3s 默认内置 Traefik Ingress Controller 并经 ServiceLB 占用宿主机 `80` / `443` 端口。若在同一宿主机部署 NPM、Nginx 或 Caddy 监听 `80`/`443`，必须先关闭 k3s 内置 Traefik（在 `/etc/rancher/k3s/config.yaml` 中加入 `disable: ["traefik"]`，或在安装 k3s 时传入 `--disable=traefik` 并重启 `k3s`），否则外网流量会被 Traefik 抢先接管。方案一（Cloudflare Tunnel）采用主动出站连接，不监听 `80`/`443`，不受此影响。
+
 适合已有公网 IP / 端口转发，希望通过图形界面申请并续期 Let's Encrypt 证书的场景：
 
 1. **同机运行网络模式**：NPM 与 `skynet_agent` 部署在同一宿主机时，请为 NPM 容器启用 `network_mode: host`，使其可以直接访问宿主机 `127.0.0.1:18788`（第一层暂不要求对外暴露 `18788` 到非回环网卡）。
@@ -97,9 +99,13 @@ flowchart LR
 - NPM 不对外开放公网入站端口，所有外网流量**仅经由 Cloudflare Tunnel 私有回源**到达内网 NPM；或
 - NPM 严格校验**站点专属自定义回源客户端证书**（Custom / Per-Zone Authenticated Origin Pulls）。
 
+若使用 **Cloudflare Tunnel 私有回源至 NPM**，Tunnel 的 Public Hostname **必须指向 NPM 的 HTTPS 端口（`https://<内网地址>:443`）**并配置匹配的 TLS Server Name，切勿指向 `http://...:80`——否则 NPM 会向下游转发 `X-Forwarded-Proto: http` 导致 `web-client` 返回 `403`，在 NPM 开启 **Force SSL** 时还会触发 301 重定向死循环。
+
 切勿仅依赖「防火墙仅放行 Cloudflare 公开回源 IP 网段」或「全局共享 AOP 证书」就信任 `CF-Connecting-IP`——这两项由多个 Cloudflare 客户共享，无法证明请求确实经过你自己的站点。若无法满足上述条件，建议改为**方案一（Cloudflare Tunnel 直连 `127.0.0.1:18788`）**以减少转发层级并闭合信任链。
 
 ## 方案三：通用 Nginx / Caddy
+
+与方案二相同，在 k3s 同机监听 `80`/`443` 前请先关闭 k3s 内置 Traefik（见方案二顶部提示）。
 
 ### 通用 Nginx
 
@@ -177,8 +183,9 @@ Web（`window.isSecureContext`）与 Apple 原生客户端（`ServerOrigin`）�
 
 | 现象 / 状态码 | 常见原因 | 排查与处理 |
 | --- | --- | --- |
-| `403 Forbidden` | 访问域名或端口与 `PUBLIC_ORIGIN` 不一致；反代未传 `X-Forwarded-Proto: https`；跨站 `Origin`；外网请求 `/auth/test-ticket`；或 `LOCAL_ENTRY_CIDR` 与集群实际来源不匹配 | 核对 `server/.deploy.env` 的 `PUBLIC_ORIGIN` 与 `LOCAL_ENTRY_CIDR`；确认反代转发 `X-Forwarded-Proto: https` 与正确 `Host`；查看 `kubectl -n skynet-agent-core logs deploy/web-client` |
+| `404` / 证书不对 / 请求未进反代 | 同机 k3s 默认内置 Traefik 占用了宿主机 `80`/`443` 端口 | 在 `/etc/rancher/k3s/config.yaml` 添加 `disable: ["traefik"]` 并重启 `k3s`，确认 `80`/`443` 由 NPM / Nginx / Caddy 监听 |
+| `403 Forbidden` | 访问域名或端口与 `PUBLIC_ORIGIN` 不一致；反代未传 `X-Forwarded-Proto: https`（如 Cloudflare Tunnel 误指 NPM `80` 口）；跨站 `Origin`；外网请求 `/auth/test-ticket`；或 `LOCAL_ENTRY_CIDR` 与集群实际来源不匹配 | 核对 `server/.deploy.env` 的 `PUBLIC_ORIGIN` 与 `LOCAL_ENTRY_CIDR`；确认反代转发 `X-Forwarded-Proto: https` 与正确 `Host`；查看 `kubectl -n skynet-agent-core logs deploy/web-client` |
 | `413 Content Too Large` | 反代默认上传体上限过小（如 Nginx 默认 `1m`），或业务文件超过 Agent `50 MiB` / 通道 `64 MiB` 上限 | 在 NPM Advanced 或 Nginx 中显式设置 `client_max_body_size 64m;`；单文件业务上传保持在 `50 MiB` 以内 |
-| `429 Too Many Requests` | 单 IP 或同 `/64` IPv6 短时登录/注册超限；或 `REAL_IP_HEADER` 配置错误导致所有外网用户被记到同一反代 IP 下共享限流额度 | 核对 `REAL_IP_HEADER` 与反代拓扑（Cloudflare Tunnel 用 `CF-Connecting-IP`，直连 NPM / Nginx / Caddy 用 `X-Forwarded-For`） |
+| `429 Too Many Requests` | 单 IP 或同 `/64` IPv6 短时登录/注册超限（客户端显示「尝试过于频繁，请稍后再试」）；或 `REAL_IP_HEADER` 配置错误导致所有外网用户被记到同一反代 IP 下共享限流额度 | 核对 `REAL_IP_HEADER` 与反代拓扑（Cloudflare Tunnel 用 `CF-Connecting-IP`，直连 NPM / Nginx / Caddy 用 `X-Forwarded-For`） |
 | WebSocket 频繁断开或无法建连 | 反代未开启 WebSocket 升级头转发，或读超时小于 Gateway 25 秒心跳周期 | NPM 勾选 **Websockets Support**；Nginx 补齐 `Upgrade`/`Connection` 与 `proxy_read_timeout 3600s;`; 确认未开启拦截原生端的 Cloudflare Access 页面 |
 | 点击「打开测试版」提示不支持 | 当前通过非回环外网域名访问 | 属第一层预期边界；需要人工浏览器访问独立测试版时请在服务器本机回环入口打开，Agent 集群内浏览器沙盒自测不受影响 |

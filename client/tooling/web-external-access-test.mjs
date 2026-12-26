@@ -360,8 +360,17 @@ try {
             body: loginBody,
         });
         if (res.status === 200) ipv4Allowed += 1;
-        else if (res.status === 429) ipv4Blocked += 1;
-        else assert.fail(`预期 200 或 429，实际 ${res.status}`);
+        else if (res.status === 429) {
+            ipv4Blocked += 1;
+            assert.match(
+                String(res.headers["content-type"] ?? ""),
+                /application\/json/i,
+            );
+            assert.equal(res.json?.ok, false);
+            assert.equal(res.json?.state, "unavailable");
+            assert.equal(res.json?.retryable, true);
+            assert.equal(res.json?.message, "尝试过于频繁，请稍后再试");
+        } else assert.fail(`预期 200 或 429，实际 ${res.status}`);
     }
     assert.ok(
         ipv4Allowed <= 7 && ipv4Blocked >= 3,
@@ -438,8 +447,15 @@ try {
             body: loginBody,
         });
         if (res.status === 200) v6Allowed += 1;
-        else if (res.status === 429) v6Blocked += 1;
-        else assert.fail(`IPv6 预期 200 或 429，实际 ${res.status}`);
+        else if (res.status === 429) {
+            v6Blocked += 1;
+            assert.match(
+                String(res.headers["content-type"] ?? ""),
+                /application\/json/i,
+            );
+            assert.equal(res.json?.ok, false);
+            assert.equal(res.json?.message, "尝试过于频繁，请稍后再试");
+        } else assert.fail(`IPv6 预期 200 或 429，实际 ${res.status}`);
     }
     assert.ok(
         v6Allowed <= 7 && v6Blocked >= 13,

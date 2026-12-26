@@ -147,6 +147,7 @@ server {
         limit_req zone=skynet_password burst=6 nodelay;
         limit_req zone=skynet_auth burst=30 nodelay;
         limit_req_status 429;
+        error_page 429 = @rate_limited;
         proxy_pass http://$gateway_upstream;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
@@ -214,5 +215,10 @@ server {
         proxy_read_timeout 300s;
         proxy_send_timeout 300s;
         proxy_pass http://$gateway_upstream;
+    }
+
+    location @rate_limited {
+        default_type application/json;
+        return 429 '{"ok":false,"state":"unavailable","retryable":true,"message":"尝试过于频繁，请稍后再试"}';
     }
 }
