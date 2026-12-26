@@ -16,6 +16,7 @@ Database.commands = setmetatable({
     provision = true,
     revoke = true,
     drop_database = true,
+    ping = true,
 }, { __index = Base.commands })
 
 local function user_info(db, username)
@@ -89,6 +90,14 @@ function Database:drop_database(context, name)
     local result = self.client:getDB(name):runCommand("dropDatabase", 1, "writeConcern", { w = 1, j = true })
     assert(result.ok == 1 and not result.writeConcernError, "删除应用数据库失败")
     return true
+end
+
+function Database:ping()
+    local started = skynet.now()
+    local reply = self.db:runCommand("ping", 1)
+    local elapsed_ms = math.max(0, math.floor((skynet.now() - started) * 10))
+    assert(type(reply) == "table" and reply.ok == 1, "MongoDB ping 失败")
+    return { ok = true, latency_ms = elapsed_ms }
 end
 
 return Database

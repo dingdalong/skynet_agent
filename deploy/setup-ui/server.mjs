@@ -1,0 +1,1160 @@
+import crypto from "node:crypto";
+import { execFile, spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+    buildMongoProbeScript,
+    buildSyncGiteaCredsScript,
+    checkK3sRegistryMirror,
+    evaluateRerunGuard,
+    generateMongoProbeName,
+    parseDeployEnv,
+    parseMongoProbeOutput,
+    renderDeployEnv,
+    testExternalGitea,
+    validateSetupInput,
+} from "./wizard-core.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "../..");
+const INDEX_HTML_PATH = path.join(__dirname, "index.html");
+const MAX_BODY_BYTES = 128 * 1024;
+
+function execFileAsync(cmd, args, opts = {}) {
+    return new Promise((resolve, reject) => {
+        const child = execFile(
+            cmd,
+            args,
+            {
+                cwd: opts.cwd ?? REPO_ROOT,
+                env: opts.env ?? process.env,
+                timeout: opts.timeoutMs ?? 60_000,
+                maxBuffer: 8 * 1024 * 1024,
+            },
+            (err, stdout, stderr) => {
+                if (err) {
+                    const e = new Error(
+                        (stderr || stdout || err.message || "").trim() ||
+                            `${cmd} 执行失败`,
+                    );
+                    e.code = err.code;
+                    e.stdout = stdout;
+                    e.stderr = stderr;
+                    reject(e);
+                    return;
+                }
+                resolve({ stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+            },
+        );
+        if (opts.input !== undefined && child.stdin) {
+            child.stdin.end(opts.input);
+        }
+    });
+}
+
+function maskUser(val) {
+    const s = String(val ?? "").trim();
+    if (!s) return "";
+    if (s.length <= 2) return `${s[0]}*`;
+    if (s.length <= 4) return `${s[0]}***`;
+    return `${s.slice(0, 2)}***${s.slice(-2)}`;
+}
+
+function decodeSecretData(secretObj) {
+    const out = {};
+    const data = secretObj?.data ?? {};
+    for (const [k, v] of Object.entries(data)) {
+        if (typeof v === "string") {
+            out[k] = Buffer.from(v, "base64").toString("utf8").replace(/[\r\n]+$/, "");
+        }
+    }
+    return out;
+}
+
+export function createK8sAdapter(options = {}) {
+    const kubeContext = options.kubeContext ?? process.env.KUBE_CONTEXT ?? "";
+    const envFilePath = path.resolve(
+        REPO_ROOT,
+        options.deployEnvFile ?? process.env.DEPLOY_ENV_FILE ?? "server/.deploy.env",
+    );
+
+    const kctl = (args, opts = {}) => {
+        const fullArgs = kubeContext ? ["--context", kubeContext, ...args] : args;
+        return execFileAsync("kubectl", fullArgs, opts);
+    };
+
+    const resolveProject = async () => {
+        const { stdout } = await execFileAsync("sh", [
+            "server/deploy/project-name.sh",
+        ], {
+            env: { ...process.env, ...(options.appProject ? { APP_PROJECT: options.appProject } : {}) },
+        });
+        const project = stdout.trim();
+        const coreNs =
+            options.coreNamespace ||
+            process.env.CORE_NAMESPACE ||
+            `${project}-core`;
+        const appsNs =
+            options.appsNamespace ||
+            process.env.APPS_NAMESPACE ||
+            `${project}-apps`;
+        return { project, coreNs, appsNs };
+    };
+
+    const checkNodePidsLimit = async () => {
+        const { stdout } = await kctl([
+            "get",
+            "nodes",
+            "-o",
+            "jsonpath={.items[*].metadata.name}",
+        ]);
+        const nodeNames = stdout.trim().split(/\s+/).filter(Boolean);
+        if (nodeNames.length === 0) {
+            return { ok: false, nodes: [], error: "找不到可用的 Kubernetes 节点" };
+        }
+        const nodes = [];
+        for (const name of nodeNames) {
+            try {
+                const raw = await kctl([
+                    "get",
+                    "--raw",
+                    `/api/v1/nodes/${name}/proxy/configz`,
+                ]);
+                const m = /"podPidsLimit":(-?\d+)/.exec(raw.stdout);
+                const limit = m ? Number(m[1]) : -1;
+                nodes.push({ name, podPidsLimit: limit, ok: limit > 0 });
+            } catch (err) {
+                nodes.push({
+                    name,
+                    podPidsLimit: -1,
+                    ok: false,
+                    error: err instanceof Error ? err.message : String(err),
+                });
+            }
+        }
+        return {
+            ok: nodes.every((n) => n.ok),
+            nodes,
+        };
+    };
+
+    const ensureCoreNamespace = async (project, coreNs) => {
+        const manifest = JSON.stringify({
+            apiVersion: "v1",
+            kind: "Namespace",
+            metadata: {
+                name: coreNs,
+                labels: {
+                    "skynet.io/project": project,
+                    "skynet.io/plane": "core",
+                },
+            },
+        });
+        await kctl(["apply", "-f", "-"], { input: manifest });
+    };
+
+    const readSecret = async (ns, name) => {
+        try {
+            const { stdout } = await kctl(["-n", ns, "get", "secret", name, "-o", "json"]);
+            return decodeSecretData(JSON.parse(stdout));
+        } catch {
+            return null;
+        }
+    };
+
+    const applySecret = async (ns, name, project, stringData) => {
+        const manifest = JSON.stringify({
+            apiVersion: "v1",
+            kind: "Secret",
+            metadata: {
+                name,
+                namespace: ns,
+                labels: { "skynet.io/project": project },
+            },
+            type: "Opaque",
+            stringData,
+        });
+        await kctl(["apply", "-f", "-"], { input: manifest });
+    };
+
+    const runEphemeralMongoPod = async ({ project, coreNs, script, envMap, timeoutSec = 90 }) => {
+        await ensureCoreNamespace(project, coreNs);
+        const podName = `skynet-mongo-probe-${crypto.randomBytes(6).toString("hex")}`;
+        const envList = Object.entries(envMap).map(([name, value]) => ({
+            name,
+            value: String(value ?? ""),
+        }));
+        const podManifest = JSON.stringify({
+            apiVersion: "v1",
+            kind: "Pod",
+            metadata: {
+                name: podName,
+                namespace: coreNs,
+                labels: {
+                    "skynet.io/project": project,
+                    "skynet.io/setup-probe": "true",
+                },
+            },
+            spec: {
+                restartPolicy: "Never",
+                automountServiceAccountToken: false,
+                securityContext: {
+                    runAsNonRoot: true,
+                    runAsUser: 999,
+                    seccompProfile: { type: "RuntimeDefault" },
+                },
+                containers: [
+                    {
+                        name: "probe",
+                        image: "mongo:8.0",
+                        imagePullPolicy: "IfNotPresent",
+                        command: ["mongosh", "--nodb", "--quiet", "--norc", "--eval", script],
+                        env: [
+                            { name: "HOME", value: "/tmp" },
+                            ...envList,
+                        ],
+                        securityContext: {
+                            allowPrivilegeEscalation: false,
+                            capabilities: { drop: ["ALL"] },
+                        },
+                        resources: {
+                            requests: { cpu: "50m", memory: "128Mi" },
+                            limits: { cpu: "500m", memory: "512Mi" },
+                        },
+                    },
+                ],
+            },
+        });
+
+        const podCleanupWarnings = [];
+        try {
+            await kctl(["apply", "-f", "-"], { input: podManifest });
+            const deadline = Date.now() + timeoutSec * 1000;
+            let phase = "";
+            while (Date.now() < deadline) {
+                const { stdout } = await kctl([
+                    "-n",
+                    coreNs,
+                    "get",
+                    "pod",
+                    podName,
+                    "-o",
+                    "jsonpath={.status.phase}",
+                ]);
+                phase = stdout.trim();
+                if (phase === "Succeeded" || phase === "Failed") break;
+                await new Promise((r) => setTimeout(r, 800));
+            }
+            if (phase !== "Succeeded" && phase !== "Failed") {
+                throw new Error(`临时 MongoDB 探测 Pod 超时（阶段=${phase || "未知"}）`);
+            }
+            const { stdout: logs } = await kctl(["-n", coreNs, "logs", podName]).catch((err) => ({
+                stdout: err.stdout || "",
+            }));
+            const parsed = parseMongoProbeOutput(logs);
+            return { parsed, podCleanupWarnings };
+        } finally {
+            try {
+                await kctl([
+                    "-n",
+                    coreNs,
+                    "delete",
+                    "pod",
+                    podName,
+                    "--ignore-not-found",
+                    "--wait=true",
+                    "--timeout=30s",
+                ]);
+            } catch (err) {
+                podCleanupWarnings.push({
+                    kind: "pod",
+                    namespace: coreNs,
+                    name: podName,
+                    error: err instanceof Error ? err.message : String(err),
+                });
+            }
+        }
+    };
+
+    const probeMongo = async ({ project, coreNs, mongo, mode = "full" }) => {
+        const probeName = generateMongoProbeName();
+        const pwd1 = `SkynetProbe1_${crypto.randomBytes(12).toString("hex")}`;
+        const pwd2 = `SkynetProbe2_${crypto.randomBytes(12).toString("hex")}`;
+        const { parsed, podCleanupWarnings } = await runEphemeralMongoPod({
+            project,
+            coreNs,
+            script: buildMongoProbeScript(),
+            envMap: {
+                PROBE_HOST: mongo.host,
+                PROBE_PORT: String(mongo.port || 27017),
+                PROBE_AUTHDB: mongo.authdb || "admin",
+                PROBE_DBNAME: mongo.name || "skynet_agent",
+                PROBE_USER: mongo.username,
+                PROBE_PASS: mongo.password,
+                PROBE_USER_AUTHDB: "app_credentials",
+                PROBE_NAME: probeName,
+                PROBE_PWD1: pwd1,
+                PROBE_PWD2: pwd2,
+                PROBE_MODE: mode,
+            },
+        });
+        parsed.cleanupWarnings = [
+            ...(parsed.cleanupWarnings ?? []),
+            ...podCleanupWarnings,
+        ];
+        return parsed;
+    };
+
+    const syncGiteaCredsToMongo = async ({ project, coreNs, mongo, gitea }) => {
+        const { parsed, podCleanupWarnings } = await runEphemeralMongoPod({
+            project,
+            coreNs,
+            script: buildSyncGiteaCredsScript(),
+            envMap: {
+                PROBE_HOST: mongo.host,
+                PROBE_PORT: String(mongo.port || 27017),
+                PROBE_AUTHDB: mongo.authdb || "admin",
+                PROBE_DBNAME: mongo.name || "skynet_agent",
+                PROBE_USER: mongo.username,
+                PROBE_PASS: mongo.password,
+                SYNC_GITEA_USER: gitea.username || "",
+                SYNC_GITEA_PASS: gitea.password || "",
+                SYNC_GITEA_TOKEN: gitea.token || "",
+            },
+        });
+        if (!parsed.ok) {
+            throw new Error(
+                `向目标 MongoDB 同步外部 Gitea 管理员凭据失败：${parsed.error || "未知错误"}`,
+            );
+        }
+        return { cleanupWarnings: podCleanupWarnings };
+    };
+
+    const readK3sMirrorConfig = async (registryHost, entryPort) => {
+        const readFileSafe = (p) => {
+            try {
+                return fs.readFileSync(p, "utf8");
+            } catch {
+                return "";
+            }
+        };
+        let registriesYaml = readFileSafe("/etc/rancher/k3s/registries.yaml");
+        let certsHostsToml = readFileSafe(
+            `/var/lib/rancher/k3s/agent/etc/containerd/certs.d/${registryHost}/hosts.toml`,
+        );
+        // macOS OrbStack 本机 k3s VM 兜底只读检测
+        if (!registriesYaml && !certsHostsToml && process.platform === "darwin" && kubeContext) {
+            try {
+                const { stdout: ry } = await execFileAsync("orb", [
+                    "-m",
+                    kubeContext,
+                    "-u",
+                    "root",
+                    "sh",
+                    "-c",
+                    "cat /etc/rancher/k3s/registries.yaml 2>/dev/null || true",
+                ]);
+                registriesYaml = ry;
+                const { stdout: ct } = await execFileAsync("orb", [
+                    "-m",
+                    kubeContext,
+                    "-u",
+                    "root",
+                    "sh",
+                    "-c",
+                    `cat /var/lib/rancher/k3s/agent/etc/containerd/certs.d/${registryHost}/hosts.toml 2>/dev/null || true`,
+                ]);
+                certsHostsToml = ct;
+            } catch {
+                // 忽略非 OrbStack 环境
+            }
+        }
+        return checkK3sRegistryMirror({
+            registriesYaml,
+            certsHostsToml,
+            registryHost,
+            entryPort,
+        });
+    };
+
+    const inspectExisting = async ({ project, coreNs }) => {
+        const deployEnv = fs.existsSync(envFilePath)
+            ? parseDeployEnv(fs.readFileSync(envFilePath, "utf8"))
+            : {};
+        const mongoSec = await readSecret(coreNs, "skynet-mongo-config");
+        const giteaSec = await readSecret(coreNs, "skynet-gitea-admin");
+        const hasAnyConfig = Boolean(mongoSec || giteaSec || deployEnv.DEPLOY_MODE);
+
+        const deployMode =
+            deployEnv.DEPLOY_MODE ||
+            (mongoSec && mongoSec.host !== `mongodb.${coreNs}.svc`
+                ? "external-local"
+                : "local");
+
+        let initialized = false;
+        let businessAppCount = 0;
+        let businessAppIds = [];
+        let inspectWarning = "";
+
+        if (mongoSec && mongoSec.host && mongoSec.username && mongoSec.password) {
+            try {
+                const probe = await probeMongo({
+                    project,
+                    coreNs,
+                    mongo: {
+                        host: mongoSec.host,
+                        port: Number(mongoSec.port || 27017),
+                        authdb: mongoSec.authdb || "admin",
+                        name: mongoSec.name || "skynet_agent",
+                        username: mongoSec.username,
+                        password: mongoSec.password,
+                    },
+                    mode: "inspect",
+                });
+                if (probe.ok) {
+                    initialized = Boolean(probe.hasBootstrap);
+                    businessAppCount = Number(probe.businessAppCount || 0);
+                    businessAppIds = Array.isArray(probe.businessAppIds)
+                        ? probe.businessAppIds
+                        : [];
+                } else {
+                    inspectWarning = probe.error || "未能探测现存数据库状态";
+                }
+            } catch (err) {
+                inspectWarning = err instanceof Error ? err.message : String(err);
+            }
+        }
+
+        const splitCidrs = (raw) =>
+            String(raw ?? "")
+                .split(/[,\s]+/)
+                .map((s) => s.trim())
+                .filter(Boolean);
+
+        return {
+            hasAnyConfig,
+            deployMode,
+            gatewayPort: Number(deployEnv.GATEWAY_PORT || 18787),
+            webClientPort: Number(deployEnv.WEB_CLIENT_PORT || 18788),
+            giteaRegistryEntryPort: Number(deployEnv.GITEA_REGISTRY_ENTRY_PORT || 18790),
+            initialized,
+            businessAppCount,
+            businessAppIds,
+            inspectWarning,
+            mongo: mongoSec
+                ? {
+                      host: mongoSec.host || "",
+                      port: Number(mongoSec.port || 27017),
+                      authdb: mongoSec.authdb || "admin",
+                      name: mongoSec.name || "skynet_agent",
+                      username: mongoSec.username || "",
+                      usernameMasked: maskUser(mongoSec.username),
+                      passwordConfigured: Boolean(mongoSec.password),
+                      egressCidrs: splitCidrs(
+                          mongoSec.egress_cidrs || deployEnv.MONGO_EGRESS_CIDRS,
+                      ),
+                  }
+                : null,
+            gitea: giteaSec
+                ? {
+                      url: giteaSec.url || "",
+                      org: giteaSec.org || "skynet-apps",
+                      registryHost: giteaSec.registry_host || "",
+                      insecure:
+                          giteaSec.insecure === "1" || giteaSec.insecure === "true",
+                      username: giteaSec.username || "",
+                      usernameMasked: maskUser(giteaSec.username),
+                      passwordConfigured: Boolean(giteaSec.password),
+                      tokenConfigured: Boolean(giteaSec.token),
+                      egressCidrs: splitCidrs(
+                          giteaSec.egress_cidrs || deployEnv.GITEA_EGRESS_CIDRS,
+                      ),
+                  }
+                : null,
+        };
+    };
+
+    const runLocalPullSelfTest = async ({ project, coreNs, appsNs, entryPort }) => {
+        const registryHost = `gitea.${coreNs}.svc:3000`;
+        const mirror = await readK3sMirrorConfig(registryHost, entryPort);
+        const pullSec = await readSecret(appsNs, "skynet-apps-gitea-pull");
+        if (!pullSec || !pullSec[".dockerconfigjson"]) {
+            return {
+                ok: false,
+                mirror,
+                message: `${appsNs}/skynet-apps-gitea-pull 拉镜 Secret 尚未就绪，请等待 App Center 初始化完成后重试`,
+            };
+        }
+        if (!mirror.configured) {
+            return {
+                ok: false,
+                mirror,
+                message: `未检测到 k3s 节点配置 ${registryHost} -> 127.0.0.1:${entryPort} 镜像转发，请先按提示写入 /etc/rancher/k3s/registries.yaml 并重启 k3s`,
+            };
+        }
+
+        // 在内置 Gitea 中推送一次性微小探测镜像并经 k3s + skynet-apps-gitea-pull 真实带鉴权拉起 Pod，测完立即清理。
+        const probeTag = `probe-${crypto.randomBytes(4).toString("hex")}`;
+        const probeRepo = "setup-pull-probe";
+        const giteaSec = await readSecret(coreNs, "skynet-gitea-admin");
+        const org = giteaSec?.org || "skynet-apps";
+        const probeImage = `${registryHost}/${org}/${probeRepo}:${probeTag}`;
+        const podName = `skynet-pull-check-${crypto.randomBytes(4).toString("hex")}`;
+
+        let pushed = false;
+        try {
+            const { stdout: acPod } = await kctl([
+                "-n",
+                coreNs,
+                "get",
+                "pod",
+                "-l",
+                "skynet.io/component=app-center",
+                "-o",
+                "jsonpath={.items[0].metadata.name}",
+            ]);
+            const appCenterPod = acPod.trim();
+            if (!appCenterPod) {
+                throw new Error("未找到运行中的 app-center Pod");
+            }
+
+            // 用 app-center 内置 crane 推送一个极小空层测试镜像到内置 Gitea，验证完整带鉴权拉取链路。
+            const pushScript = `
+set -eu
+AUTH_DIR=$(mktemp -d)
+trap 'rm -rf "$AUTH_DIR"' EXIT
+USER=$(cat /gitea-admin/username)
+PASS=$(cat /gitea-admin/password)
+dd if=/dev/zero of="$AUTH_DIR/empty.tar" bs=1024 count=1 2>/dev/null
+DOCKER_CONFIG="$AUTH_DIR" crane auth login --insecure "${registryHost}" -u "$USER" -p "$PASS" >/dev/null
+DOCKER_CONFIG="$AUTH_DIR" crane append --insecure --oci-empty-base --new_tag "${probeImage}" -f "$AUTH_DIR/empty.tar" >/dev/null
+`;
+            await kctl(["-n", coreNs, "exec", appCenterPod, "--", "sh", "-ec", pushScript]);
+            pushed = true;
+
+            const podManifest = JSON.stringify({
+                apiVersion: "v1",
+                kind: "Pod",
+                metadata: {
+                    name: podName,
+                    namespace: appsNs,
+                    labels: {
+                        "skynet.io/project": project,
+                        "skynet.io/setup-probe": "true",
+                    },
+                },
+                spec: {
+                    restartPolicy: "Never",
+                    automountServiceAccountToken: false,
+                    imagePullSecrets: [{ name: "skynet-apps-gitea-pull" }],
+                    containers: [
+                        {
+                            name: "probe",
+                            image: probeImage,
+                            imagePullPolicy: "Always",
+                            command: ["/nonexistent"],
+                        },
+                    ],
+                },
+            });
+            await kctl(["apply", "-f", "-"], { input: podManifest });
+
+            const deadline = Date.now() + 45_000;
+            let pulled = false;
+            let lastReason = "";
+            while (Date.now() < deadline) {
+                const { stdout: evOut } = await kctl([
+                    "-n",
+                    appsNs,
+                    "get",
+                    "events",
+                    "--field-selector",
+                    `involvedObject.name=${podName}`,
+                    "-o",
+                    "json",
+                ]);
+                const events = JSON.parse(evOut).items ?? [];
+                for (const ev of events) {
+                    if (ev.reason === "Pulled") {
+                        pulled = true;
+                        break;
+                    }
+                    if (ev.reason === "Failed" && /pull/i.test(ev.message || "")) {
+                        lastReason = ev.message;
+                    }
+                }
+                if (pulled) break;
+                await new Promise((r) => setTimeout(r, 1000));
+            }
+            if (!pulled) {
+                throw new Error(
+                    lastReason || "等待节点经 skynet-apps-gitea-pull 拉取内置 Gitea 镜像超时",
+                );
+            }
+            return {
+                ok: true,
+                mirror,
+                message: `带鉴权拉镜自检通过：k3s 节点已成功凭只读拉镜 Secret 从 ${probeImage} 拉取私有 OCI 镜像`,
+            };
+        } catch (err) {
+            return {
+                ok: false,
+                mirror,
+                message: `带鉴权拉镜自检失败：${err instanceof Error ? err.message : String(err)}`,
+            };
+        } finally {
+            await kctl([
+                "-n",
+                appsNs,
+                "delete",
+                "pod",
+                podName,
+                "--ignore-not-found",
+                "--wait=false",
+            ]).catch(() => {});
+            if (pushed && giteaSec?.url && giteaSec?.username && giteaSec?.password) {
+                // 清理一次性探测 OCI 包，避免残留垃圾包。
+                const cleanScript = `
+AUTH_DIR=$(mktemp -d)
+trap 'rm -rf "$AUTH_DIR"' EXIT
+USER=$(cat /gitea-admin/username)
+PASS=$(cat /gitea-admin/password)
+DOCKER_CONFIG="$AUTH_DIR" crane auth login --insecure "${registryHost}" -u "$USER" -p "$PASS" >/dev/null 2>&1 || true
+DOCKER_CONFIG="$AUTH_DIR" crane delete --insecure "${probeImage}" >/dev/null 2>&1 || true
+`;
+                await kctl([
+                    "-n",
+                    coreNs,
+                    "exec",
+                    "deploy/app-center",
+                    "--",
+                    "sh",
+                    "-c",
+                    cleanScript,
+                ]).catch(() => {});
+            }
+        }
+    };
+
+    const writeDeployEnv = (target) => {
+        const content = renderDeployEnv(target);
+        fs.mkdirSync(path.dirname(envFilePath), { recursive: true });
+        fs.writeFileSync(envFilePath, content, { mode: 0o600 });
+        return envFilePath;
+    };
+
+    const spawnStartScript = ({ project, coreNs, appsNs, skipBuild }) => {
+        return spawn("sh", ["server/start.sh"], {
+            cwd: REPO_ROOT,
+            env: {
+                ...process.env,
+                APP_PROJECT: project,
+                CORE_NAMESPACE: coreNs,
+                APPS_NAMESPACE: appsNs,
+                DEPLOY_ENV_FILE: envFilePath,
+                ...(kubeContext ? { KUBE_CONTEXT: kubeContext } : {}),
+                ...(skipBuild ? { SKIP_BUILD: "1" } : {}),
+            },
+        });
+    };
+
+    return {
+        envFilePath,
+        resolveProject,
+        checkNodePidsLimit,
+        ensureCoreNamespace,
+        readSecret,
+        applySecret,
+        probeMongo,
+        syncGiteaCredsToMongo,
+        readK3sMirrorConfig,
+        inspectExisting,
+        runLocalPullSelfTest,
+        writeDeployEnv,
+        spawnStartScript,
+    };
+}
+
+function readJsonBody(req) {
+    return new Promise((resolve, reject) => {
+        const chunks = [];
+        let total = 0;
+        req.on("data", (chunk) => {
+            total += chunk.length;
+            if (total > MAX_BODY_BYTES) {
+                reject(new Error("请求体过大"));
+                req.destroy();
+                return;
+            }
+            chunks.push(chunk);
+        });
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8").trim();
+            if (!raw) {
+                resolve({});
+                return;
+            }
+            try {
+                resolve(JSON.parse(raw));
+            } catch {
+                reject(new Error("请求体不是合法 JSON"));
+            }
+        });
+        req.on("error", reject);
+    });
+}
+
+function sendJson(res, status, data) {
+    const body = JSON.stringify(data);
+    res.writeHead(status, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    });
+    res.end(body);
+}
+
+function isLoopbackHost(hostHeader) {
+    return /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(String(hostHeader ?? "").trim());
+}
+
+function verifyToken(expected, provided) {
+    const a = Buffer.from(String(expected ?? ""), "utf8");
+    const b = Buffer.from(String(provided ?? ""), "utf8");
+    return a.length === b.length && a.length > 0 && crypto.timingSafeEqual(a, b);
+}
+
+export function createWizardServer(options = {}) {
+    const token = options.token || crypto.randomBytes(32).toString("hex");
+    const adapter = options.adapter || createK8sAdapter(options);
+    const giteaTester = options.testGitea || testExternalGitea;
+    const onShutdown = options.onShutdown || (() => {});
+    let applying = false;
+
+    const server = http.createServer(async (req, res) => {
+        try {
+            if (!isLoopbackHost(req.headers.host)) {
+                sendJson(res, 403, { error: "仅允许本机回环地址访问安装向导" });
+                return;
+            }
+            const parsedUrl = new URL(req.url || "/", `http://${req.headers.host}`);
+            const pathname = parsedUrl.pathname;
+
+            if (req.method === "GET" && pathname === "/") {
+                const html = fs
+                    .readFileSync(INDEX_HTML_PATH, "utf8")
+                    .replace("__SKYNET_SETUP_TOKEN__", token);
+                res.writeHead(200, {
+                    "Content-Type": "text/html; charset=utf-8",
+                    "Cache-Control": "no-store",
+                    "X-Frame-Options": "DENY",
+                    "X-Content-Type-Options": "nosniff",
+                    "Content-Security-Policy":
+                        "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'",
+                });
+                res.end(html);
+                return;
+            }
+
+            if (req.method === "POST") {
+                const origin = req.headers.origin;
+                if (origin) {
+                    try {
+                        const origUrl = new URL(origin);
+                        if (!isLoopbackHost(origUrl.host)) {
+                            sendJson(res, 403, { error: "拒绝跨源请求" });
+                            return;
+                        }
+                    } catch {
+                        sendJson(res, 403, { error: "无效的 Origin 头" });
+                        return;
+                    }
+                }
+                if (!verifyToken(token, req.headers["x-setup-token"])) {
+                    sendJson(res, 403, { error: "CSRF 令牌无效或缺失" });
+                    return;
+                }
+            }
+
+            if (req.method === "GET" && pathname === "/api/status") {
+                const info = await adapter.resolveProject();
+                const pids = await adapter.checkNodePidsLimit();
+                const existing = await adapter.inspectExisting(info);
+                const registryHost = `gitea.${info.coreNs}.svc:3000`;
+                const mirror = await adapter.readK3sMirrorConfig(
+                    registryHost,
+                    existing.giteaRegistryEntryPort || 18790,
+                );
+                // 仅返回脱敏摘要，绝不泄露旧密码或 Token
+                sendJson(res, 200, {
+                    project: info.project,
+                    coreNamespace: info.coreNs,
+                    appsNamespace: info.appsNs,
+                    deployEnvFile: path.relative(REPO_ROOT, adapter.envFilePath),
+                    pids,
+                    existing: {
+                        ...existing,
+                        mongo: existing.mongo
+                            ? {
+                                  ...existing.mongo,
+                                  username: existing.mongo.usernameMasked,
+                              }
+                            : null,
+                        gitea: existing.gitea
+                            ? {
+                                  ...existing.gitea,
+                                  username: existing.gitea.usernameMasked,
+                              }
+                            : null,
+                    },
+                    mirror,
+                    applying,
+                });
+                return;
+            }
+
+            if (req.method === "POST" && pathname === "/api/test-mongo") {
+                const body = await readJsonBody(req);
+                const m = body.mongo ?? body;
+                const host = String(m.host ?? "").trim();
+                if (!host || /^mongodb\+srv:\/\//i.test(host)) {
+                    sendJson(res, 400, {
+                        ok: false,
+                        error: "请填写有效的外部 MongoDB 主机地址（暂不支持 mongodb+srv://）",
+                    });
+                    return;
+                }
+                const info = await adapter.resolveProject();
+                const probe = await adapter.probeMongo({
+                    project: info.project,
+                    coreNs: info.coreNs,
+                    mongo: {
+                        host,
+                        port: Number(m.port || 27017),
+                        authdb: String(m.authdb || "admin").trim(),
+                        name: String(m.name || "skynet_agent").trim(),
+                        username: String(m.username || "").trim(),
+                        password: String(m.password || ""),
+                    },
+                    mode: "full",
+                });
+                sendJson(res, 200, probe);
+                return;
+            }
+
+            if (req.method === "POST" && pathname === "/api/test-gitea") {
+                const body = await readJsonBody(req);
+                const g = body.gitea ?? body;
+                const result = await giteaTester({
+                    url: g.url,
+                    org: g.org,
+                    registryHost: g.registryHost,
+                    username: g.username,
+                    password: g.password,
+                    token: g.token,
+                });
+                sendJson(res, 200, result);
+                return;
+            }
+
+            if (req.method === "POST" && pathname === "/api/check-apply") {
+                const body = await readJsonBody(req);
+                const target = validateSetupInput(body);
+                const info = await adapter.resolveProject();
+                const existing = await adapter.inspectExisting(info);
+                const guard = evaluateRerunGuard({
+                    existing,
+                    target,
+                    coreNs: info.coreNs,
+                    mongoProbe: body.mongoProbe ?? null,
+                    confirmManualMigration: Boolean(body.confirmManualMigration),
+                });
+                sendJson(res, 200, { target: { ...target, mongo: target.mongo ? { ...target.mongo, password: "***" } : null, gitea: target.gitea ? { ...target.gitea, password: target.gitea.password ? "***" : "", token: target.gitea.token ? "***" : "" } : null }, guard });
+                return;
+            }
+
+            if (req.method === "POST" && pathname === "/api/apply") {
+                if (applying) {
+                    sendJson(res, 409, { error: "已有部署任务正在运行，请等待完成" });
+                    return;
+                }
+                const body = await readJsonBody(req);
+                const target = validateSetupInput(body);
+                const info = await adapter.resolveProject();
+                const pids = await adapter.checkNodePidsLimit();
+                if (!pids.ok) {
+                    sendJson(res, 400, {
+                        error: "集群节点尚未启用 kubelet podPidsLimit，请先按提示配置节点后再部署",
+                        pids,
+                    });
+                    return;
+                }
+                const existing = await adapter.inspectExisting(info);
+
+                let mongoProbe = null;
+                let giteaProbe = null;
+                if (target.deployMode === "external-local") {
+                    mongoProbe = await adapter.probeMongo({
+                        project: info.project,
+                        coreNs: info.coreNs,
+                        mongo: target.mongo,
+                        mode: "full",
+                    });
+                    if (!mongoProbe.ok) {
+                        sendJson(res, 400, {
+                            error: `外部 MongoDB 实测校验失败：${mongoProbe.error}`,
+                            mongoProbe,
+                        });
+                        return;
+                    }
+                    giteaProbe = await giteaTester(target.gitea);
+                    if (!giteaProbe.ok) {
+                        sendJson(res, 400, {
+                            error: `外部 Gitea 实测校验失败：${giteaProbe.message}`,
+                            giteaProbe,
+                        });
+                        return;
+                    }
+                } else if (existing.initialized && existing.deployMode !== "local") {
+                    // 从外部切回内置：探测内置 MongoDB 是否保留有效初始化状态（通常空库会被拒绝）
+                    const localMongoSec = await adapter.readSecret(
+                        info.coreNs,
+                        "skynet-mongo-config",
+                    );
+                    if (localMongoSec) {
+                        mongoProbe = await adapter
+                            .probeMongo({
+                                project: info.project,
+                                coreNs: info.coreNs,
+                                mongo: {
+                                    host: `mongodb.${info.coreNs}.svc`,
+                                    port: 27017,
+                                    authdb: "admin",
+                                    name: "skynet_agent",
+                                    username: "root",
+                                    password: localMongoSec.password || "",
+                                },
+                                mode: "inspect",
+                            })
+                            .catch((err) => ({
+                                ok: false,
+                                error: err instanceof Error ? err.message : String(err),
+                            }));
+                    }
+                }
+
+                const guard = evaluateRerunGuard({
+                    existing,
+                    target,
+                    coreNs: info.coreNs,
+                    mongoProbe,
+                    confirmManualMigration: Boolean(body.confirmManualMigration),
+                });
+                if (!guard.allowed) {
+                    sendJson(res, 409, {
+                        error: guard.error,
+                        code: guard.code,
+                        needsConfirmation: Boolean(guard.needsConfirmation),
+                        diff: guard.diff,
+                    });
+                    return;
+                }
+
+                applying = true;
+                res.writeHead(200, {
+                    "Content-Type": "application/x-ndjson; charset=utf-8",
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                });
+                const emit = (event) => {
+                    if (!res.writableEnded) {
+                        res.write(`${JSON.stringify(event)}\n`);
+                    }
+                };
+
+                try {
+                    emit({ type: "log", line: `开始写入配置（模式=${target.deployMode}，项目=${info.project}）…` });
+                    await adapter.ensureCoreNamespace(info.project, info.coreNs);
+                    if (target.deployMode === "external-local") {
+                        await adapter.applySecret(
+                            info.coreNs,
+                            "skynet-mongo-config",
+                            info.project,
+                            {
+                                host: target.mongo.host,
+                                port: String(target.mongo.port),
+                                username: target.mongo.username,
+                                password: target.mongo.password,
+                                authdb: target.mongo.authdb,
+                                name: target.mongo.name,
+                                egress_cidrs: target.mongo.egressCidrs.join(","),
+                            },
+                        );
+                        const giteaSecretData = {
+                            url: target.gitea.url,
+                            org: target.gitea.org,
+                            registry_host: target.gitea.registryHost,
+                            insecure: target.gitea.insecure ? "1" : "0",
+                            egress_cidrs: target.gitea.egressCidrs.join(","),
+                        };
+                        if (target.gitea.username) giteaSecretData.username = target.gitea.username;
+                        if (target.gitea.password) giteaSecretData.password = target.gitea.password;
+                        if (target.gitea.token) giteaSecretData.token = target.gitea.token;
+                        await adapter.applySecret(
+                            info.coreNs,
+                            "skynet-gitea-admin",
+                            info.project,
+                            giteaSecretData,
+                        );
+                        emit({ type: "log", line: "已更新 K8s Secret：skynet-mongo-config 与 skynet-gitea-admin" });
+                        if (mongoProbe?.hasBootstrap) {
+                            emit({ type: "log", line: "正在将新外部 Gitea 管理员凭据同步写入 platform_settings…" });
+                            await adapter.syncGiteaCredsToMongo({
+                                project: info.project,
+                                coreNs: info.coreNs,
+                                mongo: target.mongo,
+                                gitea: target.gitea,
+                            });
+                            emit({ type: "log", line: "已同步 platform_settings 外部 Gitea 凭据" });
+                        }
+                    }
+
+                    const writtenPath = adapter.writeDeployEnv(target);
+                    emit({
+                        type: "log",
+                        line: `已写入部署配置：${path.relative(REPO_ROOT, writtenPath)}`,
+                    });
+
+                    if (body.dryRunStart === true) {
+                        emit({
+                            type: "done",
+                            ok: true,
+                            message: "配置已写入（跳过 start.sh 执行）",
+                            cleanupWarnings: mongoProbe?.cleanupWarnings ?? [],
+                        });
+                        res.end();
+                        return;
+                    }
+
+                    emit({ type: "log", line: "正在执行 ./server/start.sh 部署与就绪检查…" });
+                    await new Promise((resolve, reject) => {
+                        const child = adapter.spawnStartScript({
+                            project: info.project,
+                            coreNs: info.coreNs,
+                            appsNs: info.appsNs,
+                            skipBuild: Boolean(body.skipBuild),
+                        });
+                        const pump = (stream) => {
+                            let buf = "";
+                            stream.on("data", (chunk) => {
+                                buf += chunk.toString("utf8");
+                                const lines = buf.split(/\r?\n/);
+                                buf = lines.pop() ?? "";
+                                for (const line of lines) {
+                                    emit({ type: "log", line });
+                                }
+                            });
+                            stream.on("end", () => {
+                                if (buf) emit({ type: "log", line: buf });
+                            });
+                        };
+                        pump(child.stdout);
+                        pump(child.stderr);
+                        child.on("error", reject);
+                        child.on("close", (code) => {
+                            if (code === 0) resolve();
+                            else reject(new Error(`./server/start.sh 退出码 ${code}`));
+                        });
+                    });
+
+                    const mirror =
+                        target.deployMode === "local"
+                            ? await adapter.readK3sMirrorConfig(
+                                  `gitea.${info.coreNs}.svc:3000`,
+                                  target.giteaRegistryEntryPort,
+                              )
+                            : null;
+                    emit({
+                        type: "done",
+                        ok: true,
+                        message: "部署与就绪检查全部完成",
+                        mirror,
+                        cleanupWarnings: mongoProbe?.cleanupWarnings ?? [],
+                    });
+                    res.end();
+                } catch (err) {
+                    emit({
+                        type: "done",
+                        ok: false,
+                        error: err instanceof Error ? err.message : String(err),
+                        cleanupWarnings: mongoProbe?.cleanupWarnings ?? [],
+                    });
+                    res.end();
+                } finally {
+                    applying = false;
+                }
+                return;
+            }
+
+            if (req.method === "POST" && pathname === "/api/test-local-pull") {
+                const body = await readJsonBody(req);
+                const info = await adapter.resolveProject();
+                const entryPort = Number(body.giteaRegistryEntryPort || 18790);
+                const result = await adapter.runLocalPullSelfTest({
+                    project: info.project,
+                    coreNs: info.coreNs,
+                    appsNs: info.appsNs,
+                    entryPort,
+                });
+                sendJson(res, 200, result);
+                return;
+            }
+
+            if (req.method === "POST" && pathname === "/api/shutdown") {
+                sendJson(res, 200, { ok: true, message: "安装向导即将关闭" });
+                setTimeout(() => {
+                    server.close(() => onShutdown());
+                }, 150);
+                return;
+            }
+
+            sendJson(res, 404, { error: "未找到接口" });
+        } catch (err) {
+            if (!res.headersSent) {
+                sendJson(res, 400, {
+                    error: err instanceof Error ? err.message : String(err),
+                });
+            } else if (!res.writableEnded) {
+                res.end();
+            }
+        }
+    });
+
+    return { server, token };
+}
+
+const isMain =
+    process.argv[1] &&
+    path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMain) {
+    const port = Number(process.env.SETUP_UI_PORT || 18799);
+    const { server } = createWizardServer({
+        onShutdown: () => process.exit(0),
+    });
+    server.listen(port, "127.0.0.1", () => {
+        const addr = server.address();
+        const actualPort = typeof addr === "object" && addr ? addr.port : port;
+        console.log(`Skynet Agent 本地安装向导已启动（仅监听 127.0.0.1）：`);
+        console.log(`  http://127.0.0.1:${actualPort}/`);
+        console.log("部署完成后点击页面「完成并退出」或按 Ctrl+C 关闭向导。");
+    });
+    process.on("SIGINT", () => {
+        server.close(() => process.exit(0));
+    });
+    process.on("SIGTERM", () => {
+        server.close(() => process.exit(0));
+    });
+}

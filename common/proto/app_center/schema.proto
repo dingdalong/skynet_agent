@@ -268,6 +268,60 @@ message AppCenterRunAiReviewRes {
   string status = 3;
   AppCenterAiReview ai_review = 4;
 }
+message AppCenterInfraMongoSummary {
+  string mode = 1;
+  string host = 2;
+  uint32 port = 3;
+  string authdb = 4;
+  string name = 5;
+  string username = 6;
+  bool password_configured = 7;
+  repeated string egress_cidrs = 8;
+}
+message AppCenterInfraGiteaSummary {
+  string mode = 1;
+  string url = 2;
+  string org = 3;
+  string registry_host = 4;
+  bool insecure = 5;
+  string username = 6;
+  bool password_configured = 7;
+  bool token_configured = 8;
+  repeated string egress_cidrs = 9;
+  string credential_source = 10;
+}
+message AppCenterInfraGetReq {}
+message AppCenterInfraGetRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  string deploy_mode = 3;
+  AppCenterInfraMongoSummary mongo = 4;
+  AppCenterInfraGiteaSummary gitea = 5;
+}
+message AppCenterInfraTestReq {
+  string target = 1;
+  string gitea_username = 2;
+  string gitea_password = 3;
+  string gitea_token = 4;
+}
+message AppCenterInfraTestRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  string target = 3;
+  bool ok = 4;
+  uint32 latency_ms = 5;
+  string message = 6;
+}
+message AppCenterInfraSaveGiteaReq {
+  string username = 1;
+  string password = 2;
+  string token = 3;
+}
+message AppCenterInfraSaveGiteaRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  AppCenterInfraGiteaSummary gitea = 3;
+}
 message AppCenterChangedNtf {
   string app_id = 1;
   bool enabled = 2;

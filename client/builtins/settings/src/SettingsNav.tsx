@@ -23,12 +23,14 @@ import {
     ArrowRightStartOnRectangleIcon,
     InformationCircleIcon,
     MagnifyingGlassIcon,
+    ServerStackIcon,
     Squares2X2Icon,
     SwatchIcon,
     UserGroupIcon,
 } from "@heroicons/react/24/outline";
 import {
     InformationCircleIcon as InformationCircleSolidIcon,
+    ServerStackIcon as ServerStackSolidIcon,
     Squares2X2Icon as Squares2X2SolidIcon,
     SwatchIcon as SwatchSolidIcon,
     UserGroupIcon as UserGroupSolidIcon,
@@ -48,6 +50,10 @@ const SECTION_ICONS: Record<
     appearance: { outline: SwatchIcon, solid: SwatchSolidIcon },
     apps: { outline: Squares2X2Icon, solid: Squares2X2SolidIcon },
     users: { outline: UserGroupIcon, solid: UserGroupSolidIcon },
+    infrastructure: {
+        outline: ServerStackIcon,
+        solid: ServerStackSolidIcon,
+    },
     about: {
         outline: InformationCircleIcon,
         solid: InformationCircleSolidIcon,
@@ -97,6 +103,7 @@ function AccountFooter({
 function SettingsNavItems({
     section,
     canManageUsers,
+    canManageInfra,
     failedAppCount,
     searchQuery,
     isCollapsed,
@@ -105,6 +112,7 @@ function SettingsNavItems({
 }: {
     section: Section;
     canManageUsers: boolean;
+    canManageInfra: boolean;
     failedAppCount: number;
     searchQuery: string;
     isCollapsed: boolean;
@@ -116,10 +124,13 @@ function SettingsNavItems({
         () =>
             trimmedQuery
                 ? searchSettings(trimmedQuery).filter(
-                      (entry) => canManageUsers || entry.section !== "users",
+                      (entry) =>
+                          (canManageUsers || entry.section !== "users") &&
+                          (canManageInfra ||
+                              entry.section !== "infrastructure"),
                   )
                 : [],
-        [canManageUsers, trimmedQuery],
+        [canManageInfra, canManageUsers, trimmedQuery],
     );
 
     if (trimmedQuery && !isCollapsed) {
@@ -175,7 +186,9 @@ function SettingsNavItems({
     return (
         <>
             {SETTINGS_SECTIONS.filter(
-                (item) => item.id !== "users" || canManageUsers,
+                (item) =>
+                    (item.id !== "users" || canManageUsers) &&
+                    (item.id !== "infrastructure" || canManageInfra),
             ).map((item) => {
                 const icons = SECTION_ICONS[item.id];
                 const endContent =
@@ -215,6 +228,7 @@ export function SettingsSideNav({
     onRequestLogout,
     failedAppCount,
     canManageUsers,
+    canManageInfra,
     snapshot,
 }: {
     section: Section;
@@ -224,6 +238,7 @@ export function SettingsSideNav({
     onRequestLogout: () => void;
     failedAppCount: number;
     canManageUsers: boolean;
+    canManageInfra: boolean;
     snapshot?: Pick<AppSnapshot, "user">;
 }) {
     const [searchQuery, setSearchQuery] = useState("");
@@ -289,6 +304,7 @@ export function SettingsSideNav({
             <SettingsNavItems
                 section={section}
                 canManageUsers={canManageUsers}
+                canManageInfra={canManageInfra}
                 failedAppCount={failedAppCount}
                 searchQuery={searchQuery}
                 isCollapsed={isCollapsed}
@@ -307,6 +323,7 @@ export function SettingsDrawer({
     onRequestLogout,
     failedAppCount,
     canManageUsers,
+    canManageInfra,
     snapshot,
 }: {
     section: Section;
@@ -316,6 +333,7 @@ export function SettingsDrawer({
     onRequestLogout: () => void;
     failedAppCount: number;
     canManageUsers: boolean;
+    canManageInfra: boolean;
     snapshot?: Pick<AppSnapshot, "user">;
 }) {
     const [searchQuery, setSearchQuery] = useState("");
@@ -355,6 +373,7 @@ export function SettingsDrawer({
                                 <SettingsNavItems
                                     section={section}
                                     canManageUsers={canManageUsers}
+                                    canManageInfra={canManageInfra}
                                     failedAppCount={failedAppCount}
                                     searchQuery={searchQuery}
                                     isCollapsed={false}

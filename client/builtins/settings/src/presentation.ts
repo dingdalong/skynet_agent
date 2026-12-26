@@ -211,6 +211,83 @@ export interface AboutAppRow extends Record<string, unknown> {
     statusVariant: "neutral" | "success" | "warning" | "error" | "info";
 }
 
+export interface InfraMongoSummary {
+    mode: string;
+    host: string;
+    port: number;
+    authdb: string;
+    name: string;
+    username: string;
+    password_configured: boolean;
+    egress_cidrs?: string[];
+}
+
+export interface InfraGiteaSummary {
+    mode: string;
+    url: string;
+    org: string;
+    registry_host: string;
+    insecure: boolean;
+    username: string;
+    password_configured: boolean;
+    token_configured: boolean;
+    egress_cidrs?: string[];
+    credential_source: string;
+}
+
+export interface InfraSnapshot {
+    deploy_mode: string;
+    mongo?: InfraMongoSummary;
+    gitea?: InfraGiteaSummary;
+}
+
+export interface InfraTestResult {
+    target: string;
+    ok: boolean;
+    latency_ms: number;
+    message: string;
+}
+
+export function formatDeployModeLabel(mode?: string): string {
+    return mode === "external-local"
+        ? "外部依赖模式（external-local）"
+        : "全套内置模式（local）";
+}
+
+export function formatInfraModeLabel(mode?: string): string {
+    return mode === "external" ? "外部托管" : "平台内置容器";
+}
+
+export function formatCredentialSourceLabel(source?: string): string {
+    return source === "database"
+        ? "平台设置热更新（platform_settings）"
+        : "集群 Secret（skynet-gitea-admin）";
+}
+
+export function validateGiteaRotationDraft(input: {
+    username: string;
+    password: string;
+    token: string;
+}): { ok: true } | { ok: false; message: string } {
+    const u = input.username.trim();
+    const p = input.password;
+    const t = input.token.trim();
+    const hasBasic = u.length > 0 || p.length > 0;
+    if (hasBasic && (u.length === 0 || p.length === 0)) {
+        return {
+            ok: false,
+            message: "使用管理员账号密码时，用户名与密码必须同时填写。",
+        };
+    }
+    if (!hasBasic && t.length === 0) {
+        return {
+            ok: false,
+            message: "请至少填写外部 Gitea 管理员账号密码或管理员令牌。",
+        };
+    }
+    return { ok: true };
+}
+
 export type SettingsAppFilter = "all" | "builtin" | "installed" | "failed";
 
 export const SETTINGS_SECTIONS: ReadonlyArray<SectionMeta> = [
@@ -250,6 +327,20 @@ export const SETTINGS_SECTIONS: ReadonlyArray<SectionMeta> = [
         id: "users",
         label: "用户管理",
         keywords: ["账号", "用户", "权限", "注册", "管理员", "users"],
+    },
+    {
+        id: "infrastructure",
+        label: "基础设施",
+        keywords: [
+            "基础设施",
+            "数据库",
+            "mongodb",
+            "gitea",
+            "镜像仓",
+            "凭据",
+            "部署模式",
+            "infrastructure",
+        ],
     },
     {
         id: "about",
@@ -345,6 +436,27 @@ export const SETTING_SEARCH_ENTRIES: ReadonlyArray<SettingSearchEntry> = [
         label: "用户与权限",
         sectionLabel: "用户管理",
         keywords: ["用户", "账号", "注册", "管理员", "users"],
+    },
+    {
+        id: "infrastructure-mongo",
+        section: "infrastructure",
+        label: "MongoDB 数据库连接",
+        sectionLabel: "基础设施",
+        keywords: ["mongodb", "数据库", "连接", "ping", "基础设施", "mongo"],
+    },
+    {
+        id: "infrastructure-gitea",
+        section: "infrastructure",
+        label: "Gitea 源码与镜像仓",
+        sectionLabel: "基础设施",
+        keywords: [
+            "gitea",
+            "镜像仓",
+            "源码仓库",
+            "凭据",
+            "轮换",
+            "infrastructure",
+        ],
     },
     {
         id: "about-versions",

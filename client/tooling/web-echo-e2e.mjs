@@ -384,6 +384,37 @@ await browserTest(async ({ url, context, page }) => {
         timeout: TEST_TIMEOUTS.sync,
     });
 
+    // 7. 阶段 5：超级管理员在「设置 → 基础设施」只读查看 MongoDB/Gitea 摘要并执行 MongoDB ping 与 Gitea 连通测试
+    await page.getByRole("button", { name: "返回桌面", exact: true }).click();
+    await page
+        .getByRole("button", { name: "设置", exact: true })
+        .first()
+        .click();
+    const settingsFrame = page.frameLocator('iframe[title="设置"]');
+    const infraNav = settingsFrame
+        .getByRole("button", { name: "基础设施", exact: true })
+        .or(settingsFrame.getByRole("tab", { name: "基础设施", exact: true }))
+        .first();
+    await infraNav.waitFor({ timeout: TEST_TIMEOUTS.sync });
+    await infraNav.click();
+    await settingsFrame
+        .locator('[data-infra-card="mongodb"]')
+        .waitFor({ timeout: TEST_TIMEOUTS.sync });
+    await settingsFrame
+        .locator('[data-infra-card="mongodb"]')
+        .getByRole("button", { name: "测试连接", exact: true })
+        .click();
+    await settingsFrame
+        .getByText("MongoDB 连接检测通过", { exact: false })
+        .waitFor({ timeout: TEST_TIMEOUTS.sync });
+    await settingsFrame
+        .locator('[data-infra-card="gitea"]')
+        .getByRole("button", { name: "测试当前连接", exact: true })
+        .click();
+    await settingsFrame
+        .getByText("Gitea 连接校验通过", { exact: false })
+        .waitFor({ timeout: TEST_TIMEOUTS.sync });
+
     assert.deepEqual(errors, [], "Web 动态 Echo 验收不应产生控制台或页面错误");
     console.log(
         "K8s + Web 宿主 Echo 动态获取、网关往返、刷新恢复、升级、测试子域隔离、卸载与重装全部通过",

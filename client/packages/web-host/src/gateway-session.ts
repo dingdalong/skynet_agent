@@ -674,7 +674,12 @@ export class GatewaySession {
                           new HostError("timeout", "等待网关响应超时"),
                       );
                   },
-                  name === "AppCenterReviewReq" ? 120_000 : 15_000,
+                  name === "AppCenterReviewReq"
+                      ? 120_000
+                      : name === "AppCenterInfraTestReq" ||
+                          name === "AppCenterInfraSaveGiteaReq"
+                        ? 60_000
+                        : 15_000,
               );
         this.#pending.set(id, {
             mode: "platform",

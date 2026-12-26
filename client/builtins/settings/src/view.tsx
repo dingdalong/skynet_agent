@@ -25,6 +25,7 @@ import type { PaneToolbarItem } from "@skynet/contracts";
 import { About } from "./About";
 import { AppearanceSection } from "./AppearanceSection";
 import { AppsSection } from "./AppsSection";
+import { InfrastructureSection } from "./InfrastructureSection";
 import { SettingsDrawer, SettingsSideNav } from "./SettingsNav";
 import { UserManagementSection } from "./UserManagementSection";
 import { sectionMeta } from "./presentation";
@@ -73,15 +74,19 @@ function Settings() {
 
     const role = snapshot?.systemRole ?? "user";
     const canManageUsers = role === "admin" || role === "super_admin";
+    const canManageInfra = role === "super_admin";
     const activeSection = snapshot?.state?.section;
     const section: Section =
         activeSection === "users" && !canManageUsers
             ? "appearance"
-            : activeSection === "apps" ||
-                activeSection === "users" ||
-                activeSection === "about"
-              ? activeSection
-              : "appearance";
+            : activeSection === "infrastructure" && !canManageInfra
+              ? "appearance"
+              : activeSection === "apps" ||
+                  activeSection === "users" ||
+                  activeSection === "infrastructure" ||
+                  activeSection === "about"
+                ? activeSection
+                : "appearance";
     const preferences = snapshot?.preferences;
     const currentUserId = snapshot?.user?.userId ?? "";
     const currentUserIdRef = useRef(currentUserId);
@@ -198,6 +203,7 @@ function Settings() {
                         <SettingsSideNav
                             section={section}
                             canManageUsers={canManageUsers}
+                            canManageInfra={canManageInfra}
                             isCollapsed={sidebarCollapsed}
                             onCollapsedChange={setSidebarCollapsed}
                             onSelectSection={navigate}
@@ -350,6 +356,10 @@ function Settings() {
                                                     }
                                                 />
                                             )}
+                                            {section === "infrastructure" &&
+                                                canManageInfra && (
+                                                    <InfrastructureSection />
+                                                )}
                                             {section === "about" && (
                                                 <About snapshot={snapshot} />
                                             )}
@@ -370,6 +380,7 @@ function Settings() {
                     onRequestLogout={requestLogout}
                     failedAppCount={failedAppCount}
                     canManageUsers={canManageUsers}
+                    canManageInfra={canManageInfra}
                     snapshot={snapshot}
                 />
             )}

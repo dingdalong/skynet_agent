@@ -38,10 +38,11 @@ Agent 工具工作区运行在不含平台源码的干净 `agent-workspace` 只�
 | `server/platform_sdk` | `skynet_agent` 平台定制层（`platform.config`、`platform.app_host`、`.app_endpoint`、`database.app`、协议帧/K8s 库与 `agent_runtime` 绑定） |
 | `server/gateway` | 独立的 Gateway 项目（登录、账号管理、连接与路由） |
 | `server/app_center` | 独立的 App Center 项目（应用审批、双槽容器编排、客户端包与专属库分配） |
-| `server/app_builder` | 独立的 App Builder 项目（核验构建票据、校验归档与 `crane append` 叠层推镜） |
+| `server/app_builder` | 独立的 App Builder 项目（单向零管理员凭据 `build_from_git`：校 `main` 祖先、封闭 `git-sandbox` 编译与两步独立 `crane` 推镜 Gitea） |
 | `server/sandbox_manager` | 独立的 Sandbox Manager 项目（平台沙盒 Pod 调度、策略对账与流式帧代理） |
-| `server/agent` | 独立的 Agent 项目（对话、工具运行时与隔离沙盒/浏览器镜像） |
-| `deploy/k8s` | Kubernetes Kustomize 部署清单（`base` 与 `overlays/local`） |
+| `server/agent` | 独立的 Agent 项目（对话、工具运行时、裸仓 `git bundle` 同步、专属 `@ai_reviewer` 审查服务与隔离沙盒/浏览器镜像） |
+| `deploy/k8s` | Kubernetes Kustomize 部署清单（`base`、`components/{builtin-mongodb,builtin-gitea,local-entry}` 与 `overlays/{local,external-local}`） |
+| `deploy/setup-ui` | 宿主机一次性本地网页安装向导（`./server/setup-ui.sh`，零 npm 依赖，仅监听 `127.0.0.1`） |
 | `server/tests` | 跨节点平台集成测试与测试镜像 |
 | `common` | 公共协议、测试向量及 C 工具核心 |
 
@@ -130,7 +131,7 @@ Web 启动、状态检查、停止与真实验收沿用平台的 `APP_PROJECT`�
 
 `hotfix` 的用法见[不停服热修](#不停服热修)。
 
-`./server/start.sh` 构建并推送平台、`skynet-platform-sdk-app` 业务底座、`app-builder` 与 Agent 镜像至私有镜像仓库，在 `<project>-core` / `<project>-apps` 双 Namespace 中按“已存在不覆盖”生成随机 `skynet-mongo-root` 与 `skynet-cluster-key` Secret，按序部署全部核心工作负载与本机回环入口 `local-entry` 并等待就绪（各核心工作负载、会话库与应用记录恢复机制见[服务生命周期](architecture/AGENT_GATEWAY.md#服务生命周期)与[配置说明](CONFIGURATION.md#应用部署清单与双槽编排)）。
+`./server/start.sh`（或通过一次性网页向导 `./server/setup-ui.sh` 引导执行）构建并推送平台、`skynet-platform-sdk-app` 业务底座、`app-builder`（含离线前端编译工具链与扩展 `git-sandbox`）与 Agent 镜像至本地基础镜像仓；在 `local` 模式下于 `<project>-core` 按“已存在不覆盖”生成随机 `skynet-cluster-key`、`skynet-mongo-config` 与 `skynet-gitea-admin` Secret 并拉起内置 MongoDB 与 Gitea，在 `external-local` 模式下校验外部 Secret、清理旧内置工作负载（保留旧 PVC）并按稳定 CIDR 同步出网策略，按序部署全部核心工作负载与本机回环入口 `local-entry` 并等待就绪（各核心工作负载、会话库与应用记录恢复机制见[服务生命周期](architecture/AGENT_GATEWAY.md#服务生命周期)与[配置说明](CONFIGURATION.md#应用部署清单与双槽编排)）。
 
 单独重启或重建 Gateway Pod 会断开现有 WebSocket 连接，但已落盘的登录会话仍然有效，客户端会自动免登录重连（`web-client` 经 CoreDNS 动态解析无需重启），运行中的 Agent 也不会因此停止。Agent 重启会中断在途任务，用户再次访问时恢复已保存的历史，不自动续跑任务。
 
@@ -155,7 +156,7 @@ Agent 已在 `deploy/k8s/base/app-center.yaml` 中通过 `APP_CENTER_PLATFORM_AP
 ### 停用与下架
 
 - **停用后再启用**将 Deployment 缩容为 0 并清空沙盒，保留数据库账号、库数据、PVC 及运行参数（含密钥）。Agent 恢复已保存的会话历史，不续跑被中断的任务。
-- **下架**经管理员二次确认后彻底清理：排空并删除正式槽与测试槽关联的 Deployment、Service、Secret、NetworkPolicy、沙盒 Pod 与 PVC、撤销账号并删除正式库与测试库、清空正式参数与独立测试参数（含密钥），并同步清除立项状态、测试资源额度与所有用户的该应用管理员权限（同时吊销相关测试会话）。重新立项与上架批准后会分配全新的空库与新 PVC。
+- **下架**经管理员核对应用生命周期标识（`expected_lifecycle_id`）并二次强确认后彻底清理：排空并删除正式槽与测试槽关联的 Deployment、Service、Secret、NetworkPolicy、沙盒 Pod 与 PVC、撤销账号并删除正式库与测试库、删除对应 Gitea 源码仓库、OCI 镜像包与单仓机器人、清空正式参数与独立测试参数（含密钥），并同步清除立项状态、测试资源额度与所有用户的该应用管理员权限（同时吊销相关测试会话）。重新立项与上架批准后会分配全新随机 `lifecycle_id`、新仓库、全新空库与新 PVC。
 
 Agent 的沙盒服务和临时容器如何协作，见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。
 
@@ -167,10 +168,10 @@ Agent 的沙盒服务和临时容器如何协作，见[工具执行与权限](ar
 
 新应用的目录布局、三检规范以及平台配置入口见 [通用底座使用指南](../server/skynet_base/README.md) 与 [平台扩展层说明](../server/platform_sdk/README.md)（`/opt/skynet/deploy.json` 字段与双槽配额规范见[配置说明](CONFIGURATION.md#应用部署清单与双槽编排)）。所有独立业务应用统一经以下平台闭环交付：
 
-1. **立项审批（双入口同通道）**：在「应用中心 → 服务管理 → 新建应用」填写 `app_id`、名称与简介，或由 Agent 调用 `deploy_test_app`（须过独立权限裁判）自动触发立项申请（同一待审申请幂等复用）。普通用户与管理员经两处入口新建应用均须经应用中心人工批准立项；批准后申请人自动获得该应用管理员权限。
-2. **工作区开发与离线自检**：在 Agent 云端项目工作区中使用内置 `skynet-app` 命令（`skynet-app init` / `skynet-app check` / `skynet-app pack`）基于只读 `skynet-platform-sdk-app` 底座树与 `skynet-client-toolchain` 离线完成脚手架初始化、协议/模块/Busted/TS/Astryx 自检与归档打包。
-3. **无特权构建、测试额度审批与测试槽验证**：Agent 调用 `deploy_test_app`（须过独立权限裁判）获取一次性 `build_ticket`，将 `.tar.gz` 归档上传至独立 `App Builder` 完成校验、测试槽额度预检（超默认基线即返回 `pending_test_quota` 等管理员在应用中心批准后再重试）与 `crane append` 叠层推镜，并直报不可变 `@sha256` 摘要。若存在未配置的必填/机密测试参数（`test_settings` 与正式槽完全隔离），测试槽先登记镜像并返回 `needs_test_settings`，由应用管理员在「应用中心 → 服务管理 → 应用详情 → 隔离测试槽」保存后自动启动。App Center 拉起测试槽并返回一次性测试子域链接 `http://skynet-test-<12-hex>-<port>.localhost:<port>/#test-ticket=...`：Agent 浏览器沙盒直连测试子域验收；开发者也可在应用详情点击「打开测试版」（经宿主动作 `apps.openTest` 打开独立测试子域，不顶掉主站登录与正式版数据），通过 `get_test_logs` 查看测试槽日志或带 `reset: true` 清库重测。
-4. **晋升正式发布审批**：测试通过后调用 `submit_release`（须过独立权限裁判）提交正式发布待审申请。用应用中心管理员账号打开「应用中心 → 服务管理」，核对镜像、`@sha256` 摘要、`deploy.json` 摘要和可选客户端包（如有必填运行参数需在审批页填齐）。首次获批分配正式专属库和账号并默认启用；后续更新与修改运行参数不影响测试槽并沿用正式库、PVC 与既有参数（内部编排、不可变哈希 Secret 与建库机制见[节点编排与数据库分配](architecture/AGENT_GATEWAY.md#节点编排与数据库分配)）。
+1. **立项审批与仓库分配（双入口同通道）**：在「应用中心 → 服务管理 → 新建应用」填写 `app_id`、名称与简介，或由 Agent 调用 `deploy_test_app` 自动触发立项申请（同一待审申请幂等复用）。批准立项后，App Center 自动授予申请人该应用管理员权限，并在 Gitea 专属私有组织中幂等创建应用仓库、开启 `main` 分支保护（禁止强推与删分支）及签发单仓读写机器人（`bot-<inst>-<app_hash>`）。
+2. **工作区裸仓 `git bundle` 同步与离线自检**：沙盒全程不持有 Git 凭据且无法访问 Gitea；Agent 通过受控工具 `app_repo(clone|pull|push)` 由主容器经 `agent_filesystem`（`O_NOFOLLOW`）与私有临时 `--bare` 裸仓在 `git-sandbox` 内校验解包 `<= 512 MiB` 的全量 `HEAD` bundle，仅同步受保护 `main` 分支；工作区内用 `skynet-app init` / `skynet-app check` 完成离线脚手架与自检。
+3. **单向零管理员凭据封闭构建、测试额度审批与测试槽验证**：Agent 校验工作区干净后提交 40 位 `commit_sha` 调用 `deploy_test_app`（用户等待上限 `480s`），由 App Center 单向调用内部集群口 `18096` 的 `App Builder`：以单仓机器人拉取 `main` 并校验 `git merge-base --is-ancestor` → 复用共享 `platform.app_source_filter` 拦截夹带与软链 → 预检测试槽额度（超默认基线即直返 `quota_exceeded`，由 App Center 统一创建 `test_quota` 申请单）→ 在扩展 `git-sandbox`（0 TCP、零凭据环境）内完成 Lua/Proto 校验与封闭前端编译 → 通过两步独立 `crane`（平台基础仓读 + `bot-push-<inst>` 推送至 Gitea OCI Registry）产出不可变 `@sha256` 摘要并落盘测试槽；旧测试槽镜像在失去全部引用后精准单点回收。应用管理员可在应用中心「隔离测试槽」详情点击「运行 AI 审查」经 Agent 专属 `@ai_reviewer` 裸仓直读 Gitea 源码完成全栈安全预检（增量或 `<= 100 KiB × 8` 分批），并通过「打开测试版」（`apps.openTest`）在独立测试子域验证。
+4. **晋升正式发布审批**：AI 审查通过后调用 `submit_release` 提交待审申请（直接复用测试槽同三元组 `(commit_sha, image_id@sha256, reviewed_name)` 的可信报告，无需管理员重跑）。管理员在「应用中心 → 服务管理」核对提交哈希、审查模式/差异摘要、镜像摘要与 6 项上架展示资料后批准上线；首次获批分配正式专属库和账号并默认启用，后续升级沿用正式库、PVC 与既有参数（内部编排、不可变哈希 Secret 与建库机制见[节点编排与数据库分配](architecture/AGENT_GATEWAY.md#节点编排与数据库分配)）。
 
 如需同时分发客户端，将编译后的 `.skapp` 目录放入归档的 `client/`（叠层映射到镜像 `/opt/skynet/client/`），确保对应位置直接包含 `manifest.json`。包 ID 和名称必须与申请一致。镜像仍需包含会按协议注册的服务。清单上限为 64 KiB，单文件上限为 16 MiB，整包上限为 64 MiB。完整清单摘要用于下载与包校验，前 12 位作为构建短码记录在宿主日志与服务管理详情中（「设置 → 关于」界面仅展示发布号）。
 构建器与 App Center 按宿主的安装规则校验：`actions`、`files` 和 `sessionDefaults` 须为 JSON 对象，动作 schema 使用宿主支持的封闭子集。包内路径只用字母、数字和 `._@+~-`，忽略大小写后不能重名，也不能与目录同名。

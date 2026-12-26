@@ -720,7 +720,12 @@ final class GatewaySession {
                 "AppCenterSetReq", "AppCenterRemoveReq", "AppCenterRemoveTestReq",
                 "AppCenterSettingsSetReq", "AppCenterTestSettingsSetReq",
             ].contains(name)
-            let timeout: TimeInterval? = managed ? nil : (name == "AppCenterReviewReq" ? 120 : 15)
+            let timeout: TimeInterval? =
+                managed
+                ? nil
+                : (name == "AppCenterReviewReq"
+                    ? 120
+                    : (name == "AppCenterInfraTestReq" || name == "AppCenterInfraSaveGiteaReq" ? 60 : 15))
             try sendBytes(bytes, id: id, timeout: timeout, tokenId: tokenId, task: task)
         } catch { completion(.failure(error)) }
     }

@@ -5,19 +5,27 @@
 
 ## 部署配置（deploy/k8s）
 
-Kubernetes 部署清单位于 `deploy/k8s/`（`base` 与 `overlays/local`）。首次通过 `./server/start.sh` 部署时，脚本先校验所有节点已启用 kubelet `podPidsLimit`，再在 `<project>-core` Namespace 中按“已存在不覆盖”原则自动创建高熵随机 MongoDB `root` 密码 `Secret`（`skynet-mongo-root`）与集群共享密钥 `Secret`（`skynet-cluster-key`），MongoDB、App Center 与 Gateway 统一以只读挂载读取 `/mongo-secret/root.password`；以下部署变量可通过同名环境变量覆盖。
+Kubernetes 部署清单位于 `deploy/k8s/`（`base`、`components/{builtin-mongodb,builtin-gitea,local-entry}` 与 `overlays/{local,external-local}`），支持两种本地部署模式：
+
+- `DEPLOY_MODE=local`（默认）：启动全套内置依赖（内置 MongoDB 8.0 StatefulSet + 内置 Gitea 28.5 rootless 含私有 OCI 镜像仓 + `local-entry` 回环转发）。
+- `DEPLOY_MODE=external-local`：零内置 MongoDB/Gitea 容器与 PVC，对接外部 MongoDB（第一层暂不支持强制 TLS / `mongodb+srv://`）与外部 HTTPS Gitea（严格校验证书），要求外部依赖提供稳定 IPv4 地址或 CIDR（单 IP 自动转 `/32`）。
+
+推荐使用宿主机一次性本地网页向导 `./server/setup-ui.sh`（仅监听 `127.0.0.1` + 一次性防 CSRF 令牌）选择模式、实测外部 MongoDB 权限与外部 Gitea/OCI 连通性、生成 gitignored `server/.deploy.env` 与 K8s Secret 并流式执行 `./server/start.sh`。直接运行 `./server/start.sh` 时，脚本先校验所有节点已启用 kubelet `podPidsLimit`，在 `local` 模式下于 `<project>-core` 按“已存在不覆盖”原则自动创建 `skynet-cluster-key`、`skynet-mongo-config` 与 `skynet-gitea-admin` Secret，MongoDB、Gateway 与 App Center 统一以只读挂载读取 `/mongo-config/`，App Center 读取 `/gitea-admin/`；从 `local` 切至 `external-local` 时自动有序停清旧内置工作负载并保留旧 PVC。以下部署变量可通过同名环境变量或 `server/.deploy.env` 覆盖。
 
 | 变量 | 用途与可用值 |
 | --- | --- |
+| `DEPLOY_MODE` | 本地部署模式：`local`（默认，全套内置）或 `external-local`（外部 MongoDB 与外部 Gitea） |
 | `APP_PROJECT` | K8s 部署项目前缀，默认 `skynet-agent`（对应 `<project>-core` 与 `<project>-apps` 双 Namespace）；`skynet-test-` 前缀留给测试 |
 | `CORE_NAMESPACE` / `APPS_NAMESPACE` | 可选覆写核心与应用双 Namespace 名，默认分别为 `<project>-core`、`<project>-apps` |
-| `REGISTRY` / `LOCAL_REGISTRY_PUSH` | 集群内拉取镜像使用的仓库地址（默认 `registry.skynet-registry.svc:15000`）与宿主机推送地址（默认 `127.0.0.1:15000`） |
+| `REGISTRY` / `LOCAL_REGISTRY_PUSH` | 集群内拉取平台基础镜像使用的仓库地址（默认 `registry.skynet-registry.svc:15000`）与宿主机推送地址（默认 `127.0.0.1:15000`） |
 | `BUILD_PROXY` | 可选 Docker 镜像构建代理（[deploy/docker-build.sh](../deploy/docker-build.sh)）：默认 `auto`（优先读 `HTTP_PROXY`/`HTTPS_PROXY`，macOS 下自动读取已启用的系统代理并映射为 `host.docker.internal`），设为 `off` 禁用或填写显式代理 URL；本地私仓自动加入 `NO_PROXY` |
 | `BASE_IMAGE_MODE` / `ENV_IMAGE_MODE` | 第 1 层底座与第 2 层领域环境镜像策略：默认 `auto`（优先本机按版本复用，缺失时有仓拉取、无仓本地编一次），可选 `local`、`pull`、`prebuilt` |
 | `BASE_IMAGE_REGISTRY` / `ENV_IMAGE_REGISTRY` | 可选预制环境镜像仓库前缀（默认留空仅走本机复用；接入内网私仓或远程仓时填写前缀） |
 | `OFFLINE` / `EXPORT_PLATFORM` | `OFFLINE=1` 启用纯离线构建与测试（强制 `prebuilt` + 关闭代理 + `--network=none`）；`EXPORT_PLATFORM` 可指定 `make -C server export-env` 导出的目标架构（如 `linux/amd64`） |
 | `GATEWAY_PORT` | 本地 `local-entry` 转发到 Gateway 的主机回环端口，默认 18787 |
 | `WEB_CLIENT_PORT` | 本地 `local-entry` 与 `web-client` 对外 Web 页面及同源 `/agent` 代理端口，默认 18788 |
+| `GITEA_REGISTRY_ENTRY_PORT` | `local` 模式下 `local-entry` 转发到内置 Gitea OCI 镜像仓的回环端口（默认 18790），配合 k3s `/etc/rancher/k3s/registries.yaml` 供节点拉取业务子应用镜像 |
+| `MONGO_EGRESS_CIDRS` / `GITEA_EGRESS_CIDRS` | `external-local` 模式必填的外部 MongoDB 与外部 Gitea 稳定 IPv4/CIDR 列表（单 IP 自动转 `/32`），用于放行业务应用/构建器/Agent 主容器出网并将外部 Gitea 网段从沙盒公网白名单 `except` 中排除 |
 
 ### k3s 节点进程数限额（pod-max-pids）
 
@@ -37,20 +45,20 @@ kubelet-arg:
 | 变量 | 用途与生效范围 |
 | --- | --- |
 | `GATEWAY_HOST`、`GATEWAY_PORT`、`POD_IP` | Gateway 明文监听地址仅允许回环地址或 K8s downward API 注入的 `POD_IP`（未设置时默认 `127.0.0.1`），端口由进程/清单环境变量 `GATEWAY_PORT` 配置 |
-| `APP_CENTER_PORT`、`GATEWAY_CLUSTER_PORT`、`APP_BUILDER_PORT`、`SANDBOX_MANAGER_PORT`、`SANDBOX_MANAGER_CLUSTER_PORT`、`MONGO_PORT` | 平台核心组件内部集群/服务端口与 MongoDB 端口（通过 K8s 清单/overlay 或进程环境变量注入生效，不由 `./server/start.sh` 覆写） |
+| `APP_CENTER_PORT`、`GATEWAY_CLUSTER_PORT`、`APP_BUILDER_CLUSTER_PORT`、`SANDBOX_MANAGER_PORT`、`SANDBOX_MANAGER_CLUSTER_PORT`、`MONGO_PORT` | 平台核心组件内部集群/服务端口与 MongoDB 端口（App Builder 仅暴露内部集群口 `18096` 供 App Center 单向调用） |
 | `APP_VOLUME_ACCESS_MODE`、`APP_STORAGE_CLASS` | App Center 为业务应用创建的私有 PVC 访问模式（默认 `ReadWriteOnce`，多节点共享卷可选 `ReadWriteMany`）与可选 StorageClass 名（通过 K8s 清单/overlay 注入给 `app-center`） |
 | `CLUSTER_BIND_HOST`、`APP_CLUSTER_PORT` | 节点 Skynet Cluster 绑定地址（默认 `127.0.0.1`，K8s 下注入 `0.0.0.0`）与应用集群端口（默认随机 `0`，K8s 下注入固定 `18090`） |
-| `APP_CENTER_ADDR`、`GATEWAY_CLUSTER_ADDR`、`SANDBOX_MANAGER_CLUSTER_ADDR` | 完整 `host:port` 集群地址（K8s 清单中指向 `<service>.<project>-core.svc:<port>` 短域名） |
-| `MONGO_HOST`、`MONGO_USERNAME`、`MONGO_ROOT_PASSWORD_FILE` | 平台节点连接 MongoDB 的主机名（K8s 集群内经 `mongodb.<project>-core.svc` 访问）、用户名（默认 `root`）与只读 `root` 密码文件路径（K8s 下挂载 `/mongo-secret/root.password`，读取时去掉末尾换行） |
-| `CLUSTER_KEY_FILE` | Gateway、App Center 与 Sandbox Manager 共享密钥文件，默认 `/cluster/gateway.key` |
+| `APP_CENTER_ADDR`、`GATEWAY_CLUSTER_ADDR`、`SANDBOX_MANAGER_CLUSTER_ADDR`、`APP_BUILDER_CLUSTER_ADDR` | 完整 `host:port` 集群地址（K8s 清单中指向 `<service>.<project>-core.svc:<port>` 短域名） |
+| `MONGO_CONFIG_DIR`、`GITEA_ADMIN_DIR` | 平台节点统一挂载的只读配置目录：`/mongo-config/`（`skynet-mongo-config`，含 `host`/`port`/`authdb`/`name`/`username`/`password` 及可选 `egress_cidrs`）与 `/gitea-admin/`（`skynet-gitea-admin`，含 `url`/`org`/`registry_host`/`insecure`/`username`/`password`/`token` 及可选 `egress_cidrs`）；外部模式下管理员在「设置 → 基础设施」轮换的外部 Gitea 凭据持久化在 `platform_settings` 中作为运行期唯一凭据真源 |
+| `CLUSTER_KEY_FILE` | Gateway、App Center、App Builder 与 Sandbox Manager 共享密钥文件，默认 `/cluster/gateway.key` |
 | `APP_PROJECT`、`CORE_NAMESPACE`、`APPS_NAMESPACE` | 平台项目前缀（默认 `skynet-agent`）及核心/应用双 Namespace 名（`<project>-core` / `<project>-apps`） |
 | `CLIENT_PACKAGE_ROOT` | App Center 保存待审与已批准客户端包的目录，须为安全绝对路径，默认 `/client-packages` |
 | `AGENT_WORKSPACE_ROOT` | Agent 云端工作目录的根路径，默认 `/work` |
 | `SANDBOX_MANAGER_ADDR`、`APP_SANDBOX_TOKEN` | 由 App Center 自动注入给声明了 `sandboxes` 模板的应用主容器：分别指定平台 Sandbox Manager 的完整 `host:port` 地址与应用专属 32 字节随机鉴权令牌 |
 | `SKYNET_SANDBOX_TCP_PORTS`、`SKYNET_BROWSER_PLATFORM_WEB_TARGET`、`SKYNET_BROWSER_PLATFORM_WEB_ENTRY_PORT` | 由 Sandbox Manager 按已批准模板的 `egressPorts` 与 App Center 解析后的 `internalTargets`（如 `platform_web`）自动注入沙盒容器，作为工作区 Landlock 与浏览器代理的唯一出网/内部入口目标与对外测试端口真源 |
 | `APP_ID`、`APP_SCHEMA`、`APP_SLOT`、`APP_REGISTRATION_KEY` | 应用稳定标识、独立协议入口、测试槽标识（仅测试槽注入 `APP_SLOT=test`，正式槽缺省即 `prod`）与注册密钥。均由 App Center 编排器经应用专属不可变 Secret 注入（`APP_SCHEMA` 取自镜像必填 `/opt/skynet/deploy.json` 的 `main.schema`） |
-| `APP_BUILDER_ADDR`、`PLATFORM_WEB_TARGET`、`WEB_ENTRY_PORT` | 独立 App Builder 上传地址（默认 `app-builder.<core-ns>.svc:18095`，同时注入给平台应用）、集群内 Web 入口目标地址（用于单源换算 `internalTargets: ["platform_web"]`）与对外 Web 入口端口（用于签发 `skynet-test-<hash>-<port>.localhost` 测试链接） |
-| `APP_BUILDER_BASE_IMAGE`、`APP_BUILDER_TARGET_REGISTRY` | App Builder 使用的无特权 `crane append` 业务底座镜像（默认 `registry.skynet-registry.svc:15000/skynet-platform-sdk-app:local`）与目标推送仓库前缀 |
+| `PLATFORM_WEB_TARGET`、`WEB_ENTRY_PORT` | 集群内 Web 入口目标地址（用于单源换算 `internalTargets: ["platform_web"]`）与对外 Web 入口端口（用于签发 `skynet-test-<hash>-<port>.localhost` 测试链接） |
+| `APP_BUILDER_BASE_IMAGE`、`CRANE_INSECURE` | App Builder 使用的无特权 `crane append` 业务底座镜像（默认 `registry.skynet-registry.svc:15000/skynet-platform-sdk-app:local`）；`CRANE_INSECURE` 仅作用于本地 HTTP 平台基础镜像仓，向 Gitea OCI Registry 推送镜像使用各自独立的 `insecure` 与只写机器人凭据 |
 | `APP_CENTER_PLATFORM_APPS` | JSON 数组，显式声明由 App Center 启动初始化自动对账并批准的平台应用列表（元素为 `{ app_id, name, image }`）；仅此列表中的应用允许在 `deploy.json` 中声明 `sandboxes` |
 | `SKYNET_CFG_OVERRIDE` | 可选的 Lua 覆盖配置文件路径；测试容器通过它加载各项目 `tests/fixtures/config.lua` |
 | `NODE_CONTROL_DIR` | 节点控制文件（`skynet-ready`、`skynet-stop`、`skynet-hotfix`、`skynet-hotfix-result`）所在目录，默认 `/tmp` |
@@ -84,7 +92,7 @@ Skynet 线程与启动配置位于各项目的 `etc/config`，平台搜索路径
 
 ### 应用部署清单与双槽编排
 
-平台 `<project>-core` Namespace 在 `base` 清单中运行 MongoDB（StatefulSet）、App Center、App Builder（零 RBAC、零数据库）、Sandbox Manager、Gateway 与普通 ClusterIP Pod `web-client`，`local` overlay 附加极薄本机回环入口转发 `local-entry`。MongoDB 数据与客户端包分别使用 PVC 持久化，`skynet-mongo-root` 与 `skynet-cluster-key` 以只读 K8s `Secret` 挂载。
+平台 `<project>-core` Namespace 在 `base` 清单中运行 App Center、App Builder（零 RBAC、零数据库、仅暴露集群口 `18096`）、Sandbox Manager、Gateway 与普通 ClusterIP Pod `web-client`；`local` overlay 附加内置 MongoDB 8.0（StatefulSet）、内置 Gitea 28.5（StatefulSet，提供受保护 `main` 仓库与私有 OCI 镜像仓）与本机回环入口转发 `local-entry`，`external-local` overlay 仅附加 `local-entry` 并对接外部 MongoDB/Gitea。`skynet-mongo-config`、`skynet-gitea-admin` 与 `skynet-cluster-key` 以只读 K8s `Secret` 挂载；业务子应用 Pod 统一挂载只读拉镜 `imagePullSecrets`（`skynet-apps-gitea-pull`）。
 WebSocket 传输上限以 [common/proto/wire.json](../common/proto/wire.json) 为唯一真源，不提供运行时配置项，详见[公共隐式约定](../隐式约定.md#公共协议)。
 
 应用协议入口、资源能力、运行参数与沙盒模板统一由镜像内必填只读文件 `/opt/skynet/deploy.json` 按严格白名单声明：
@@ -112,7 +120,7 @@ flowchart LR
 ```
 
 账号可由首次超级管理员注册、系统管理员创建，或在开放公开注册后由用户自行注册。Gateway 重启后，已注册账号仍保有同一个 `user_id`。
-用 Compass 查看所有库时，先通过 `kubectl -n skynet-agent-core port-forward statefulset/mongodb 27017:27017` 临时转发端口，再填写本机地址、用户名 `root`、认证库 `admin`，密码通过 `kubectl -n skynet-agent-core get secret skynet-mongo-root -o jsonpath='{.data.root\.password}' | base64 -d` 获取。
+用 Compass 查看内置库时，先通过 `kubectl -n skynet-agent-core port-forward statefulset/mongodb 27017:27017` 临时转发端口，再填写本机地址、用户名 `root`、认证库 `admin`，密码通过 `kubectl -n skynet-agent-core get secret skynet-mongo-config -o jsonpath='{.data.password}' | base64 -d` 获取。超级管理员亦可在客户端「设置 → 基础设施」只读查看当前部署模式与连接脱敏摘要、执行 MongoDB `ping` 连通检测，并在 `external-local` 模式下在线轮换外部 Gitea 管理员凭据。
 
 ### 模型与会话
 

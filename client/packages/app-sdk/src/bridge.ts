@@ -55,6 +55,8 @@ const longRequests = new Map([
     ["app-center.asset", 30_000],
     ["app-center.runAiReview", 30_000],
     ["settings.onlineVersions", 60_000],
+    ["infrastructure.test", 75_000],
+    ["infrastructure.saveGitea", 75_000],
     ["app-center.review", 135_000],
 ]);
 

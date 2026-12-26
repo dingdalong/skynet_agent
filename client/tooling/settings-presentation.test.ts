@@ -10,8 +10,11 @@ import {
     classifyPermissionsSaveError,
     filterAboutRows,
     filterSettingsApps,
+    formatCredentialSourceLabel,
+    formatDeployModeLabel,
     formatDiagnosticSummary,
     formatGlassIntensityLabel,
+    formatInfraModeLabel,
     formatPermissionsConflictDescription,
     formatServerHost,
     formatVersion,
@@ -19,6 +22,7 @@ import {
     roleLabel,
     searchSettings,
     sectionMeta,
+    validateGiteaRotationDraft,
     validateUsername,
     groupApps,
 } from "../builtins/settings/src/presentation";
@@ -611,5 +615,56 @@ describe("settings presentation helpers", () => {
         expect(settingsCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
         expect(settingsCss).not.toContain("!important");
         expect(settingsCss).not.toMatch(/\.x[a-z0-9]{5,}\b/);
+    });
+
+    it("formats infrastructure labels and validates Gitea credential rotation input", () => {
+        expect(sectionMeta("infrastructure").label).toBe("基础设施");
+        expect(searchSettings("gitea").map((item) => item.section)).toEqual([
+            "infrastructure",
+        ]);
+        expect(searchSettings("mongodb").map((item) => item.section)).toEqual([
+            "infrastructure",
+        ]);
+        expect(formatDeployModeLabel("local")).toContain("local");
+        expect(formatDeployModeLabel("external-local")).toContain(
+            "external-local",
+        );
+        expect(formatInfraModeLabel("builtin")).toBe("平台内置容器");
+        expect(formatInfraModeLabel("external")).toBe("外部托管");
+        expect(formatCredentialSourceLabel("database")).toContain(
+            "platform_settings",
+        );
+        expect(formatCredentialSourceLabel("secret")).toContain(
+            "skynet-gitea-admin",
+        );
+
+        expect(
+            validateGiteaRotationDraft({
+                username: "",
+                password: "",
+                token: "",
+            }).ok,
+        ).toBe(false);
+        expect(
+            validateGiteaRotationDraft({
+                username: "admin",
+                password: "",
+                token: "",
+            }).ok,
+        ).toBe(false);
+        expect(
+            validateGiteaRotationDraft({
+                username: "admin",
+                password: "secret",
+                token: "",
+            }).ok,
+        ).toBe(true);
+        expect(
+            validateGiteaRotationDraft({
+                username: "",
+                password: "",
+                token: "tok_123",
+            }).ok,
+        ).toBe(true);
     });
 });

@@ -141,6 +141,82 @@
                     "volume_mount_path": { "id": 3, "type": "string" }
                   }
                 },
+                "AppCenterInfraGetReq": { "fields": {} },
+                "AppCenterInfraGetRes": {
+                  "fields": {
+                    "deploy_mode": { "id": 3, "type": "string" },
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "gitea": { "id": 5, "type": "AppCenterInfraGiteaSummary" },
+                    "mongo": { "id": 4, "type": "AppCenterInfraMongoSummary" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AppCenterInfraGiteaSummary": {
+                  "fields": {
+                    "credential_source": { "id": 10, "type": "string" },
+                    "egress_cidrs": {
+                      "id": 9,
+                      "rule": "repeated",
+                      "type": "string"
+                    },
+                    "insecure": { "id": 5, "type": "bool" },
+                    "mode": { "id": 1, "type": "string" },
+                    "org": { "id": 3, "type": "string" },
+                    "password_configured": { "id": 7, "type": "bool" },
+                    "registry_host": { "id": 4, "type": "string" },
+                    "token_configured": { "id": 8, "type": "bool" },
+                    "url": { "id": 2, "type": "string" },
+                    "username": { "id": 6, "type": "string" }
+                  }
+                },
+                "AppCenterInfraMongoSummary": {
+                  "fields": {
+                    "authdb": { "id": 4, "type": "string" },
+                    "egress_cidrs": {
+                      "id": 8,
+                      "rule": "repeated",
+                      "type": "string"
+                    },
+                    "host": { "id": 2, "type": "string" },
+                    "mode": { "id": 1, "type": "string" },
+                    "name": { "id": 5, "type": "string" },
+                    "password_configured": { "id": 7, "type": "bool" },
+                    "port": { "id": 3, "type": "uint32" },
+                    "username": { "id": 6, "type": "string" }
+                  }
+                },
+                "AppCenterInfraSaveGiteaReq": {
+                  "fields": {
+                    "password": { "id": 2, "type": "string" },
+                    "token": { "id": 3, "type": "string" },
+                    "username": { "id": 1, "type": "string" }
+                  }
+                },
+                "AppCenterInfraSaveGiteaRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "gitea": { "id": 3, "type": "AppCenterInfraGiteaSummary" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AppCenterInfraTestReq": {
+                  "fields": {
+                    "gitea_password": { "id": 3, "type": "string" },
+                    "gitea_token": { "id": 4, "type": "string" },
+                    "gitea_username": { "id": 2, "type": "string" },
+                    "target": { "id": 1, "type": "string" }
+                  }
+                },
+                "AppCenterInfraTestRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "latency_ms": { "id": 5, "type": "uint32" },
+                    "message": { "id": 6, "type": "string" },
+                    "ok": { "id": 4, "type": "bool" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "target": { "id": 3, "type": "string" }
+                  }
+                },
                 "AppCenterListReq": {
                   "fields": { "after_app_id": { "id": 1, "type": "string" } }
                 },

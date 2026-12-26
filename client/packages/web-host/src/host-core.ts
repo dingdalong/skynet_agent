@@ -1318,6 +1318,17 @@ export class HostCore {
                     input,
                 );
             }
+            case "infrastructure.get":
+            case "infrastructure.test":
+            case "infrastructure.saveGitea": {
+                this.requireApp(actor, "settings");
+                const map: Record<string, string> = {
+                    "infrastructure.get": "AppCenterInfraGetReq",
+                    "infrastructure.test": "AppCenterInfraTestReq",
+                    "infrastructure.saveGitea": "AppCenterInfraSaveGiteaReq",
+                };
+                return this.gateway.request(map[kind], input);
+            }
             case "app-center.asset": {
                 this.requireApp(actor, "app-center");
                 const targetId =

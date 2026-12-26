@@ -15,6 +15,7 @@ local Deployment = require("app_center.deployment")
 local AppCatalog = require("app_center.app_catalog")
 local AppEnvironment = require("app_environment")
 local GiteaClient = require("gitea_client")
+local InfraConfig = require("infra_config")
 local Packages = require("app_center.client_package_store")
 local StoreMeta = require("platform.store_meta")
 
@@ -118,6 +119,77 @@ function Center:_gitea_config()
     return nil
 end
 
+function Center:_load_gitea_admin_override()
+    local center_cfg = config.app_center or {}
+    local base_gitea = center_cfg.gitea
+    if type(base_gitea) ~= "table" or type(base_gitea.url) ~= "string" or base_gitea.url == "" then
+        self.gitea_override = nil
+        self.gitea_credential_source = "secret"
+        return nil
+    end
+    if center_cfg.deploy_mode ~= "external-local" then
+        self.gitea_override = nil
+        self.gitea_credential_source = "secret"
+        return base_gitea
+    end
+    local code, doc = rpc.call_timeout(
+        180,
+        ".database",
+        "find_one",
+        "platform_settings",
+        { _id = InfraConfig.GITEA_CREDS_DOC_ID }
+    )
+    local effective, source = InfraConfig.merge_gitea_credentials(
+        base_gitea,
+        center_cfg.deploy_mode,
+        code == error_code.succ and doc or nil
+    )
+    self.gitea_override = source == "database" and effective or nil
+    self.gitea_credential_source = source
+    return effective
+end
+
+function Center:_save_gitea_admin_override(creds, actor)
+    local doc = {
+        _id = InfraConfig.GITEA_CREDS_DOC_ID,
+        username = creds.username,
+        password = creds.password,
+        token = creds.token,
+        updated_at = os.time(),
+        updated_by = tostring(actor or ""),
+    }
+    local code, existing = rpc.call_timeout(
+        180,
+        ".database",
+        "find_one",
+        "platform_settings",
+        { _id = InfraConfig.GITEA_CREDS_DOC_ID }
+    )
+    assert(code == error_code.succ, "读取基础设施凭据记录失败")
+    local wcode
+    if existing ~= nil then
+        wcode = rpc.call_timeout(
+            180,
+            ".database",
+            "replace_one",
+            "platform_settings",
+            { _id = InfraConfig.GITEA_CREDS_DOC_ID },
+            doc
+        )
+    else
+        wcode = rpc.call_timeout(180, ".database", "insert", "platform_settings", doc)
+    end
+    assert(wcode == error_code.succ, "保存外部 Gitea 管理员凭据失败")
+    local effective, source = InfraConfig.merge_gitea_credentials(
+        config.app_center and config.app_center.gitea or nil,
+        config.app_center and config.app_center.deploy_mode or "local",
+        doc
+    )
+    self.gitea_override = effective
+    self.gitea_credential_source = source
+    return effective
+end
+
 function Center:_gitea_instance_hash()
     local center_cfg = config.app_center
     local core_ns = center_cfg.core_namespace or (center_cfg.project:gsub("_", "-") .. "-core")
@@ -158,6 +230,9 @@ function Center:_save_gitea_platform_state(state)
 end
 
 function Center:_ensure_gitea_platform()
+    if config.app_center and config.app_center.deploy_mode == "external-local" and self.gitea_override == nil then
+        pcall(self._load_gitea_admin_override, self)
+    end
     local gitea_cfg = self:_gitea_config()
     if not gitea_cfg then
         return false
@@ -671,6 +746,10 @@ function Center:init()
     cluster.register("center")
     self.codec:init("app-center")
     AppCatalog.open(self)
+    local ok_gitea_ov, err_gitea_ov = pcall(self._load_gitea_admin_override, self)
+    if not ok_gitea_ov then
+        log.failure("app_center", "load_gitea_admin_override", err_gitea_ov)
+    end
     log.info("app_center", "init", "client_package_root=%s", config.app_center.client_package_root)
     self.apps["app-center"] = {
         app_id = "app-center",
@@ -1938,6 +2017,109 @@ function Center:handle_request(identity, name, args)
             end
         end)
         return { ret = error_code.succ, status = "reviewing" }
+    end
+
+    if name == "AppCenterInfraGetReq" or name == "AppCenterInfraTestReq" or name == "AppCenterInfraSaveGiteaReq" then
+        if type(identity) ~= "table" or identity.system_role ~= "super_admin" then
+            return failure("仅超级管理员可查看或管理基础设施配置")
+        end
+        if name == "AppCenterInfraGetReq" then
+            if config.app_center and config.app_center.deploy_mode == "external-local"
+                and self.gitea_override == nil then
+                pcall(self._load_gitea_admin_override, self)
+            end
+            local summary = InfraConfig.summary(config, self:_gitea_config(), self.gitea_credential_source)
+            return {
+                ret = error_code.succ,
+                deploy_mode = summary.deploy_mode,
+                mongo = summary.mongo,
+                gitea = summary.gitea,
+            }
+        elseif name == "AppCenterInfraTestReq" then
+            local target = type(args.target) == "string" and args.target or ""
+            if target == "mongodb" then
+                local code, ping_res = rpc.call_timeout(500, ".database", "ping")
+                if code ~= error_code.succ or type(ping_res) ~= "table" or ping_res.ok ~= true then
+                    return {
+                        ret = error_code.succ,
+                        target = "mongodb",
+                        ok = false,
+                        latency_ms = 0,
+                        message = "MongoDB 连接检测失败（ping 未响应）",
+                    }
+                end
+                local ms = math.tointeger(ping_res.latency_ms) or 0
+                return {
+                    ret = error_code.succ,
+                    target = "mongodb",
+                    ok = true,
+                    latency_ms = ms,
+                    message = string.format("MongoDB 连接正常（ping 耗时 %d ms）", ms),
+                }
+            elseif target == "gitea" then
+                if config.app_center and config.app_center.deploy_mode == "external-local"
+                    and self.gitea_override == nil then
+                    pcall(self._load_gitea_admin_override, self)
+                end
+                local candidate
+                if (type(args.gitea_username) == "string" and args.gitea_username ~= "")
+                    or (type(args.gitea_password) == "string" and args.gitea_password ~= "")
+                    or (type(args.gitea_token) == "string" and args.gitea_token ~= "") then
+                    candidate = {
+                        username = args.gitea_username,
+                        password = args.gitea_password,
+                        token = args.gitea_token,
+                    }
+                end
+                local res = InfraConfig.test_gitea(self:_gitea_config(), candidate, {
+                    now_ms = function() return math.floor(skynet.now() * 10) end,
+                })
+                return {
+                    ret = error_code.succ,
+                    target = "gitea",
+                    ok = res.ok == true,
+                    latency_ms = res.latency_ms or 0,
+                    message = res.message or "",
+                }
+            end
+            return failure("未知基础设施测试目标，仅支持 mongodb 或 gitea")
+        elseif name == "AppCenterInfraSaveGiteaReq" then
+            local deploy_mode = config.app_center and config.app_center.deploy_mode or "local"
+            if deploy_mode ~= "external-local" then
+                return failure("当前为内置 Gitea 模式，无需也不允许在线轮换外部 Gitea 凭据；切换模式请运行宿主机向导 ./server/setup-ui.sh")
+            end
+            local base_gitea = config.app_center and config.app_center.gitea or nil
+            if type(base_gitea) ~= "table" or type(base_gitea.url) ~= "string" or base_gitea.url == "" then
+                return failure("当前未配置外部 Gitea 连接")
+            end
+            local creds, cred_err = InfraConfig.validate_gitea_rotation_input(args)
+            if not creds then
+                return failure(cred_err)
+            end
+            local probe = InfraConfig.test_gitea(base_gitea, creds, {
+                now_ms = function() return math.floor(skynet.now() * 10) end,
+            })
+            if not probe.ok then
+                return failure("外部 Gitea 新凭据校验未通过，未保存：" .. tostring(probe.message))
+            end
+            local ok_save, saved_or_err = pcall(self._save_gitea_admin_override, self, creds, identity.username)
+            if not ok_save then
+                local msg = extract_error_message(saved_or_err, "保存外部 Gitea 凭据失败")
+                return failure(msg, true)
+            end
+            local ok_sync, sync_err = pcall(self._ensure_gitea_platform, self)
+            if not ok_sync then
+                log.failure("app_center", "save_gitea_sync_platform", sync_err)
+                local msg = extract_error_message(sync_err, "凭据已写入数据库，但刷新 Gitea 拉镜凭据失败")
+                return failure(msg, true)
+            end
+            log.info("app_center", "infra_save_gitea", "by=%s mode=%s", tostring(identity.username), deploy_mode)
+            local summary = InfraConfig.summary(config, saved_or_err, self.gitea_credential_source)
+            return {
+                ret = error_code.succ,
+                gitea = summary.gitea,
+            }
+        end
     end
 
     if not administrator then return failure("需要应用中心管理员权限") end

@@ -1,11 +1,18 @@
 import { defineApp } from "@skynet/app-runtime";
 import type { Json } from "@skynet/contracts";
 
-export type Section = "appearance" | "apps" | "users" | "about";
+export type Section =
+    "appearance" | "apps" | "users" | "infrastructure" | "about";
 export interface State {
     section: Section;
 }
-const sections: Section[] = ["appearance", "apps", "users", "about"];
+const sections: Section[] = [
+    "appearance",
+    "apps",
+    "users",
+    "infrastructure",
+    "about",
+];
 function navigate(state: State, input: Json) {
     const section = (input as { section?: Section } | null)?.section;
     if (!section || !sections.includes(section))

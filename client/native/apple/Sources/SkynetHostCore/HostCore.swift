@@ -765,6 +765,16 @@ public final class HostCore {
                         "user-management.setRegistration": "UserManagementSetRegistrationReq",
                     ]
                     self.gateway.request(messages[kind]!, input: input, completion: reply)
+                case "infrastructure.get", "infrastructure.test", "infrastructure.saveGitea":
+                    guard appId == "settings", self.appCatalog.entries[appId]?.builtin == true else {
+                        throw failure("permission", "需要内置设置应用")
+                    }
+                    let messages = [
+                        "infrastructure.get": "AppCenterInfraGetReq",
+                        "infrastructure.test": "AppCenterInfraTestReq",
+                        "infrastructure.saveGitea": "AppCenterInfraSaveGiteaReq",
+                    ]
+                    self.gateway.request(messages[kind]!, input: input, completion: reply)
                 case "app-center.asset":
                     guard appId == "app-center", self.appCatalog.entries[appId]?.builtin == true,
                         self.gateway.user != nil
