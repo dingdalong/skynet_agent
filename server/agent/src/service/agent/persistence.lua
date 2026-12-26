@@ -629,7 +629,9 @@ local function apply(s, state, kind, d)
                 and type(d.task_id) == "string" and d.task_id ~= ""
                 and type(d.content) == "string" and d.content ~= "",
                 "无效的任务通知记录")
-            state.notified_tasks[d.task_id] = true
+            if d.non_terminal ~= true then
+                state.notified_tasks[d.task_id] = true
+            end
             table.insert(s.saved_context, {
                 role = "user",
                 content = d.content,

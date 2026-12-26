@@ -121,6 +121,8 @@
                   "fields": {
                     "default_model_id": { "id": 3, "type": "string" },
                     "max_concurrent_requests": { "id": 7, "type": "uint32" },
+                    "monitor_model_id": { "id": 8, "type": "string" },
+                    "monitor_reasoning_effort": { "id": 9, "type": "string" },
                     "permission_model_id": { "id": 4, "type": "string" },
                     "providers": {
                       "id": 2,
@@ -167,6 +169,8 @@
                   "fields": {
                     "default_model_id": { "id": 3, "type": "string" },
                     "max_concurrent_requests": { "id": 6, "type": "uint32" },
+                    "monitor_model_id": { "id": 7, "type": "string" },
+                    "monitor_reasoning_effort": { "id": 8, "type": "string" },
                     "permission_model_id": { "id": 4, "type": "string" },
                     "providers": {
                       "id": 2,

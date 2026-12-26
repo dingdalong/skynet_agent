@@ -369,6 +369,22 @@ function Provider.validate(args, existing)
     if subagent ~= "" and not composite_ids[subagent] then
         return nil, "子智能体模型必须在已启用的模型清单中"
     end
+    local monitor = args.monitor_model_id or ""
+    if monitor ~= "" and not composite_ids[monitor] then
+        return nil, "任务监控模型必须在已启用的模型清单中"
+    end
+    local monitor_effort = args.monitor_reasoning_effort or ""
+    if type(monitor_effort) ~= "string" then
+        return nil, "无效的任务监控思考深度"
+    end
+    if monitor_effort ~= "" then
+        if not Provider.is_valid_reasoning_effort(monitor_effort) then
+            return nil, "无效的任务监控思考深度"
+        end
+        if monitor ~= "" and not Provider.supports_reasoning_effort({ providers = providers }, monitor, monitor_effort) then
+            return nil, "所选任务监控模型不支持该思考深度"
+        end
+    end
     local max_concurrent = args.max_concurrent_requests
     if max_concurrent == nil or max_concurrent == 0 then
         max_concurrent = default_max_concurrent_requests()
@@ -384,6 +400,8 @@ function Provider.validate(args, existing)
         default_model_id = args.default_model_id,
         permission_model_id = permission,
         subagent_model_id = subagent,
+        monitor_model_id = monitor,
+        monitor_reasoning_effort = monitor_effort,
         max_concurrent_requests = max_concurrent,
     }
 end
@@ -484,6 +502,8 @@ function Provider.admin_view(config)
             default_model_id = "",
             permission_model_id = "",
             subagent_model_id = "",
+            monitor_model_id = "",
+            monitor_reasoning_effort = "",
             max_concurrent_requests = default_max_concurrent_requests(),
             supported_api_modes = supported_api_modes,
         }
@@ -517,6 +537,8 @@ function Provider.admin_view(config)
         default_model_id = config.default_model_id,
         permission_model_id = config.permission_model_id,
         subagent_model_id = config.subagent_model_id or "",
+        monitor_model_id = config.monitor_model_id or "",
+        monitor_reasoning_effort = config.monitor_reasoning_effort or "",
         max_concurrent_requests = Provider.effective_max_concurrent_requests(config),
         supported_api_modes = supported_api_modes,
     }

@@ -2,6 +2,7 @@ local enum = require("enum")
 local Agent = require("agent.agent")
 local Compaction = require("agent.compaction")
 local MediaImage = require("agent.media_image")
+local Monitor = require("agent.monitor")
 local Provider = require("agent.model_provider")
 local Run = require("agent.run")
 local TaskFiles = require("agent.task_files")
@@ -213,6 +214,17 @@ function Subagent.dispatch(mode, params, runtime, parent_run)
     }, function(scheduled_task, child_run)
         local has_checkpoint = false
         local checkpoint_published = false
+        local _sub_monitor <close> = Monitor.attach({
+            kind = "subagent",
+            task_id = task_id,
+            title = title,
+            run = child_run,
+            parent_run = parent_run,
+            scheduler = scheduler,
+            session = parent_session,
+            templates = templates,
+            identity = child_run.identity,
+        })
         local sub_options = {
             workspace = runtime.root or "/workspace",
             session_id = session_id,
@@ -232,7 +244,10 @@ function Subagent.dispatch(mode, params, runtime, parent_run)
             prompt_mode = "subagent",
             max_steps = max_steps,
             initial_history = initial_history,
-            on_step_complete = function(step_messages)
+            on_step_complete = function(step_messages, _step_count, step_summary)
+                if _sub_monitor and step_summary then
+                    pcall(_sub_monitor.on_step, _sub_monitor, step_summary)
+                end
                 if child_run.cancelled then return end
                 local ok_save = TaskFiles.save_context(
                     workspace_root, user_id, session_id, task_id, next_turn,

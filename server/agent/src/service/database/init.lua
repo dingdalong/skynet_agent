@@ -258,6 +258,7 @@ local VALID_PURPOSES = {
     title = true,
     ai_review = true,
     subagent = true,
+    monitor = true,
 }
 
 ---@param value any

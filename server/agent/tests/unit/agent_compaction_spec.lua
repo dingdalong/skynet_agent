@@ -549,7 +549,7 @@ describe("Agent 上下文自动压缩", function()
         assert.are.equal(4, step)
 
         -- 2. 单轮连续压缩最多 3 次。
-        local agent2 = new_agent(6000)
+        local agent2 = new_agent(8000)
         local compaction_count = 0
         local main_step = 0
         tool_outputs = {
@@ -573,8 +573,8 @@ describe("Agent 上下文自动压缩", function()
                     name = "read_file",
                     arguments = "{}",
                 }
-                -- 每次主请求回报超高 input_tokens 以连续触线，但压缩后本地估算远低于 5100。
-                return "", nil, { output = { call }, calls = { call }, usage = { input_tokens = 5600 } }
+                -- 每次主请求回报超高 input_tokens 以连续触线，但压缩后本地估算远低于 trigger_tokens(8000)=5600。
+                return "", nil, { output = { call }, calls = { call }, usage = { input_tokens = 6000 } }
             end
             return "连续上限通过"
         end

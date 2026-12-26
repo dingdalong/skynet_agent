@@ -780,7 +780,7 @@ describe("阶段 4：复用 Agent 类的无状态只读子智能体与按轮不�
                 if type(k) == "string" and k:sub(1, 1) == "_" then copy[k] = nil end
             end
             copy.source = nil
-            return strict.encode(copy)
+            return copy
         end
         local step3_input_before_cancel = h.captured_requests[3].input
         local r2 = h.Subagent.dispatch("message", { task_id = r1.task_id, prompt = "请从断点继续汇总" }, h.runtime, h.parent_run)
@@ -794,11 +794,17 @@ describe("阶段 4：复用 Agent 类的无状态只读子智能体与按轮不�
         local resumed_input = h.captured_requests[4].input
         luassert.are.equal(#step3_input_before_cancel + 1, #resumed_input)
         local project_count = 0
+        local saw_reasoning_empty_arr = false
         for idx = 1, #step3_input_before_cancel do
-            luassert.are.equal(wire_item(step3_input_before_cancel[idx]), wire_item(resumed_input[idx]))
+            luassert.are.same(wire_item(step3_input_before_cancel[idx]), wire_item(resumed_input[idx]))
             if resumed_input[idx].source == "project" then project_count = project_count + 1 end
+            if resumed_input[idx].type == "reasoning" and resumed_input[idx].id == "rs_cp1" then
+                luassert.is_truthy(strict.encode(resumed_input[idx]):find('"summary":[]', 1, true))
+                saw_reasoning_empty_arr = true
+            end
         end
         luassert.are.equal(1, project_count)
+        luassert.is_true(saw_reasoning_empty_arr)
         luassert.are.equal("请从断点继续汇总", resumed_input[#resumed_input].content)
 
         -- 中断提醒同样透出 resumable=true

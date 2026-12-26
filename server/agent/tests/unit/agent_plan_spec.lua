@@ -118,7 +118,9 @@ describe("任务 1.4 可见的任务计划清单（update_plan）", function()
             skynet = {
                 localname = function(name) return ({ [".app_endpoint"] = 10 })[name] end,
                 now = function() return 100 end,
-                timeout = function(_, cb) cb() end,
+                timeout = function(ticks, cb)
+                    if ticks <= 10 then cb() end
+                end,
                 genid = function()
                     next_id = next_id + 1
                     return next_id

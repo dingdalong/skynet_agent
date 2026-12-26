@@ -266,6 +266,8 @@ export interface AgentModelProvider {
     permission_model_id: string;
     subagent_model_id?: string;
     max_concurrent_requests?: number;
+    monitor_model_id?: string;
+    monitor_reasoning_effort?: string;
     supported_api_modes?: ApiModeOption[];
 }
 export interface AgentProject {

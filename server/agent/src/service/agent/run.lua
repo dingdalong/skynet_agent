@@ -62,6 +62,9 @@ local MAX_OTHER_TEXT_BYTES = 4096
 ---@field usage table?
 ---@field identity table?
 ---@field pending_steers agent.SteerMessage[]
+---@field pending_monitor_hints table[]
+---@field monitors table<string, table>
+---@field current_tool_name string?
 ---@field finalizing boolean 任务是否已进入收尾阶段（拒绝新插话避免丢失）
 local Run = class()
 
@@ -169,6 +172,9 @@ function Run:ctor()
     self.usage = nil
     self.identity = nil
     self.pending_steers = {}
+    self.pending_monitor_hints = {}
+    self.monitors = {}
+    self.current_tool_name = nil
     self.finalizing = false
 end
 
@@ -402,12 +408,55 @@ function Run:wait_retry(delay_ms)
     return not self.cancelled
 end
 
+---@param mon_id string
+---@param handle table
+function Run:register_monitor(mon_id, handle)
+    if self.cancelled then
+        if type(handle) == "table" and type(handle.stop) == "function" then
+            pcall(handle.stop, handle)
+        end
+        return
+    end
+    self.monitors[mon_id] = handle
+end
+
+---@param mon_id string
+---@param handle table?
+function Run:unregister_monitor(mon_id, handle)
+    if handle == nil or self.monitors[mon_id] == handle then
+        self.monitors[mon_id] = nil
+    end
+end
+
+---@param hint table
+function Run:enqueue_monitor_hint(hint)
+    if self.cancelled or self.finalizing or type(hint) ~= "table" then return end
+    if #self.pending_monitor_hints >= 3 then return end
+    self.pending_monitor_hints[#self.pending_monitor_hints + 1] = hint
+end
+
+---@return table[]?
+function Run:drain_monitor_hints()
+    if #self.pending_monitor_hints == 0 then return nil end
+    local drained = self.pending_monitor_hints
+    self.pending_monitor_hints = {}
+    return drained
+end
+
 function Run:cancel()
     self.cancelled = true
     self.pending_question = nil
     self.pending_steers = {}
+    self.pending_monitor_hints = {}
     self.status_notice = ""
     self.waiting_summary = ""
+    local monitors = self.monitors
+    self.monitors = {}
+    for _, mon in pairs(monitors) do
+        if type(mon) == "table" and type(mon.stop) == "function" then
+            pcall(mon.stop, mon)
+        end
+    end
     local waiter = self.question_waiter
     self.question_waiter = nil
     local retry_waiter = self.retry_waiter

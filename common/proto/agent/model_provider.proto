@@ -47,6 +47,8 @@ message AgentModelProvider {
   repeated ApiModeOption supported_api_modes = 5;
   string subagent_model_id = 6;
   uint32 max_concurrent_requests = 7;
+  string monitor_model_id = 8;
+  string monitor_reasoning_effort = 9;
 }
 
 message AgentModelProviderGetReq {}
@@ -63,6 +65,8 @@ message AgentModelProviderSetReq {
   string permission_model_id = 4;
   string subagent_model_id = 5;
   uint32 max_concurrent_requests = 6;
+  string monitor_model_id = 7;
+  string monitor_reasoning_effort = 8;
 }
 message AgentModelProviderSetRes {
   int32 ret = 1;

@@ -296,11 +296,31 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
     assert(type(on_text_delta) == "function", "Agent 的文本回调必须是函数")
 
     local FilesHttp = require("agent.files_http")
+    local Monitor = require("agent.monitor")
     local Scheduler = require("agent.scheduler")
     local is_subagent = (self.options and self.options.prompt_mode == "subagent") or run.is_subagent == true
     if not is_subagent and not run.scheduler then
         run.scheduler = Scheduler:new(run, self.options)
     end
+    local _main_monitor <close> = (not is_subagent and run.owner) and Monitor.attach({
+        kind = "main",
+        title = "主对话任务",
+        run = run,
+        parent_run = run,
+        scheduler = run.scheduler,
+        session = run.owner,
+        templates = self.templates,
+        identity = run.identity or (run.owner.owner and run.owner.owner.identity),
+        snapshot_state = function()
+            return {
+                stage = run.stage,
+                waiting_user_question = run.pending_question ~= nil,
+                waiting_tasks = run.stage == "wait_tasks" or (run.scheduler and run.scheduler.wait_mode ~= nil),
+                current_tool = run.current_tool_name,
+                active_tasks_summary = run.scheduler and run.scheduler:active_tasks_brief() or "",
+            }
+        end,
+    }) or nil
     run.stage = "initialize_tools"
     if self.options and not self.tools then
         self.tools = require("agent.tools"):new(self.options, self.permission_llm_config)
@@ -405,6 +425,45 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
             run.context_tokens = self:estimate_context_tokens(messages)
         end
         return injected
+    end
+
+    local function inject_pending_monitor_hints()
+        if is_subagent or not run or run.cancelled or type(run.drain_monitor_hints) ~= "function" then
+            return false
+        end
+        local hints = run:drain_monitor_hints()
+        if not hints then return false end
+        for index, hint in ipairs(hints) do
+            local event = {
+                event_id = string.format("%s:mainmon:%d:%d", run.id or "run", os.time(), index),
+                task_id = "main",
+                kind = "main",
+                status = "running",
+                turn = 1,
+                title = "主对话任务",
+                output_path = "",
+                non_terminal = true,
+                trigger = hint.trigger or "periodic",
+                note = hint.note or "",
+                suggestion = hint.suggestion or "",
+                time = hint.time or (os.time() * 1000),
+            }
+            event.content = Scheduler.format_monitor_alert(event)
+            if run.owner and type(run.owner.commit_task_notification) == "function" then
+                run.stage = "save_task_notification"
+                run.owner:commit_task_notification(run, event)
+            end
+            messages[#messages + 1] = {
+                role = "user",
+                content = event.content,
+                source = "task_event",
+                _turn_run_id = run.id,
+            }
+            run.context_count = #messages
+        end
+        self.messages, self.project_loaded = messages, project_loaded
+        run.context_tokens = self:estimate_context_tokens(messages)
+        return true
     end
 
     local function current_trigger_tokens()
@@ -525,8 +584,9 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
         if run.cancelled then
             return nil, Run.error("llm_cancelled", "用户已取消生成")
         end
-        -- 检查点 2（轮中）：工具结果写完后、下一次主模型请求之前检查阈值。
+        -- 检查点 2（轮中）：工具结果写完后、下一次主模型请求之前检查阈值，并被动消费本步期间的主监控参考提示。
         if turn_has_response then
+            inject_pending_monitor_hints()
             step_compaction, cancel_err = check_proactive_compaction(nil)
             if cancel_err then return nil, cancel_err end
         end
@@ -698,6 +758,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
                         run.owner:ensure_turn_checkpoint(run)
                     end
                     run.stage = "execute_tool"
+                    run.current_tool_name = call.name
                     local record, result
                     if run.cancelled then
                         result = { ok = false, error = "任务已停止" }
@@ -705,6 +766,7 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
                         record = append_tool_record(call, tool_position, run)
                         result = self.tools:execute(call, context, run, record)
                     end
+                    run.current_tool_name = nil
                     commit_tool_result(call, record, result, run, messages, project_root)
                     step_tools[#step_tools + 1] = {
                         name = call.name,
@@ -726,12 +788,16 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
             end
             run.context_tokens = self:estimate_context_tokens(messages)
             self.messages, self.project_loaded = messages, project_loaded
+            local step_summary = {
+                step = step_count,
+                tools = step_tools,
+                at = os.time(),
+            }
+            if _main_monitor then
+                pcall(_main_monitor.on_step, _main_monitor, step_summary)
+            end
             if self.options and type(self.options.on_step_complete) == "function" then
-                pcall(self.options.on_step_complete, messages, step_count, {
-                    step = step_count,
-                    tools = step_tools,
-                    at = os.time(),
-                })
+                pcall(self.options.on_step_complete, messages, step_count, step_summary)
             end
             inject_pending_events_and_steers()
         end

@@ -64,6 +64,15 @@ function Schema.validate(config, loader)
     assert(tasks.max_background_commands <= tasks.max_active_tasks,
         "agent.tasks.max_background_commands 不能大于 agent.tasks.max_active_tasks")
     loader.integer_field(tasks.subagent_max_steps, "agent.tasks.subagent_max_steps", 0, 500)
+    assert(type(tasks.monitor_enabled) == "boolean", "agent.tasks.monitor_enabled 必须是布尔值")
+    loader.integer_field(tasks.monitor_command_silent_seconds, "agent.tasks.monitor_command_silent_seconds", 15, 600)
+    loader.integer_field(tasks.monitor_command_periodic_seconds, "agent.tasks.monitor_command_periodic_seconds", 60,
+        1800)
+    loader.integer_field(tasks.monitor_tool_periodic_seconds, "agent.tasks.monitor_tool_periodic_seconds", 30, 1800)
+    loader.integer_field(tasks.monitor_subagent_silent_seconds, "agent.tasks.monitor_subagent_silent_seconds", 30, 600)
+    loader.integer_field(tasks.monitor_subagent_periodic_seconds, "agent.tasks.monitor_subagent_periodic_seconds", 60,
+        1800)
+    loader.integer_field(tasks.monitor_main_periodic_seconds, "agent.tasks.monitor_main_periodic_seconds", 120, 3600)
     local llm = loader.table_field(agent.llm, "agent.llm")
     loader.integer_field(llm.request_timeout_ticks, "agent.llm.request_timeout_ticks", 1)
     loader.integer_field(llm.stream_idle_timeout_ms, "agent.llm.stream_idle_timeout_ms", 0, 600000)

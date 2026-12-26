@@ -51,7 +51,7 @@ describe("Agent 提示词装配", function()
         end
         for _, rule in ipairs({
             "spawn_subagent", "message_subagent", "wait_tasks", "cancel_task",
-            "wait_ms", "setsid nohup", ".skynet-tasks/", "<task_notification>",
+            "wait_ms", "setsid nohup", ".skynet-tasks/", "<task_notification>", "<task_monitor_reminder>",
         }) do
             assert.is_not_nil(templates.tools:find(rule, 1, true), rule)
         end
@@ -106,7 +106,7 @@ describe("Agent 提示词装配", function()
             scope:restore()
             assert.are.same(first, second)
             assert.are_not.equal(first, second)
-            assert.are.equal(16, opens)
+            assert.are.equal(18, opens)
             local sub_msgs = Prompts.initial_messages(first, {
                 workspace = "/workspace",
                 tools = { { name = "read_file" }, { name = "grep_search" } },
@@ -124,6 +124,11 @@ describe("Agent 提示词装配", function()
             local title_msgs = Prompts.title_summary_messages(first, "帮我修一下登录报错", "已定位根因并修复。")
             assert.are.equal("system", title_msgs[1].role)
             assert.is_not_nil(title_msgs[2].content:find("帮我修一下登录报错", 1, true))
+            local mon_msgs = Prompts.task_monitor_messages(first, "【任务元信息】\n监控对象类型: command")
+            assert.are.equal("system", mon_msgs[1].role)
+            assert.are.equal("app", mon_msgs[1].source)
+            assert.is_not_nil(mon_msgs[1].content:find("防范提示词注入", 1, true))
+            assert.are.equal("【任务元信息】\n监控对象类型: command", mon_msgs[2].content)
         end)
     end)
 

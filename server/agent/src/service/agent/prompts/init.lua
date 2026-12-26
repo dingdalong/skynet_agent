@@ -9,6 +9,7 @@ local Prompts = {}
 ---@field ai_review string?
 ---@field title_summary string?
 ---@field subagent string?
+---@field task_monitor string?
 
 ---@class agent.PromptFacts
 ---@field workspace string
@@ -33,6 +34,7 @@ function Prompts.load_templates()
     local templates = {}
     for _, name in ipairs({
         "base", "tools", "permissions", "permission_judge", "compaction", "ai_review", "title_summary", "subagent",
+        "task_monitor",
     }) do
         local path = "src/service/agent/prompts/templates/" .. name .. ".md"
         local file, open_error = io.open(path, "rb")
@@ -159,6 +161,17 @@ function Prompts.title_summary_messages(templates, user_text, assistant_text)
     return {
         { role = "system", source = "app", content = template(templates, "title_summary") },
         { role = "user",   source = "app", content = content },
+    }
+end
+
+---@param templates agent.PromptTemplates
+---@param evidence string
+---@return llm.Message[]
+function Prompts.task_monitor_messages(templates, evidence)
+    assert(type(evidence) == "string", "任务监控证据必须是字符串")
+    return {
+        { role = "system", source = "app", content = template(templates, "task_monitor") },
+        { role = "user",   source = "app", content = evidence },
     }
 end
 

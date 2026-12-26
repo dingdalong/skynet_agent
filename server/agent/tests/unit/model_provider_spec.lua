@@ -419,4 +419,52 @@ describe("Agent 多供应商模型服务", function()
         assert.equal(error_code.fail, conflict_res.ret)
         assert.same({ 4 }, synced_limits)
     end)
+
+    it("校验任务监控模型与任务监控思考深度（空串关闭思考、固定模型强校验档位、跟随会话允许任意合法档位、兼容旧文档）", function()
+        -- 1. 固定合法监控模型 + 支持的思考深度
+        local args = form()
+        args.providers[1].reasoning_efforts = { "low", "high" }
+        args.monitor_model_id = "deepseek/review"
+        args.monitor_reasoning_effort = "low"
+        local validated = assert(Provider.validate(args))
+        assert.equal("deepseek/review", validated.monitor_model_id)
+        assert.equal("low", validated.monitor_reasoning_effort)
+        local view = Provider.admin_view(validated)
+        assert.equal("deepseek/review", view.monitor_model_id)
+        assert.equal("low", view.monitor_reasoning_effort)
+
+        -- 2. 固定监控模型 + 空思考深度（关闭思考）合法；不支持该档位必须拒绝
+        args.monitor_reasoning_effort = ""
+        assert.is_truthy(Provider.validate(args))
+        args.monitor_reasoning_effort = "medium" -- deepseek 仅勾了 low/high
+        local bad_doc, bad_err = Provider.validate(args)
+        assert.is_nil(bad_doc)
+        assert.matches("不支持该思考深度", bad_err)
+
+        -- 3. 无效监控模型键或非法思考深度字符串必须拒绝
+        local bad_model = form()
+        bad_model.monitor_model_id = "deepseek/not-found"
+        assert.is_nil(Provider.validate(bad_model))
+        local bad_effort = form()
+        bad_effort.monitor_reasoning_effort = "ultra"
+        assert.is_nil(Provider.validate(bad_effort))
+
+        -- 4. 跟随会话模型（monitor_model_id == ""）允许保存任意合法思考深度档位（运行期按目标模型自动对齐）
+        local follow_args = form()
+        follow_args.providers[1].reasoning_efforts = {} -- 即使某供应商不支持思考，跟随会话也可配置期望档位
+        follow_args.monitor_model_id = ""
+        follow_args.monitor_reasoning_effort = "low"
+        local follow_doc = assert(Provider.validate(follow_args))
+        assert.equal("", follow_doc.monitor_model_id)
+        assert.equal("low", follow_doc.monitor_reasoning_effort)
+
+        -- 5. 旧文档缺少监控字段或 nil 配置时，admin_view 兼容返回空串（跟随会话 + 关闭思考）
+        assert.equal("", Provider.admin_view(nil).monitor_model_id)
+        assert.equal("", Provider.admin_view(nil).monitor_reasoning_effort)
+        local legacy = table.deep_copy(validated)
+        legacy.monitor_model_id = nil
+        legacy.monitor_reasoning_effort = nil
+        assert.equal("", Provider.admin_view(legacy).monitor_model_id)
+        assert.equal("", Provider.admin_view(legacy).monitor_reasoning_effort)
+    end)
 end)

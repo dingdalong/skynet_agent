@@ -25,7 +25,7 @@ end
 ---@param purpose string?
 ---@return "high"|"normal"
 function Limiter.priority_for_purpose(purpose)
-    if purpose == "subagent" then
+    if purpose == "subagent" or purpose == "monitor" then
         return "normal"
     end
     return "high"

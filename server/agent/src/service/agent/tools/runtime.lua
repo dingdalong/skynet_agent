@@ -275,6 +275,9 @@ function Runtime:_append(process, bytes)
     process.record.output = (process.record.output .. bytes):sub(-32768)
     process.record.output = text_bytes(process.record.output, true)
     process.record.truncated = process.truncated or #process.pending > 32768
+    if type(process.on_output) == "function" and type(bytes) == "string" and bytes ~= "" then
+        pcall(process.on_output, bytes)
+    end
     local now = skynet.now()
     if now - process.published_at >= 10 then
         process.published_at = now
@@ -823,6 +826,20 @@ function Runtime:run_shell(action, run, record)
         cwd = action.cwd,
     }
     local process = self:start(task, action.timeout, run, record)
+    local Monitor = require("agent.monitor")
+    local _tool_monitor <close> = Monitor.attach({
+        kind = "tool",
+        title = build_command_title(action),
+        run = run,
+        parent_run = run,
+        scheduler = run and run.scheduler or nil,
+        session = self.owner,
+        templates = self.prompt_templates,
+        identity = (run and run.identity) or self:actor(),
+        process = process,
+        initial_output = process.pending,
+    })
+    local _ = _tool_monitor
     self:wait_process(process)
     return self:_finish_sync_shell(action, process, record)
 end
@@ -878,6 +895,21 @@ function Runtime:run_shell_background(action, run, record)
             resumable = false,
             child_run = child_run,
         }, function(_scheduled_task, _child_run)
+            local Monitor = require("agent.monitor")
+            local _cmd_monitor <close> = Monitor.attach({
+                kind = "command",
+                task_id = task_id,
+                title = title,
+                run = _child_run,
+                parent_run = scheduler.run,
+                scheduler = scheduler,
+                session = self.owner,
+                templates = self.prompt_templates,
+                identity = _child_run.identity,
+                process = process,
+                initial_output = process.pending,
+            })
+            local _ = _cmd_monitor
             self:wait_process(process)
             local raw = process.pending or ""
             process.pending = ""
@@ -973,6 +1005,18 @@ function Runtime:browser(task, run, record)
     local process = self:start(task, timeout, run, internal)
     record.process_id = process.id
     self.browser_used = task.action ~= "close"
+    local Monitor = require("agent.monitor")
+    local _tool_monitor <close> = (task.action ~= "close") and Monitor.attach({
+        kind = "tool",
+        title = "browser:" .. tostring(task.action or ""),
+        run = run,
+        parent_run = run,
+        scheduler = run and run.scheduler or nil,
+        session = self.owner,
+        templates = self.prompt_templates,
+        identity = (run and run.identity) or self:actor(),
+    }) or nil
+    local _ = _tool_monitor
     while not process.done do skynet.sleep(1) end
     local raw = process.pending
     process.pending, process.record.output = "", ""

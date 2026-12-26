@@ -377,6 +377,28 @@ function AgentSession:subagent_model_id(model_id)
     return model_id
 end
 
+function AgentSession:monitor_model_id(model_id)
+    local provider = self.owner and self.owner.model_provider
+    local id = provider and provider.monitor_model_id
+    if id and id ~= "" and Provider.contains(provider, id) then return id end
+    return model_id
+end
+
+---解析任务监控壳所使用的模型与思考深度；monitor_reasoning_effort 为空时显式传 false 关闭思考（绝不回落默认 medium）。
+---@return llm.Config?
+function AgentSession:resolve_monitor_llm()
+    local provider = self.owner and self.owner.model_provider
+    if not provider then return nil end
+    local target_model_id = self:monitor_model_id(self.model_id)
+    if not Provider.contains(provider, target_model_id) then return nil end
+    local raw_effort = type(provider.monitor_reasoning_effort) == "string" and provider.monitor_reasoning_effort or ""
+    local effort_arg = raw_effort ~= "" and raw_effort or false
+    local cfg = Provider.resolve(provider, target_model_id, effort_arg)
+    cfg.request_timeout_ticks = 1500
+    cfg.stream_idle_timeout_ms = 0
+    return cfg
+end
+
 ---在当前会话的保留历史中查找指定 task_id 的最新有效记录（自动遵循回退与分叉截断）。
 ---@param task_id string
 ---@return table?
@@ -942,6 +964,7 @@ function AgentSession:commit_task_notification(run, event)
         turn = event.turn,
         title = event.title,
         output_path = event.output_path,
+        non_terminal = event.non_terminal == true or nil,
         content = event.content,
         time = event.time or now_ms(),
     })
