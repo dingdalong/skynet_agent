@@ -66,7 +66,7 @@ local function delta(request, value)
     event(request, { type = "response.output_text.delta", delta = value })
 end
 
-local function complete(request, model)
+local function complete(request, model, output)
     event(request, {
         type = "response.completed",
         response = {
@@ -74,11 +74,56 @@ local function complete(request, model)
             status = "completed",
             model = model,
             usage = { input_tokens = 2048, input_tokens_details = { cached_tokens = 1024 }, output_tokens = 20 },
-            output = cjson.empty_array,
+            output = output or cjson.empty_array,
         },
     })
     assert(socket.write(request.id, "0\r\n\r\n"))
     request.completed = true
+end
+
+local function has_user_prompt(input, needle)
+    for _, message in ipairs(input or {}) do
+        if message.role == "user" and text(message) == needle then
+            return true
+        end
+    end
+    return false
+end
+
+local function has_call_output(input, call_id)
+    for _, message in ipairs(input or {}) do
+        if message.type == "function_call_output" and message.call_id == call_id then
+            return true
+        end
+    end
+    return false
+end
+
+local function find_task_id_by_title(input, title_needle)
+    for _, message in ipairs(input or {}) do
+        if message.role == "user" then
+            local content = text(message)
+            if content:find("<task_notification", 1, true) and content:find(title_needle, 1, true) then
+                local tid = content:match('task_id="([^"]+)"')
+                if tid then return tid end
+            end
+        end
+    end
+    return nil
+end
+
+local function has_task_notification(input, status_needle, turn_needle)
+    for _, message in ipairs(input or {}) do
+        if message.role == "user" then
+            local content = text(message)
+            if content:find("<task_notification", 1, true)
+                and (not status_needle or content:find('status="' .. status_needle .. '"', 1, true))
+                and (not turn_needle or content:find('turn="' .. tostring(turn_needle) .. '"', 1, true)) then
+                return true
+            end
+        end
+    end
+    return false
 end
 
 function FakeModel:_finish(request)
@@ -126,9 +171,82 @@ function FakeModel:_stream(request, payload)
             return true
         end
     end
-    if prompt == "[e2e:stall]" then
+    if prompt == "[e2e:stall]" or prompt == "[e2e:subagent-stall]" then
         delta(request, "E2E 等待")
         return false
+    end
+    if prompt == "[e2e:subagent-work]" then
+        skynet.sleep(35)
+        local answer = "子任务契约结论：OK"
+        delta(request, answer)
+        complete(request, payload.model)
+        return true
+    end
+    if prompt == "[e2e:subagent-followup]" then
+        skynet.sleep(10)
+        local answer = "子任务追问结论：OK2"
+        delta(request, answer)
+        complete(request, payload.model)
+        return true
+    end
+    if has_user_prompt(payload.input, "[e2e:task-flow]") and not prompt:find("<conversation_excerpt>", 1, true) then
+        if not has_call_output(payload.input, "call-e2e-sub-ok") then
+            complete(request, payload.model, {
+                {
+                    type = "function_call",
+                    call_id = "call-e2e-sub-ok",
+                    name = "spawn_subagent",
+                    arguments = cjson.encode({
+                        title = "正常子任务",
+                        prompt = "[e2e:subagent-work]",
+                    }),
+                    status = "completed",
+                },
+                {
+                    type = "function_call",
+                    call_id = "call-e2e-sub-cancel",
+                    name = "spawn_subagent",
+                    arguments = cjson.encode({
+                        title = "待取消子任务",
+                        prompt = "[e2e:subagent-stall]",
+                    }),
+                    status = "completed",
+                },
+            })
+            return true
+        end
+        if has_task_notification(payload.input, "completed", 2) then
+            local answer = "全链路协作任务完成"
+            delta(request, answer)
+            complete(request, payload.model)
+            return true
+        end
+        local ok_tid = find_task_id_by_title(payload.input, "正常子任务")
+        if ok_tid and not has_call_output(payload.input, "call-e2e-sub-followup") then
+            complete(request, payload.model, {
+                {
+                    type = "function_call",
+                    call_id = "call-e2e-sub-followup",
+                    name = "message_subagent",
+                    arguments = cjson.encode({
+                        task_id = ok_tid,
+                        prompt = "[e2e:subagent-followup]",
+                    }),
+                    status = "completed",
+                },
+            })
+            return true
+        end
+        if has_call_output(payload.input, "call-e2e-sub-followup") then
+            local answer = "已派发追问，等待完成。"
+            delta(request, answer)
+            complete(request, payload.model)
+            return true
+        end
+        local answer = "已派发两个子任务，等待完成。"
+        delta(request, answer)
+        complete(request, payload.model)
+        return true
     end
     if prompt == "[e2e:slow]" then
         delta(request, "E2E ")

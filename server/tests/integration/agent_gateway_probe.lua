@@ -192,6 +192,103 @@ local function phase1_flow(login, fixture_admin)
     admin:close()
 end
 
+local function task_events_flow(login)
+    local client, _, username = login()
+    local other = login()
+    local project = client:cloud_project()
+    local ack = client:request("AgentChatReq", {
+        cloud_project = project,
+        text = "[e2e:task-flow]",
+    })
+    support.equal(ack.ret, 1)
+    local session_id = ack.chat_session.session.id
+    local main_run_id = ack.chat_session.session.run_id
+    assert(main_run_id ~= "", "缺少主轮次 run_id")
+
+    local cancel_tid, ok_tid
+    local saw_waiting = false
+    client:wait_for(function(event)
+        if event.name == "AgentTaskUpdatedNtf" and event.payload.session_id == session_id then
+            local task = event.payload.task
+            assert(task and task.run_id == main_run_id,
+                "任务通知必须携带主 Run ID，实际=" .. tostring(task and task.run_id))
+            if task.title == "待取消子任务" and task.status == "running" then
+                cancel_tid = task.id
+            elseif task.title == "正常子任务" and task.status == "running" then
+                ok_tid = task.id
+            end
+        elseif event.name == "AgentSessionUpdatedNtf"
+            and event.payload.chat_session
+            and event.payload.chat_session.session.id == session_id then
+            local ws = event.payload.chat_session.session.waiting_summary or ""
+            if ws:find("等待", 1, true) then
+                saw_waiting = true
+            end
+        end
+        return cancel_tid ~= nil and ok_tid ~= nil and saw_waiting
+    end, 1500)
+
+    -- 跨用户隔离：其他用户不得取消此任务
+    assert(other:request("AgentTaskCancelReq", {
+        session_id = session_id,
+        run_id = main_run_id,
+        task_id = cancel_tid,
+    }).ret ~= 1, "其他用户不得取消他人协作任务")
+
+    -- 单任务精准取消：仅取消待取消子任务，不影响正常子任务与后续追问
+    support.equal(client:request("AgentTaskCancelReq", {
+        session_id = session_id,
+        run_id = main_run_id,
+        task_id = cancel_tid,
+    }).ret, 1)
+
+    local final_session = client:wait_run(main_run_id, 2000)
+    support.equal(last(final_session).status, enum.message_status.completed)
+    assert(
+        (last(final_session).content or ""):find("全链路协作任务完成", 1, true) ~= nil,
+        "最终回答缺少汇总文本，实际=" .. tostring(last(final_session).content)
+    )
+    support.equal(final_session.waiting_summary or "", "", "主轮次完成后应清空 waiting_summary")
+
+    -- 确认另一用户快照隔离，不包含当前用户的协作会话
+    local other_snap = other:request("AgentSnapshotReq", {}).snapshot
+    for _, peer_chat in ipairs((other_snap and other_snap.chat_sessions) or {}) do
+        assert(peer_chat.session.id ~= session_id, "其他用户快照不得泄漏协作会话")
+    end
+
+    local hist = client:history(session_id)
+    local cards = last(hist).tasks or {}
+    assert(#cards == 3, "应包含 3 张任务卡片（正常 t1、取消 t1、追问 t2），实际=" .. tostring(#cards))
+    local saw_ok_t1, saw_cancel_t1, saw_ok_t2 = false, false, false
+    for _, card in ipairs(cards) do
+        support.equal(card.run_id, main_run_id)
+        if card.id == ok_tid and card.turn_count == 1 then
+            support.equal(card.status, "completed")
+            support.equal(card.resumable, true)
+            saw_ok_t1 = true
+        elseif card.id == cancel_tid and card.turn_count == 1 then
+            support.equal(card.status, "cancelled")
+            saw_cancel_t1 = true
+        elseif card.id == ok_tid and card.turn_count == 2 then
+            support.equal(card.status, "completed")
+            support.equal(card.resumable, true)
+            saw_ok_t2 = true
+        end
+    end
+    assert(saw_ok_t1 and saw_cancel_t1 and saw_ok_t2, "任务卡片状态或轮次不完整")
+
+    -- 断连重连恢复验证：重启连接后历史卡片依然归一主 Run ID
+    client:close()
+    local restored = login(username)
+    local restored_hist = restored:history(session_id)
+    support.equal(#(last(restored_hist).tasks or {}), 3)
+    for _, card in ipairs(last(restored_hist).tasks or {}) do
+        support.equal(card.run_id, main_run_id)
+    end
+    restored:close()
+    other:close()
+end
+
 local function multi_user_flow(login)
     local a, snapshot, username = login()
     local b, b_snapshot = login(username)
@@ -969,6 +1066,7 @@ function M.run(config)
         persistent_auth_flow(connect, config.gateway_url, config.user_password)
         chat_flow(login, config.app_log)
         phase1_flow(login, fixture_admin)
+        task_events_flow(login)
         multi_user_flow(login)
         project_flow(login)
         storage_flow(login, fixture_admin)

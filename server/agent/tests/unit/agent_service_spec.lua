@@ -1497,4 +1497,361 @@ describe("Agent 应用服务、会话与持久化", function()
         assert.is_true(fitted_bytes <= 192 * 1024)
         assert.is_true(#protobuf.encode("skynet.agent.v1.ChatMessage", fitted) <= 192 * 1024)
     end)
+
+    it("真实 Scheduler -> Session 发布链与跨端共享契约夹具 agent_task_events.json 严格一致", function()
+        local hash = require("helper.hash")
+        local orig_time = os.time
+        local fixed_sec = 1700000000
+        local gen_seq = 0
+        local ready_queue = {}
+        local waiting_set = {}
+        local published = {}
+
+        local function pump()
+            local guard = 0
+            while #ready_queue > 0 do
+                guard = guard + 1
+                assert(guard < 200, "contract pump loop exceeded")
+                local co = table.remove(ready_queue, 1)
+                if coroutine.status(co) == "suspended" then
+                    local ok_r, err_r = coroutine.resume(co)
+                    assert(ok_r, tostring(err_r))
+                end
+            end
+        end
+
+        local function to_hex(bytes)
+            return (bytes:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+        end
+
+        local function from_hex(hex_str)
+            return (hex_str:gsub("%x%x", function(b) return string.char(tonumber(b, 16)) end))
+        end
+
+        local contract_scope = Scope.new({
+            ["agent.session"] = false,
+            ["agent.scheduler"] = false,
+            ["agent.run"] = false,
+            ["agent.tools"] = false,
+            ["agent.agent"] = { new = function() return { close = function() end, estimate_context_tokens = function() return 100 end } end },
+            ["agent.persistence"] = { append = function() end },
+            ["agent.projects"] = {
+                cloud = function()
+                    return "/tmp/ws/proj",
+                        { id = "p-c", cloud_project = "契约项目", storage_key = string.rep("d", 32) }
+                end
+            },
+            ["agent.workspace"] = { binding = function() return { directory = "u/proj", project_id = "p-c" } end },
+            ["agent.skills"] = { load_project = function() return {} end, merge = function() return {} end },
+            ["helper.protobuf"] = { attach = function() end, encode = protobuf.encode },
+            ["skynet.queue"] = function() return function(fn, ...) return fn(...) end end,
+            ["skynet.crypt"] = {
+                randomkey = function()
+                    gen_seq = gen_seq + 1
+                    return string.format("%08x", gen_seq)
+                end,
+                hexencode = function(v) return v end,
+            },
+            ["etc.cfg"] = {
+                agent = {
+                    llm = { request_timeout_ticks = 100, default_context_window = 128000 },
+                    tools = { workspace_root = "/tmp/ws" },
+                    permission = {},
+                    max_message_length = 20000,
+                    session_title_length = 24,
+                    tasks = { max_active_tasks = 5, max_background_commands = 3 },
+                },
+            },
+            skynet = {
+                now = function() return fixed_sec * 100 end,
+                timeout = function() end,
+                genid = function()
+                    gen_seq = gen_seq + 1
+                    return gen_seq
+                end,
+                fork = function(fn)
+                    local co = coroutine.create(fn)
+                    ready_queue[#ready_queue + 1] = co
+                    return co
+                end,
+                wait = function(co)
+                    co = co or coroutine.running()
+                    waiting_set[co] = true
+                    coroutine.yield("wait")
+                end,
+                wakeup = function(co)
+                    if waiting_set[co] then
+                        waiting_set[co] = nil
+                        ready_queue[#ready_queue + 1] = co
+                    end
+                end,
+            },
+            log = { info = function() end, failure = function() end },
+        })
+        os.time = function() return fixed_sec end
+
+        local ok_run, run_err = pcall(function()
+            local Session = require("agent.session")
+            local Scheduler = require("agent.scheduler")
+            local Run = require("agent.run")
+            local app_owner = {
+                identity = { user_id = "u-contract", username = "alice" },
+                model_provider = {
+                    revision = "rev-c",
+                    default_model_id = "p1/m1",
+                    providers = {
+                        {
+                            id = "p1",
+                            name = "P1",
+                            api_mode = "openai_responses",
+                            base_url = "http://localhost",
+                            api_key = "k",
+                            models = { { id = "m1", name = "M1", context_window = 128000 } },
+                        },
+                    },
+                },
+                sessions = {},
+                pending_runs = {},
+                publish = function(_, name, body)
+                    local full_name = "skynet.agent.v1." .. name
+                    local encoded = protobuf.encode(full_name, body)
+                    local payload_bytes = string.pack(">I4", hash.fnv1a32(full_name)) .. encoded
+                    published[#published + 1] = {
+                        name = name,
+                        kind = 3,
+                        body_hex = to_hex(payload_bytes),
+                        decoded = protobuf.decode(full_name, encoded),
+                    }
+                end,
+            }
+            local sess = Session:new(app_owner, "p1/m1", "sess-contract-1", "契约项目", "")
+            sess.title = "契约验证会话"
+            sess.updated_at = fixed_sec * 1000
+            sess.revision = 0
+            app_owner.sessions[sess.id] = sess
+
+            local run = Run:new()
+            run.id = "run-contract-1"
+            run.owner = sess
+            run.session_id = sess.id
+            run.identity = app_owner.identity
+            local user_msg = {
+                id = "msg-contract-u1",
+                role = 1,
+                content = "并行分析并验证契约",
+                created_at = fixed_sec * 1000,
+                status = enum.message_status.completed,
+            }
+            local assistant_msg = {
+                id = "msg-contract-a1",
+                role = 2,
+                content = "",
+                created_at = fixed_sec * 1000,
+                status = enum.message_status.streaming,
+                run_id = run.id,
+                reasoning = {},
+                tool_calls = {},
+                replies = {},
+                compactions = {},
+                steers = {},
+                tasks = {},
+            }
+            sess.messages = { user_msg, assistant_msg }
+            run.user_message = user_msg
+            run.assistant = assistant_msg
+            run.message_id = assistant_msg.id
+            sess.run = run
+            local sched = Scheduler:new(run)
+            run.scheduler = sched
+
+            local step_records = {}
+            local function capture_latest(step_name)
+                local last_pub = assert(published[#published], "missing published event for " .. step_name)
+                step_records[#step_records + 1] = {
+                    step = step_name,
+                    name = last_pub.name,
+                    kind = last_pub.kind,
+                    body_hex = last_pub.body_hex,
+                    decoded = last_pub.decoded,
+                }
+            end
+
+            -- 1. 初始运行中快照（rev 1）
+            sess:_publish()
+            capture_latest("session_start")
+
+            -- 2. 真实 Scheduler:launch 启动子智能体（rev 2）
+            local sub1_gate, sub1_task_obj
+            local t_sub1 = assert(sched:launch({
+                id = "sub-1-aaaa1111",
+                kind = enum.task_kind.subagent,
+                title = "分析调度器",
+                turn_count = 1,
+                output_path = "",
+                resumable = false,
+                position = 1,
+            }, function(task_obj)
+                sub1_task_obj = task_obj
+                sub1_gate = coroutine.running()
+                waiting_set[sub1_gate] = true
+                coroutine.yield("sub1_hold")
+                return {
+                    status = enum.task_status.completed,
+                    output_path = ".skynet-tasks/sess-contract-1/sub-1-aaaa1111-t1.md",
+                    summary = "第一轮分析完成",
+                    resumable = true,
+                }
+            end))
+            assert.are.equal("sub-1-aaaa1111", t_sub1.id)
+            capture_latest("launch_subagent")
+
+            -- 3. 真实 Scheduler:launch 启动后台命令（rev 3）
+            local cmd2_gate
+            assert(sched:launch({
+                id = "cmd-2-bbbb2222",
+                kind = enum.task_kind.command,
+                title = "运行后台测试",
+                turn_count = 1,
+                output_path = ".skynet-tasks/sess-contract-1/cmd-2-bbbb2222.log",
+                resumable = false,
+                position = 2,
+            }, function(_, child_run)
+                cmd2_gate = coroutine.running()
+                child_run.executions["cmd-2"] = {
+                    terminate = function()
+                        if waiting_set[cmd2_gate] then
+                            waiting_set[cmd2_gate] = nil
+                            ready_queue[#ready_queue + 1] = cmd2_gate
+                        end
+                    end,
+                }
+                waiting_set[cmd2_gate] = true
+                coroutine.yield("cmd2_hold")
+                return {
+                    status = enum.task_status.cancelled,
+                    output_path = ".skynet-tasks/sess-contract-1/cmd-2-bbbb2222.log",
+                    exit_code = 137,
+                }
+            end))
+            capture_latest("launch_command")
+            pump()
+
+            -- 4. 真实 Scheduler:sleep_until_event 进入等待并推送 waiting_summary（rev 4）
+            local sleeper = coroutine.create(function()
+                sched:sleep_until_event()
+            end)
+            ready_queue[#ready_queue + 1] = sleeper
+            pump()
+            capture_latest("enter_wait")
+
+            -- 5. 首次落盘断点，发布 resumable=true 增量通知（rev 5）
+            fixed_sec = fixed_sec + 1
+            sub1_task_obj.resumable = true
+            sched:_publish_task(sub1_task_obj)
+            capture_latest("checkpoint_resumable")
+
+            -- 6. 运行中插话排队（rev 6）并唤醒 sleep_until_event 清空 waiting_summary（rev 7）
+            fixed_sec = fixed_sec + 1
+            local steer_res = sess:send_message({ text = "顺便核对边界" })
+            assert.are.equal(error_code.succ, steer_res.ret)
+            capture_latest("steer_enqueued")
+            pump()
+            capture_latest("exit_wait_after_steer")
+
+            -- 7. 精准单停后台命令（不影响子智能体，rev 8）
+            fixed_sec = fixed_sec + 1
+            local cancel_res = sess:cancel_task({ run_id = run.id, task_id = "cmd-2-bbbb2222" })
+            assert.are.equal(error_code.succ, cancel_res.ret)
+            pump()
+            capture_latest("cancel_command")
+
+            -- 8. 子智能体第 1 轮完成（rev 9）
+            fixed_sec = fixed_sec + 1
+            waiting_set[sub1_gate] = nil
+            ready_queue[#ready_queue + 1] = sub1_gate
+            pump()
+            capture_latest("subagent_turn1_done")
+
+            -- 9. 同主 Run 内追问子智能体第 2 轮（rev 10）
+            fixed_sec = fixed_sec + 1
+            local sub1_t2_gate
+            assert(sched:launch({
+                id = "sub-1-aaaa1111",
+                kind = enum.task_kind.subagent,
+                title = "分析调度器（追问）",
+                turn_count = 2,
+                output_path = "",
+                resumable = false,
+                position = 3,
+            }, function()
+                sub1_t2_gate = coroutine.running()
+                waiting_set[sub1_t2_gate] = true
+                coroutine.yield("sub1_t2_hold")
+                return {
+                    status = enum.task_status.completed,
+                    output_path = ".skynet-tasks/sess-contract-1/sub-1-aaaa1111-t2.md",
+                    summary = "追问分析完成",
+                    resumable = true,
+                }
+            end))
+            capture_latest("subagent_turn2_running")
+            pump()
+
+            -- 10. 断线重连快照（rev 10，AgentSessionHistoryRes，kind=2）
+            local hist_res = sess:history(0)
+            local hist_full = "skynet.agent.v1.AgentSessionHistoryRes"
+            local hist_encoded = protobuf.encode(hist_full, hist_res)
+            step_records[#step_records + 1] = {
+                step = "reconnect_history",
+                name = "AgentSessionHistoryRes",
+                kind = 2,
+                body_hex = to_hex(string.pack(">I4", hash.fnv1a32(hist_full)) .. hist_encoded),
+                decoded = protobuf.decode(hist_full, hist_encoded),
+            }
+
+            -- 11. 子智能体第 2 轮完成（rev 11）
+            fixed_sec = fixed_sec + 1
+            waiting_set[sub1_t2_gate] = nil
+            ready_queue[#ready_queue + 1] = sub1_t2_gate
+            pump()
+            capture_latest("subagent_turn2_done")
+
+            -- 12. 主轮次完成收尾（rev 12）
+            fixed_sec = fixed_sec + 1
+            assistant_msg.status = enum.message_status.completed
+            assistant_msg.content = "已汇总两轮子智能体结论"
+            run.pending_steers = {}
+            run.waiting_summary = ""
+            sess.run = nil
+            sess.updated_at = fixed_sec * 1000
+            sess:_publish()
+            capture_latest("turn_finished")
+
+            local fixture_path = "../../common/proto/testdata/agent_task_events.json"
+            local f = assert(io.open(fixture_path, "rb"), "缺少共享契约夹具 " .. fixture_path)
+            local raw_fixture = f:read("*a")
+            f:close()
+            assert.is_string(raw_fixture)
+            local fixture = cjson.decode(raw_fixture)
+            assert.is_table(fixture)
+            assert.are.equal(#fixture.steps, #step_records)
+            for idx, expected_step in ipairs(fixture.steps) do
+                local actual = step_records[idx]
+                assert.are.equal(expected_step.step, actual.step)
+                assert.are.equal(expected_step.name, actual.name)
+                assert.are.equal(expected_step.kind, actual.kind)
+                local raw_bytes = from_hex(expected_step.body_hex)
+                local expected_hash = string.unpack(">I4", raw_bytes:sub(1, 4))
+                local full_name = "skynet.agent.v1." .. expected_step.name
+                assert.are.equal(hash.fnv1a32(full_name), expected_hash)
+                local expected_decoded = protobuf.decode(full_name, raw_bytes:sub(5))
+                -- 按解码后的业务字段核对，不依赖 protobuf 字段编码顺序。
+                assert.are.same(expected_decoded, actual.decoded)
+            end
+        end)
+
+        os.time = orig_time
+        contract_scope:restore()
+        assert(ok_run, tostring(run_err))
+    end)
 end)

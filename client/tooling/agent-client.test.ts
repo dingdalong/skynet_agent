@@ -3697,4 +3697,195 @@ describe("Agent actor", () => {
             }),
         ).toBe("p1/m1");
     });
+
+    it("consumes shared server-generated agent_task_events.json binary fixture end-to-end and rejects child run_id mutation", () => {
+        const taskFixture = JSON.parse(
+            readFileSync(
+                new URL(
+                    "../../common/proto/testdata/agent_task_events.json",
+                    import.meta.url,
+                ),
+                "utf8",
+            ),
+        ) as {
+            session_id: string;
+            message_id: string;
+            run_id: string;
+            steps: {
+                step: string;
+                name: string;
+                kind: number;
+                body_hex: string;
+            }[];
+        };
+
+        const byStep = new Map(taskFixture.steps.map((s) => [s.step, s]));
+        const pushNtf = (client: Client, stepName: string) => {
+            const item = byStep.get(stepName);
+            expect(item).toBeTruthy();
+            const data = frame(item!.body_hex);
+            client.command("$gateway", {
+                kind: "notification",
+                app: "agent",
+                data,
+            });
+        };
+
+        const sid = taskFixture.session_id;
+        const client = new Client();
+        const stubSession: ChatSession = {
+            ...session(0, 1),
+            cloud_project: "契约项目",
+            model_id: "p1/m1",
+            session: {
+                ...session(0, 1).session,
+                id: sid,
+                title: "契约验证会话",
+                revision: 0,
+                run_id: "",
+                messages: [],
+            },
+        };
+        client.login([stubSession]);
+        client.state.selectedId = sid;
+
+        // 1. 初始运行态快照 -> 2. 启动子智能体 -> 3. 启动后台命令 -> 4. 休眠等待
+        pushNtf(client, "session_start");
+        pushNtf(client, "launch_subagent");
+        pushNtf(client, "launch_command");
+        pushNtf(client, "enter_wait");
+        expect(client.state.syncing).toBe(false);
+        expect(client.pending("AgentSnapshotReq")).toBeUndefined();
+        expect(activeTasks(client.state.sessions[sid])).toHaveLength(2);
+        expect(
+            activeTasks(client.state.sessions[sid]).every(
+                (t) => t.run_id === taskFixture.run_id,
+            ),
+        ).toBe(true);
+        expect(waitingSummary(client.state.sessions[sid])).toContain(
+            "等待 2 个任务",
+        );
+
+        // 5. 首次断点落盘 -> resumable 变为 true
+        pushNtf(client, "checkpoint_resumable");
+        expect(
+            activeTasks(client.state.sessions[sid]).find(
+                (t) => t.id === "sub-1-aaaa1111",
+            )?.resumable,
+        ).toBe(true);
+
+        // 6. 插话排队 -> 唤醒等待并清空 waiting_summary
+        pushNtf(client, "steer_enqueued");
+        expect(client.state.sessions[sid].session.pending_steers).toHaveLength(
+            1,
+        );
+        pushNtf(client, "exit_wait_after_steer");
+        expect(waitingSummary(client.state.sessions[sid])).toBe("");
+
+        // 7. 客户端发起单任务取消 cmd-2 -> 收到 cmd-2 取消终态，sub-1 不受影响
+        client.command("task.cancel", {
+            session_id: sid,
+            run_id: taskFixture.run_id,
+            task_id: "cmd-2-bbbb2222",
+        });
+        const cancelReq = client.pending("AgentTaskCancelReq")!;
+        expect(cancelReq).toBeTruthy();
+        client.resource("AgentTaskCancelRes", { ret: 1 }, cancelReq);
+        expect(isCancellingTask(client.state, sid, "cmd-2-bbbb2222")).toBe(
+            true,
+        );
+        pushNtf(client, "cancel_command");
+        expect(isCancellingTask(client.state, sid, "cmd-2-bbbb2222")).toBe(
+            false,
+        );
+        expect(
+            activeTasks(client.state.sessions[sid]).map((t) => t.id),
+        ).toEqual(["sub-1-aaaa1111"]);
+
+        // 8. sub-1 第 1 轮完成 -> 9. sub-1 第 2 轮追问开始
+        pushNtf(client, "subagent_turn1_done");
+        expect(activeTasks(client.state.sessions[sid])).toHaveLength(0);
+        pushNtf(client, "subagent_turn2_running");
+        expect(activeTasks(client.state.sessions[sid])).toHaveLength(1);
+        expect(activeTasks(client.state.sessions[sid])[0].turn_count).toBe(2);
+        expect(client.state.syncing).toBe(false);
+
+        // 10. 模拟断线重连，通过服务端同一夹具中的 reconnect_history 二进制帧恢复完整状态
+        client.command("$gateway", { kind: "status", status: "offline" });
+        client.command("$gateway", { kind: "status", status: "online" });
+        const snapReq = client.pending("AgentSnapshotReq")!;
+        client.resource(
+            "AgentSnapshotRes",
+            {
+                ret: 1,
+                snapshot: client.snapshot([
+                    {
+                        ...stubSession,
+                        session: { ...stubSession.session, revision: 10 },
+                    },
+                ]),
+            },
+            snapReq,
+        );
+        const histReq = client.pending("AgentSessionHistoryReq")!;
+        expect(histReq).toBeTruthy();
+        const reconnectItem = byStep.get("reconnect_history")!;
+        client.effect(histReq, {
+            kind: 2,
+            data: frame(reconnectItem.body_hex),
+        });
+        expect(client.state.sessions[sid].session.revision).toBe(10);
+        expect(
+            client.state.sessions[sid].session.messages[1].tasks,
+        ).toHaveLength(3);
+        expect(activeTasks(client.state.sessions[sid])).toHaveLength(1);
+
+        // 11. 追问完成 -> 12. 主轮次完成收尾（全程无多余 AgentSnapshotReq）
+        pushNtf(client, "subagent_turn2_done");
+        pushNtf(client, "turn_finished");
+        expect(client.state.syncing).toBe(false);
+        expect(client.pending("AgentSnapshotReq")).toBeUndefined();
+        expect(client.state.sessions[sid].session.run_id).toBe("");
+        expect(waitingSummary(client.state.sessions[sid])).toBe("");
+        const finalCards =
+            client.state.sessions[sid].session.messages[1].tasks ?? [];
+        expect(finalCards).toHaveLength(3);
+        expect(finalCards.every((c) => c.run_id === taskFixture.run_id)).toBe(
+            true,
+        );
+
+        // 13. 负面变异校验：若服务端泄漏子 Run ID（run:task:...），客户端必须立即拒绝并触发 resync
+        const mutatedClient = new Client();
+        mutatedClient.login([stubSession]);
+        mutatedClient.state.selectedId = sid;
+        pushNtf(mutatedClient, "session_start");
+        const decodedLaunch = decodeBody(
+            "agent",
+            3,
+            frame(byStep.get("launch_subagent")!.body_hex),
+        );
+        const mutatedTask = {
+            ...(decodedLaunch.body.task as Record<string, unknown>),
+            run_id: `${taskFixture.run_id}:task:sub-1-aaaa1111`,
+        };
+        mutatedClient.resource("AgentTaskUpdatedNtf", {
+            ...decodedLaunch.body,
+            task: mutatedTask,
+        });
+        expect(mutatedClient.state.syncing).toBe(true);
+        expect(mutatedClient.pending("AgentSnapshotReq")).toBeTruthy();
+
+        // 14. 跨会话隔离：其他会话的任务通知不得污染当前选中会话
+        const isoClient = new Client();
+        const otherStub: ChatSession = {
+            ...stubSession,
+            session: { ...stubSession.session, id: "sess-other" },
+        };
+        isoClient.login([stubSession, otherStub]);
+        isoClient.state.selectedId = "sess-other";
+        pushNtf(isoClient, "launch_subagent");
+        expect(isoClient.state.sessions["sess-other"].session.messages).toEqual(
+            [],
+        );
+    });
 });

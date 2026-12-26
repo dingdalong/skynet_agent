@@ -107,6 +107,7 @@ COPY --from=build /tmp/git-sandbox /usr/local/libexec/git-sandbox
 COPY --from=build /opt/skynet/server/agent/luaclib/agent_tls.so ./luaclib/
 COPY common/proto/common.proto ../../common/proto/
 COPY common/proto/agent ../../common/proto/agent
+COPY common/proto/testdata/agent_task_events.json ../../common/proto/testdata/agent_task_events.json
 COPY server/agent/etc ./etc
 COPY server/agent/src ./src
 COPY server/agent/deploy ./deploy

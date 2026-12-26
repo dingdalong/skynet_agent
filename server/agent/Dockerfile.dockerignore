@@ -3,6 +3,7 @@
 !common/native/**
 !common/proto/common.proto
 !common/proto/agent/**
+!common/proto/testdata/agent_task_events.json
 **/.git
 **/.git/**
 **/*.o
