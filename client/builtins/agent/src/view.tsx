@@ -1244,7 +1244,11 @@ function Agent() {
                                     }}
                                     className="agent-chat"
                                     aria-label="消息记录"
-                                    density={wide ? "spacious" : "compact"}
+                                    density={
+                                        wide && !shortViewport
+                                            ? "spacious"
+                                            : "compact"
+                                    }
                                     scrollButton={
                                         shortViewport ? null : undefined
                                     }

@@ -1,7 +1,9 @@
 import { execFileSync } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { transform } from "esbuild";
 import { clientRoot, tsconfigPaths } from "./app-aliases.mjs";
 import { packageApp } from "./build-apps.mjs";
@@ -65,7 +67,11 @@ function validOrigin(origin) {
     }
 }
 
-async function validateManifest(clientDir, { strict = false } = {}) {
+export function formatStoreReadinessHint(readiness) {
+    return `提示：当前尚未补齐正式上架必填资料（测试槽可先部署跑通后再补齐）：${readiness.missing.join("、")}`;
+}
+
+export async function validateManifest(clientDir, { strict = false } = {}) {
     const raw = await readFile(path.join(clientDir, "manifest.json"), "utf8");
     const manifest = JSON.parse(raw);
     if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
@@ -330,9 +336,7 @@ async function cmdCheck(args) {
         strict: release,
     });
     if (!release && !storeResult.readiness.ready) {
-        console.log(
-            `提示：当前尚未补齐正式上架必填资料（测试槽可先部署跑通后再补齐）：${storeResult.readiness.missing.join("、")}`,
-        );
+        console.log(formatStoreReadinessHint(storeResult.readiness));
     }
     if (protoDir && mainSchema) {
         await syncProtocol(clientDir, protoDir, mainSchema);
@@ -407,20 +411,34 @@ async function cmdBuild(args) {
     );
 }
 
-const [command, ...rest] = process.argv.slice(2);
-switch (command) {
-    case "init":
-        await cmdInit(rest);
-        break;
-    case "check":
-        await cmdCheck(rest);
-        break;
-    case "build":
-        await cmdBuild(rest);
-        break;
-    default:
-        console.error(
-            "用法: skynet-client-toolchain <init|check|build> [参数...]",
+function isDirectExecution() {
+    if (!process.argv[1]) return false;
+    try {
+        return (
+            realpathSync(process.argv[1]) ===
+            realpathSync(fileURLToPath(import.meta.url))
         );
-        process.exit(2);
+    } catch {
+        return false;
+    }
+}
+
+if (isDirectExecution()) {
+    const [command, ...rest] = process.argv.slice(2);
+    switch (command) {
+        case "init":
+            await cmdInit(rest);
+            break;
+        case "check":
+            await cmdCheck(rest);
+            break;
+        case "build":
+            await cmdBuild(rest);
+            break;
+        default:
+            console.error(
+                "用法: skynet-client-toolchain <init|check|build> [参数...]",
+            );
+            process.exit(2);
+    }
 }

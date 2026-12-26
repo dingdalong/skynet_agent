@@ -6,6 +6,10 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 import {
+    formatStoreReadinessHint,
+    validateManifest,
+} from "./client-toolchain.mjs";
+import {
     checkReleaseReadiness,
     ICON_MAX_BYTES,
     inspectImageBuffer,
@@ -14,6 +18,7 @@ import {
     validateScreenshotBuffer,
     validateStoreManifest,
 } from "./store-assets.mjs";
+import { TEST_TIMEOUTS } from "./web-test-support.mjs";
 
 const clientDirRoot = fileURLToPath(new URL("../", import.meta.url));
 const execFileAsync = promisify(execFile);
@@ -229,93 +234,100 @@ describe("store-assets image and manifest validation", () => {
         }
     });
 
-    it("scaffolds store structure, packs declared store assets into .skapp files, and enforces --release", async () => {
-        const work = await mkdtemp(
-            path.join(tmpdir(), "skynet-toolchain-store-"),
-        );
-        const srcDir = path.join(work, "client");
-        const outDir = path.join(work, "out.skapp");
-        const toolchain = path.join(
-            clientDirRoot,
-            "tooling/client-toolchain.mjs",
-        );
-        try {
-            await execFileAsync(process.execPath, [
-                toolchain,
-                "init",
-                "demo-notes",
-                "演示便签",
-                srcDir,
-            ]);
-            // 常规 check 允许测试槽暂缺展示资料并给出提醒
-            const { stdout: devOut } = await execFileAsync(
-                process.execPath,
-                [toolchain, "check", srcDir],
-                { encoding: "utf8" },
+    it(
+        "scaffolds store structure, packs declared store assets into .skapp files, and enforces --release",
+        async () => {
+            const work = await mkdtemp(
+                path.join(tmpdir(), "skynet-toolchain-store-"),
             );
-            expect(devOut).toContain("提示：当前尚未补齐正式上架必填资料");
-
-            // --release 模式直接拦截缺项
-            await expect(
-                execFileAsync(process.execPath, [
+            const srcDir = path.join(work, "client");
+            const outDir = path.join(work, "out.skapp");
+            const toolchain = path.join(
+                clientDirRoot,
+                "tooling/client-toolchain.mjs",
+            );
+            try {
+                await execFileAsync(process.execPath, [
                     toolchain,
-                    "check",
-                    "--release",
+                    "init",
+                    "demo-notes",
+                    "演示便签",
                     srcDir,
-                ]),
-            ).rejects.toThrow();
+                ]);
+                // 常规模式允许测试槽暂缺展示资料并给出提醒（直接调 validateManifest 避免重复触发整包构建）
+                const devCheck = await validateManifest(srcDir, {
+                    strict: false,
+                });
+                expect(devCheck.storeResult.readiness.ready).toBe(false);
+                expect(
+                    formatStoreReadinessHint(devCheck.storeResult.readiness),
+                ).toContain("提示：当前尚未补齐正式上架必填资料");
 
-            // 补齐 6 项正式资料后 --release 与 build 均通过，且未声明杂项不进入 .skapp
-            await writeFile(
-                path.join(srcDir, "store/icon.png"),
-                makePng(512, 512),
-            );
-            await writeFile(
-                path.join(srcDir, "store/screenshots/01.png"),
-                makePng(1280, 800),
-            );
-            await writeFile(
-                path.join(srcDir, "store/unused-draft.txt"),
-                "ignored",
-            );
-            const manifestPath = path.join(srcDir, "manifest.json");
-            const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-            manifest.description = "轻量云端便签，支持多端同步与检索。";
-            manifest.store = {
-                category: "productivity",
-                introduction:
-                    "记录灵感与待办事项，自动云端同步并在桌面与移动端随时查阅。",
-                releaseNotes: "首次发布：支持创建、编辑和检索便签。",
-                icon: "store/icon.png",
-                screenshots: ["store/screenshots/01.png"],
-            };
-            await writeFile(
-                manifestPath,
-                `${JSON.stringify(manifest, null, 2)}\n`,
-            );
+                // --release 模式在 CLI 入口直接拦截缺项（在 tsc/build 之前快速失败）
+                await expect(
+                    execFileAsync(process.execPath, [
+                        toolchain,
+                        "check",
+                        "--release",
+                        srcDir,
+                    ]),
+                ).rejects.toThrow();
 
-            await execFileAsync(process.execPath, [
-                toolchain,
-                "check",
-                "--release",
-                srcDir,
-            ]);
-            await execFileAsync(process.execPath, [
-                toolchain,
-                "build",
-                srcDir,
-                outDir,
-            ]);
-            const packed = JSON.parse(
-                await readFile(path.join(outDir, "manifest.json"), "utf8"),
-            );
-            expect(packed.files["store/icon.png"]).toMatch(/^[0-9a-f]{64}$/);
-            expect(packed.files["store/screenshots/01.png"]).toMatch(
-                /^[0-9a-f]{64}$/,
-            );
-            expect(packed.files["store/unused-draft.txt"]).toBeUndefined();
-        } finally {
-            await rm(work, { recursive: true, force: true });
-        }
-    }, 30_000);
+                // 补齐 6 项正式资料后 --release 校验与真实 build 均通过，且未声明杂项不进入 .skapp
+                await writeFile(
+                    path.join(srcDir, "store/icon.png"),
+                    makePng(512, 512),
+                );
+                await writeFile(
+                    path.join(srcDir, "store/screenshots/01.png"),
+                    makePng(1280, 800),
+                );
+                await writeFile(
+                    path.join(srcDir, "store/unused-draft.txt"),
+                    "ignored",
+                );
+                const manifestPath = path.join(srcDir, "manifest.json");
+                const manifest = JSON.parse(
+                    await readFile(manifestPath, "utf8"),
+                );
+                manifest.description = "轻量云端便签，支持多端同步与检索。";
+                manifest.store = {
+                    category: "productivity",
+                    introduction:
+                        "记录灵感与待办事项，自动云端同步并在桌面与移动端随时查阅。",
+                    releaseNotes: "首次发布：支持创建、编辑和检索便签。",
+                    icon: "store/icon.png",
+                    screenshots: ["store/screenshots/01.png"],
+                };
+                await writeFile(
+                    manifestPath,
+                    `${JSON.stringify(manifest, null, 2)}\n`,
+                );
+
+                const strictCheck = await validateManifest(srcDir, {
+                    strict: true,
+                });
+                expect(strictCheck.storeResult.readiness.ready).toBe(true);
+                await execFileAsync(process.execPath, [
+                    toolchain,
+                    "build",
+                    srcDir,
+                    outDir,
+                ]);
+                const packed = JSON.parse(
+                    await readFile(path.join(outDir, "manifest.json"), "utf8"),
+                );
+                expect(packed.files["store/icon.png"]).toMatch(
+                    /^[0-9a-f]{64}$/,
+                );
+                expect(packed.files["store/screenshots/01.png"]).toMatch(
+                    /^[0-9a-f]{64}$/,
+                );
+                expect(packed.files["store/unused-draft.txt"]).toBeUndefined();
+            } finally {
+                await rm(work, { recursive: true, force: true });
+            }
+        },
+        TEST_TIMEOUTS.sync,
+    );
 });

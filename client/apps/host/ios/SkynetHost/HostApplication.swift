@@ -160,9 +160,17 @@ private final class WorkspaceController: UIViewController {
     override var preferredStatusBarStyle: UIStatusBarStyle {
         lightStatus ? .lightContent : .darkContent
     }
+    private var effectiveSafeAreaInsets: UIEdgeInsets {
+        var insets = view.safeAreaInsets
+        if content.frame.height > 0 {
+            let bottomOccluded = max(0, view.bounds.maxY - content.frame.maxY)
+            insets.bottom = max(0, insets.bottom - bottomOccluded)
+        }
+        return insets
+    }
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
-        (content as? WorkspaceHost)?.updateSafeAreaInsets(view.safeAreaInsets)
+        (content as? WorkspaceHost)?.updateSafeAreaInsets(effectiveSafeAreaInsets)
     }
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
@@ -170,7 +178,7 @@ private final class WorkspaceController: UIViewController {
         CATransaction.setDisableActions(true)
         chrome.frame = view.bounds
         CATransaction.commit()
-        (content as? WorkspaceHost)?.updateSafeAreaInsets(view.safeAreaInsets)
+        (content as? WorkspaceHost)?.updateSafeAreaInsets(effectiveSafeAreaInsets)
     }
     func updateChrome(_ colors: [String], lightContent: Bool) {
         let colors = colors.count == 1 ? colors + colors : colors

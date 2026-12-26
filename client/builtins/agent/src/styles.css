@@ -218,6 +218,11 @@
         display: none;
     }
 }
+@media (max-height: 160px) {
+    .agent-composer[data-density="compact"] > div:has(#agent-message) {
+        --_chat-composer-padding: var(--spacing-1-5);
+    }
+}
 
 /* ============================================================================
    Stage 3C: macOS 27 Agent Reading Rhythm, Calm Project Context & Composer

@@ -2157,29 +2157,80 @@ final class MobileHostTests: XCTestCase {
         if !isPad, let scene = hostWindow.windowScene {
             let portraitWidth = Int(round(min(hostWindow.bounds.width, hostWindow.bounds.height)))
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
-            try await eventually("Did not rotate to landscape", timeout: 8) {
+            try await eventually("Did not rotate to landscape") {
                 hostWindow.bounds.width > hostWindow.bounds.height
             }
-            await displayFrame()
-            try await waitForWeb(web, "innerWidth > \(portraitWidth) && innerWidth > innerHeight")
+            var stableLandscapeFrames = 0
+            var lastLandscapeBounds = CGSize.zero
+            try await waitUntil(
+                timeout: TestTimeouts.standard,
+                pollInterval: .milliseconds(30),
+                description: "Agent WebKit did not settle in landscape",
+                diagnostics: {
+                    let webDiag =
+                        (try? await web.evaluateJavaScript(
+                            "`inner=${innerWidth}x${innerHeight} vv=${Math.round(visualViewport?.width ?? 0)}x${Math.round(visualViewport?.height ?? 0)} projectBar=${document.querySelector('[data-agent-project-bar=\"true\"]') !== null}`"
+                        )) as? String ?? "unknown"
+                    return
+                        "host=\(Int(round(hostWindow.bounds.width)))x\(Int(round(hostWindow.bounds.height))) web=\(Int(round(web.bounds.width)))x\(Int(round(web.bounds.height))) \(webDiag)"
+                },
+                condition: {
+                    let bounds = web.bounds.size
+                    let targetWidth = Int(round(bounds.width))
+                    let targetHeight = Int(round(bounds.height))
+                    let ready =
+                        targetWidth > portraitWidth
+                        && targetWidth > targetHeight
+                        && targetHeight > 0
+                        && abs(bounds.width - lastLandscapeBounds.width) < 1
+                        && abs(bounds.height - lastLandscapeBounds.height) < 1
+                        && (try? await web.evaluateJavaScript(
+                            """
+                            Math.abs(innerWidth - \(targetWidth)) <= 1
+                                && Math.abs(innerHeight - \(targetHeight)) <= 1
+                                && (innerHeight > 240 || document.querySelector('[data-agent-project-bar="true"]') === null)
+                            """
+                        )) as? Bool == true
+                    lastLandscapeBounds = bounds
+                    if ready {
+                        stableLandscapeFrames += 1
+                        if stableLandscapeFrames >= 3 { return true }
+                    } else {
+                        stableLandscapeFrames = 0
+                    }
+                    await self.displayFrame()
+                    return false
+                }
+            )
             let landCheck =
                 try await web.evaluateJavaScript(
                     """
                     (() => {
                         const r = document.querySelector('.agent-composer')?.getBoundingClientRect();
+                        const chat = document.querySelector('.agent-chat')?.getBoundingClientRect();
+                        const bar = document.querySelector('[data-agent-project-bar="true"]')?.getBoundingClientRect();
+                        const vv = window.visualViewport;
                         return {
                             overflow: document.documentElement.scrollWidth > innerWidth + 1,
                             composerVisible: Boolean(r && r.bottom <= innerHeight + 2),
                             draft: document.querySelector('#agent-message [contenteditable]')?.textContent ?? '',
+                            detail: `inner=${innerWidth}x${innerHeight} scrollW=${document.documentElement.scrollWidth} vv=${Math.round(vv?.width ?? 0)}x${Math.round(vv?.height ?? 0)} chat=${Math.round(chat?.top ?? -1)}..${Math.round(chat?.bottom ?? -1)} bar=${Math.round(bar?.height ?? 0)} composer=${Math.round(r?.top ?? -1)}..${Math.round(r?.bottom ?? -1)} h=${Math.round(r?.height ?? 0)} focused=${document.activeElement?.matches('#agent-message [contenteditable]') === true}`,
                         };
                     })()
                     """) as? [String: Any]
-            XCTAssertEqual(landCheck?["overflow"] as? Bool, false)
-            XCTAssertEqual(landCheck?["composerVisible"] as? Bool, true)
-            XCTAssertEqual(landCheck?["draft"] as? String, "往返保留草稿")
+            let landDetail = landCheck?["detail"] as? String ?? ""
+            XCTAssertEqual(
+                landCheck?["overflow"] as? Bool, false,
+                "Landscape Agent must not horizontally overflow: \(landDetail)")
+            XCTAssertEqual(
+                landCheck?["composerVisible"] as? Bool, true,
+                "Landscape Agent composer must fit within viewport above keyboard: \(landDetail)")
+            XCTAssertEqual(
+                landCheck?["draft"] as? String, "往返保留草稿",
+                "Landscape rotation must retain composer draft: \(landDetail)")
             await saveSettledSnap("4d-03-landscape")
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
-            try await eventually("Did not rotate back to portrait", timeout: 8) {
+            try await eventually("Did not rotate back to portrait") {
                 hostWindow.bounds.height > hostWindow.bounds.width
             }
             await displayFrame()
