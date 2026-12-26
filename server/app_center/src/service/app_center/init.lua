@@ -70,6 +70,7 @@ function Center:ctor()
     self.platform_syncing = {}
     self.building_apps = {}
     self.ai_review_running = {}
+    self.ai_review_errors = {}
     self.gitea_platform = nil
     self.gitea_override = nil
     self.gitea_pull_secret_synced = false
@@ -139,10 +140,11 @@ function Center:_load_gitea_admin_override()
         "platform_settings",
         { _id = InfraConfig.GITEA_CREDS_DOC_ID }
     )
+    assert(code == error_code.succ, "读取外部 Gitea 管理员凭据配置失败")
     local effective, source = InfraConfig.merge_gitea_credentials(
         base_gitea,
         center_cfg.deploy_mode,
-        code == error_code.succ and doc or nil
+        doc
     )
     self.gitea_override = source == "database" and effective or nil
     self.gitea_credential_source = source
@@ -222,27 +224,31 @@ function Center:_save_gitea_platform_state(state)
     local doc = table.deep_copy(state)
     doc._id = "gitea_platform"
     local code, existing = rpc.call_timeout(180, ".database", "find_one", "platform_settings", { _id = "gitea_platform" })
-    if code == error_code.succ and existing ~= nil then
-        rpc.call_timeout(180, ".database", "replace_one", "platform_settings", { _id = "gitea_platform" }, doc)
+    assert(code == error_code.succ, "读取 Gitea 平台归属状态失败")
+    local wcode
+    if existing ~= nil then
+        wcode = rpc.call_timeout(180, ".database", "replace_one", "platform_settings", { _id = "gitea_platform" }, doc)
     else
-        rpc.call_timeout(180, ".database", "insert", "platform_settings", doc)
+        wcode = rpc.call_timeout(180, ".database", "insert", "platform_settings", doc)
     end
+    assert(wcode == error_code.succ, "保存 Gitea 平台归属状态失败")
 end
 
 function Center:_ensure_gitea_platform()
     if config.app_center and config.app_center.deploy_mode == "external-local" and self.gitea_override == nil then
-        pcall(self._load_gitea_admin_override, self)
+        self:_load_gitea_admin_override()
     end
     local gitea_cfg = self:_gitea_config()
     if not gitea_cfg then
         return false
     end
     local code, saved = rpc.call_timeout(180, ".database", "find_one", "platform_settings", { _id = "gitea_platform" })
-    local existing = (code == error_code.succ and type(saved) == "table") and saved or nil
+    assert(code == error_code.succ, "读取 Gitea 平台归属状态失败，拒绝在归属未知状态下重建机器人")
+    local existing = type(saved) == "table" and saved or nil
     local inst = self:_gitea_instance_hash()
     local state = GiteaClient.ensure_platform_bots(gitea_cfg, inst, existing, {
         on_progress = function(partial)
-            pcall(self._save_gitea_platform_state, self, partial)
+            self:_save_gitea_platform_state(partial)
         end,
     })
     self:_save_gitea_platform_state(state)
@@ -679,7 +685,6 @@ function Center:_reconcile_all()
     local ids = table.copy(self.uncertain)
     for id in pairs(self.documents) do ids[id] = true end
     for id in pairs(self.test_apps) do ids[id] = true end
-    local gitea_ready = self:_gitea_config() == nil or self.gitea_pull_secret_synced == true
     for id in pairs(ids) do
         local doc = self.documents[id]
         local retired = doc ~= nil and doc.removed == true
@@ -688,8 +693,7 @@ function Center:_reconcile_all()
             and self.test_apps[id] == nil
             and not self.uncertain[id]
         local awaiting_platform_sync = self.platform_syncing[id] and not (doc and doc.removed)
-        local awaiting_gitea = (not gitea_ready) and not is_configured_platform_app(id)
-        if not retired and not self.reconciling[id] and not awaiting_platform_sync and not awaiting_gitea then
+        if not retired and not self.reconciling[id] and not awaiting_platform_sync then
             self.reconciling[id] = true
             skynet.fork(function()
                 local ok, err = pcall(AppCatalog.lock(self, id), self._reconcile, self, id)
@@ -1608,6 +1612,7 @@ function Center:platform_save_ai_review(_, caller_app_id, caller_key, args)
     if res.ret ~= error_code.succ then
         return { ok = false, error = res.error and res.error.message or "保存 AI 审查报告失败" }
     end
+    self.ai_review_errors[app_id] = nil
     return {
         ok = true,
         app_id = app_id,
@@ -1616,8 +1621,25 @@ function Center:platform_save_ai_review(_, caller_app_id, caller_key, args)
     }
 end
 
-local function build_test_slot_view(slot_doc, test_app, ai_review_running)
+local function build_test_slot_view(slot_doc, test_app, ai_review_running, ai_review_error)
     if type(slot_doc) ~= "table" then return nil end
+    local effective_review = slot_doc.ai_review
+    if not ai_review_running
+        and type(ai_review_error) == "table"
+        and ai_review_error.image_id == slot_doc.image_id
+        and ai_review_error.commit_sha == slot_doc.commit_sha
+        and (type(effective_review) ~= "table" or effective_review.status ~= "completed") then
+        effective_review = {
+            status = "failed",
+            error = ai_review_error.error,
+            image_id = slot_doc.image_id,
+            commit_sha = slot_doc.commit_sha,
+            reviewed_name = ai_review_error.reviewed_name or slot_doc.name,
+            reviewed_at = ai_review_error.reviewed_at,
+            review_mode = ai_review_error.review_mode,
+            base_commit_sha = ai_review_error.base_commit_sha,
+        }
+    end
     return {
         image = slot_doc.image,
         image_id = slot_doc.image_id,
@@ -1629,7 +1651,7 @@ local function build_test_slot_view(slot_doc, test_app, ai_review_running)
         client = slot_doc.client,
         deploy = slot_doc.deploy,
         updated_by = slot_doc.updated_by,
-        ai_review = slot_doc.ai_review,
+        ai_review = effective_review,
         ai_review_running = ai_review_running == true,
     }
 end
@@ -1744,7 +1766,12 @@ function Center:_catalog_page(identity, after)
                             approved = approved,
                             pending = doc.pending,
                             pending_create = doc.pending_create,
-                            test_slot = build_test_slot_view(doc.test_slot, test_app, self.ai_review_running[id]),
+                            test_slot = build_test_slot_view(
+                                doc.test_slot,
+                                test_app,
+                                self.ai_review_running[id],
+                                self.ai_review_errors[id]
+                            ),
                             test_quota = AppCatalog.effective_test_quota(doc),
                             pending_test_quota = doc.pending_test_quota,
                             last = doc.last,
@@ -1987,7 +2014,8 @@ function Center:handle_request(identity, name, args)
             or type(agent_app.key) ~= "string" or agent_app.key == "" then
             return failure("内置 Agent 尚未在线，请稍后再试", true)
         end
-        -- 审查运行态仅存进程内存、绝不存库也不经 AppCenterChangedNtf 广播，前端复用权限过滤后的服务页轮询读取结果。
+        -- 审查运行态与瞬时基础设施错误均仅存进程内存、绝不存库也不经 AppCenterChangedNtf 广播，前端复用权限过滤后的服务页轮询读取结果。
+        self.ai_review_errors[app_id] = nil
         self.ai_review_running[app_id] = true
         skynet.fork(function()
             local _guard <close> = setmetatable({}, {
@@ -1999,7 +2027,17 @@ function Center:handle_request(identity, name, args)
             local code, res = self:_call_ai_reviewer(snap)
             if code ~= error_code.succ or type(res) ~= "table" or res.ok ~= true or type(res.report) ~= "table" then
                 local detail = type(res) == "table" and tostring(res.error or "") or tostring(res or code)
+                if detail == "" then detail = "触发 AI 审查失败，请稍后重试" end
                 log.failure("app_center", "run_ai_review app=" .. app_id, detail)
+                self.ai_review_errors[app_id] = {
+                    image_id = snap.image_id,
+                    commit_sha = snap.commit_sha,
+                    reviewed_name = snap.reviewed_name,
+                    error = detail,
+                    reviewed_at = os.time(),
+                    review_mode = snap.base_commit_sha and "incremental" or "full",
+                    base_commit_sha = snap.base_commit_sha,
+                }
                 return
             end
             local saved = self:_manage(app_id, function(center, id)
@@ -2012,8 +2050,19 @@ function Center:handle_request(identity, name, args)
                 return { ret = error_code.succ }
             end)
             if saved.ret ~= error_code.succ then
-                log.failure("app_center", "save_ai_review app=" .. app_id,
-                    tostring(saved.error and saved.error.message or "保存失败"))
+                local save_err = tostring(saved.error and saved.error.message or "保存审查结果失败")
+                log.failure("app_center", "save_ai_review app=" .. app_id, save_err)
+                self.ai_review_errors[app_id] = {
+                    image_id = snap.image_id,
+                    commit_sha = snap.commit_sha,
+                    reviewed_name = snap.reviewed_name,
+                    error = save_err,
+                    reviewed_at = os.time(),
+                    review_mode = snap.base_commit_sha and "incremental" or "full",
+                    base_commit_sha = snap.base_commit_sha,
+                }
+            else
+                self.ai_review_errors[app_id] = nil
             end
         end)
         return { ret = error_code.succ, status = "reviewing" }

@@ -200,12 +200,21 @@ describe("gitea_client 组织隔离、三类机器人归属核对、受保护 ma
                     return true, { status = 204, body = "" }
                 end
 
-                -- Packages
+                -- Packages（支持按 page & limit 真实分页）
                 local pkg_org = path:match("^/api/v1/packages/([^/?]+)%?")
                 if pkg_org and method == "GET" then
+                    local all = {}
+                    for k, p in pairs(state.packages) do
+                        if p.org == pkg_org then all[#all + 1] = { key = k, pkg = p } end
+                    end
+                    table.sort(all, function(a, b) return a.key < b.key end)
+                    local page = tonumber(path:match("[?&]page=(%d+)")) or 1
+                    local limit = tonumber(path:match("[?&]limit=(%d+)")) or 50
+                    local start_idx = (page - 1) * limit + 1
+                    local end_idx = math.min(#all, page * limit)
                     local list = {}
-                    for _, p in pairs(state.packages) do
-                        if p.org == pkg_org then list[#list + 1] = p end
+                    for i = start_idx, end_idx do
+                        list[#list + 1] = all[i].pkg
                     end
                     return true, { status = 200, json = list }
                 end
@@ -333,5 +342,32 @@ describe("gitea_client 组织隔离、三类机器人归属核对、受保护 ma
         assert.is_nil(state.packages["skynet-apps/notes:build-2"])
         assert.is_nil(state.repos["skynet-apps/notes"])
         assert.is_nil(state.users[git_repo.bot_username])
+    end)
+
+    it("下架清理 OCI 镜像包时跨页扫描，短名应用不会被第 1 页同名片段包挤掉", function()
+        local state, http = new_fake_gitea()
+        local inst = GiteaClient.instance_hash("skynet-agent", "skynet-agent-core")
+        local git_repo = GiteaClient.provision_app_repo(cfg, "app", inst, nil, { http = http })
+        -- 造 55 个字典序排在 app 之前且含子串 app 的包（填满第 1 页 50 条），再放目标包 z/app 落在第 2 页
+        for i = 1, 55 do
+            local other = string.format("a-%02d-app", i)
+            state.packages["skynet-apps/" .. other .. ":v1"] = {
+                org = "skynet-apps",
+                type = "container",
+                name = other,
+                version = "v1",
+            }
+        end
+        state.packages["skynet-apps/app:build-target"] = {
+            org = "skynet-apps",
+            type = "container",
+            name = "app",
+            version = "build-target",
+        }
+        GiteaClient.remove_app_resources(cfg, git_repo, { http = http })
+        assert.is_nil(state.packages["skynet-apps/app:build-target"])
+        -- 绝不误删其他应用的镜像包
+        assert.is_table(state.packages["skynet-apps/a-01-app:v1"])
+        assert.is_table(state.packages["skynet-apps/a-55-app:v1"])
     end)
 end)

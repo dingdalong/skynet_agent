@@ -111,6 +111,17 @@ function AppRepo.execute(action, runtime, run, record)
     local bundle_sandbox_rel = ".skynet-tasks/" .. bundle_filename
     local bundle_project_rel = tasks_rel_dir .. "/" .. bundle_filename
 
+    if args.action == "pull" then
+        -- 必须在向工作区写入 .skynet-tasks 临时 bundle 之前校验工作区干净，否则未忽略 .skynet-tasks/ 的仓库必判脏。
+        local status_res = runtime:run_argv({ "git", "status", "--porcelain" }, cwd, timeout_ms, run)
+        if status_res.exit_code ~= 0 or trim(status_res.output) ~= "" then
+            local msg = "拉取前工作区存在未提交改动或非 Git 目录，请先提交或清理工作区后再执行 pull"
+            record.status = "failed"
+            record.error = msg
+            return { ok = false, error = msg }
+        end
+    end
+
     local ok_mkdir, mkdir_err = filesystem.mkdir_in_root(project_root, app_rel_dir, ".skynet-tasks", { exist_ok = true })
     assert(ok_mkdir, "无法准备仓库同步临时目录: " .. tostring(mkdir_err or ""))
     local bundle_cleanup <close> = setmetatable({}, {
@@ -178,13 +189,6 @@ function AppRepo.execute(action, runtime, run, record)
                 return { ok = false, error = msg }
             end
         else
-            local status_res = runtime:run_argv({ "git", "status", "--porcelain" }, cwd, timeout_ms, run)
-            if status_res.exit_code ~= 0 or trim(status_res.output) ~= "" then
-                local msg = "拉取前工作区存在未提交改动或非 Git 目录，请先提交或清理工作区后再执行 pull"
-                record.status = "failed"
-                record.error = msg
-                return { ok = false, error = msg }
-            end
             local script = table.concat({
                 "set -eu",
                 "git -c protocol.file.allow=never bundle unbundle " .. bundle_sandbox_rel .. " >/dev/null",

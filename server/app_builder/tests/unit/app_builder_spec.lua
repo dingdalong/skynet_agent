@@ -397,5 +397,22 @@ describe("App Builder 封闭构建器与共享源码白名单", function()
         local busy_res = builder:build_from_git({}, "cluster-secret", base_req, { skynet = false })
         assert.is_false(busy_res.ok)
         assert.is_true(busy_res.busy)
+
+        -- 6. 总时长预算耗尽时在推镜前中止，绝不推送孤儿镜像
+        builder.active_builds = 0
+        local fake_clock = 0
+        local orig_compile = builder.compile_fn
+        local push_before = #push_calls
+        builder.compile_fn = function(...)
+            fake_clock = 185000
+            return orig_compile(...)
+        end
+        local timeout_res = builder:build_from_git({}, "cluster-secret", base_req, {
+            skynet = false,
+            now_ms = function() return fake_clock end,
+        })
+        assert.is_false(timeout_res.ok)
+        assert.matches("构建总耗时已达上限", timeout_res.error, 1, true)
+        assert.are.equal(push_before, #push_calls)
     end)
 end)

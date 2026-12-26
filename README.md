@@ -26,9 +26,11 @@ make install
 
 ### 3. 启动服务端
 
-首次部署时，`./server/start.sh` 会在 `<project>-core` Namespace 中自动生成高熵随机 MongoDB `root` 密码 Secret（`skynet-mongo-root`）与集群共享密钥 Secret（`skynet-cluster-key`，已存在时不覆盖），App Center、Gateway、App Builder 与 MongoDB 统一经只读挂载读取，无需手动配置密码环境变量。`Agent` 已通过 `APP_CENTER_PLATFORM_APPS` 声明为平台应用，启动时由 App Center 自动登记并批准上线。
+推荐使用宿主机一次性本地网页向导 `./server/setup-ui.sh`（仅监听 `127.0.0.1`）选择全套内置模式（`local`）或外部依赖模式（`external-local`）并完成引导部署；也可直接运行 `./server/start.sh` 以默认内置模式启动。首次部署时会在 `<project>-core` Namespace 中按“已存在不覆盖”原则自动生成 `skynet-cluster-key`、`skynet-mongo-config` 与 `skynet-gitea-admin` Secret，由 App Center、Gateway、App Builder 与内置 MongoDB/Gitea 统一只读挂载读取，无需手动配置密码环境变量。`Agent` 已通过 `APP_CENTER_PLATFORM_APPS` 声明为平台应用，启动时由 App Center 自动登记并批准上线。
 
 ```bash
+./server/setup-ui.sh   # 推荐：本地网页向导选择内置或外部依赖模式并部署
+# 或直接以默认内置模式启动：
 ./server/start.sh
 ```
 

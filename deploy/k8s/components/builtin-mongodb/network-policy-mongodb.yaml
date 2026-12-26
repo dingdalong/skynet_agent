@@ -17,6 +17,9 @@ spec:
               - key: skynet.io/component
                 operator: In
                 values: ["gateway", "app-center"]
+        - podSelector:
+            matchLabels:
+              skynet.io/setup-probe: "true"
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: skynet-agent-apps

@@ -507,7 +507,17 @@ export function evaluateRerunGuard({
     confirmManualMigration = false,
 }) {
     const diff = computeConfigDiff(existing, target, coreNs);
-    if (!existing || !existing.initialized) {
+    const inspectUncertain = Boolean(
+        existing?.hasAnyConfig && existing?.inspectFailed,
+    );
+    const effectiveInitialized = Boolean(
+        existing?.initialized || inspectUncertain,
+    );
+    const effectiveBusinessAppCount = inspectUncertain
+        ? Math.max(1, Number(existing?.businessAppCount ?? 0))
+        : Number(existing?.businessAppCount ?? 0);
+
+    if (!existing || !effectiveInitialized) {
         return { allowed: true, needsConfirmation: false, diff };
     }
 
@@ -523,7 +533,9 @@ export function evaluateRerunGuard({
                 allowed: false,
                 code: "MONGO_PROBE_REQUIRED",
                 diff,
-                error: "已初始化平台变更配置前，必须先通过目标 MongoDB 连接与权限探测",
+                error: inspectUncertain
+                    ? "检测到集群存在既有配置但无法连上旧数据库核对现状（已按已初始化保守拦截），请先通过目标 MongoDB 连接与权限探测"
+                    : "已初始化平台变更配置前，必须先通过目标 MongoDB 连接与权限探测",
             };
         }
         if (!mongoProbe.hasBootstrap || !mongoProbe.hasSuperAdmin) {
@@ -536,8 +548,8 @@ export function evaluateRerunGuard({
         }
     }
 
-    // 规则 2：已有未下架业务应用时，保持 Gitea Registry 完整逻辑地址（含端口）与组织名不变
-    if ((existing.businessAppCount ?? 0) > 0) {
+    // 规则 2：已有未下架业务应用（或无法探测旧库现状时保守假定存在）时，保持 Gitea Registry 完整逻辑地址（含端口）与组织名不变
+    if (effectiveBusinessAppCount > 0) {
         const targetReg = normalizeRegistryHost(
             target.deployMode === "local"
                 ? `gitea.${coreNs}.svc:3000`
@@ -552,7 +564,9 @@ export function evaluateRerunGuard({
                 allowed: false,
                 code: "GITEA_IDENTITY_LOCKED",
                 diff,
-                error: `当前集群存在 ${existing.businessAppCount} 个未下架业务应用，禁止修改 Gitea OCI 镜像仓完整逻辑地址（当前：${oldReg}，目标：${targetReg}）或专属组织名（当前：${oldOrg}，目标：${targetOrg}）`,
+                error: inspectUncertain
+                    ? `存在既有配置但无法确认旧数据库中的业务应用状态（保守按已有应用拦截），禁止修改 Gitea OCI 镜像仓完整逻辑地址（当前：${oldReg}，目标：${targetReg}）或专属组织名（当前：${oldOrg}，目标：${targetOrg}）`
+                    : `当前集群存在 ${effectiveBusinessAppCount} 个未下架业务应用，禁止修改 Gitea OCI 镜像仓完整逻辑地址（当前：${oldReg}，目标：${targetReg}）或专属组织名（当前：${oldOrg}，目标：${targetOrg}）`,
             };
         }
     }

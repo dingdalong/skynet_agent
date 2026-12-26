@@ -214,7 +214,7 @@ describe("infra_config & super_admin infrastructure RPC", function()
             },
             ["etc.cfg"] = fake_cfg,
             ["platform.nodes"] = { key = function() return string.rep("a", 64) end },
-            ["network.protocol"] = { new = function() return {} end },
+            ["network.protocol"] = { new = function() return { encode_body = function() return "x" end } end },
             ["app_center.deployment"] = {},
             ["app_center.app_catalog"] = {},
             ["app_environment"] = {},
@@ -295,5 +295,173 @@ describe("infra_config & super_admin infrastructure RPC", function()
         }, super_id)
         assert.are.equal(error_code.fail, local_save.ret)
         assert.is_truthy(local_save.error.message:find("内置 Gitea 模式", 1, true))
+    end)
+
+    it("_ensure_gitea_platform 读库超时不得覆盖已有机器人归属，恢复后重试成功；Gitea 未就绪时不阻塞业务应用恢复；AI 审查异常透出内存错误", function()
+        local db_timeout = true
+        local db_docs = {
+            gitea_platform = {
+                _id = "gitea_platform",
+                org = "skynet-apps",
+                org_id = 42,
+                pull_bot = { user_id = 101, username = "bot-pull-abcd1234", token = "old-pull" },
+                push_bot = { user_id = 102, username = "bot-push-abcd1234", token = "old-push" },
+            },
+        }
+        local gitea_called = 0
+        local synced_pull = 0
+        local forked = {}
+        local fake_cfg = {
+            database = { host = "127.0.0.1", port = 27017, authdb = "admin", name = "skynet_agent" },
+            cluster = { peers = {} },
+            app_center = {
+                deploy_mode = "local",
+                project = "skynet-agent",
+                core_namespace = "skynet-agent-core",
+                apps_namespace = "skynet-agent-apps",
+                platform_apps = { { app_id = "agent", name = "Agent", image = "img/agent:1" } },
+                gitea = {
+                    url = "http://gitea.skynet-agent-core.svc:3000",
+                    org = "skynet-apps",
+                    registry_host = "gitea.skynet-agent-core.svc:3000",
+                    insecure = true,
+                    username = "skynet-admin",
+                    password = "pw",
+                },
+            },
+        }
+        local scope = Scope.new({
+            skynet = {
+                now = function() return 100 end,
+                fork = function(fn) forked[#forked + 1] = fn end,
+                sleep = function() end,
+                error = function() end,
+            },
+            ["skynet.crypt"] = {},
+            ["skynet.cluster"] = { register = function() end, proxy = function() end },
+            ["skynet.queue"] = function() return function(fn, ...) return fn(...) end end,
+            rpc = {
+                call_timeout = function(_t, svc, cmd, coll, query, doc)
+                    if svc == ".database" and coll == "platform_settings" then
+                        if db_timeout then return error_code.call_fail, nil end
+                        if cmd == "find_one" then return error_code.succ, db_docs[query._id] end
+                        if cmd == "replace_one" then
+                            db_docs[query._id] = doc
+                            return error_code.succ, 1
+                        end
+                        if cmd == "insert" then
+                            db_docs[query._id] = query
+                            return error_code.succ, 1
+                        end
+                    end
+                    return error_code.fail
+                end,
+            },
+            ["etc.cfg"] = fake_cfg,
+            ["platform.nodes"] = { key = function() return string.rep("a", 64) end },
+            ["network.protocol"] = { new = function() return { encode_body = function() return "x" end } end },
+            ["app_center.deployment"] = {
+                sync_pull_secret = function() synced_pull = synced_pull + 1 end,
+            },
+            ["app_center.app_catalog"] = {
+                has_pending_removal = function() return false end,
+                is_platform_app = function(id) return id == "agent" end,
+                is_created = function() return true end,
+                can_set_enabled = function() return true end,
+                effective_test_quota = function() return {} end,
+                lock = function() return function(fn, ...) return fn(...) end end,
+                list_ids = function(c)
+                    local out = {}
+                    for id in pairs(c.documents) do out[#out + 1] = id end
+                    return out
+                end,
+                public_version = function(v) return v end,
+            },
+            ["app_environment"] = { mask_settings = function() return {} end },
+            ["gitea_client"] = {
+                instance_hash = function() return "abcd1234" end,
+                ensure_platform_bots = function(_cfg, _inst, existing, opts)
+                    gitea_called = gitea_called + 1
+                    assert(type(existing) == "table" and existing.pull_bot and existing.pull_bot.user_id == 101,
+                        "不得丢失既有归属 ID")
+                    local next_state = {
+                        org = "skynet-apps",
+                        org_id = 42,
+                        pull_bot = { user_id = 101, username = "bot-pull-abcd1234", token = "new-pull" },
+                        push_bot = { user_id = 102, username = "bot-push-abcd1234", token = "new-push" },
+                    }
+                    if opts and opts.on_progress then opts.on_progress(next_state) end
+                    return next_state
+                end,
+            },
+            ["infra_config"] = InfraConfig,
+            ["app_center.client_package_store"] = {},
+            ["platform.store_meta"] = {},
+            ["log"] = { info = function() end, failure = function() end },
+            ["app_center"] = false,
+        })
+        finally(function() scope:restore() end)
+
+        local Center = require("app_center")
+        local center = Center:new()
+
+        -- 1. 读库超时：直接失败，绝不调用 GiteaClient 且绝不破坏 platform_settings.gitea_platform
+        local ok_first = pcall(center._ensure_gitea_platform, center)
+        assert.is_false(ok_first)
+        assert.are.equal(0, gitea_called)
+        assert.are.equal(101, db_docs.gitea_platform.pull_bot.user_id)
+
+        -- 2. Gitea 未就绪（gitea_pull_secret_synced == false）时，_reconcile_all 仍正常恢复已上线业务应用
+        local reconciled = {}
+        center._reconcile = function(_, id) reconciled[id] = true end
+        center.documents = {
+            agent = { _id = "agent", desired = true },
+            notes = { _id = "notes", desired = true },
+        }
+        center.gitea_pull_secret_synced = false
+        center:_reconcile_all()
+        for _, fn in ipairs(forked) do fn() end
+        forked = {}
+        assert.is_true(reconciled.notes)
+        assert.is_true(reconciled.agent)
+
+        -- 3. 数据库恢复后重试 _ensure_gitea_platform 正常收敛
+        db_timeout = false
+        assert.is_true(center:_ensure_gitea_platform())
+        assert.are.equal(1, gitea_called)
+        assert.are.equal(1, synced_pull)
+        assert.are.equal("new-pull", db_docs.gitea_platform.pull_bot.token)
+
+        -- 4. AI 审查遇到瞬时 Gitea/Agent 错误时记录内存态错误并在服务详情中透出，绝不写入数据库
+        local sha = string.rep("b", 40)
+        local img_id = "gitea.skynet-agent-core.svc:3000/skynet-apps/notes@sha256:" .. string.rep("c", 64)
+        center.apps["agent"] = { enabled = true, endpoint = "agent:18090", key = "k" }
+        center.documents["notes"] = {
+            _id = "notes",
+            name = "Notes",
+            test_slot = { image = "img", image_id = img_id, commit_sha = sha, name = "Notes" },
+        }
+        center._prepare_ai_review_snapshot = function()
+            return { app_id = "notes", image_id = img_id, commit_sha = sha, reviewed_name = "Notes" }
+        end
+        center._call_ai_reviewer = function()
+            return error_code.succ, { ok = false, retryable = true, error = "Gitea 暂时不可达，请重试" }
+        end
+        local super_id = { user_id = "u0", username = "root", system_role = "super_admin" }
+        local run_res = center:handle_request(super_id, "AppCenterRunAiReviewReq", { app_id = "notes" })
+        assert.are.equal(error_code.succ, run_res.ret)
+        assert.are.equal("reviewing", run_res.status)
+        for _, fn in ipairs(forked) do fn() end
+        -- 数据库中 test_slot.ai_review 仍为 nil（绝不落盘虚假报告）
+        assert.is_nil(center.documents["notes"].test_slot.ai_review)
+        -- 列表详情返回给管理员可见的 failed 提示，便于重试
+        local list_res = center:handle_request(super_id, "AppCenterListReq", {})
+        local notes_svc
+        for _, s in ipairs(list_res.services or {}) do
+            if s.app_id == "notes" then notes_svc = s end
+        end
+        assert.is_table(notes_svc and notes_svc.test_slot and notes_svc.test_slot.ai_review)
+        assert.are.equal("failed", notes_svc.test_slot.ai_review.status)
+        assert.is_truthy(notes_svc.test_slot.ai_review.error:find("Gitea 暂时不可达", 1, true))
     end)
 end)

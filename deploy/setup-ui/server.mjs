@@ -179,6 +179,28 @@ export function createK8sAdapter(options = {}) {
         await kctl(["apply", "-f", "-"], { input: manifest });
     };
 
+    const deleteSecret = async (ns, name) => {
+        await kctl(["-n", ns, "delete", "secret", name, "--ignore-not-found"]);
+    };
+
+    const hasBuiltinMongoPvc = async (ns) => {
+        try {
+            const { stdout } = await kctl([
+                "-n",
+                ns,
+                "get",
+                "pvc",
+                "-l",
+                "skynet.io/component=mongodb",
+                "-o",
+                "name",
+            ]);
+            return stdout.trim().length > 0;
+        } catch {
+            return false;
+        }
+    };
+
     const runEphemeralMongoPod = async ({ project, coreNs, script, envMap, timeoutSec = 90 }) => {
         await ensureCoreNamespace(project, coreNs);
         const podName = `skynet-mongo-probe-${crypto.randomBytes(6).toString("hex")}`;
@@ -397,6 +419,7 @@ export function createK8sAdapter(options = {}) {
         let businessAppCount = 0;
         let businessAppIds = [];
         let inspectWarning = "";
+        let inspectFailed = false;
 
         if (mongoSec && mongoSec.host && mongoSec.username && mongoSec.password) {
             try {
@@ -420,11 +443,16 @@ export function createK8sAdapter(options = {}) {
                         ? probe.businessAppIds
                         : [];
                 } else {
+                    inspectFailed = true;
                     inspectWarning = probe.error || "未能探测现存数据库状态";
                 }
             } catch (err) {
+                inspectFailed = true;
                 inspectWarning = err instanceof Error ? err.message : String(err);
             }
+        } else if (hasAnyConfig) {
+            inspectFailed = true;
+            inspectWarning = "检测到已有部署配置，但缺少完整 MongoDB Secret，无法确认旧库状态";
         }
 
         const splitCidrs = (raw) =>
@@ -440,6 +468,7 @@ export function createK8sAdapter(options = {}) {
             webClientPort: Number(deployEnv.WEB_CLIENT_PORT || 18788),
             giteaRegistryEntryPort: Number(deployEnv.GITEA_REGISTRY_ENTRY_PORT || 18790),
             initialized,
+            inspectFailed,
             businessAppCount,
             businessAppIds,
             inspectWarning,
@@ -667,6 +696,8 @@ DOCKER_CONFIG="$AUTH_DIR" crane delete --insecure "${probeImage}" >/dev/null 2>&
         ensureCoreNamespace,
         readSecret,
         applySecret,
+        deleteSecret,
+        hasBuiltinMongoPvc,
         probeMongo,
         syncGiteaCredsToMongo,
         readK3sMirrorConfig,
@@ -917,14 +948,23 @@ export function createWizardServer(options = {}) {
                         });
                         return;
                     }
-                } else if (existing.initialized && existing.deployMode !== "local") {
-                    // 从外部切回内置：探测内置 MongoDB 是否保留有效初始化状态（通常空库会被拒绝）
-                    const localMongoSec = await adapter.readSecret(
+                } else if ((existing.initialized || existing.inspectFailed) && existing.deployMode !== "local") {
+                    // 从外部切回内置：优先使用备份的内置 MongoDB Secret；若内置 StatefulSet 此前已停但保留了原初始化 PVC 与备份密钥，直接认作有效初始化目标。
+                    const builtinBackup = await adapter.readSecret(
+                        info.coreNs,
+                        "skynet-mongo-config-builtin-backup",
+                    );
+                    const curMongo = await adapter.readSecret(
                         info.coreNs,
                         "skynet-mongo-config",
                     );
+                    const localMongoSec =
+                        builtinBackup ||
+                        (curMongo && curMongo.host === `mongodb.${info.coreNs}.svc`
+                            ? curMongo
+                            : null);
                     if (localMongoSec) {
-                        mongoProbe = await adapter
+                        const liveProbe = await adapter
                             .probeMongo({
                                 project: info.project,
                                 coreNs: info.coreNs,
@@ -933,7 +973,7 @@ export function createWizardServer(options = {}) {
                                     port: 27017,
                                     authdb: "admin",
                                     name: "skynet_agent",
-                                    username: "root",
+                                    username: localMongoSec.username || "root",
                                     password: localMongoSec.password || "",
                                 },
                                 mode: "inspect",
@@ -942,6 +982,23 @@ export function createWizardServer(options = {}) {
                                 ok: false,
                                 error: err instanceof Error ? err.message : String(err),
                             }));
+                        if (liveProbe.ok) {
+                            mongoProbe = liveProbe;
+                        } else if (
+                            builtinBackup?.was_initialized === "1" &&
+                            (await adapter.hasBuiltinMongoPvc(info.coreNs))
+                        ) {
+                            // 此前从已初始化 local 切出时保留了内置 MongoDB PVC 与匹配备份密码，允许在管理员勾选确认后恢复内置模式。
+                            mongoProbe = {
+                                ok: true,
+                                hasBootstrap: true,
+                                hasSuperAdmin: true,
+                                restoredFromBackup: true,
+                                cleanupWarnings: [],
+                            };
+                        } else {
+                            mongoProbe = liveProbe;
+                        }
                     }
                 }
 
@@ -977,7 +1034,33 @@ export function createWizardServer(options = {}) {
                 try {
                     emit({ type: "log", line: `开始写入配置（模式=${target.deployMode}，项目=${info.project}）…` });
                     await adapter.ensureCoreNamespace(info.project, info.coreNs);
+                    const builtinMongoHost = `mongodb.${info.coreNs}.svc`;
+                    const builtinGiteaUrl = `http://gitea.${info.coreNs}.svc:3000`;
                     if (target.deployMode === "external-local") {
+                        // 覆盖内置 Secret 前先备份，确保切回 local 模式时仍匹配保留下来的内置 PVC 数据卷密码。
+                        const curMongo = await adapter.readSecret(info.coreNs, "skynet-mongo-config");
+                        if (curMongo && curMongo.host === builtinMongoHost) {
+                            await adapter.applySecret(
+                                info.coreNs,
+                                "skynet-mongo-config-builtin-backup",
+                                info.project,
+                                {
+                                    ...curMongo,
+                                    was_initialized: existing.initialized ? "1" : "0",
+                                },
+                            );
+                            emit({ type: "log", line: "已备份原内置 MongoDB Secret（skynet-mongo-config-builtin-backup）" });
+                        }
+                        const curGitea = await adapter.readSecret(info.coreNs, "skynet-gitea-admin");
+                        if (curGitea && curGitea.url === builtinGiteaUrl) {
+                            await adapter.applySecret(
+                                info.coreNs,
+                                "skynet-gitea-admin-builtin-backup",
+                                info.project,
+                                curGitea,
+                            );
+                            emit({ type: "log", line: "已备份原内置 Gitea Secret（skynet-gitea-admin-builtin-backup）" });
+                        }
                         await adapter.applySecret(
                             info.coreNs,
                             "skynet-mongo-config",
@@ -1018,6 +1101,28 @@ export function createWizardServer(options = {}) {
                                 gitea: target.gitea,
                             });
                             emit({ type: "log", line: "已同步 platform_settings 外部 Gitea 凭据" });
+                        }
+                    } else {
+                        // 切回 local 模式：有内置 Secret 备份则精确恢复；若当前仍指向外部地址且无备份，则删除以交由 start.sh 重新生成内置 Secret。
+                        const mongoBackup = await adapter.readSecret(info.coreNs, "skynet-mongo-config-builtin-backup");
+                        const curMongo = await adapter.readSecret(info.coreNs, "skynet-mongo-config");
+                        if (mongoBackup) {
+                            const restoredMongo = { ...mongoBackup };
+                            delete restoredMongo.was_initialized;
+                            await adapter.applySecret(info.coreNs, "skynet-mongo-config", info.project, restoredMongo);
+                            emit({ type: "log", line: "已从备份恢复内置 MongoDB Secret（skynet-mongo-config）" });
+                        } else if (curMongo && curMongo.host !== builtinMongoHost) {
+                            await adapter.deleteSecret(info.coreNs, "skynet-mongo-config");
+                            emit({ type: "log", line: "已清理旧外部 MongoDB Secret，将由 start.sh 生成内置配置" });
+                        }
+                        const giteaBackup = await adapter.readSecret(info.coreNs, "skynet-gitea-admin-builtin-backup");
+                        const curGitea = await adapter.readSecret(info.coreNs, "skynet-gitea-admin");
+                        if (giteaBackup) {
+                            await adapter.applySecret(info.coreNs, "skynet-gitea-admin", info.project, giteaBackup);
+                            emit({ type: "log", line: "已从备份恢复内置 Gitea Secret（skynet-gitea-admin）" });
+                        } else if (curGitea && curGitea.url !== builtinGiteaUrl) {
+                            await adapter.deleteSecret(info.coreNs, "skynet-gitea-admin");
+                            emit({ type: "log", line: "已清理旧外部 Gitea Secret，将由 start.sh 生成内置配置" });
                         }
                     }
 

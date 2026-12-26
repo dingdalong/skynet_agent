@@ -506,37 +506,42 @@ function GiteaClient.remove_app_resources(cfg, git_repo, opts)
         end
     end
 
-    -- 2. 删除该应用在组织下全部 OCI 镜像版本（按页清理）
-    for _ = 1, 20 do
+    -- 2. 删除该应用在组织下全部 OCI 镜像版本（跨页扫描，避免短名应用被同名片段其他应用挤出第 1 页）
+    local page = 1
+    local page_limit = 50
+    for _ = 1, 100 do
         local pkg_res = api_call(
             http,
             cfg,
             "GET",
-            string.format("/api/v1/packages/%s?type=container&q=%s&limit=50", url_encode(org), url_encode(repo))
+            string.format("/api/v1/packages/%s?type=container&q=%s&page=%d&limit=%d",
+                url_encode(org), url_encode(repo), page, page_limit)
         )
         if pkg_res.status == 404 then
             break
         end
         assert_status(pkg_res, { 200 }, "查询待清理 OCI 镜像包 " .. repo)
+        local items = type(pkg_res.json) == "table" and pkg_res.json or {}
         local deleted_any = false
-        if type(pkg_res.json) == "table" then
-            for _, pkg in ipairs(pkg_res.json) do
-                if type(pkg) == "table" and pkg.type == "container" and pkg.name == repo
-                    and type(pkg.version) == "string" and pkg.version ~= "" then
-                    local del_pkg = api_call(
-                        http,
-                        cfg,
-                        "DELETE",
-                        string.format("/api/v1/packages/%s/container/%s/%s",
-                            url_encode(org), url_encode(repo), url_encode(pkg.version))
-                    )
-                    assert_status(del_pkg, { 204, 404 }, "删除应用 OCI 镜像包版本")
-                    deleted_any = true
-                end
+        for _, pkg in ipairs(items) do
+            if type(pkg) == "table" and pkg.type == "container" and pkg.name == repo
+                and type(pkg.version) == "string" and pkg.version ~= "" then
+                local del_pkg = api_call(
+                    http,
+                    cfg,
+                    "DELETE",
+                    string.format("/api/v1/packages/%s/container/%s/%s",
+                        url_encode(org), url_encode(repo), url_encode(pkg.version))
+                )
+                assert_status(del_pkg, { 204, 404 }, "删除应用 OCI 镜像包版本")
+                deleted_any = true
             end
         end
         if not deleted_any then
-            break
+            if #items < page_limit then
+                break
+            end
+            page = page + 1
         end
     end
 

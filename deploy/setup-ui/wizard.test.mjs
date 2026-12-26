@@ -341,3 +341,216 @@ test("Wizard HTTP Server 强校验 127.0.0.1 Host 与一次性 CSRF Token", asyn
         await new Promise((r) => server.close(r));
     }
 });
+
+test("旧库探测失败时 fail-closed 按已初始化且存在业务应用拦截，防止误切空库或改镜像仓", () => {
+    const extTarget = validateSetupInput({
+        deployMode: "external-local",
+        mongo: {
+            host: "10.0.0.11",
+            port: 27017,
+            authdb: "admin",
+            name: "skynet_agent",
+            username: "root",
+            password: "pw",
+            egressCidrs: "10.0.0.11",
+        },
+        gitea: {
+            url: "https://git.corp.example:3000",
+            org: "skynet-apps",
+            registryHost: "git.corp.example:3000",
+            username: "admin",
+            password: "pw",
+            egressCidrs: "10.0.0.20",
+        },
+    });
+    const failedExisting = {
+        hasAnyConfig: true,
+        deployMode: "local",
+        initialized: false,
+        inspectFailed: true,
+        businessAppCount: 0,
+        mongo: { host: "mongodb.skynet-agent-core.svc", port: 27017 },
+        gitea: {
+            url: "http://gitea.skynet-agent-core.svc:3000",
+            org: "skynet-apps",
+            registryHost: "gitea.skynet-agent-core.svc:3000",
+        },
+    };
+
+    // 旧库连不上 + 目标是空库 → 必须拦截（绝不当首次安装放行）
+    const emptyBlocked = evaluateRerunGuard({
+        existing: failedExisting,
+        target: extTarget,
+        coreNs: "skynet-agent-core",
+        mongoProbe: { ok: true, hasBootstrap: false, hasSuperAdmin: false },
+        confirmManualMigration: false,
+    });
+    assert.equal(emptyBlocked.allowed, false);
+    assert.equal(emptyBlocked.code, "TARGET_MONGO_UNINITIALIZED");
+
+    // 旧库连不上 + 目标非空但镜像仓地址变化 → 保守按已有业务应用拦截
+    const regBlocked = evaluateRerunGuard({
+        existing: failedExisting,
+        target: extTarget,
+        coreNs: "skynet-agent-core",
+        mongoProbe: { ok: true, hasBootstrap: true, hasSuperAdmin: true },
+        confirmManualMigration: true,
+    });
+    assert.equal(regBlocked.allowed, false);
+    assert.equal(regBlocked.code, "GITEA_IDENTITY_LOCKED");
+
+    // 旧库连不上 + 地址不变但未勾选确认 → 要求差异确认
+    const sameRegTarget = {
+        ...extTarget,
+        gitea: {
+            ...extTarget.gitea,
+            registryHost: "gitea.skynet-agent-core.svc:3000",
+        },
+    };
+    const confirmBlocked = evaluateRerunGuard({
+        existing: failedExisting,
+        target: sameRegTarget,
+        coreNs: "skynet-agent-core",
+        mongoProbe: { ok: true, hasBootstrap: true, hasSuperAdmin: true },
+        confirmManualMigration: false,
+    });
+    assert.equal(confirmBlocked.allowed, false);
+    assert.equal(confirmBlocked.needsConfirmation, true);
+});
+
+test("模式切换 local → external-local → local 备份并完整恢复内置 Secret，纯外部切内置清理旧外部 Secret", async () => {
+    const secrets = {
+        "skynet-mongo-config": {
+            host: "mongodb.skynet-test-core.svc",
+            port: "27017",
+            username: "root",
+            password: "builtin-mongo-random-pass",
+            authdb: "admin",
+            name: "skynet_agent",
+        },
+        "skynet-gitea-admin": {
+            url: "http://gitea.skynet-test-core.svc:3000",
+            org: "skynet-apps",
+            registry_host: "gitea.skynet-test-core.svc:3000",
+            insecure: "1",
+            username: "skynet-admin",
+            password: "builtin-gitea-random-pass",
+        },
+    };
+    let curDeployMode = "local";
+    const fakeAdapter = {
+        envFilePath: "/tmp/skynet-setup-switch-test.env",
+        resolveProject: async () => ({
+            project: "skynet-test",
+            coreNs: "skynet-test-core",
+            appsNs: "skynet-test-apps",
+        }),
+        checkNodePidsLimit: async () => ({
+            ok: true,
+            nodes: [{ name: "n1", podPidsLimit: 2048, ok: true }],
+        }),
+        ensureCoreNamespace: async () => {},
+        readSecret: async (_ns, name) => (secrets[name] ? { ...secrets[name] } : null),
+        applySecret: async (_ns, name, _proj, data) => {
+            secrets[name] = { ...data };
+        },
+        deleteSecret: async (_ns, name) => {
+            delete secrets[name];
+        },
+        hasBuiltinMongoPvc: async () => true,
+        probeMongo: async () => ({
+            ok: true,
+            hasBootstrap: false,
+            hasSuperAdmin: false,
+            cleanupWarnings: [],
+        }),
+        inspectExisting: async () => ({
+            hasAnyConfig: true,
+            deployMode: curDeployMode,
+            gatewayPort: 18787,
+            webClientPort: 18788,
+            giteaRegistryEntryPort: 18790,
+            initialized: false,
+            inspectFailed: false,
+            businessAppCount: 0,
+            mongo: secrets["skynet-mongo-config"] ?? null,
+            gitea: secrets["skynet-gitea-admin"] ?? null,
+        }),
+        writeDeployEnv: (t) => {
+            curDeployMode = t.deployMode;
+            return "/tmp/skynet-setup-switch-test.env";
+        },
+        readK3sMirrorConfig: async () => ({ configured: true }),
+    };
+
+    const { server, token } = createWizardServer({
+        adapter: fakeAdapter,
+        testGitea: async () => ({ ok: true, message: "ok" }),
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const port = server.address().port;
+    const postApply = async (payload) => {
+        const res = await fetch(`http://127.0.0.1:${port}/api/apply`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "X-Setup-Token": token,
+            },
+            body: JSON.stringify({ ...payload, dryRunStart: true }),
+        });
+        assert.equal(res.status, 200);
+        const lines = (await res.text()).trim().split("\n").map((l) => JSON.parse(l));
+        assert.equal(lines.at(-1)?.ok, true);
+    };
+    try {
+        // 1. local → external-local：自动备份原内置随机密码并写入外部 Secret
+        await postApply({
+            deployMode: "external-local",
+            mongo: {
+                host: "10.0.0.10",
+                port: 27017,
+                authdb: "admin",
+                name: "skynet_agent",
+                username: "extroot",
+                password: "ext-mongo-password",
+                egressCidrs: "10.0.0.10",
+            },
+            gitea: {
+                url: "https://git.corp.example:3000",
+                org: "skynet-apps",
+                registryHost: "git.corp.example:3000",
+                username: "extadmin",
+                password: "ext-gitea-password",
+                egressCidrs: "10.0.0.20",
+            },
+        });
+        assert.equal(secrets["skynet-mongo-config"].host, "10.0.0.10");
+        assert.equal(
+            secrets["skynet-mongo-config-builtin-backup"].password,
+            "builtin-mongo-random-pass",
+        );
+        assert.equal(
+            secrets["skynet-gitea-admin-builtin-backup"].password,
+            "builtin-gitea-random-pass",
+        );
+
+        // 2. external-local → local：从备份精确恢复原内置密码与地址，匹配原内置 PVC
+        await postApply({ deployMode: "local" });
+        assert.equal(secrets["skynet-mongo-config"].host, "mongodb.skynet-test-core.svc");
+        assert.equal(secrets["skynet-mongo-config"].password, "builtin-mongo-random-pass");
+        assert.equal(secrets["skynet-gitea-admin"].url, "http://gitea.skynet-test-core.svc:3000");
+        assert.equal(secrets["skynet-gitea-admin"].password, "builtin-gitea-random-pass");
+
+        // 3. 无内置备份的纯外部环境切 local：删除旧外部 Secret，避免 start.sh 跳过重建仍连外部库
+        delete secrets["skynet-mongo-config-builtin-backup"];
+        delete secrets["skynet-gitea-admin-builtin-backup"];
+        secrets["skynet-mongo-config"] = { host: "10.0.0.99", password: "ext" };
+        secrets["skynet-gitea-admin"] = { url: "https://ext.example", password: "ext" };
+        curDeployMode = "external-local";
+        await postApply({ deployMode: "local" });
+        assert.equal(secrets["skynet-mongo-config"], undefined);
+        assert.equal(secrets["skynet-gitea-admin"], undefined);
+    } finally {
+        await new Promise((r) => server.close(r));
+    }
+});

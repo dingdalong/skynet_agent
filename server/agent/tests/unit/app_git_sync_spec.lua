@@ -187,4 +187,118 @@ describe("Agent 裸仓 git bundle 同步与直读 Gitea 源码（app_git_sync & 
                 })
             end, "从 Gitea 拉取待审源码失败")
         end)
+
+    it("app_repo(pull) 在写入 .skynet-tasks bundle 前校验工作区干净，未配置 .gitignore 的仓库仍可正常拉取", function()
+        local Scope = require("testkit.modules")
+        local proj = root .. "/no-gitignore-pull"
+        ensure_dir(proj)
+        git(proj, { "init", "-b", "main" })
+        write_file(proj .. "/README.md", "v1\n")
+        git(proj, { "add", "README.md" })
+        git(proj, { "commit", "-m", "v1" })
+        local sha1 = git(proj, { "rev-parse", "HEAD" })
+
+        local upstream = root .. "/upstream-pull.git"
+        git(root, { "clone", "--bare", proj, upstream })
+        local work2 = root .. "/work2-pull"
+        git(root, { "clone", upstream, work2 })
+        write_file(work2 .. "/README.md", "v2\n")
+        git(work2, { "add", "README.md" })
+        git(work2, { "commit", "-m", "v2" })
+        git(work2, { "push", "origin", "main" })
+        local sha2 = git(work2, { "rev-parse", "HEAD" })
+
+        local scope = Scope.new({
+            ["agent.tools.app_release_client"] = {
+                get_app_repo = function()
+                    return {
+                        ok = true,
+                        repo_url = upstream,
+                        git_username = "bot",
+                        git_token = "tok",
+                    }
+                end,
+            },
+            ["agent.tools.buildin.app_repo"] = false,
+        })
+        finally(function() scope:restore() end)
+
+        local AppRepo = require("agent.tools.buildin.app_repo")
+        local fetch_calls = 0
+        local fake_git_sync = {
+            fetch_bundle_to_workspace = function(_, project_root, tasks_rel_dir, bundle_filename)
+                fetch_calls = fetch_calls + 1
+                local stage_bundle = root .. "/fetched-" .. tostring(fetch_calls) .. ".bundle"
+                git(upstream, { "bundle", "create", stage_bundle, "refs/heads/main" })
+                assert(filesystem.commit_file(stage_bundle, project_root, tasks_rel_dir, bundle_filename,
+                    { create_only = true }))
+                return { empty = false, commit_sha = sha2 }
+            end,
+        }
+        local runtime = {
+            config = { workspace_root = root, timeout_ms = 30000 },
+            binding = { directory = "no-gitignore-pull" },
+            skynet_override = false,
+            git_sync = fake_git_sync,
+            actor = function() return { user_id = "u1", username = "alice" } end,
+            release_client = function()
+                return {
+                    get_app_repo = function()
+                        return {
+                            ok = true,
+                            repo_url = "http://gitea.local:3000/skynet-apps/demo.git",
+                            git_username = "bot",
+                            git_token = "tok",
+                        }
+                    end,
+                }
+            end,
+            project_result = function() return { cwd = proj } end,
+            run_argv = function(_, argv, cwd)
+                local runner = require("helper.process_runner")
+                local bin = argv[1]
+                if bin == "git" then
+                    bin = "/usr/bin/git"
+                elseif bin == "sh" then
+                    bin = "/bin/sh"
+                end
+                local ok, out, err = runner.exec_binary(bin, { table.unpack(argv, 2) }, {
+                    cwd = cwd,
+                    env = {
+                        PATH = "/usr/local/bin:/usr/bin:/bin",
+                        GIT_CONFIG_NOSYSTEM = "1",
+                        GIT_CONFIG_GLOBAL = "/dev/null",
+                    },
+                    skynet = false,
+                    timeout_ms = 15000,
+                })
+                return { exit_code = ok and 0 or 1, output = out or "", error = err or "" }
+            end,
+        }
+        local record = {}
+        local res = AppRepo.execute(
+            { args = { action = "pull", app_id = "demo" }, app_dir = "." },
+            runtime,
+            {},
+            record
+        )
+        assert.is_true(res.ok, tostring(res.error))
+        assert.are.equal(1, fetch_calls)
+        assert.are.equal(sha2, res.commit_sha)
+        assert.are.not_equal(sha1, sha2)
+        assert.are.equal("v2\n", assert(io.open(proj .. "/README.md", "rb")):read("a"))
+
+        -- 存在真实未提交文件时必须在拉取 bundle 前直接拦截
+        write_file(proj .. "/dirty.txt", "dirty\n")
+        local dirty_record = {}
+        local dirty_res = AppRepo.execute(
+            { args = { action = "pull", app_id = "demo" }, app_dir = "." },
+            runtime,
+            {},
+            dirty_record
+        )
+        assert.is_false(dirty_res.ok)
+        assert.matches("存在未提交改动", tostring(dirty_res.error))
+        assert.are.equal(1, fetch_calls)
+    end)
 end)

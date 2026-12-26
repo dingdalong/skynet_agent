@@ -352,7 +352,17 @@ if [ "$deploy_mode" = "local" ]; then
     kctl -n "$core_ns" rollout status statefulset/gitea --timeout=180s >/dev/null
 fi
 
+# 绑定 MongoDB/Gitea Secret 版本号到核心 Pod 模板注解，确保模式切换或凭据轮换后即使 SKIP_BUILD=1 也能触发平滑重建。
+mongo_rv=$(kctl -n "$core_ns" get secret skynet-mongo-config -o jsonpath='{.metadata.resourceVersion}' 2>/dev/null || true)
+gitea_rv=$(kctl -n "$core_ns" get secret skynet-gitea-admin -o jsonpath='{.metadata.resourceVersion}' 2>/dev/null || true)
+infra_secret_rv="${mongo_rv}-${gitea_rv}"
+entry_cm_rv=$(kctl -n "$core_ns" get configmap local-entry-nginx -o jsonpath='{.metadata.resourceVersion}' 2>/dev/null || true)
+
 # 按依赖顺序启动并就绪：先 App Center，再 Sandbox Manager 与 Gateway，避免启动期争抢未就绪集群端。
+if [ -n "$mongo_rv" ] || [ -n "$gitea_rv" ]; then
+    kctl -n "$core_ns" patch deployment/app-center --type=merge \
+        -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"skynet.io/infra-secret-rv\":\"${infra_secret_rv}\"}}}}}" >/dev/null
+fi
 kctl -n "$core_ns" scale deployment/app-center --replicas=1 >/dev/null
 if [ "$skip_build" != "1" ]; then
     kctl -n "$core_ns" rollout restart deployment/app-center >/dev/null
@@ -360,6 +370,10 @@ fi
 kctl -n "$core_ns" rollout status deployment/app-center --timeout=180s >/dev/null
 
 for dep in app-builder sandbox-manager gateway; do
+    if [ "$dep" != "sandbox-manager" ] && { [ -n "$mongo_rv" ] || [ -n "$gitea_rv" ]; }; then
+        kctl -n "$core_ns" patch "deployment/${dep}" --type=merge \
+            -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"skynet.io/infra-secret-rv\":\"${infra_secret_rv}\"}}}}}" >/dev/null
+    fi
     kctl -n "$core_ns" scale "deployment/${dep}" --replicas=1 >/dev/null
     if [ "$skip_build" != "1" ]; then
         kctl -n "$core_ns" rollout restart "deployment/${dep}" >/dev/null
@@ -377,6 +391,10 @@ fi
 if ! kctl -n "$core_ns" rollout status deployment/web-client --timeout=120s >/dev/null; then
     echo "Web 客户端启动失败；Gateway 已运行，可用 kubectl -n ${core_ns} logs deploy/web-client 排查" >&2
     exit 1
+fi
+if [ -n "$entry_cm_rv" ]; then
+    kctl -n "$core_ns" patch deployment/local-entry --type=merge \
+        -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"skynet.io/config-rv\":\"${entry_cm_rv}\"}}}}}" >/dev/null
 fi
 kctl -n "$core_ns" scale deployment/local-entry --replicas=1 >/dev/null
 if [ "$skip_build" != "1" ]; then

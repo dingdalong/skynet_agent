@@ -186,11 +186,31 @@ function AppBuilder:_execute_build(req, cfg, opts)
     if use_skynet == nil then
         use_skynet = skynet
     end
+    local now_ms = opts.now_ms or function()
+        if type(use_skynet) == "table" and type(use_skynet.now) == "function" then
+            return math.floor(use_skynet.now() * 10)
+        end
+        return math.floor(os.clock() * 1000)
+    end
+    -- 全链路统一构建总预算（默认 180s，严格小于 App Center 210s RPC 超时），各阶段共享剩余预算并在推镜前硬停，防止超时后产生孤儿镜像。
+    local total_budget_ms = math.tointeger(cfg.build_timeout_ms) or 180000
+    local deadline_ms = now_ms() + total_budget_ms
+    local function remaining_ms(stage_cap_ms, stage_label)
+        local left = deadline_ms - now_ms()
+        if left < 1000 then
+            error(string.format("构建总耗时已达上限（%ds），中止后续阶段：%s",
+                math.floor(total_budget_ms / 1000), tostring(stage_label or "")), 0)
+        end
+        if stage_cap_ms and stage_cap_ms > 0 then
+            return math.min(stage_cap_ms, left)
+        end
+        return left
+    end
 
     -- 1. 持单仓机器人凭据拉取 main、核验 commit_sha 为 main 祖先，并按共享白名单提取原始 Git blob。
     local fetch_fn = self.fetch_fn or SourceValidator.fetch_and_extract
     local extracted = fetch_fn(work_dir, req, {
-        git_timeout_ms = cfg.git_timeout_ms,
+        git_timeout_ms = remaining_ms(cfg.git_timeout_ms, "拉取源码"),
         skynet = use_skynet,
         launcher = opts.launcher,
     })
@@ -218,7 +238,7 @@ function AppBuilder:_execute_build(req, cfg, opts)
         client_toolchain_root = cfg.client_toolchain_root,
         client_toolchain_bin = cfg.client_toolchain_bin,
         git_sandbox_bin = cfg.git_sandbox_bin,
-        compile_timeout_ms = cfg.compile_timeout_ms,
+        compile_timeout_ms = remaining_ms(cfg.compile_timeout_ms, "隔离编译"),
         skip_sdk_checks = opts.skip_sdk_checks,
         skip_client_build = opts.skip_client_build,
         fake_client_builder = opts.fake_client_builder,
@@ -239,7 +259,7 @@ function AppBuilder:_execute_build(req, cfg, opts)
         insecure = cfg.crane_insecure == true,
         platform = cfg.crane_platform,
         env = { DOCKER_CONFIG = "/registry-auth" },
-        timeout_ms = cfg.build_timeout_ms,
+        timeout_ms = remaining_ms(total_budget_ms, "基础镜像叠层"),
         skynet = use_skynet,
         launcher = opts.launcher,
     })
@@ -257,7 +277,7 @@ function AppBuilder:_execute_build(req, cfg, opts)
     local pinned_image = push_fn(out_tar, new_tag, {
         insecure = push_insecure,
         env = { DOCKER_CONFIG = push_auth_dir },
-        timeout_ms = cfg.build_timeout_ms,
+        timeout_ms = remaining_ms(total_budget_ms, "推送 Gitea 镜像"),
         skynet = use_skynet,
         launcher = opts.launcher,
     })
