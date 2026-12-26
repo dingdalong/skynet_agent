@@ -432,7 +432,7 @@ export class HostCore {
     }
 
     private appSnapshot(actor: Actor): AppSnapshot {
-        return {
+        const snapshot: AppSnapshot = {
             appId: actor.entry.id,
             generation: actor.generation,
             revision: actor.revision,
@@ -443,16 +443,19 @@ export class HostCore {
             user: actor.entry.permissions.includes("user.identity")
                 ? this.gateway.user
                 : undefined,
-            systemRole: this.#systemRole,
-            permissionsRevision: this.#permissionsRevision,
             capabilities: this.capabilities,
-            about: {
+        };
+        if (actor.entry.id === "settings") {
+            snapshot.systemRole = this.#systemRole;
+            snapshot.permissionsRevision = this.#permissionsRevision;
+            snapshot.about = {
                 clientVersion: this.version.version,
                 build: this.version.build,
                 gatewayVersion: this.gateway.version ?? "",
                 catalogRevision: this.#catalogRevision,
-            },
-        };
+            };
+        }
+        return snapshot;
     }
 
     presentation(id: string) {
@@ -754,7 +757,12 @@ export class HostCore {
                 typeof input.password !== "string"
             )
                 throw new HostError("login", "请填写用户名和密码");
-            const rememberMe = input.rememberMe !== false;
+            if (
+                input.rememberMe !== undefined &&
+                typeof input.rememberMe !== "boolean"
+            )
+                throw new HostError("login", "rememberMe 必须是布尔值");
+            const rememberMe = input.rememberMe ?? true;
             const auth =
                 name === "register"
                     ? await this.auth.register(
@@ -910,7 +918,6 @@ export class HostCore {
                 this.makeSocket,
                 (event) => this.internal(actor, "$resource", event),
                 entry.networkOrigins,
-                (entry.source ?? "builtin") === "builtin",
                 this.hostOrigin,
             ),
             account.key + "/state/" + (entry.stateKey ?? id),
@@ -1231,7 +1238,12 @@ export class HostCore {
                 const target = input.appId;
                 if (typeof target !== "string" || !validAppId(target))
                     throw new HostError("app", "应用 ID 无效");
-                const asAdmin = input.asAdmin !== false;
+                if (
+                    input.asAdmin !== undefined &&
+                    typeof input.asAdmin !== "boolean"
+                )
+                    throw new HostError("app", "asAdmin 必须是布尔值");
+                const asAdmin = input.asAdmin ?? true;
                 const res = await this.gateway.request("AppCenterOpenTestReq", {
                     app_id: target,
                     as_admin: asAdmin,

@@ -1700,4 +1700,207 @@ final class ProcessTests: XCTestCase {
         let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
         XCTAssertEqual(parsed["error"] as? String, "上传后将超出个人云端存储上限")
     }
+
+    func testTaskCancelFailsWithoutDroppingTaskWhenMailboxFull() throws {
+        let code = """
+            globalThis.SkynetApp = {
+              initialState(){return {events:[]}},
+              reduce(state,command){
+                if(command.type==="start") return {state,effects:[{id:"work",kind:"timer.wait",input:{key:"work",milliseconds:60000}}]};
+                if(command.type==="busy"){
+                  const until=Date.now()+400;
+                  while(Date.now()<until){}
+                  return {state};
+                }
+                if(command.type==="$effect") return {state:{...state,events:[...state.events,command.payload]}};
+                return {state};
+              }
+            };
+            """
+        install(try package("test-cancel-full", code: code))
+        let lease = host.attach(appId: "test-cancel-full") { _ in }
+        defer { host.detach(lease) }
+
+        let started = expectation(description: "pending task created")
+        host.request(lease: lease, kind: "command", input: ["name": "start"]) { result in
+            if case .failure(let error) = result { XCTFail("\(error)") }
+            started.fulfill()
+        }
+        wait(for: [started], timeout: TestTimeouts.short)
+
+        // Occupy runtime with a busy turn, fill mailbox with 64 commands, then attempt task.cancel.
+        let busyDone = expectation(description: "busy finished")
+        host.request(lease: lease, kind: "command", input: ["name": "busy"]) { _ in busyDone.fulfill() }
+        var noopExpectations: [XCTestExpectation] = []
+        for idx in 0..<64 {
+            let exp = expectation(description: "noop-\(idx)")
+            noopExpectations.append(exp)
+            host.request(lease: lease, kind: "command", input: ["name": "noop"]) { _ in exp.fulfill() }
+        }
+        let rejected = expectation(description: "task.cancel rejected when mailbox is full")
+        host.request(lease: lease, kind: "task.cancel", input: ["taskId": "work"]) { result in
+            switch result {
+            case .success:
+                XCTFail("Expected task.cancel to fail when mailbox is full")
+            case .failure(let error):
+                XCTAssertEqual((error as? HostError)?.code, "unavailable")
+            }
+            rejected.fulfill()
+        }
+        wait(for: [rejected, busyDone] + noopExpectations, timeout: TestTimeouts.standard)
+
+        // Task must still exist on disk/memory after the rejected cancel, so retrying now succeeds.
+        let retried = expectation(description: "task.cancel succeeds once mailbox drains")
+        host.request(lease: lease, kind: "task.cancel", input: ["taskId": "work"]) { result in
+            if case .failure(let error) = result { XCTFail("Task was dropped prematurely: \(error)") }
+            retried.fulfill()
+        }
+        wait(for: [retried], timeout: TestTimeouts.short)
+    }
+
+    func testRemoveOnlyOpenAppTransitionsWorkspaceToDesktopAndPersistsLayout() throws {
+        install(try package("test-remove-pane", code: counter))
+        let opened = expectation(description: "open installed app")
+        host.workspace("open", input: ["appId": "test-remove-pane"]) { result in
+            switch result {
+            case .failure(let error): XCTFail("\(error)")
+            case .success(let snap):
+                let ws = dictionary(snap["workspace"])
+                XCTAssertEqual(ws["mode"] as? String, "apps")
+                XCTAssertEqual(ws["panes"] as? [String], ["test-remove-pane"])
+            }
+            opened.fulfill()
+        }
+        wait(for: [opened], timeout: TestTimeouts.short)
+
+        // Removing the sole open app must transition mode back to desktop and persist preferences.json.
+        let removed = expectation(description: "remove open app")
+        host.request(lease: managerLease, kind: "apps.remove", input: ["appId": "test-remove-pane"]) {
+            result in
+            if case .failure(let error) = result { XCTFail("\(error)") }
+            removed.fulfill()
+        }
+        wait(for: [removed], timeout: TestTimeouts.short)
+
+        let checked = expectation(description: "workspace returned to desktop")
+        var checkedOnce = false
+        let obs = host.observe { snap in
+            guard !checkedOnce else { return }
+            checkedOnce = true
+            let ws = dictionary(snap["workspace"])
+            XCTAssertEqual(ws["mode"] as? String, "desktop")
+            XCTAssertEqual((ws["panes"] as? [Any])?.count, 0)
+            let wide = dictionary(dictionary(ws["layouts"])["wide"])
+            XCTAssertFalse((wide["desktop"] as? [String] ?? []).contains("test-remove-pane"))
+            checked.fulfill()
+        }
+        wait(for: [checked], timeout: TestTimeouts.short)
+        host.unobserve(obs)
+
+        // Verify persisted preferences.json on disk no longer contains the removed app.
+        let accountsRoot = directory.appendingPathComponent("data/accounts")
+        let accountDirs = try FileManager.default.contentsOfDirectory(
+            at: accountsRoot, includingPropertiesForKeys: nil)
+        let prefURL = try XCTUnwrap(accountDirs.first).appendingPathComponent("preferences.json")
+        let prefs = try JSONDecoder().decode(AccountPreferences.self, from: Data(contentsOf: prefURL))
+        XCTAssertFalse(prefs.workspace.layouts.wide.desktop.contains("test-remove-pane"))
+        XCTAssertFalse(prefs.workspace.layouts.narrow.desktop.contains("test-remove-pane"))
+    }
+
+    func testSocketCloseValidatesConnectionIdAndRejectsNonBooleanAsAdmin() throws {
+        let url = try XCTUnwrap(ProcessInfo.processInfo.environment["SKYNET_TEST_SOCKET"])
+        let code = """
+            globalThis.SkynetApp = {
+              initialState(){return {firstId:"",secondId:"",events:[],messages:[]}},
+              reduce(state,command){
+                if(command.type==="open1") return {state,effects:[{id:"open1",kind:"socket.open",input:{key:"main",url:"\(url)"}}]};
+                if(command.type==="close1") return {state,effects:[{id:"close1",kind:"socket.close",input:{key:"main",connectionId:state.firstId}}]};
+                if(command.type==="open2") return {state,effects:[{id:"open2",kind:"socket.open",input:{key:"main",url:"\(url)"}}]};
+                if(command.type==="staleClose") return {state,effects:[
+                  {id:"staleClose",kind:"socket.close",input:{key:"main",connectionId:state.firstId}},
+                  {id:"badClose",kind:"socket.close",input:{key:"main",connectionId:123}}
+                ]};
+                if(command.type==="ping2") return {state,effects:[{id:"ping2",kind:"socket.send",input:{key:"main",connectionId:state.secondId,text:"still-alive"}}]};
+                if(command.type==="$effect"){
+                  const ev=command.payload;
+                  if(ev.id==="open1" && ev.value) return {state:{...state,firstId:ev.value.connectionId}};
+                  if(ev.id==="open2" && ev.value) return {state:{...state,secondId:ev.value.connectionId}};
+                  return {state:{...state,events:[...state.events,ev]}};
+                }
+                if(command.type==="$resource" && command.payload.text)
+                  return {state:{...state,messages:[...state.messages,command.payload.text]}};
+                return {state};
+              }
+            };
+            """
+        install(
+            try package("test-close-cid", code: code, permissions: ["network"], origins: [url]),
+            permissions: ["network"])
+        let lease = host.attach(appId: "test-close-cid") { _ in }
+        defer { host.detach(lease) }
+
+        func sendCmd(_ name: String) {
+            let exp = expectation(description: name)
+            host.request(lease: lease, kind: "command", input: ["name": name]) { _ in exp.fulfill() }
+            wait(for: [exp], timeout: TestTimeouts.short)
+        }
+        sendCmd("open1")
+        let wait1 = expectation(description: "first open")
+        var got1 = false
+        let obs1 = host.attach(appId: "test-close-cid") { snap in
+            if !(dictionary(snap["state"])["firstId"] as? String ?? "").isEmpty, !got1 {
+                got1 = true
+                wait1.fulfill()
+            }
+        }
+        wait(for: [wait1], timeout: TestTimeouts.short)
+        host.detach(obs1)
+
+        sendCmd("close1")
+        sendCmd("open2")
+        let wait2 = expectation(description: "second open")
+        var got2 = false
+        let obs2 = host.attach(appId: "test-close-cid") { snap in
+            if !(dictionary(snap["state"])["secondId"] as? String ?? "").isEmpty, !got2 {
+                got2 = true
+                wait2.fulfill()
+            }
+        }
+        wait(for: [wait2], timeout: TestTimeouts.short)
+        host.detach(obs2)
+
+        // Closing with firstId must NOT close secondId; non-string connectionId must return error.
+        sendCmd("staleClose")
+        sendCmd("ping2")
+        let alive = expectation(description: "second socket still receives ping")
+        var aliveOnce = false
+        let obs3 = host.attach(appId: "test-close-cid") { snap in
+            let st = dictionary(snap["state"])
+            let events = st["events"] as? [[String: Any]] ?? []
+            let hasBadCloseErr = events.contains {
+                $0["id"] as? String == "badClose" && ($0["error"] as? String) != nil
+            }
+            let msgs = st["messages"] as? [String] ?? []
+            if hasBadCloseErr, !msgs.isEmpty, !aliveOnce {
+                aliveOnce = true
+                alive.fulfill()
+            }
+        }
+        wait(for: [alive], timeout: TestTimeouts.standard)
+        host.detach(obs3)
+
+        // Reject non-boolean asAdmin on apps.openTest.
+        let badAsAdmin = expectation(description: "non-boolean asAdmin rejected")
+        host.request(
+            lease: managerLease, kind: "apps.openTest",
+            input: ["appId": "demo-app", "asAdmin": "false"]
+        ) { result in
+            switch result {
+            case .success: XCTFail("Expected non-boolean asAdmin to be rejected")
+            case .failure(let error): XCTAssertEqual((error as? HostError)?.code, "app")
+            }
+            badAsAdmin.fulfill()
+        }
+        wait(for: [badAsAdmin], timeout: TestTimeouts.short)
+    }
 }

@@ -388,7 +388,7 @@ function AppCenter() {
         id: string,
         run: () => Promise<unknown>,
         refresh: "local" | "remote" | "none",
-        success?: string,
+        success?: string | ((result: unknown) => string | undefined),
     ): Promise<ActionOutcome> {
         if (operation.current) return { ok: false };
         operation.current = true;
@@ -403,10 +403,12 @@ function AppCenter() {
             )) {
                 if (refresh === "local") await refreshSnapshot();
                 if (refresh === "remote") setReload((value) => value + 1);
-                if (success)
+                const message =
+                    typeof success === "function" ? success(result) : success;
+                if (message)
                     toast({
                         type: "info",
-                        body: success,
+                        body: message,
                         uniqueID: "store-success",
                     });
             }
@@ -670,9 +672,13 @@ function AppCenter() {
                 return res;
             },
             "remote",
-            administrator
-                ? "应用已立项并自动批准"
-                : "已提交新建应用立项申请，等待管理员批准",
+            (res) =>
+                res &&
+                typeof res === "object" &&
+                "auto_approved" in res &&
+                res.auto_approved === true
+                    ? "该应用已立项"
+                    : "已提交新建应用立项申请，等待管理员批准",
         );
     }
 
@@ -1131,11 +1137,7 @@ function AppCenter() {
                                         onClick={() => setCreatingApp(false)}
                                     />
                                     <Button
-                                        label={
-                                            administrator
-                                                ? "创建并批准"
-                                                : "提交立项申请"
-                                        }
+                                        label="提交立项申请"
                                         variant="primary"
                                         type="submit"
                                         form="create-app-form"

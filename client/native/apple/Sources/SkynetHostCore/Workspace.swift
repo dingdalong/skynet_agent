@@ -252,23 +252,6 @@ final class AccountSession {
             ? try JSONDecoder().decode(AccountPreferences.self, from: Data(contentsOf: preferencesURL))
             : AccountPreferences()
         preferences.workspace.reconcileLaunchers(knownApps: knownApps)
-        let oldKey = "agent-" + Self.key(gateway: url, identity: username)
-        let oldFile = dataRoot.appendingPathComponent("state").appendingPathComponent(oldKey + ".json")
-        if FileManager.default.fileExists(atPath: oldFile.path) {
-            var record = try jsonObject(Data(contentsOf: oldFile))
-            var state = dictionary(record["state"])
-            let identity = dictionary(state["configuration"])
-            if identity["url"] as? String == url, identity["username"] as? String == username,
-                identity["userId"] as? String == id
-            {
-                if try store.read("agent") == nil {
-                    state.removeValue(forKey: "selectedId")
-                    record["state"] = state
-                    try store.write("agent", record, maximum: Int.max)
-                }
-                try FileManager.default.removeItem(at: oldFile)
-            }
-        }
     }
 
     func save(_ candidate: AccountPreferences) throws {

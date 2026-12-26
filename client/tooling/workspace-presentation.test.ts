@@ -1793,39 +1793,41 @@ describe("workspace presentation", () => {
         expect(contrastMedia).toContain("backdrop-filter: none");
     });
 
-    it("keeps Stage 3A workspace chrome and shared macOS 27 viewport tokens free of hardcoded hex and StyleX hashes with full a11y fallbacks", () => {
+    it("keeps macOS workspace chrome and shared viewport tokens free of hardcoded hex and StyleX hashes with full a11y fallbacks", () => {
         const stripComments = (source: string) =>
             source.replace(/\/\*[\s\S]*?\*\//g, "");
         const launcherCss = readFileSync(
             new URL("../packages/workspace/src/launcher.css", import.meta.url),
             "utf8",
         );
-        const stage3aIndex = launcherCss.indexOf("Stage 3A:");
-        expect(stage3aIndex).toBeGreaterThan(0);
-        const stage3aCss = stripComments(
-            launcherCss.slice(launcherCss.indexOf("*/", stage3aIndex) + 2),
+        const chromeSectionIndex = launcherCss.indexOf(
+            "macOS Window Toolbars & Spotlight Palette",
         );
-        expect(stage3aCss).not.toContain('[role="toolbar"][aria-label="桌面"]');
-        expect(stage3aCss).toContain(".skynet-pane-toolbar");
-        expect(stage3aCss).toContain('[data-toolbar-capsule="start"]');
-        expect(stage3aCss).toContain('[data-toolbar-capsule="end"]');
-        expect(stage3aCss).toContain('[data-window-drag-region="true"]');
-        expect(stage3aCss).toContain('[data-macos-login-card="true"]');
-        expect(stage3aCss).toContain(
-            '[data-workspace-overlay="split-preview"]',
+        expect(chromeSectionIndex).toBeGreaterThan(0);
+        const chromeCss = stripComments(
+            launcherCss.slice(
+                launcherCss.indexOf("*/", chromeSectionIndex) + 2,
+            ),
         );
-        expect(stage3aCss).toContain(
+        expect(chromeCss).not.toContain('[role="toolbar"][aria-label="桌面"]');
+        expect(chromeCss).toContain(".skynet-pane-toolbar");
+        expect(chromeCss).toContain('[data-toolbar-capsule="start"]');
+        expect(chromeCss).toContain('[data-toolbar-capsule="end"]');
+        expect(chromeCss).toContain('[data-window-drag-region="true"]');
+        expect(chromeCss).toContain('[data-macos-login-card="true"]');
+        expect(chromeCss).toContain('[data-workspace-overlay="split-preview"]');
+        expect(chromeCss).toContain(
             '[data-workspace-overlay="placement-preview"]',
         );
-        expect(stage3aCss).toContain("dialog[data-command-palette]");
-        expect(stage3aCss).toContain(':root[data-reduce-transparency="true"]');
-        expect(stage3aCss).toContain(
+        expect(chromeCss).toContain("dialog[data-command-palette]");
+        expect(chromeCss).toContain(':root[data-reduce-transparency="true"]');
+        expect(chromeCss).toContain(
             "@media (prefers-reduced-transparency: reduce)",
         );
-        expect(stage3aCss).toContain("@media (prefers-contrast: more)");
-        expect(stage3aCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-        expect(stage3aCss).not.toContain("!important");
-        expect(stage3aCss).not.toMatch(/\.x[a-z0-9]{5,}\b/);
+        expect(chromeCss).toContain("@media (prefers-contrast: more)");
+        expect(chromeCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+        expect(chromeCss).not.toContain("!important");
+        expect(chromeCss).not.toMatch(/\.x[a-z0-9]{5,}\b/);
 
         const uiGlassCss = stripComments(
             readFileSync(

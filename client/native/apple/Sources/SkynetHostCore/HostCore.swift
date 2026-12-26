@@ -257,12 +257,7 @@ public final class HostCore {
         #if os(macOS)
             if FileManager.default.fileExists(atPath: documentURL.path) {
                 let data = try Data(contentsOf: documentURL)
-                if try jsonObject(data)["grants"] != nil {
-                    try JSONEncoder().encode(InstallDocument(apps: [:])).write(
-                        to: documentURL, options: .atomic)
-                } else {
-                    installedApps = try JSONDecoder().decode(InstallDocument.self, from: data).apps
-                }
+                installedApps = try JSONDecoder().decode(InstallDocument.self, from: data).apps
             }
             let loaded = try appCatalog.loadInstalled(installedApps)
             if loaded != installedApps {
@@ -699,8 +694,20 @@ public final class HostCore {
         queue.async { completion(self.appCatalog.entries[appId]) }
     }
 
+    private static func optionalBool(_ value: Any?, field: String, code: String) throws -> Bool {
+        guard let value else { return true }
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+            throw failure(code, "\(field) 必须是布尔值")
+        }
+        return number.boolValue
+    }
+
     /// Identity comes from the native-created lease, not an appId in JSON.
-    public func request(lease: UUID, kind: String, input: [String: Any], completion: @escaping Reply) {
+    public func request(
+        lease: UUID, kind: String, input: [String: Any],
+        downloadPresenter: ((URL, String, @escaping (Result<Bool, Error>) -> Void) -> Void)? = nil,
+        completion: @escaping Reply
+    ) {
         queue.async {
             guard self.gateway.user != nil, let (appId, _) = self.leases[lease] else {
                 completion(.failure(failure("lease", "View lease expired")))
@@ -1029,7 +1036,8 @@ public final class HostCore {
                                     try? FileManager.default.removeItem(at: tempDir)
                                     reply(.failure(error))
                                 case .success:
-                                    guard let presenter = self.presentDownloadedFile else {
+                                    guard let presenter = downloadPresenter ?? self.presentDownloadedFile
+                                    else {
                                         try? FileManager.default.removeItem(at: tempDir)
                                         reply(.failure(failure("capability", "当前界面暂不支持导出文件")))
                                         return
@@ -1067,6 +1075,9 @@ public final class HostCore {
                     guard let id = input["taskId"] as? String, let actor = self.apps[appId],
                         actor.tasks[id] != nil
                     else { throw failure("task", "Unknown pending task") }
+                    guard actor.error == nil, actor.mailbox.count < 64 else {
+                        throw failure("unavailable", actor.error ?? "App mailbox full")
+                    }
                     var tasks = actor.tasks
                     tasks[id] = nil
                     try self.commit(actor, state: actor.state, tasks: tasks)
@@ -1098,7 +1109,7 @@ public final class HostCore {
                         guard let target = input["appId"] as? String, AppCatalog.validID(target) else {
                             throw failure("app", "应用 ID 无效")
                         }
-                        let asAdmin = (input["asAdmin"] as? Bool) ?? true
+                        let asAdmin = try Self.optionalBool(input["asAdmin"], field: "asAdmin", code: "app")
                         self.gateway.request(
                             "AppCenterOpenTestReq",
                             input: ["app_id": target, "as_admin": asAdmin]
@@ -1329,7 +1340,8 @@ public final class HostCore {
                     let username = (input["username"] as? String ?? "").trimmingCharacters(
                         in: CharacterSet(charactersIn: " \t\r\n\u{0b}\u{0c}"))
                     let password = input["password"] as? String ?? ""
-                    let rememberMe = (input["rememberMe"] as? Bool) ?? true
+                    let rememberMe = try Self.optionalBool(
+                        input["rememberMe"], field: "rememberMe", code: "login")
                     guard (1...32).contains(username.unicodeScalars.count) else {
                         throw failure("login", "用户名须为 1–32 个字符")
                     }
@@ -1828,9 +1840,20 @@ public final class HostCore {
             "HostCore packageRemoved; appId=\(id, privacy: .public) version=\(self.fullVersion(old.manifest.version, build: old.manifest.build), privacy: .public) digest=\(old.manifest.digest ?? "", privacy: .public)"
         )
         let known = Set(appCatalog.entries.keys)
-        account.preferences.workspace.reconcileLaunchers(knownApps: known)
-        account.preferences.workspace.recent.removeAll { $0 == id }
-        account.preferences.workspace.panes = account.preferences.workspace.panes.map { $0 == id ? nil : $0 }
+        var prefs = account.preferences
+        if prefs.workspace.panes.contains(id) {
+            var closingKnown = known
+            closingKnown.insert(id)
+            try prefs.workspace.apply("close", ["appId": id], knownApps: closingKnown)
+        }
+        prefs.workspace.reconcileLaunchers(knownApps: known)
+        prefs.workspace.recent.removeAll { $0 == id }
+        do {
+            try account.save(prefs)
+        } catch {
+            account.preferences = prefs
+            report(error, appId: id)
+        }
         account.pages[id] = nil
         stopApp(id)
         appCatalog.discard(old)
@@ -2023,8 +2046,18 @@ public final class HostCore {
                 self.logger.info(
                     "HostCore packageInstalled; appId=\(id, privacy: .public) action=\(old == nil ? "install" : "update", privacy: .public) version=\(self.fullVersion(entry.manifest.version, build: entry.manifest.build), privacy: .public) digest=\(digest, privacy: .public)"
                 )
-                operation.account.preferences.workspace.reconcileLaunchers(
-                    knownApps: Set(self.appCatalog.entries.keys))
+                var prefs = operation.account.preferences
+                prefs.workspace.reconcileLaunchers(knownApps: Set(self.appCatalog.entries.keys))
+                if prefs.workspace.layouts != operation.account.preferences.workspace.layouts {
+                    do {
+                        try operation.account.save(prefs)
+                    } catch {
+                        operation.account.preferences = prefs
+                        self.report(error, appId: id)
+                    }
+                } else {
+                    operation.account.preferences = prefs
+                }
                 self.stopApp(id)
                 self.appCatalog.discard(old)
                 self.publish()

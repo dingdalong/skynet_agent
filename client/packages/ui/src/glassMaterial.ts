@@ -42,7 +42,7 @@ export function resolveGlassSurfaceCssVars(
 
 /**
  * Extends shared capsule CSS variables with host-only frosted menu and CommandPalette variables.
- * At DEFAULT_GLASS_INTENSITY (35), every value matches accepted Stage 2 / 3A defaults identically.
+ * At DEFAULT_GLASS_INTENSITY (35), every value matches the baseline defaults identically.
  */
 export function resolveHostGlassCssVars(
     intensity: number | undefined,

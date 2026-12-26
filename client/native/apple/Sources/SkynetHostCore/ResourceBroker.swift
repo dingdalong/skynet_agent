@@ -124,7 +124,17 @@ final class ResourceBroker {
                 }
             }
         case "socket.close":
-            connections[appId]?.removeValue(forKey: key)?.task.cancel(with: .normalClosure, reason: nil)
+            if input["connectionId"] != nil, !(input["connectionId"] is String) {
+                throw failure("resource", "Invalid socket connectionId")
+            }
+            if let connection = connections[appId]?[key],
+                connection.generation == generation,
+                input["connectionId"] == nil
+                    || input["connectionId"] as? String == connection.token.uuidString
+            {
+                connections[appId]?.removeValue(forKey: key)
+                connection.task.cancel(with: .normalClosure, reason: nil)
+            }
             completion(.success([:]))
         default: throw failure("resource", "Unsupported resource operation")
         }

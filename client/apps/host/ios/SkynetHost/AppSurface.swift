@@ -237,8 +237,9 @@ final class AppSurface: UIView, WKNavigationDelegate {
             reply(.failure(HostError("capability", "iOS 暂不支持打开独立测试版，请在 Web 或 macOS 客户端打开")))
             return
         }
+        var downloadPresenter: ((URL, String, @escaping (Result<Bool, Error>) -> Void) -> Void)?
         if kind == "http.download" {
-            core.setDownloadPresenter { [weak self] fileURL, _, done in
+            downloadPresenter = { [weak self] fileURL, _, done in
                 DispatchQueue.main.async {
                     guard let self, let presenter = self.window?.rootViewController else {
                         done(.failure(HostError("capability", "无法展示系统导出面板")))
@@ -286,7 +287,8 @@ final class AppSurface: UIView, WKNavigationDelegate {
             reply(.success([:]))
         } else {
             core.request(
-                lease: lease, kind: kind, input: body["input"] as? [String: Any] ?? [:], completion: reply)
+                lease: lease, kind: kind, input: body["input"] as? [String: Any] ?? [:],
+                downloadPresenter: downloadPresenter, completion: reply)
         }
     }
     private func emit(_ value: [String: Any]) {

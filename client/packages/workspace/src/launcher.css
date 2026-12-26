@@ -459,7 +459,7 @@ dialog[data-command-palette]::backdrop {
 }
 
 /* ============================================================================
-   Stage 3A: macOS 27 Window Toolbars & Spotlight Palette
+   macOS Window Toolbars & Spotlight Palette
    (Shared <LiquidGlass> capsule & S1 region rules live in @skynet/ui)
    ============================================================================ */
 
@@ -515,7 +515,7 @@ dialog[data-command-palette]::backdrop {
     border-radius: var(--radius-full);
 }
 
-/* Stage 4A: macOS 27 Host Window Drag Region, Login Card, Overview & Split Overlays */
+/* macOS Host Window Drag Region, Login Card, Overview & Split Overlays */
 [data-window-drag-region="true"] {
     width: 100%;
     flex-shrink: 0;

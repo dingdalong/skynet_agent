@@ -6,6 +6,8 @@ import { ResourceBroker } from "../packages/web-host/src/resource-broker";
 
 const serverUrl = "http://127.0.0.1:18788";
 const url = "ws://127.0.0.1:18788/agent";
+const partnerOrigin = "wss://partner.example.test";
+const partnerUrl = "wss://partner.example.test/ws";
 
 function fixtureSockets(autoOpen = true) {
     type Socket = {
@@ -13,13 +15,16 @@ function fixtureSockets(autoOpen = true) {
         bufferedAmount: number;
         binaryType: string;
         onopen: (() => void) | null;
-        onmessage: ((event: { data: ArrayBuffer }) => void) | null;
-        send: (data: Uint8Array) => void;
+        onmessage: ((event: { data: string | ArrayBuffer }) => void) | null;
+        onclose: ((event: { code: number }) => void) | null;
+        onerror: (() => void) | null;
+        send: (data: string | Uint8Array) => void;
         close: () => void;
     };
     const sockets: Socket[] = [];
     const urls: string[] = [];
     const frames: ReturnType<typeof readFrame>[] = [];
+    const sentRaw: Array<string | Uint8Array> = [];
     const factory = (target: string) => {
         urls.push(target);
         const socket: Socket = {
@@ -28,7 +33,18 @@ function fixtureSockets(autoOpen = true) {
             binaryType: "arraybuffer",
             onopen: null,
             onmessage: null,
-            send: (data) => frames.push(readFrame(toBase64(data))),
+            onclose: null,
+            onerror: null,
+            send: (data) => {
+                sentRaw.push(data);
+                if (data instanceof Uint8Array) {
+                    try {
+                        frames.push(readFrame(toBase64(data)));
+                    } catch {
+                        // Raw external binary payloads are not gateway protobuf frames.
+                    }
+                }
+            },
             close() {
                 socket.readyState = WebSocket.CLOSED;
             },
@@ -47,7 +63,7 @@ function fixtureSockets(autoOpen = true) {
             data: fromBase64(encodePacket(name, id, data))
                 .buffer as ArrayBuffer,
         });
-    return { factory, sockets, urls, frames, receive };
+    return { factory, sockets, urls, frames, sentRaw, receive };
 }
 
 afterEach(() => vi.useRealTimers());
@@ -77,28 +93,38 @@ it("closes socket handshakes and blocks stale keys, overflow and backpressure", 
     vi.useFakeTimers();
     const factory = fixtureSockets(false);
     const events = vi.fn();
-    const broker = new ResourceBroker(url, factory.factory, events);
-    const open = (key: string, target = url) =>
-        broker.request("socket.open", { key, url: target });
-    await expect(open("agent", "ws://localhost/agent")).rejects.toThrow(
-        "当前登录的网关",
+    const broker = new ResourceBroker(
+        url,
+        factory.factory,
+        events,
+        [partnerOrigin],
+        serverUrl,
     );
+    const open = (key: string, target = partnerUrl) =>
+        broker.request("socket.open", { key, url: target });
+    await expect(open("denied", "ws://localhost/agent")).rejects.toThrow(
+        "无权访问",
+    );
+    await expect(open("gateway", url)).rejects.toThrow("无权访问");
     const failed = expect(open("timeout")).rejects.toThrow("超时");
     await vi.advanceTimersByTimeAsync(15_000);
     await failed;
-    const opening = open("agent");
+    const opening = open("partner");
     factory.sockets[1].onopen?.();
     const first = await opening;
-    await broker.request("socket.close", { key: "agent", ...first });
-    const reopening = open("agent");
+    await broker.request("socket.close", { key: "partner", ...first });
+    const reopening = open("partner");
     factory.sockets[2].onopen?.();
     const second = await reopening;
     expect(second).not.toEqual(first);
-    const data = encodePacket("UserManagementSelfReq", 1, {});
+    const data = toBase64(new Uint8Array([1, 2, 3, 4]));
     const send = (connection: { connectionId?: unknown }) =>
-        broker.request("socket.send", { key: "agent", data, ...connection });
+        broker.request("socket.send", { key: "partner", data, ...connection });
     await expect(send(first)).rejects.toThrow("连接已失效");
-    await broker.request("socket.close", { key: "agent", ...first });
+    await expect(
+        broker.request("socket.close", { key: "partner", connectionId: 123 }),
+    ).rejects.toThrow("无效连接标识");
+    await broker.request("socket.close", { key: "partner", ...first });
     await expect(send(second)).resolves.toEqual(second);
     const other = Array.from({ length: 7 }, (_, index) =>
         open(String(index)).catch((error: Error) => error.message),
@@ -114,11 +140,98 @@ it("closes socket handshakes and blocks stale keys, overflow and backpressure", 
     expect((await backedUp).every(({ status }) => status === "rejected")).toBe(
         true,
     );
-    expect(await Promise.all(other)).toEqual(Array(7).fill("网关连接已关闭"));
+    expect(await Promise.all(other)).toEqual(Array(7).fill("连接已关闭"));
     expect(events).not.toHaveBeenCalled();
 });
 
-it("blocks third-party apps from opening sockets to the gateway or host origin even if declared in networkOrigins", async () => {
+it("supports standard external WebSocket text and raw binary including leading 0x05 and enforces 256 KiB frame cap", async () => {
+    const factory = fixtureSockets(true);
+    const events: Record<string, unknown>[] = [];
+    const broker = new ResourceBroker(
+        url,
+        factory.factory,
+        (event) => events.push(event),
+        [partnerOrigin],
+        serverUrl,
+    );
+    const opened = await broker.request("socket.open", {
+        key: "ext",
+        url: partnerUrl,
+    });
+    const socket = factory.sockets[0];
+
+    // Send & receive UTF-8 text frames.
+    await broker.request("socket.send", {
+        key: "ext",
+        connectionId: opened.connectionId,
+        text: "hello-世界",
+    });
+    expect(factory.sentRaw[0]).toBe("hello-世界");
+    socket.onmessage?.({ data: "reply-文本" });
+    expect(events.at(-1)).toEqual({
+        key: "ext",
+        connectionId: opened.connectionId,
+        text: "reply-文本",
+    });
+
+    // Send & receive raw binary frames starting with 0x05 without gateway 9-byte fragmentation framing.
+    const markerLeading = new Uint8Array([0x05, 0x01, 0x02, 0x03, 0xff]);
+    const markerB64 = toBase64(markerLeading);
+    await broker.request("socket.send", {
+        key: "ext",
+        connectionId: opened.connectionId,
+        data: markerB64,
+    });
+    expect(factory.sentRaw[1]).toBeInstanceOf(Uint8Array);
+    expect([...(factory.sentRaw[1] as Uint8Array)]).toEqual([
+        0x05, 0x01, 0x02, 0x03, 0xff,
+    ]);
+    socket.onmessage?.({
+        data: markerLeading.buffer.slice(0),
+    });
+    expect(events.at(-1)).toEqual({
+        key: "ext",
+        connectionId: opened.connectionId,
+        data: markerB64,
+    });
+
+    // Reject both text and data, neither, or oversized (> 256 KiB) payloads.
+    await expect(
+        broker.request("socket.send", {
+            key: "ext",
+            text: "a",
+            data: markerB64,
+        }),
+    ).rejects.toThrow("text 或 base64 data");
+    await expect(broker.request("socket.send", { key: "ext" })).rejects.toThrow(
+        "text 或 base64 data",
+    );
+    await expect(
+        broker.request("socket.send", {
+            key: "ext",
+            text: "a".repeat(256 * 1024 + 1),
+        }),
+    ).rejects.toThrow("上限");
+    await expect(
+        broker.request("socket.send", {
+            key: "ext",
+            data: toBase64(new Uint8Array(256 * 1024 + 1)),
+        }),
+    ).rejects.toThrow("二进制消息");
+
+    // Oversized inbound frame disconnects with size error.
+    socket.onmessage?.({
+        data: new Uint8Array(256 * 1024 + 1).buffer,
+    });
+    expect(events.at(-1)).toMatchObject({
+        key: "ext",
+        connectionId: opened.connectionId,
+        error: expect.stringContaining("上限"),
+    });
+    broker.close();
+});
+
+it("blocks apps from opening sockets to the gateway or host origin even if declared in networkOrigins", async () => {
     const factory = fixtureSockets(true);
     const broker = new ResourceBroker(
         "ws://skynet-18788.localhost:18788/agent",
@@ -131,7 +244,6 @@ it("blocks third-party apps from opening sockets to the gateway or host origin e
             "wss://host.example.test",
             "wss://partner.example.test",
         ],
-        false,
         "https://host.example.test",
     );
     for (const blocked of [
@@ -139,6 +251,8 @@ it("blocks third-party apps from opening sockets to the gateway or host origin e
         "wss://skynet-18788.localhost:18788/agent",
         "ws://skynet-18788.localhost:19999/other",
         "wss://host.example.test/agent",
+        "wss://partner.example.test/ws#frag",
+        "wss://user:pass@partner.example.test/ws",
     ]) {
         await expect(
             broker.request("socket.open", { key: "bad", url: blocked }),

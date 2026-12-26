@@ -124,20 +124,17 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(reconciled.layouts.narrow.desktop, ["a5"])
     }
 
-    func testColdLaunchLoadsOnlyLauncherOrderAndVerifiedAgentData() throws {
+    func testColdLaunchLoadsOnlyLauncherOrderAndAccountState() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let gateway = "http://localhost:18787"
         let user = ["url": gateway, "username": "alice", "userId": "id-a"]
-        let legacy = try DocumentStore(root: root.appendingPathComponent("state"))
-        let key = "agent-" + AccountSession.key(gateway: gateway, identity: "alice")
-        try legacy.write(
-            key, ["state": ["configuration": user, "selectedId": "s", "drafts": ["s": "draft"]]])
         let apps: Set<String> = ["settings", "agent"]
         let other = try AccountSession(
             dataRoot: root, user: user.merging(["userId": "id-b"]) { _, b in b }, knownApps: apps)
         XCTAssertNil(try other.store.read("agent"))
         let login = try AccountSession(dataRoot: root, user: user, knownApps: apps)
+        try login.store.write("agent", ["state": ["drafts": ["s": "draft"]]])
         try login.apply("dock", ["appId": "settings", "tier": "wide"], knownApps: apps)
         try login.apply("undock", ["appId": "agent", "tier": "narrow"], knownApps: apps)
         try login.apply("undock", ["appId": "settings", "tier": "narrow"], knownApps: apps)
@@ -159,7 +156,7 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(
             dictionary(try relaunched.store.read("agent")?["state"])["drafts"] as? [String: String],
             ["s": "draft"])
-        XCTAssertNil(try legacy.read(key))
+        XCTAssertNil(try other.store.read("agent"))
     }
 
     func testSplitDesktopLaunchAndRestore() throws {

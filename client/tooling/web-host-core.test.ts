@@ -243,24 +243,34 @@ describe("browser host actors", () => {
     it("drops a host event that overflows the mailbox without failing the app", async () => {
         const blocker = deferred<void>();
         const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-        const fixture = await harness(async (input) => {
-            const state = (input.state ?? { frames: 0 }) as { frames: number };
-            if (input.name === "connect")
-                return {
-                    state,
-                    effects: [
-                        {
-                            id: "open",
-                            kind: "socket.open",
-                            input: { key: "agent", url: socketUrl },
-                        },
-                    ],
+        const fixture = await harness(
+            async (input) => {
+                const state = (input.state ?? { frames: 0 }) as {
+                    frames: number;
                 };
-            if (input.name === "block") await blocker.promise;
-            if (input.name === "$resource")
-                return { state: { frames: state.frames + 1 } };
-            return { state };
-        });
+                if (input.name === "connect")
+                    return {
+                        state,
+                        effects: [
+                            {
+                                id: "open",
+                                kind: "socket.open",
+                                input: {
+                                    key: "partner",
+                                    url: "wss://partner.example.test/ws",
+                                },
+                            },
+                        ],
+                    };
+                if (input.name === "block") await blocker.promise;
+                if (input.name === "$resource")
+                    return { state: { frames: state.frames + 1 } };
+                return { state };
+            },
+            {
+                entry: { networkOrigins: ["wss://partner.example.test"] },
+            },
+        );
         await fixture.open();
         await fixture.host.appRequest("agent", "command", { name: "connect" });
         await vi.waitFor(() =>
@@ -1805,5 +1815,61 @@ describe("browser host user-management permissions boundary", () => {
         expect(serialized).not.toContain("fixture-password");
         expect(serialized).not.toContain("u-secret-id");
         fixture.host.gateway.close();
+    });
+
+    it("injects systemRole, permissionsRevision and about only for settings and rejects non-boolean rememberMe/asAdmin", async () => {
+        const thirdParty = await harness(
+            async (input) => ({
+                state: input.state ?? {},
+            }),
+            {
+                entry: {
+                    id: "notes",
+                    name: "Notes",
+                    source: "catalog",
+                    permissions: ["host.apps"],
+                },
+            },
+        );
+        await expect(
+            thirdParty.host.command("login", {
+                url,
+                username: "fixture",
+                password: "fixture-password",
+                rememberMe: "false",
+            }),
+        ).rejects.toThrow("rememberMe 必须是布尔值");
+
+        await thirdParty.open();
+        const thirdPartySnap = thirdParty.host.presentation("notes").snapshot;
+        expect(thirdPartySnap.systemRole).toBeUndefined();
+        expect(thirdPartySnap.permissionsRevision).toBeUndefined();
+        expect(thirdPartySnap.about).toBeUndefined();
+
+        await expect(
+            thirdParty.host.appRequest("notes", "apps.openTest", {
+                appId: "demo-app",
+                asAdmin: "false",
+            }),
+        ).rejects.toThrow("asAdmin 必须是布尔值");
+        thirdParty.host.gateway.close();
+
+        const settingsFixture = await harness(
+            async (input) => ({ state: input.state ?? {} }),
+            {
+                entry: {
+                    id: "settings",
+                    name: "设置",
+                    permissions: ["user.identity"],
+                },
+            },
+        );
+        await settingsFixture.open();
+        const settingsSnap =
+            settingsFixture.host.presentation("settings").snapshot;
+        expect(settingsSnap.systemRole).toBe("user");
+        expect(typeof settingsSnap.permissionsRevision).toBe("number");
+        expect(settingsSnap.about?.clientVersion).toBe("test");
+        settingsFixture.host.gateway.close();
     });
 });
