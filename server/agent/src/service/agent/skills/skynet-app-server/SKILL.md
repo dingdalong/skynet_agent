@@ -104,6 +104,7 @@ return Service
   - 毫秒时间戳：`math.floor(skynet.time() * 1000)`（Busted 单测未接入 `skynet.time` 时可注入时钟或回退 `os.time() * 1000`）；
   - 唯一 ID：优先用 `require("skynet.crypt").hexencode(require("skynet.crypt").randomkey())`（如 16 位十六进制随机串，必要时拼时间戳），不依赖外部 UUID 库。
 - 始终检查返回 `code == error_code.succ`，写操作失败返回清晰错误码与中文提示，不要静默吞错。
+- **Skynet BSON 与查询避坑**：TTL 过期时间字段必须写 `bson.date(秒级整数)`（仅接受 `[0, 0xFFFFFFFF]` 32 位秒数，绝不传毫秒或纯数字，否则 TTL 索引静默失效）；写入表禁止稀疏数组、混合键表或非连续整数键映射（映射键统一用字符串，键名不含 `.`、不以 `$` 开头、不含 NUL，字符串值为合法 UTF-8 且不以 `\0` 开头）；查询禁止 `$lookup` 与无界全表扫描。
 
 ## 5. 必填部署清单 `server/deploy.json`
 

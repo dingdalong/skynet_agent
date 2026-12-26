@@ -27,6 +27,7 @@
   - `app_meta`（`L1: app_id`、`L2: name`、`L3: description`、`L4: category`、`L5: introduction`、`L6: release_notes`）或 `client/manifest.json` 声称的应用功能、分类、介绍或更新说明与服务端实际代码行为明显不符或存在误导欺骗。涉及上架元数据欺骗时，请引用 `file = "app_meta"` 与对应行号（`1`–`6`）。
 - **R6 · 契约与基础质量（默认 `warn`）**
   - 忽略 `.database` 返回的 `code == error_code.succ` 静默吞错、关键业务入参缺少类型或边界校验、服务端处理逻辑与 `.proto` 契约明显不一致。
+  - 明显违反 Skynet BSON 约束（如向集合写入混合键表、含 `.`/`$` 键名或将毫秒/纯数字写入 TTL 日期字段）按 `warn` 提示。
 - **R7 · 动态加载与执行外部代码（默认 `block`）**
   - 服务端调用 `load`、`loadfile`、`dofile` 执行来自数据库、请求参数、环境变量或网络的代码；修改 `package.path` / `package.cpath`；调用 `package.loadlib`；或从 `/tmp` / 挂载卷动态 `require` 模块。
 
