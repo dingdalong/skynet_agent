@@ -393,11 +393,14 @@
         const s = await apiGet("/api/status");
         statusData = s;
         const ex = s.existing;
+        const initStatusText = ex.inspectFailed
+          ? "状态未知（无法核实旧库，已保守拦截）"
+          : (ex.initialized ? "已初始化" : "首次安装 / 未初始化");
         $("envSummary").innerHTML =
           "项目：<strong>" + esc(s.project) + "</strong>（核心区 <code>" + esc(s.coreNamespace) +
           "</code> / 应用区 <code>" + esc(s.appsNamespace) + "</code>）· 配置文件：<code>" +
           esc(s.deployEnvFile) + "</code> · 初始化状态：<strong>" +
-          (ex.initialized ? "已初始化" : "首次安装 / 未初始化") + "</strong>" +
+          initStatusText + "</strong>" +
           (ex.businessAppCount > 0 ? "（含 " + ex.businessAppCount + " 个未下架业务应用）" : "");
         if (!s.pids.ok) {
           setBanner(
@@ -406,6 +409,13 @@
             "存在节点未启用 kubelet podPidsLimit：" +
               esc(JSON.stringify(s.pids.nodes)) +
               "。请先在 /etc/rancher/k3s/config.yaml 配置 pod-max-pids=2048 并重启 k3s。"
+          );
+        } else if (ex.inspectFailed) {
+          setBanner(
+            $("envBanner"),
+            "warn",
+            "检测到既有部署但无法确认旧库状态，向导已按已初始化且存在业务应用保守拦截：" +
+              esc(ex.inspectWarning || "请先排查旧库或集群连通性后刷新。")
           );
         } else {
           const nodeDesc = s.pids.nodes.map((n) => n.name + " (podPidsLimit=" + n.podPidsLimit + ")").join("、");

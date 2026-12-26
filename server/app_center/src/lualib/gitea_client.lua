@@ -221,7 +221,13 @@ function GiteaClient.ensure_bot_with_token(cfg, spec)
         assert(type(create_res.json) == "table", "创建 Gitea 机器人响应无效")
         user_id = assert(math.tointeger(create_res.json.id), "新建 Gitea 机器人缺少有效 ID")
         if type(spec.on_user_created) == "function" then
-            spec.on_user_created(user_id)
+            local ok_save, save_err = pcall(spec.on_user_created, user_id)
+            if not ok_save then
+                -- 归属 ID 落库失败时立即清理刚新建的机器人账号，避免下次重试因缺归属记录被永久判为“未知同名账号，拒绝接管”。
+                pcall(api_call, http, cfg, "DELETE",
+                    "/api/v1/admin/users/" .. url_encode(username) .. "?purge=true")
+                error(save_err, 0)
+            end
         end
     else
         assert_status(get_res, { 200, 404 }, "查询 Gitea 机器人账号 " .. username)
@@ -426,7 +432,13 @@ function GiteaClient.provision_app_repo(cfg, app_id, inst, existing, opts)
         assert_status(create_res, { 201 }, "创建子应用私有仓库 " .. org .. "/" .. repo_name)
         assert(type(create_res.json) == "table", "创建子应用仓库响应无效")
         state.repo_id = assert(math.tointeger(create_res.json.id), "新建子应用仓库缺少有效 ID")
-        report_progress()
+        local ok_save, save_err = pcall(report_progress)
+        if not ok_save then
+            -- 归属 ID 落库失败时立即清理刚新建的空仓库，避免下次重试因缺 repo_id 被永久判为“未知同名仓库，拒绝接管”。
+            pcall(api_call, http, cfg, "DELETE",
+                string.format("/api/v1/repos/%s/%s", url_encode(org), url_encode(repo_name)))
+            error(save_err, 0)
+        end
     else
         assert_status(repo_get, { 200, 404 }, "查询子应用仓库 " .. org .. "/" .. repo_name)
     end

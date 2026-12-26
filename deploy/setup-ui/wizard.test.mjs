@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import {
     PROBE_JSON_MARKER,
@@ -11,7 +14,7 @@ import {
     testExternalGitea,
     validateSetupInput,
 } from "./wizard-core.mjs";
-import { createWizardServer } from "./server.mjs";
+import { createK8sAdapter, createWizardServer } from "./server.mjs";
 
 test("normalizeIpv4CidrList 自动将单 IP 转为 /32 并拒绝非法网段", () => {
     assert.deepEqual(
@@ -552,5 +555,86 @@ test("模式切换 local → external-local → local 备份并完整恢复内�
         assert.equal(secrets["skynet-gitea-admin"], undefined);
     } finally {
         await new Promise((r) => server.close(r));
+    }
+});
+
+test("首次本地安装中途失败遗留 .deploy.env 时重跑可按首次安装放行，kubectl 读取异常或已有 PVC 仍 fail-closed", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "skynet-wizard-inspect-"));
+    const envFile = path.join(tmpDir, ".deploy.env");
+    try {
+        // 1. 首次安装中途失败：本地已有 .deploy.env，但集群里没有两个 Secret 也没有内置 MongoDB PVC → 按首次安装放行
+        fs.writeFileSync(envFile, "DEPLOY_MODE=local\nGATEWAY_PORT=18787\n", "utf8");
+        const cleanAdapter = createK8sAdapter({
+            deployEnvFile: envFile,
+            kctl: async (args) => {
+                if (args.includes("secret") && args.includes("--ignore-not-found")) {
+                    return { stdout: "", stderr: "" };
+                }
+                if (args.includes("pvc")) {
+                    return { stdout: "", stderr: "" };
+                }
+                throw new Error(`unexpected kctl: ${args.join(" ")}`);
+            },
+        });
+        const fresh = await cleanAdapter.inspectExisting({
+            project: "skynet-test",
+            coreNs: "skynet-test-core",
+        });
+        assert.equal(fresh.hasAnyConfig, false);
+        assert.equal(fresh.inspectFailed, false);
+        assert.equal(fresh.initialized, false);
+        const freshGuard = evaluateRerunGuard({
+            existing: fresh,
+            target: validateSetupInput({ deployMode: "local" }),
+            coreNs: "skynet-test-core",
+        });
+        assert.equal(freshGuard.allowed, true);
+
+        // 2. 没有 .deploy.env 但 kubectl 读取 Secret 超时/失败 → readSecret 抛错，inspectExisting 必须 fail-closed 拦截切空库
+        fs.unlinkSync(envFile);
+        const timeoutAdapter = createK8sAdapter({
+            deployEnvFile: envFile,
+            kctl: async () => {
+                throw new Error("Unable to connect to the server: i/o timeout");
+            },
+        });
+        await assert.rejects(
+            () => timeoutAdapter.readSecret("skynet-test-core", "skynet-mongo-config"),
+            /i\/o timeout/,
+        );
+        const failedInspect = await timeoutAdapter.inspectExisting({
+            project: "skynet-test",
+            coreNs: "skynet-test-core",
+        });
+        assert.equal(failedInspect.hasAnyConfig, true);
+        assert.equal(failedInspect.inspectFailed, true);
+        assert.match(failedInspect.inspectWarning, /i\/o timeout/);
+        const blockedEmpty = evaluateRerunGuard({
+            existing: failedInspect,
+            target: validateSetupInput({ deployMode: "local" }),
+            coreNs: "skynet-test-core",
+            mongoProbe: { ok: true, hasBootstrap: false, hasSuperAdmin: false },
+            confirmManualMigration: true,
+        });
+        assert.equal(blockedEmpty.allowed, false);
+        assert.equal(blockedEmpty.code, "TARGET_MONGO_UNINITIALIZED");
+
+        // 3. Secret 缺失但集群里已有内置 MongoDB PVC → 仍 fail-closed，不能按首次安装覆盖
+        const pvcOnlyAdapter = createK8sAdapter({
+            deployEnvFile: envFile,
+            kctl: async (args) => {
+                if (args.includes("secret")) return { stdout: "", stderr: "" };
+                if (args.includes("pvc")) return { stdout: "persistentvolumeclaim/data-mongodb-0\n", stderr: "" };
+                throw new Error(`unexpected kctl: ${args.join(" ")}`);
+            },
+        });
+        const pvcInspect = await pvcOnlyAdapter.inspectExisting({
+            project: "skynet-test",
+            coreNs: "skynet-test-core",
+        });
+        assert.equal(pvcInspect.hasAnyConfig, true);
+        assert.equal(pvcInspect.inspectFailed, true);
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });

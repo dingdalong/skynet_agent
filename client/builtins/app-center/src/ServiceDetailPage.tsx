@@ -408,7 +408,7 @@ function AiReviewReportGroup({
                     <Spinner label="正在执行全栈 AI 安全审查…" />
                     <Text type="supporting" color="secondary">
                         正在从受保护 main
-                        分支直读全栈源码并执行审查，结果将在数秒内自动刷新。
+                        分支直读全栈源码并执行审查（大型应用将自动分批审查，可能需要数十秒至数分钟），完成后页面将自动刷新结果。
                     </Text>
                 </HStack>
             ) : summary.missing ? (

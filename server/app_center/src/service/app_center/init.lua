@@ -73,7 +73,6 @@ function Center:ctor()
     self.ai_review_errors = {}
     self.gitea_platform = nil
     self.gitea_override = nil
-    self.gitea_pull_secret_synced = false
     self.revision = 0
     self.closed = false
     self.freezing = false
@@ -259,7 +258,6 @@ function Center:_ensure_gitea_platform()
         password = state.pull_bot.token,
     })
     self.gitea_platform = state
-    self.gitea_pull_secret_synced = true
     return true
 end
 
@@ -669,15 +667,6 @@ function Center:_reconcile(id)
         self:_reconcile_test(id)
     end
     return prod_result
-end
-
-local function is_configured_platform_app(app_id)
-    for _, spec in ipairs(config.app_center.platform_apps or {}) do
-        if spec.app_id == app_id then
-            return true
-        end
-    end
-    return false
 end
 
 function Center:_reconcile_all()

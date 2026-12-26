@@ -370,4 +370,78 @@ describe("gitea_client 组织隔离、三类机器人归属核对、受保护 ma
         assert.is_table(state.packages["skynet-apps/a-01-app:v1"])
         assert.is_table(state.packages["skynet-apps/a-55-app:v1"])
     end)
+
+    it("新建平台机器人、子应用仓库或单仓机器人后归属 ID 落库失败时自动回滚，重试可直接恢复不卡死", function()
+        local state, http = new_fake_gitea()
+        local inst = GiteaClient.instance_hash("skynet-agent", "skynet-agent-core")
+        local pull_name = GiteaClient.pull_bot_name(inst)
+
+        -- 1. 首次建平台 pull_bot 后持久化失败：应立即删除刚创建的 pull_bot，重试自动成功
+        local persisted_platform = nil
+        local fail_pull_save = true
+        assert.error_matches(function()
+            GiteaClient.ensure_platform_bots(cfg, inst, persisted_platform, {
+                http = http,
+                on_progress = function(partial)
+                    if fail_pull_save and partial.pull_bot and partial.pull_bot.user_id then
+                        fail_pull_save = false
+                        error("模拟 MongoDB 写入超时", 0)
+                    end
+                    persisted_platform = partial
+                end,
+            })
+        end, "模拟 MongoDB 写入超时")
+        assert.is_nil(state.users[pull_name])
+
+        local bots = GiteaClient.ensure_platform_bots(cfg, inst, persisted_platform, {
+            http = http,
+            on_progress = function(partial) persisted_platform = partial end,
+        })
+        assert.is_table(state.users[pull_name])
+        assert.are.equal(state.users[pull_name].id, bots.pull_bot.user_id)
+
+        -- 2. 批准新应用建仓库后持久化 repo_id 失败：立即删除刚创建的空仓库，重试可恢复
+        local persisted_repo = nil
+        local fail_repo_save = true
+        assert.error_matches(function()
+            GiteaClient.provision_app_repo(cfg, "billing", inst, persisted_repo, {
+                http = http,
+                on_progress = function(partial)
+                    if fail_repo_save and partial.repo_id then
+                        fail_repo_save = false
+                        error("模拟写 repo_id 失败", 0)
+                    end
+                    persisted_repo = partial
+                end,
+            })
+        end, "模拟写 repo_id 失败")
+        assert.is_nil(state.repos["skynet-apps/billing"])
+
+        -- 3. 仓库落库成功但紧接着建单仓机器人后持久化 bot_user_id 失败：仅删除刚创建的机器人，保留已落库仓库，重试完整收敛
+        local fail_app_bot_save = true
+        local app_bot_name = GiteaClient.app_bot_name(inst, "billing")
+        assert.error_matches(function()
+            GiteaClient.provision_app_repo(cfg, "billing", inst, persisted_repo, {
+                http = http,
+                on_progress = function(partial)
+                    if fail_app_bot_save and partial.bot_user_id then
+                        fail_app_bot_save = false
+                        error("模拟写 bot_user_id 失败", 0)
+                    end
+                    persisted_repo = partial
+                end,
+            })
+        end, "模拟写 bot_user_id 失败")
+        assert.is_table(state.repos["skynet-apps/billing"])
+        assert.is_number(persisted_repo and persisted_repo.repo_id)
+        assert.is_nil(state.users[app_bot_name])
+
+        local final_repo = GiteaClient.provision_app_repo(cfg, "billing", inst, persisted_repo, {
+            http = http,
+            on_progress = function(partial) persisted_repo = partial end,
+        })
+        assert.are.equal(persisted_repo.repo_id, final_repo.repo_id)
+        assert.is_table(state.users[app_bot_name])
+        assert.are.equal(state.users[app_bot_name].id, final_repo.bot_user_id)
+    end)
 end)

@@ -80,10 +80,13 @@ export function createK8sAdapter(options = {}) {
         options.deployEnvFile ?? process.env.DEPLOY_ENV_FILE ?? "server/.deploy.env",
     );
 
-    const kctl = (args, opts = {}) => {
-        const fullArgs = kubeContext ? ["--context", kubeContext, ...args] : args;
-        return execFileAsync("kubectl", fullArgs, opts);
-    };
+    const kctl =
+        typeof options.kctl === "function"
+            ? options.kctl
+            : (args, opts = {}) => {
+                  const fullArgs = kubeContext ? ["--context", kubeContext, ...args] : args;
+                  return execFileAsync("kubectl", fullArgs, opts);
+              };
 
     const resolveProject = async () => {
         const { stdout } = await execFileAsync("sh", [
@@ -156,12 +159,21 @@ export function createK8sAdapter(options = {}) {
     };
 
     const readSecret = async (ns, name) => {
-        try {
-            const { stdout } = await kctl(["-n", ns, "get", "secret", name, "-o", "json"]);
-            return decodeSecretData(JSON.parse(stdout));
-        } catch {
+        const { stdout } = await kctl([
+            "-n",
+            ns,
+            "get",
+            "secret",
+            name,
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ]);
+        const trimmed = stdout.trim();
+        if (!trimmed) {
             return null;
         }
+        return decodeSecretData(JSON.parse(trimmed));
     };
 
     const applySecret = async (ns, name, project, stringData) => {
@@ -184,21 +196,18 @@ export function createK8sAdapter(options = {}) {
     };
 
     const hasBuiltinMongoPvc = async (ns) => {
-        try {
-            const { stdout } = await kctl([
-                "-n",
-                ns,
-                "get",
-                "pvc",
-                "-l",
-                "skynet.io/component=mongodb",
-                "-o",
-                "name",
-            ]);
-            return stdout.trim().length > 0;
-        } catch {
-            return false;
-        }
+        const { stdout } = await kctl([
+            "-n",
+            ns,
+            "get",
+            "pvc",
+            "-l",
+            "skynet.io/component=mongodb",
+            "--ignore-not-found",
+            "-o",
+            "name",
+        ]);
+        return stdout.trim().length > 0;
     };
 
     const runEphemeralMongoPod = async ({ project, coreNs, script, envMap, timeoutSec = 90 }) => {
@@ -405,9 +414,22 @@ export function createK8sAdapter(options = {}) {
         const deployEnv = fs.existsSync(envFilePath)
             ? parseDeployEnv(fs.readFileSync(envFilePath, "utf8"))
             : {};
-        const mongoSec = await readSecret(coreNs, "skynet-mongo-config");
-        const giteaSec = await readSecret(coreNs, "skynet-gitea-admin");
-        const hasAnyConfig = Boolean(mongoSec || giteaSec || deployEnv.DEPLOY_MODE);
+        let mongoSec = null;
+        let giteaSec = null;
+        let hasMongoPvc = false;
+        let k8sReadFailed = false;
+        let k8sReadError = "";
+        try {
+            mongoSec = await readSecret(coreNs, "skynet-mongo-config");
+            giteaSec = await readSecret(coreNs, "skynet-gitea-admin");
+            hasMongoPvc = await hasBuiltinMongoPvc(coreNs);
+        } catch (err) {
+            k8sReadFailed = true;
+            k8sReadError = err instanceof Error ? err.message : String(err);
+        }
+        // 仅依据集群真实存在的 Secret/PVC（或读取失败时的保守假设）判断是否存在既有部署；
+        // 若集群确认无 Secret 且无内置 MongoDB 数据卷，即使上次首次安装中途失败遗留了 .deploy.env，仍按首次安装放行。
+        const hasAnyConfig = Boolean(k8sReadFailed || mongoSec || giteaSec || hasMongoPvc);
 
         const deployMode =
             deployEnv.DEPLOY_MODE ||
@@ -421,7 +443,10 @@ export function createK8sAdapter(options = {}) {
         let inspectWarning = "";
         let inspectFailed = false;
 
-        if (mongoSec && mongoSec.host && mongoSec.username && mongoSec.password) {
+        if (k8sReadFailed) {
+            inspectFailed = true;
+            inspectWarning = `读取集群 Secret / PVC 状态失败，无法确认旧库状态：${k8sReadError}`;
+        } else if (mongoSec && mongoSec.host && mongoSec.username && mongoSec.password) {
             try {
                 const probe = await probeMongo({
                     project,
@@ -452,7 +477,7 @@ export function createK8sAdapter(options = {}) {
             }
         } else if (hasAnyConfig) {
             inspectFailed = true;
-            inspectWarning = "检测到已有部署配置，但缺少完整 MongoDB Secret，无法确认旧库状态";
+            inspectWarning = "检测到集群存在已有配置或内置 MongoDB 数据卷，但缺少完整 MongoDB Secret，无法确认旧库状态";
         }
 
         const splitCidrs = (raw) =>

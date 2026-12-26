@@ -411,14 +411,14 @@ describe("infra_config & super_admin infrastructure RPC", function()
         assert.are.equal(0, gitea_called)
         assert.are.equal(101, db_docs.gitea_platform.pull_bot.user_id)
 
-        -- 2. Gitea 未就绪（gitea_pull_secret_synced == false）时，_reconcile_all 仍正常恢复已上线业务应用
+        -- 2. Gitea 平台机器人未就绪（gitea_platform == nil）时，_reconcile_all 仍正常恢复已上线业务应用
         local reconciled = {}
         center._reconcile = function(_, id) reconciled[id] = true end
         center.documents = {
             agent = { _id = "agent", desired = true },
             notes = { _id = "notes", desired = true },
         }
-        center.gitea_pull_secret_synced = false
+        center.gitea_platform = nil
         center:_reconcile_all()
         for _, fn in ipairs(forked) do fn() end
         forked = {}
