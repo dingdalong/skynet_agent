@@ -12,6 +12,13 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#define MAX_EXTRA_RULES 64
+
+typedef struct {
+    const char *path;
+    bool writable;
+} PathRule;
+
 static void fail(const char *operation) {
     perror(operation);
     exit(125);
@@ -84,25 +91,51 @@ static void add_path_rule(int rules, const char *path, uint64_t access, bool req
 }
 
 int main(int argc, char **argv) {
-    if (argc < 5) {
-        fputs("Usage: git-sandbox --project=<dir> --repo=<dir> -- <cmd> [args...]\n", stderr);
+    if (argc < 4) {
+        fputs("Usage: git-sandbox [--project=<dir> --repo=<dir>] [--ro=<path>]... [--rw=<path>]... -- <cmd> [args...]\n",
+              stderr);
         return 125;
     }
 
     long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
     if (abi < 6) {
-        fputs("Agent git-sandbox requires Landlock ABI 6 or newer\n", stderr);
+        fputs("git-sandbox requires Landlock ABI 6 or newer\n", stderr);
         return 125;
     }
 
     const char *project_dir = NULL;
     const char *repo_dir = NULL;
+    PathRule extra_rules[MAX_EXTRA_RULES];
+    int extra_count = 0;
+
     int arg = 1;
     while (arg < argc && strcmp(argv[arg], "--") != 0) {
         if (strncmp(argv[arg], "--project=", 10) == 0) {
             project_dir = argv[arg++] + 10;
         } else if (strncmp(argv[arg], "--repo=", 7) == 0) {
             repo_dir = argv[arg++] + 7;
+        } else if (strncmp(argv[arg], "--ro=", 5) == 0) {
+            if (extra_count >= MAX_EXTRA_RULES) {
+                fputs("Too many git-sandbox path rules\n", stderr);
+                return 125;
+            }
+            const char *path = argv[arg++] + 5;
+            if (path[0] != '/') {
+                fputs("--ro path must be absolute\n", stderr);
+                return 125;
+            }
+            extra_rules[extra_count++] = (PathRule){ .path = path, .writable = false };
+        } else if (strncmp(argv[arg], "--rw=", 5) == 0) {
+            if (extra_count >= MAX_EXTRA_RULES) {
+                fputs("Too many git-sandbox path rules\n", stderr);
+                return 125;
+            }
+            const char *path = argv[arg++] + 5;
+            if (path[0] != '/') {
+                fputs("--rw path must be absolute\n", stderr);
+                return 125;
+            }
+            extra_rules[extra_count++] = (PathRule){ .path = path, .writable = true };
         } else {
             fputs("Unknown git-sandbox argument\n", stderr);
             return 125;
@@ -112,8 +145,13 @@ int main(int argc, char **argv) {
         fputs("Missing command after --\n", stderr);
         return 125;
     }
-    if (!project_dir || project_dir[0] != '/' || !repo_dir || repo_dir[0] != '/') {
-        fputs("Both --project and --repo must be absolute paths\n", stderr);
+    if (project_dir || repo_dir) {
+        if (!project_dir || project_dir[0] != '/' || !repo_dir || repo_dir[0] != '/') {
+            fputs("Both --project and --repo must be absolute paths\n", stderr);
+            return 125;
+        }
+    } else if (extra_count == 0) {
+        fputs("At least one path rule (--project/--repo or --ro/--rw) is required\n", stderr);
         return 125;
     }
 
@@ -138,18 +176,27 @@ int main(int argc, char **argv) {
         fail("landlock_create_ruleset");
     }
 
-    // 系统与 git 运行必需只读白名单（含 /dev/urandom）
+    // 系统与工具链运行必需只读白名单（含 /dev/urandom 与可选 /dev/zero）
     add_path_rule(rules, "/usr", fs_ro_dir, true, true);
     add_path_rule(rules, "/bin", fs_ro_dir, false, true);
     add_path_rule(rules, "/lib", fs_ro_dir, false, true);
     add_path_rule(rules, "/lib64", fs_ro_dir, false, true);
     add_path_rule(rules, "/etc", fs_ro_dir, true, true);
     add_path_rule(rules, "/dev/urandom", fs_ro_file, true, false);
+    add_path_rule(rules, "/dev/zero", fs_ro_file, false, false);
 
-    // 严格读写白名单：仅 /dev/null、当前项目目录与对应影子仓库目录（绝不放行任何其他用户目录或共享 /tmp）
+    // 严格读写白名单：仅 /dev/null 与显式授予的工作路径（绝不放行其他用户目录或共享 /tmp）
     add_path_rule(rules, "/dev/null", fs_rw_file, true, false);
-    add_path_rule(rules, project_dir, fs_rw, true, true);
-    add_path_rule(rules, repo_dir, fs_rw, true, true);
+    if (project_dir) {
+        add_path_rule(rules, project_dir, fs_rw, true, true);
+    }
+    if (repo_dir) {
+        add_path_rule(rules, repo_dir, fs_rw, true, true);
+    }
+    for (int i = 0; i < extra_count; i++) {
+        uint64_t access = extra_rules[i].writable ? fs_rw : fs_ro_dir;
+        add_path_rule(rules, extra_rules[i].path, access, true, false);
+    }
 
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || syscall(SYS_landlock_restrict_self, rules, 0) != 0) {
         fail("landlock_restrict_self");

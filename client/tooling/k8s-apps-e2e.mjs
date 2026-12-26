@@ -41,7 +41,7 @@ const appHash = (id) =>
     createHash("sha256").update(id).digest("hex").slice(0, 12);
 
 const ports = await Promise.all(
-    Array.from({ length: 2 }, async () => {
+    Array.from({ length: 3 }, async () => {
         for (;;) {
             const server = createServer().listen(
                 randomInt(20000, 32000),
@@ -56,7 +56,9 @@ const ports = await Promise.all(
         }
     }),
 );
-const [gatewayPort, webPort] = ports.map((server) => server.address().port);
+const [gatewayPort, webPort, giteaRegistryPort] = ports.map(
+    (server) => server.address().port,
+);
 await Promise.all(
     ports.map((server) => new Promise((done) => server.close(done))),
 );
@@ -80,6 +82,7 @@ const environment = {
     AGENT_PUSH_IMAGE: agentPushTag,
     GATEWAY_PORT: String(gatewayPort),
     WEB_CLIENT_PORT: String(webPort),
+    GITEA_REGISTRY_ENTRY_PORT: String(giteaRegistryPort),
 };
 const options = { cwd: root, env: environment, maxBuffer: 16 * 1024 * 1024 };
 
@@ -105,8 +108,9 @@ const mongo = async (script) =>
             "--eval",
             `
         const admin = db.getSiblingDB("admin");
-        const rootPassword = require("fs").readFileSync("/mongo-secret/root.password", "utf8").trim();
-        if (!admin.auth("root", rootPassword).ok)
+        const rootUser = require("fs").readFileSync("/mongo-config/username", "utf8").trim();
+        const rootPassword = require("fs").readFileSync("/mongo-config/password", "utf8").trim();
+        if (!admin.auth(rootUser, rootPassword).ok)
             throw Error("测试管理员登录失败");
         const apps = db.getSiblingDB("skynet_agent").app_center;
         const users = db.getSiblingDB("app_credentials");

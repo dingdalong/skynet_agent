@@ -1,7 +1,6 @@
-# 本地 k3s 覆盖层：
-# 1. app-center 与 app-builder 允许向本地 HTTP 私仓运行 crane --insecure。
-# 2. web-client 保持 base 中的普通 ClusterIP Pod（监听 0.0.0.0:18788），供集群内沙盒与 local-entry 统一访问。
-# 3. 宿主机 127.0.0.1 入口由同目录 local-entry.yaml 提供极薄 TCP 转发。
+# 本地全套内置模式覆盖层（DEPLOY_MODE=local）：
+# 1. app-center 与 app-builder 允许向本地 HTTP 平台基础镜像仓运行 crane --insecure。
+# 2. 启用内置 MongoDB、内置 Gitea 28.5.0-rootless 与本机回环转发 local-entry。
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -13,6 +12,8 @@ spec:
       containers:
         - name: app-center
           env:
+            - name: DEPLOY_MODE
+              value: local
             - name: CRANE_INSECURE
               value: "1"
 ---

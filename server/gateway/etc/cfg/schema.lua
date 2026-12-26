@@ -2,7 +2,7 @@ local Schema = {}
 
 function Schema.env(loader)
     local env = {
-        database = loader.mongo_database_env(),
+        database = loader.mongo_config_env(),
     }
     local bind_host = loader.env("CLUSTER_BIND_HOST")
     local center_addr = loader.cluster_peer("APP_CENTER_ADDR", "APP_CENTER_PORT")

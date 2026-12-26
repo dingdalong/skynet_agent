@@ -1,0 +1,150 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: gitea
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+    skynet.io/component: gitea
+spec:
+  selector:
+    skynet.io/component: gitea
+  ports:
+    - name: http
+      port: 3000
+      targetPort: 3000
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: gitea
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+    skynet.io/component: gitea
+spec:
+  serviceName: gitea
+  replicas: 1
+  selector:
+    matchLabels:
+      skynet.io/component: gitea
+  template:
+    metadata:
+      labels:
+        skynet.io/project: skynet-agent
+        skynet.io/component: gitea
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: gitea
+          image: gitea/gitea:28.5.0-rootless
+          imagePullPolicy: IfNotPresent
+          command:
+            - /usr/bin/dumb-init
+            - --
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              mkdir -p /var/lib/gitea/conf /var/lib/gitea/data /var/lib/gitea/git /var/lib/gitea/custom /tmp/gitea
+              if [ ! -f "${GITEA_APP_INI}" ]; then
+                export SECRET_KEY="$(/usr/local/bin/gitea generate secret SECRET_KEY)"
+                export GITEA__security__INTERNAL_TOKEN="$(/usr/local/bin/gitea generate secret INTERNAL_TOKEN)"
+                export GITEA__oauth2__JWT_SECRET="$(/usr/local/bin/gitea generate secret JWT_SECRET)"
+              fi
+              /usr/local/bin/docker-setup.sh
+              /usr/local/bin/gitea -c "${GITEA_APP_INI}" migrate
+              admin_user="$(tr -d '\r\n' </gitea-admin/username)"
+              admin_pass="$(tr -d '\r\n' </gitea-admin/password)"
+              if ! /usr/local/bin/gitea -c "${GITEA_APP_INI}" admin user list --admin | awk 'NR>1 {print $2}' | grep -Fxq "${admin_user}"; then
+                /usr/local/bin/gitea -c "${GITEA_APP_INI}" admin user create \
+                  --admin \
+                  --username "${admin_user}" \
+                  --password "${admin_pass}" \
+                  --email "${admin_user}@skynet.local" \
+                  --must-change-password=false
+              fi
+              exec /usr/local/bin/gitea -c "${GITEA_APP_INI}" web
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: GITEA_WORK_DIR
+              value: /var/lib/gitea
+            - name: GITEA_CUSTOM
+              value: /var/lib/gitea/custom
+            - name: GITEA_APP_INI
+              value: /var/lib/gitea/conf/app.ini
+            - name: GITEA_TEMP
+              value: /tmp/gitea
+            - name: TMPDIR
+              value: /tmp/gitea
+            - name: HOME
+              value: /var/lib/gitea/git
+            - name: INSTALL_LOCK
+              value: "true"
+            - name: GITEA__database__DB_TYPE
+              value: sqlite3
+            - name: GITEA__database__PATH
+              value: /var/lib/gitea/data/gitea.db
+            - name: GITEA__server__HTTP_PORT
+              value: "3000"
+            - name: GITEA__server__ROOT_URL
+              value: http://gitea.skynet-agent-core.svc:3000/
+            - name: GITEA__server__PUBLIC_URL_DETECTION
+              value: auto
+            - name: GITEA__server__DISABLE_SSH
+              value: "true"
+            - name: GITEA__security__INSTALL_LOCK
+              value: "true"
+            - name: GITEA__service__DISABLE_REGISTRATION
+              value: "true"
+            - name: GITEA__service__REQUIRE_SIGNIN_VIEW
+              value: "true"
+            - name: GITEA__packages__ENABLED
+              value: "true"
+            - name: GITEA__repository__DEFAULT_PRIVATE
+              value: private
+            - name: GITEA__repository__DEFAULT_BRANCH
+              value: main
+          volumeMounts:
+            - name: gitea-data
+              mountPath: /var/lib/gitea
+            - name: gitea-admin
+              mountPath: /gitea-admin
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /api/healthz
+              port: 3000
+            initialDelaySeconds: 3
+            periodSeconds: 3
+            timeoutSeconds: 5
+          resources:
+            limits:
+              memory: 1Gi
+      volumes:
+        - name: gitea-admin
+          secret:
+            secretName: skynet-gitea-admin
+            defaultMode: 0440
+        - name: tmp
+          emptyDir:
+            sizeLimit: 512Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: gitea-data
+        labels:
+          skynet.io/project: skynet-agent
+          skynet.io/component: gitea
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 5Gi

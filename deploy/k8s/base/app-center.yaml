@@ -84,12 +84,12 @@ spec:
               value: web-client.skynet-agent-core.svc.cluster.local:18788
             - name: WEB_ENTRY_PORT
               value: "18788"
-            - name: MONGO_HOST
-              value: mongodb.skynet-agent-core.svc
-            - name: MONGO_PORT
-              value: "27017"
-            - name: MONGO_ROOT_PASSWORD_FILE
-              value: /mongo-secret/root.password
+            - name: DEPLOY_MODE
+              value: local
+            - name: MONGO_CONFIG_DIR
+              value: /mongo-config
+            - name: GITEA_ADMIN_DIR
+              value: /gitea-admin
             - name: CLUSTER_KEY_FILE
               value: /cluster/gateway.key
             - name: CLIENT_PACKAGE_ROOT
@@ -104,8 +104,11 @@ spec:
             - name: cluster-key
               mountPath: /cluster
               readOnly: true
-            - name: mongo-secret
-              mountPath: /mongo-secret
+            - name: mongo-config
+              mountPath: /mongo-config
+              readOnly: true
+            - name: gitea-admin
+              mountPath: /gitea-admin
               readOnly: true
             - name: registry-auth
               mountPath: /registry-auth
@@ -125,10 +128,15 @@ spec:
           secret:
             secretName: skynet-cluster-key
             defaultMode: 0400
-        - name: mongo-secret
+        - name: mongo-config
           secret:
-            secretName: skynet-mongo-root
+            secretName: skynet-mongo-config
             defaultMode: 0400
+        - name: gitea-admin
+          secret:
+            secretName: skynet-gitea-admin
+            defaultMode: 0400
+            optional: true
         - name: registry-auth
           secret:
             secretName: skynet-registry-auth

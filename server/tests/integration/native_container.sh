@@ -93,7 +93,7 @@ case "$action" in
             # 脱离 process_launcher 进程组，模拟容器在后台独立存活。
             setsid sh -c '
                 cd "$1"
-                unset MONGO_ROOT_PASSWORD MONGO_ROOT_PASSWORD_FILE
+                unset MONGO_ROOT_PASSWORD MONGO_ROOT_PASSWORD_FILE MONGO_CONFIG_DIR
                 export NODE_CONTROL_DIR="$2" SKYNET_CFG_OVERRIDE="${10}" CLUSTER_BIND_HOST=127.0.0.1
                 export APP_DATABASE_CONFIG="$3" APP_ID="$4" APP_SCHEMA="$5" APP_REGISTRATION_KEY="$6"
                 status=0

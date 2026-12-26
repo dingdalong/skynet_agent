@@ -261,7 +261,10 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
         assert.has_error(function()
             deploy_manifest.parse('{"schemaVersion":1,"main":{"schema":"echo.proto","cap_add":["NET_ADMIN"]}}')
         end)
-        for _, bad_path in ipairs({ "/", "relative", "/work/", "/a/../b", "/etc", "/etc/ssl", "/opt/skynet", "/opt/skynet/data", "/var/run", "/mongo-secret" }) do
+        for _, bad_path in ipairs({
+            "/", "relative", "/work/", "/a/../b", "/etc", "/etc/ssl", "/opt/skynet", "/opt/skynet/data",
+            "/var/run", "/mongo-secret", "/mongo-config", "/mongo-config/password", "/gitea-admin", "/gitea-admin/token",
+        }) do
             assert.has_error(function()
                 deploy_manifest.parse(
                     '{"schemaVersion":1,"main":{"schema":"echo.proto","volume":{"mountPath":"' .. bad_path .. '"}}}')
@@ -424,5 +427,42 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
                 },
             }, schema)
         end)
+
+        -- 校验 deploy_mode、CIDR 自动补 /32 与 HTTPS Gitea 禁止 insecure=true
+        local ext_cfg = loader.build(common, {
+            app_center = {
+                deploy_mode = "external-local",
+                mongo_egress_cidrs = { "10.20.30.40", "192.168.1.0/24" },
+                gitea_egress_cidrs = { "203.0.113.10" },
+                gitea = {
+                    url = "https://git.example.com",
+                    org = "skynet-apps",
+                    registry_host = "git.example.com",
+                },
+            },
+        }, schema)
+        assert.are.equal("external-local", ext_cfg.app_center.deploy_mode)
+        assert.same({ "10.20.30.40/32", "192.168.1.0/24" }, ext_cfg.app_center.mongo_egress_cidrs)
+        assert.same({ "203.0.113.10/32" }, ext_cfg.app_center.gitea_egress_cidrs)
+        assert.is_false(ext_cfg.app_center.gitea.insecure)
+
+        assert.error_matches(function()
+            loader.build(common, { app_center = { deploy_mode = "invalid" } }, schema)
+        end, "deploy_mode")
+        assert.error_matches(function()
+            loader.build(common, { app_center = { mongo_egress_cidrs = { "not-an-ip" } } }, schema)
+        end, "mongo_egress_cidrs")
+        assert.error_matches(function()
+            loader.build(common, {
+                app_center = {
+                    gitea = {
+                        url = "https://git.example.com",
+                        org = "skynet-apps",
+                        registry_host = "git.example.com",
+                        insecure = true,
+                    },
+                },
+            }, schema)
+        end, "HTTPS Gitea 禁止开启 insecure")
     end)
 end)

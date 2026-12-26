@@ -3,7 +3,11 @@ kind: Kustomization
 
 resources:
   - ../../base
-  - local-entry.yaml
+
+components:
+  - ../../components/builtin-mongodb
+  - ../../components/builtin-gitea
+  - ../../components/local-entry
 
 patches:
   - path: patches.yaml

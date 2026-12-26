@@ -108,6 +108,63 @@ function M.append(base_image, layer_tar, new_tag, opts)
     return repo .. "@" .. digest, digest
 end
 
+---无特权将单个 tar 层叠加至基础镜像并输出到本地 tar 文件（仅访问基础镜像仓库，不推送目标仓）。
+---@param base_image string
+---@param layer_tar string
+---@param new_tag string
+---@param output_tar string
+---@param opts table?
+---@return string output_tar
+function M.append_to_file(base_image, layer_tar, new_tag, output_tar, opts)
+    opts = opts or {}
+    assert(type(base_image) == "string" and base_image ~= "" and not base_image:find("%s"), "基础镜像名称无效")
+    assert(type(layer_tar) == "string" and layer_tar ~= "", "缺少待叠加的 tar 层文件")
+    assert(type(new_tag) == "string" and new_tag ~= "" and not new_tag:find("%s"), "缺少 --new_tag 参数")
+    assert(type(output_tar) == "string" and output_tar ~= "", "缺少输出镜像 tar 路径")
+    M.normalize_repo(new_tag)
+    local args = base_args("append", opts)
+    args[#args + 1] = "--base"
+    args[#args + 1] = base_image
+    args[#args + 1] = "--new_layer"
+    args[#args + 1] = layer_tar
+    args[#args + 1] = "--new_tag"
+    args[#args + 1] = new_tag
+    args[#args + 1] = "--output"
+    args[#args + 1] = output_tar
+    local ok, _, stderr = process_runner.exec_binary(opts.bin or M.CRANE_BIN, args, {
+        launcher = opts.launcher,
+        env = opts.env,
+        timeout_ms = opts.timeout_ms or M.DEFAULT_TIMEOUT_MS,
+        skynet = opts.skynet,
+    })
+    assert(ok, "本地叠加镜像失败: " .. (stderr ~= "" and stderr or new_tag))
+    return output_tar
+end
+
+---将本地镜像 tar 推送到独立目标仓库（独立控制目标仓库 DOCKER_CONFIG 与 TLS 校验），返回 repo@sha256:... 不可变引用与摘要。
+---@param image_tar string
+---@param target_tag string
+---@param opts table?
+---@return string pinned_ref, string digest
+function M.push(image_tar, target_tag, opts)
+    opts = opts or {}
+    assert(type(image_tar) == "string" and image_tar ~= "", "缺少待推送的本地镜像 tar 路径")
+    local repo = M.normalize_repo(target_tag)
+    local args = base_args("push", opts)
+    args[#args + 1] = image_tar
+    args[#args + 1] = target_tag
+    local ok, stdout, stderr = process_runner.exec_binary(opts.bin or M.CRANE_BIN, args, {
+        launcher = opts.launcher,
+        env = opts.env,
+        timeout_ms = opts.timeout_ms or M.DEFAULT_TIMEOUT_MS,
+        skynet = opts.skynet,
+    })
+    assert(ok, "推送镜像失败: " .. (stderr ~= "" and stderr or target_tag))
+    local digest = stdout:match("(sha256:[0-9a-f]+)")
+    assert(digest and #digest == 71, "crane push 未返回合法镜像摘要: " .. stdout)
+    return repo .. "@" .. digest, digest
+end
+
 local function normalize_tar_path(raw)
     local path = raw:gsub("^%./+", ""):gsub("^/+", "")
     while path:find("//", 1, true) do

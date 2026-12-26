@@ -13,6 +13,7 @@ FROM ${PLATFORM_ENV_RUNTIME_IMAGE} AS runtime
 WORKDIR /opt/skynet/server/platform_sdk
 COPY --from=build /opt/skynet/server/platform_sdk/luaclib ./luaclib
 COPY --from=build /opt/skynet/server/platform_sdk/bin ./bin
+COPY --from=build /opt/skynet/server/platform_sdk/bin/git-sandbox /usr/local/libexec/git-sandbox
 COPY common/enum ../../common/enum
 COPY common/proto/wire.json ../../common/proto/
 COPY server/platform_sdk/etc/config.path ./etc/
@@ -40,6 +41,7 @@ FROM ${PLATFORM_ENV_DEV_IMAGE} AS dev
 WORKDIR /opt/skynet/server/platform_sdk
 COPY --from=build /opt/skynet/server/platform_sdk/luaclib ./luaclib
 COPY --from=build /opt/skynet/server/platform_sdk/bin ./bin
+COPY --from=build /opt/skynet/server/platform_sdk/bin/git-sandbox /usr/local/libexec/git-sandbox
 COPY common/native ../../common/native
 COPY common/enum ../../common/enum
 COPY common/proto ../../common/proto

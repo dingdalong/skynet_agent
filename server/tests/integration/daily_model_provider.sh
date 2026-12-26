@@ -13,11 +13,12 @@ kctl -n "$core_ns" exec statefulset/mongodb -- mongosh --quiet --norc --eval '
 const admin = db.getSiblingDB("admin");
 let authenticated = false;
 try {
-  const password = require("fs").readFileSync("/mongo-secret/root.password", "utf8").trim();
-  authenticated = admin.auth("root", password).ok === 1;
+  const username = require("fs").readFileSync("/mongo-config/username", "utf8").trim();
+  const password = require("fs").readFileSync("/mongo-config/password", "utf8").trim();
+  authenticated = admin.auth(username, password).ok === 1;
 } catch (_) {}
 if (!authenticated) {
-  console.error("无法用日常 MongoDB Pod 的 Secret 密码文件 /mongo-secret/root.password 认证");
+  console.error("无法用日常 MongoDB Pod 的 Secret 配置目录 /mongo-config 认证");
   quit(1);
 }
 const agent = db.getSiblingDB("skynet_agent").app_center.findOne({_id: "agent"}, { "database.name": 1 });

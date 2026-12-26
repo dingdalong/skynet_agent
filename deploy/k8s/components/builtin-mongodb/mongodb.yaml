@@ -47,14 +47,17 @@ spec:
               containerPort: 27017
           env:
             - name: MONGO_INITDB_ROOT_USERNAME
-              value: root
+              valueFrom:
+                secretKeyRef:
+                  name: skynet-mongo-config
+                  key: username
             - name: MONGO_INITDB_ROOT_PASSWORD_FILE
-              value: /mongo-secret/root.password
+              value: /mongo-config/password
           volumeMounts:
             - name: mongo-data
               mountPath: /data/db
-            - name: mongo-secret
-              mountPath: /mongo-secret
+            - name: mongo-config
+              mountPath: /mongo-config
               readOnly: true
           readinessProbe:
             exec:
@@ -71,9 +74,9 @@ spec:
             limits:
               memory: 1Gi
       volumes:
-        - name: mongo-secret
+        - name: mongo-config
           secret:
-            secretName: skynet-mongo-root
+            secretName: skynet-mongo-config
             defaultMode: 0440
   volumeClaimTemplates:
     - metadata:

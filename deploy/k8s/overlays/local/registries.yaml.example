@@ -10,3 +10,10 @@ mirrors:
   "127.0.0.1:15000":
     endpoint:
       - "http://<CONTROL_PLANE_IP>:15000"
+  # 内置 Gitea（DEPLOY_MODE=local）业务子应用 OCI 镜像转发入口（默认端口 18790，由 local-entry 监听本机回环）：
+  "gitea.skynet-agent-core.svc:3000":
+    endpoint:
+      - "http://127.0.0.1:18790"
+  "gitea.skynet-agent-core.svc.cluster.local:3000":
+    endpoint:
+      - "http://127.0.0.1:18790"

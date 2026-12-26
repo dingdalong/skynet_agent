@@ -1,0 +1,32 @@
+# 本地外部依赖模式覆盖层（DEPLOY_MODE=external-local）：
+# 1. 不部署内置 MongoDB 与内置 Gitea 容器及 PVC，MongoDB/Gitea 均由外部服务提供（通过 skynet-mongo-config / skynet-gitea-admin Secret 配置）。
+# 2. CRANE_INSECURE=1 仅作用于本地 HTTP 平台基础镜像仓；外部 HTTPS Gitea 的 TLS 校验由 /gitea-admin/insecure（强制 false）独立控制。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app-center
+  namespace: skynet-agent-core
+spec:
+  template:
+    spec:
+      containers:
+        - name: app-center
+          env:
+            - name: DEPLOY_MODE
+              value: external-local
+            - name: CRANE_INSECURE
+              value: "1"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app-builder
+  namespace: skynet-agent-core
+spec:
+  template:
+    spec:
+      containers:
+        - name: app-builder
+          env:
+            - name: CRANE_INSECURE
+              value: "1"

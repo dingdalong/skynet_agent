@@ -38,8 +38,8 @@ local SETTING_KEYS = {
 }
 
 local FORBIDDEN_MOUNT_ROOTS = {
-    "/bin", "/boot", "/client-packages", "/cluster", "/dev", "/etc", "/lib", "/lib64",
-    "/manifests", "/mongo-secret", "/opt/skynet", "/proc", "/root", "/run", "/sbin",
+    "/bin", "/boot", "/client-packages", "/cluster", "/dev", "/etc", "/gitea-admin", "/lib", "/lib64",
+    "/manifests", "/mongo-config", "/mongo-secret", "/opt/skynet", "/proc", "/root", "/run", "/sbin",
     "/sys", "/tmp", "/usr", "/var/run",
 }
 
@@ -73,9 +73,20 @@ local RESERVED_ENV = {
     SKYNET_DEBUG_CONSOLE_PORT = true,
     MONGO_HOST = true,
     MONGO_PORT = true,
+    MONGO_AUTHDB = true,
+    MONGO_DB_NAME = true,
+    MONGO_CONFIG_DIR = true,
+    MONGO_EGRESS_CIDRS = true,
     MONGO_ROOT_PASSWORD_FILE = true,
     MONGO_INITDB_ROOT_PASSWORD = true,
     MONGO_INITDB_ROOT_PASSWORD_FILE = true,
+    DEPLOY_MODE = true,
+    GITEA_ADMIN_DIR = true,
+    GITEA_URL = true,
+    GITEA_ORG = true,
+    GITEA_REGISTRY_HOST = true,
+    GITEA_INSECURE = true,
+    GITEA_EGRESS_CIDRS = true,
     CLUSTER_KEY_FILE = true,
     PATH = true,
     HOME = true,

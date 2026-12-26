@@ -12,6 +12,7 @@ coverage/
 dist/
 .agents/experience/
 .plan/
+server/.deploy.env
 /.tools/
 /client/test-artifacts/
 /client/vendor/

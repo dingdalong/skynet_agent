@@ -8,12 +8,83 @@ local PLATFORM_APP_KEYS = {
     image = true,
 }
 
-local function env_bool(loader, name)
-    local raw = loader.env(name)
+local function parse_bool_str(raw)
     if raw == nil then return nil end
     if raw == "1" or raw == "true" or raw == "yes" then return true end
     if raw == "0" or raw == "false" or raw == "no" then return false end
     return raw
+end
+
+local function env_bool(loader, name)
+    return parse_bool_str(loader.env(name))
+end
+
+local function parse_cidr_list(raw)
+    if raw == nil then return nil end
+    if type(raw) ~= "string" then return raw end
+    local items = {}
+    for item in raw:gmatch("[^,%s]+") do
+        if item ~= "" then
+            items[#items + 1] = item
+        end
+    end
+    return items
+end
+
+local function normalize_ipv4_cidr(raw, field)
+    assert(type(raw) == "string" and raw ~= "", "服务器配置 " .. field .. " 包含空网段")
+    local ip, prefix = raw:match("^([^/]+)/(%d+)$")
+    if not ip then
+        ip = raw
+        prefix = "32"
+    end
+    local a, b, c, d = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+    a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+    local mask = tonumber(prefix)
+    assert(a and b and c and d and a <= 255 and b <= 255 and c <= 255 and d <= 255
+        and mask and mask >= 0 and mask <= 32,
+        "服务器配置 " .. field .. " 必须是合法 IPv4 地址或 CIDR: " .. tostring(raw))
+    return string.format("%d.%d.%d.%d/%d", a, b, c, d, mask)
+end
+
+local function read_gitea_env(loader)
+    local dir = loader.env("GITEA_ADMIN_DIR")
+    local url = loader.env("GITEA_URL")
+    local org = loader.env("GITEA_ORG")
+    local registry_host = loader.env("GITEA_REGISTRY_HOST")
+    local insecure = env_bool(loader, "GITEA_INSECURE")
+    local username, password, token, egress_cidrs
+    if dir then
+        url = url or loader.read_dir_file(dir, "url", { required = false, field = "gitea.url" })
+        org = org or loader.read_dir_file(dir, "org", { required = false, field = "gitea.org" })
+        registry_host = registry_host
+            or loader.read_dir_file(dir, "registry_host", { required = false, field = "gitea.registry_host" })
+        if insecure == nil then
+            insecure = parse_bool_str(loader.read_dir_file(dir, "insecure",
+                { required = false, field = "gitea.insecure" }))
+        end
+        username = loader.read_dir_file(dir, "username", { required = false, field = "gitea.username" })
+        password = loader.read_dir_file(dir, "password", { required = false, field = "gitea.password" })
+        token = loader.read_dir_file(dir, "token", { required = false, field = "gitea.token" })
+        egress_cidrs = parse_cidr_list(
+            loader.read_dir_file(dir, "egress_cidrs", { required = false, field = "gitea_egress_cidrs" })
+        )
+    end
+    if not dir and not url and not org and not registry_host and insecure == nil then
+        return nil, egress_cidrs
+    end
+    if not url and not org and not registry_host and not username and not password and not token then
+        return nil, egress_cidrs
+    end
+    return {
+        url = url,
+        org = org,
+        registry_host = registry_host,
+        insecure = insecure,
+        username = username,
+        password = password,
+        token = token,
+    }, egress_cidrs
 end
 
 local function env_json_array(loader, name)
@@ -34,7 +105,7 @@ end
 
 function Schema.env(loader)
     local env = {
-        database = loader.mongo_database_env(),
+        database = loader.mongo_config_env(),
     }
     local bind_host = loader.env("CLUSTER_BIND_HOST")
     local center_port = loader.env("APP_CENTER_PORT")
@@ -70,10 +141,24 @@ function Schema.env(loader)
     local storage_class = loader.env("APP_STORAGE_CLASS")
     local volume_access_mode = loader.env("APP_VOLUME_ACCESS_MODE")
     local volume_size = loader.env("APP_VOLUME_SIZE")
+    local deploy_mode = loader.env("DEPLOY_MODE")
+    local mongo_cidrs = parse_cidr_list(loader.env("MONGO_EGRESS_CIDRS"))
+    local mongo_dir = loader.env("MONGO_CONFIG_DIR")
+    if mongo_cidrs == nil and mongo_dir then
+        mongo_cidrs = parse_cidr_list(
+            loader.read_dir_file(mongo_dir, "egress_cidrs", { required = false, field = "mongo_egress_cidrs" })
+        )
+    end
+    local gitea_cfg, gitea_dir_cidrs = read_gitea_env(loader)
+    local gitea_cidrs = parse_cidr_list(loader.env("GITEA_EGRESS_CIDRS"))
+    if gitea_cidrs == nil then
+        gitea_cidrs = gitea_dir_cidrs
+    end
     local platform_apps = env_json_array(loader, "APP_CENTER_PLATFORM_APPS")
     if package_root or project or core_namespace or apps_namespace or sandbox_addr or builder_addr
         or platform_web_target or web_entry_port or deployer
         or crane_insecure ~= nil or crane_platform or storage_class or volume_access_mode or volume_size
+        or deploy_mode or mongo_cidrs ~= nil or gitea_cidrs ~= nil or gitea_cfg ~= nil
         or platform_apps ~= nil then
         env.app_center = {
             client_package_root = package_root,
@@ -90,6 +175,10 @@ function Schema.env(loader)
             app_storage_class = storage_class,
             app_volume_access_mode = volume_access_mode,
             app_volume_size = volume_size,
+            deploy_mode = deploy_mode,
+            mongo_egress_cidrs = mongo_cidrs,
+            gitea_egress_cidrs = gitea_cidrs,
+            gitea = gitea_cfg,
             platform_apps = platform_apps,
         }
     end
@@ -112,6 +201,23 @@ function Schema.normalize(config)
         end
         if center.app_builder_addr == nil or center.app_builder_addr == "" then
             center.app_builder_addr = "app-builder." .. center.core_namespace .. ".svc.cluster.local:18095"
+        end
+        if center.deploy_mode == nil or center.deploy_mode == "" then
+            center.deploy_mode = "local"
+        end
+        if type(center.mongo_egress_cidrs) == "table" then
+            local norm = {}
+            for i = 1, #center.mongo_egress_cidrs do
+                norm[i] = normalize_ipv4_cidr(center.mongo_egress_cidrs[i], "app_center.mongo_egress_cidrs")
+            end
+            center.mongo_egress_cidrs = norm
+        end
+        if type(center.gitea_egress_cidrs) == "table" then
+            local norm = {}
+            for i = 1, #center.gitea_egress_cidrs do
+                norm[i] = normalize_ipv4_cidr(center.gitea_egress_cidrs[i], "app_center.gitea_egress_cidrs")
+            end
+            center.gitea_egress_cidrs = norm
         end
     end
 end
@@ -148,6 +254,31 @@ function Schema.validate(config, loader)
         "服务器配置 app_center.app_volume_access_mode 必须是 ReadWriteOnce 或 ReadWriteMany")
     assert(loader.string_field(center.app_volume_size, "app_center.app_volume_size"):match("^%d+[MG]i$"),
         "服务器配置 app_center.app_volume_size 无效")
+    assert(center.deploy_mode == "local" or center.deploy_mode == "external-local",
+        "服务器配置 app_center.deploy_mode 必须是 local 或 external-local")
+    loader.table_field(center.mongo_egress_cidrs, "app_center.mongo_egress_cidrs")
+    for i = 1, #center.mongo_egress_cidrs do
+        normalize_ipv4_cidr(center.mongo_egress_cidrs[i], "app_center.mongo_egress_cidrs")
+    end
+    loader.table_field(center.gitea_egress_cidrs, "app_center.gitea_egress_cidrs")
+    for i = 1, #center.gitea_egress_cidrs do
+        normalize_ipv4_cidr(center.gitea_egress_cidrs[i], "app_center.gitea_egress_cidrs")
+    end
+    if center.gitea ~= nil then
+        local gitea = loader.table_field(center.gitea, "app_center.gitea")
+        local url = loader.string_field(gitea.url, "app_center.gitea.url")
+        assert(url:match("^https?://[^%s%c]+$"), "服务器配置 app_center.gitea.url 必须是合法 http/https URL")
+        loader.string_field(gitea.org, "app_center.gitea.org")
+        loader.string_field(gitea.registry_host, "app_center.gitea.registry_host")
+        if gitea.insecure == nil then
+            gitea.insecure = url:sub(1, 7) == "http://"
+        else
+            loader.boolean_field(gitea.insecure, "app_center.gitea.insecure")
+        end
+        if url:sub(1, 8) == "https://" then
+            assert(gitea.insecure == false, "HTTPS Gitea 禁止开启 insecure")
+        end
+    end
     local platform_apps = loader.table_field(center.platform_apps, "app_center.platform_apps")
     local count = #platform_apps
     assert(count <= 32, "服务器配置 app_center.platform_apps 数量过多")

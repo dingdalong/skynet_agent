@@ -139,4 +139,68 @@ describe("platform.config", function()
         assert.is_nil(require("database.base").initial_collection)
         assert.are.equal("_app_center", require("database.app").initial_collection)
     end)
+
+    it("mongo_config_env 优先从 MONGO_CONFIG_DIR 读取统一配置并兼容测试环境变量回退", function()
+        local lfs = require("lfs")
+        local dir = os.tmpname()
+        os.remove(dir)
+        assert(lfs.mkdir(dir))
+        local saved_getenv = os.getenv
+        finally(function()
+            os.getenv = saved_getenv
+            for name in lfs.dir(dir) do
+                if name ~= "." and name ~= ".." then os.remove(dir .. "/" .. name) end
+            end
+            lfs.rmdir(dir)
+        end)
+
+        local function write_file(name, content)
+            local f <close> = assert(io.open(dir .. "/" .. name, "wb"))
+            assert(f:write(content))
+        end
+        write_file("host", "mongo.ext.local\n")
+        write_file("port", "27018\r\n")
+        write_file("username", "admin_user\n")
+        write_file("password", "s3cr3t!\n")
+        write_file("authdb", "custom_auth\n")
+        write_file("name", "custom_db\n")
+
+        os.getenv = function(name)
+            if name == "MONGO_CONFIG_DIR" then return dir end
+            if name == "MONGO_HOST" then return "should-be-ignored" end
+            return nil
+        end
+        assert.same({
+            host = "mongo.ext.local",
+            port = 27018,
+            username = "admin_user",
+            password = "s3cr3t!",
+            authdb = "custom_auth",
+            name = "custom_db",
+        }, platform.mongo_config_env())
+
+        -- 缺少必填 password 文件时立即报错
+        os.remove(dir .. "/password")
+        assert.error_matches(function()
+            platform.mongo_config_env()
+        end, "database.password")
+
+        -- 未设置 MONGO_CONFIG_DIR 时兼容环境变量回退
+        write_file("legacy.pass", "legacy-pass\n")
+        os.getenv = function(name)
+            if name == "MONGO_HOST" then return "127.0.0.1" end
+            if name == "MONGO_PORT" then return "27017" end
+            if name == "MONGO_ROOT_PASSWORD_FILE" then return dir .. "/legacy.pass" end
+            if name == "MONGO_AUTHDB" then return "admin" end
+            if name == "MONGO_DB_NAME" then return "skynet_agent" end
+            return nil
+        end
+        assert.same({
+            host = "127.0.0.1",
+            port = 27017,
+            password = "legacy-pass",
+            authdb = "admin",
+            name = "skynet_agent",
+        }, platform.mongo_config_env())
+    end)
 end)

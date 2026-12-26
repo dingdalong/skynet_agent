@@ -9,12 +9,7 @@ ARG AGENT_ENV_BROWSER_IMAGE=skynet-agent-env-agent-browser-base:local
 FROM ${PLATFORM_SDK_BUILD_IMAGE} AS build
 WORKDIR /opt/skynet/server/agent
 COPY server/agent/native ./native
-RUN mkdir -p luaclib \
-    && cc -O2 -Wall -Wextra -Werror native/workspace_sandbox.c -o /tmp/workspace-sandbox \
-    && cc -O2 -Wall -Wextra -Werror native/git_sandbox.c -o /tmp/git-sandbox \
-    && cc -O2 -Wall -Wextra -Werror -shared -fPIC \
-        -I../skynet_base/3rd/skynet/3rd/lua \
-        -o luaclib/agent_tls.so native/agent_tls.c -lssl -lcrypto
+RUN cc -O2 -Wall -Wextra -Werror native/workspace_sandbox.c -o /tmp/workspace-sandbox
 
 FROM ${PLATFORM_SDK_RUNTIME_IMAGE} AS platform-runtime
 
@@ -31,8 +26,6 @@ WORKDIR /opt/skynet/server/agent
 RUN install -d -o 65532 -g 65532 /work
 COPY common/proto/common.proto ../../common/proto/
 COPY common/proto/agent ../../common/proto/agent
-COPY --from=build /tmp/git-sandbox /usr/local/libexec/git-sandbox
-COPY --from=build /opt/skynet/server/agent/luaclib/agent_tls.so ./luaclib/
 COPY server/agent/etc ./etc
 COPY server/agent/src ./src
 COPY server/agent/deploy/deploy.json /opt/skynet/deploy.json
@@ -103,8 +96,6 @@ ENTRYPOINT ["/usr/bin/tini", "--", "node", "/opt/skynet/browser/daemon.mjs"]
 FROM ${PLATFORM_SDK_DEV_IMAGE} AS dev
 WORKDIR /opt/skynet/server/agent
 COPY --from=build /tmp/workspace-sandbox /usr/local/libexec/workspace-sandbox
-COPY --from=build /tmp/git-sandbox /usr/local/libexec/git-sandbox
-COPY --from=build /opt/skynet/server/agent/luaclib/agent_tls.so ./luaclib/
 COPY common/proto/common.proto ../../common/proto/
 COPY common/proto/agent ../../common/proto/agent
 COPY common/proto/testdata/agent_task_events.json ../../common/proto/testdata/agent_task_events.json

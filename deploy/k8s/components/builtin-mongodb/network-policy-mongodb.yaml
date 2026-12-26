@@ -1,0 +1,30 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mongodb-ingress
+  namespace: skynet-agent-core
+  labels:
+    skynet.io/project: skynet-agent
+spec:
+  podSelector:
+    matchLabels:
+      skynet.io/component: mongodb
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: skynet.io/component
+                operator: In
+                values: ["gateway", "app-center"]
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: skynet-agent-apps
+          podSelector:
+            matchExpressions:
+              - key: skynet.io/role
+                operator: In
+                values: ["app", "app-test"]
+      ports:
+        - protocol: TCP
+          port: 27017

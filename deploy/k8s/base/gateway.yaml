@@ -68,20 +68,16 @@ spec:
               value: gateway.skynet-agent-core.svc:18082
             - name: APP_CENTER_ADDR
               value: app-center.skynet-agent-core.svc:18081
-            - name: MONGO_HOST
-              value: mongodb.skynet-agent-core.svc
-            - name: MONGO_PORT
-              value: "27017"
-            - name: MONGO_ROOT_PASSWORD_FILE
-              value: /mongo-secret/root.password
+            - name: MONGO_CONFIG_DIR
+              value: /mongo-config
             - name: CLUSTER_KEY_FILE
               value: /cluster/gateway.key
           volumeMounts:
             - name: cluster-key
               mountPath: /cluster
               readOnly: true
-            - name: mongo-secret
-              mountPath: /mongo-secret
+            - name: mongo-config
+              mountPath: /mongo-config
               readOnly: true
           readinessProbe:
             exec:
@@ -96,7 +92,7 @@ spec:
           secret:
             secretName: skynet-cluster-key
             defaultMode: 0400
-        - name: mongo-secret
+        - name: mongo-config
           secret:
-            secretName: skynet-mongo-root
+            secretName: skynet-mongo-config
             defaultMode: 0400

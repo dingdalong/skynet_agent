@@ -20,6 +20,7 @@ K8S_TOOLS_IMAGE := $(shell $(SERVER_ENV_IMAGES) image k8s-tools)
 DEV_IMAGE := skynet-agent-server-dev:local
 ENV_ARCHIVE ?= $(REPOSITORY)/build/skynet-agent-env-$(BASE_TAG)-$(ENV_HASH).tar.gz
 MONGO_TEST_IMAGE ?= mongo:8.0
+GITEA_IMAGE ?= gitea/gitea:28.5.0-rootless
 DEV_RUN := docker run --rm --init
 SCOPE ?= changed
 FORMAT_READONLY :=
@@ -45,7 +46,7 @@ help:
 		'  make check-basic        格式检查、底座与平台 SDK 自检及各项目容器内单元测试' \
 		'  make check              基础检查和容器内集成测试' \
 		'  make test-integration   容器内底座、平台层、项目与跨节点集成测试' \
-		'  make export-env         导出底座 + 领域环境 + mongo:8.0 离线包（供无网内网开发）' \
+		'  make export-env         导出底座 + 领域环境 + mongo:8.0 + gitea:28.5.0-rootless 离线包（供无网内网开发）' \
 		'  make import-env         在无网内网导入离线环境包' \
 		'  make dev-shell          以离线 dev 容器打开交互式开发终端' \
 		'  make test-live          核对日常 Agent 版本并验证登录和历史分页' \
@@ -62,7 +63,8 @@ platform-images:
 
 build: env-images
 	@$(MAKE) -C platform_sdk ENV_IMAGE_DEP= images
-	@project="$$(sh deploy/project-name.sh)" && $(MAKE) -C agent APP_PROJECT="$$project" build
+	@cd "$(REPOSITORY)" && sh deploy/docker-build.sh --load --provenance=false -f client/Dockerfile --target app-toolchain -t skynet-client-app-toolchain:local .
+	@project="$$(sh deploy/project-name.sh)" && $(MAKE) -C agent APP_PROJECT="$$project" CLIENT_APP_TOOLCHAIN_DEP= build
 	@cd "$(REPOSITORY)" && BUILD_NETWORK=none sh deploy/docker-build.sh --load -f server/gateway/Dockerfile --target gateway -t skynet-platform-gateway:local .
 	@cd "$(REPOSITORY)" && BUILD_NETWORK=none sh deploy/docker-build.sh --load --build-arg PLATFORM_ENV_K8S_TOOLS_IMAGE="$(K8S_TOOLS_IMAGE)" -f server/app_center/Dockerfile --target app-center -t skynet-platform-app-center:local .
 	@cd "$(REPOSITORY)" && BUILD_NETWORK=none sh deploy/docker-build.sh --load --build-arg PLATFORM_ENV_K8S_TOOLS_IMAGE="$(K8S_TOOLS_IMAGE)" -f server/app_builder/Dockerfile --target app-builder -t skynet-platform-app-builder:local .
@@ -90,7 +92,7 @@ export-env:
 		$(MAKE) -C env images; \
 	fi
 	@extra="$$($(SERVER_ENV_IMAGES) all-images)"; \
-	ENV_INCLUDE_MONITORING=0 $(BASE_ENV_IMAGES) export "$(ENV_ARCHIVE)" $$extra "$(MONGO_TEST_IMAGE)"
+	ENV_INCLUDE_MONITORING=0 $(BASE_ENV_IMAGES) export "$(ENV_ARCHIVE)" $$extra "$(MONGO_TEST_IMAGE)" "$(GITEA_IMAGE)"
 
 import-env:
 	@$(BASE_ENV_IMAGES) import "$(ENV_ARCHIVE)"

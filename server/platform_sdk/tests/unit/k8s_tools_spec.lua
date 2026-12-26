@@ -363,4 +363,61 @@ describe("k8s.kubectl 与 k8s.crane", function()
             crane.export_review_sources(pinned, root .. "/out-skynet2", { bin = fake_crane, skynet = {} })
         end, "opts.skynet")
     end)
+
+    it("crane.append_to_file 强制传 --new_tag 与 --output，crane.push 独立控制目标仓凭据与 insecure", function()
+        local fake_crane = root .. "/fake-crane-two-step"
+        local log_file = root .. "/crane.log"
+        local digest = "sha256:" .. string.rep("f", 64)
+        write_executable(fake_crane, "#!/bin/sh\n" ..
+            "printf 'ENV_DOCKER=%s ARGS=%s\\n' \"${DOCKER_CONFIG:-}\" \"$*\" >> " .. log_file .. "\n" ..
+            "if [ \"$1\" = push ]; then\n" ..
+            "  printf 'gitea.example.com/skynet-apps/demo@%s\\n' '" .. digest .. "'\n" ..
+            "fi\n")
+
+        local layer_tar = root .. "/layer.tar"
+        local out_tar = root .. "/image.tar"
+        assert.error_matches(function()
+            crane.append_to_file("registry.local:15000/base:1", layer_tar, "", out_tar, { bin = fake_crane })
+        end, "--new_tag")
+
+        local result_tar = crane.append_to_file(
+            "registry.local:15000/base:1",
+            layer_tar,
+            "gitea.example.com/skynet-apps/demo:build-1",
+            out_tar,
+            {
+                bin = fake_crane,
+                insecure = true,
+                env = { DOCKER_CONFIG = "/registry-auth" },
+            }
+        )
+        assert.are.equal(out_tar, result_tar)
+
+        local pinned, returned_digest = crane.push(
+            out_tar,
+            "gitea.example.com/skynet-apps/demo:build-1",
+            {
+                bin = fake_crane,
+                insecure = false,
+                env = { DOCKER_CONFIG = "/tmp/gitea-push-auth" },
+            }
+        )
+        assert.are.equal("gitea.example.com/skynet-apps/demo@" .. digest, pinned)
+        assert.are.equal(digest, returned_digest)
+
+        local logged = assert(io.open(log_file, "rb")):read("a")
+        local lines = {}
+        for line in logged:gmatch("[^\n]+") do
+            lines[#lines + 1] = line
+        end
+        assert.are.equal(2, #lines)
+        assert.matches("ENV_DOCKER=/registry-auth", lines[1], 1, true)
+        assert.matches("append --insecure --base registry.local:15000/base:1", lines[1], 1, true)
+        assert.matches("--new_tag gitea.example.com/skynet-apps/demo:build-1", lines[1], 1, true)
+        assert.matches("--output " .. out_tar, lines[1], 1, true)
+
+        assert.matches("ENV_DOCKER=/tmp/gitea-push-auth", lines[2], 1, true)
+        assert.matches("ARGS=push " .. out_tar .. " gitea.example.com/skynet-apps/demo:build-1", lines[2], 1, true)
+        assert.is_nil(lines[2]:find("--insecure", 1, true))
+    end)
 end)

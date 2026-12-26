@@ -49,6 +49,10 @@ defaults.app_center = {
     app_storage_class = nil,
     app_volume_access_mode = "ReadWriteOnce",
     app_volume_size = "10Gi",
+    deploy_mode = "local",
+    mongo_egress_cidrs = {},
+    gitea_egress_cidrs = {},
+    gitea = nil,
     platform_apps = {},
 }
 

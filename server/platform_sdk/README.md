@@ -14,9 +14,10 @@
 | 子应用上架展示资料与图片魔数/像素校验（`app_builder`、`app_center` 与 `skynet-app` 共用） | `require("platform.store_meta")` | [store_meta.lua](src/lualib/platform/store_meta.lua) |
 | 子应用客户端包清单、动作 schema、网络来源与文件完整性共享校验（`app_builder` 与 `app_center` 共用） | `require("platform.client_manifest")` | [client_manifest.lua](src/lualib/platform/client_manifest.lua) |
 | 公共二进制帧、透明分片与协议命名校验 | `network.frame`、`network.fragments`、`network.protocol` | [frame.lua](src/lualib/network/frame.lua) · [fragments.lua](src/lualib/network/fragments.lua) · [protocol.lua](src/lualib/network/protocol.lua) |
-| 控制面 K8s 命名、`kubectl` 与 `crane` | `k8s.names`、`k8s.kubectl`、`k8s.crane` | [names.lua](src/lualib/k8s/names.lua) · [kubectl.lua](src/lualib/k8s/kubectl.lua) · [crane.lua](src/lualib/k8s/crane.lua) |
+| 控制面 K8s 命名、`kubectl` 与 `crane`（含分仓库 `append_to_file`/`push`） | `k8s.names`、`k8s.kubectl`、`k8s.crane` | [names.lua](src/lualib/k8s/names.lua) · [kubectl.lua](src/lualib/k8s/kubectl.lua) · [crane.lua](src/lualib/k8s/crane.lua) |
+| 跨节点轻量 HTTP/HTTPS JSON 客户端（HTTPS 严格校验服务端证书） | `require("helper.http_client")` | [http_client.lua](src/lualib/helper/http_client.lua) |
 | 非阻塞子进程执行器（基于跨端 `agent_runtime`） | `require("helper.process_runner")` | [process_runner.lua](src/lualib/helper/process_runner.lua) |
-| 跨端原生 C 扩展与镜像归档解包 | `agent_process`、`agent_filesystem`、`agent_archive` | [process.c](native/process.c) · [filesystem.c](native/filesystem.c) · [archive.c](native/archive.c) |
+| 跨端原生 C 扩展、TLS 绑定与 Landlock 子进程沙盒 | `agent_process`、`agent_filesystem`、`agent_archive`、`agent_tls`、`git-sandbox` | [process.c](native/process.c) · [filesystem.c](native/filesystem.c) · [archive.c](native/archive.c) · [agent_tls.c](native/agent_tls.c) · [git_sandbox.c](native/git_sandbox.c) |
 | 构建期协议前缀校验与独立应用 CLI | `deploy/check_protocol.lua` · `deploy/app_cli/skynet-app` | [check_protocol.lua](deploy/check_protocol.lua) · [skynet-app](deploy/app_cli/skynet-app) |
 | 平台集成测试脚手架 | `testkit.platform_support`、`testkit.gateway_socket`、`testkit.wire_protocol` | [platform_support.lua](tests/testkit/platform_support.lua) · [gateway_socket.lua](tests/testkit/gateway_socket.lua) · [wire_protocol.lua](tests/testkit/wire_protocol.lua) |
 

@@ -23,4 +23,4 @@ bench-gateway: dev-image
 		-e APP_CENTER_PORT=19982 \
 		-e GATEWAY_CLUSTER_PORT=19982 \
 		"$(DEV_IMAGE)" \
-		sh -ec 'umask 077; printf "%s\n" bench-secret-password >/tmp/mongo-root.password; export MONGO_ROOT_PASSWORD_FILE=/tmp/mongo-root.password; echo "ENV: $$(uname -s) $$(uname -m), nproc=$$(nproc)"; ../skynet_base/3rd/skynet/skynet ./tests/bench/router.config'
+		sh -ec 'umask 077; mkdir -p /tmp/mongo-config; printf "127.0.0.1\n" >/tmp/mongo-config/host; printf "27017\n" >/tmp/mongo-config/port; printf "root\n" >/tmp/mongo-config/username; printf "admin\n" >/tmp/mongo-config/authdb; printf "bench-secret-password\n" >/tmp/mongo-config/password; export MONGO_CONFIG_DIR=/tmp/mongo-config; echo "ENV: $$(uname -s) $$(uname -m), nproc=$$(nproc)"; ../skynet_base/3rd/skynet/skynet ./tests/bench/router.config'

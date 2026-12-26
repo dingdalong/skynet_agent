@@ -2,6 +2,24 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+deploy_env_file="${DEPLOY_ENV_FILE:-server/.deploy.env}"
+if [ "${IGNORE_DEPLOY_ENV:-0}" != "1" ] && [ -f "$deploy_env_file" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            ""|\#*) continue ;;
+        esac
+        key=${line%%=*}
+        val=${line#*=}
+        case "$key" in
+            *[!A-Za-z0-9_]*|"") continue ;;
+        esac
+        eval "cur=\${$key+set}"
+        if [ -z "$cur" ]; then
+            eval "export $key=\$val"
+        fi
+    done < "$deploy_env_file"
+fi
+
 project=$(sh server/deploy/project-name.sh)
 core_ns="${CORE_NAMESPACE:-${project}-core}"
 apps_ns="${APPS_NAMESPACE:-${project}-apps}"
@@ -196,10 +214,12 @@ case "${1:-status}" in
                     echo "警告：等待 gateway 退出超时（60s），继续停止 MongoDB" >&2
                 fi
             fi
-            # ④ 最后缩容 MongoDB 并等待核心命名空间全部 Pod 归零（超时 60s 报错退出）。
-            if kctl -n "$core_ns" get statefulset/mongodb >/dev/null 2>&1; then
-                kctl -n "$core_ns" scale statefulset/mongodb --replicas=0 >/dev/null
-            fi
+            # ④ 最后缩容内置 Gitea 与 MongoDB（若存在）并等待核心命名空间全部 Pod 归零（超时 60s 报错退出）。
+            for sts in gitea mongodb; do
+                if kctl -n "$core_ns" get "statefulset/${sts}" >/dev/null 2>&1; then
+                    kctl -n "$core_ns" scale "statefulset/${sts}" --replicas=0 >/dev/null
+                fi
+            done
             wait_pods_zero "$core_ns" "" 60 || { echo "等待 $core_ns Pod 停止超时" >&2; exit 1; }
         fi
         ;;
@@ -214,7 +234,9 @@ case "${1:-status}" in
             for dep in $(kctl -n "$core_ns" get deploy -o name 2>/dev/null || true); do
                 kctl -n "$core_ns" scale "$dep" --replicas=0 >/dev/null 2>&1 || true
             done
-            kctl -n "$core_ns" scale statefulset/mongodb --replicas=0 >/dev/null 2>&1 || true
+            for sts in gitea mongodb; do
+                kctl -n "$core_ns" scale "statefulset/${sts}" --replicas=0 >/dev/null 2>&1 || true
+            done
             kctl -n "$core_ns" delete pods --all --grace-period=0 --force --ignore-not-found >/dev/null 2>&1 || true
         fi
         ;;

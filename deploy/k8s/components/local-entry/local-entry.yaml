@@ -1,6 +1,7 @@
 # 本地覆盖层极薄本机回环入口转发（hostNetwork 严格仅绑宿主机 127.0.0.1）：
 # - 127.0.0.1:18788 -> 普通 Pod web-client（集群内沙盒亦可稳定直连 web-client Service）
 # - 127.0.0.1:18787 -> 普通 Pod gateway（供本地原生客户端直连）
+# - 127.0.0.1:18790 -> 普通 Pod gitea（供本机 k3s 节点经 registries.yaml mirror 拉取内置 Gitea 私有业务镜像）
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -30,6 +31,13 @@ data:
             listen 127.0.0.1:18787;
             set $gateway_upstream "gateway.skynet-agent-core.svc.cluster.local:18787";
             proxy_pass $gateway_upstream;
+            proxy_connect_timeout 5s;
+            proxy_timeout 86400s;
+        }
+        server {
+            listen 127.0.0.1:18790;
+            set $gitea_upstream "gitea.skynet-agent-core.svc.cluster.local:3000";
+            proxy_pass $gitea_upstream;
             proxy_connect_timeout 5s;
             proxy_timeout 86400s;
         }
@@ -71,6 +79,8 @@ spec:
               value: 127.0.0.1:18788
             - name: LOCAL_GATEWAY_LISTEN
               value: 127.0.0.1:18787
+            - name: LOCAL_GITEA_REGISTRY_LISTEN
+              value: 127.0.0.1:18790
           volumeMounts:
             - name: config
               mountPath: /etc/local-entry
@@ -80,7 +90,7 @@ spec:
               command:
                 - /bin/sh
                 - -c
-                - 'nc -z 127.0.0.1 "${LOCAL_WEB_LISTEN##*:}" && nc -z 127.0.0.1 "${LOCAL_GATEWAY_LISTEN##*:}"'
+                - 'nc -z 127.0.0.1 "${LOCAL_WEB_LISTEN##*:}" && nc -z 127.0.0.1 "${LOCAL_GATEWAY_LISTEN##*:}" && nc -z 127.0.0.1 "${LOCAL_GITEA_REGISTRY_LISTEN##*:}"'
             initialDelaySeconds: 1
             periodSeconds: 2
           resources:

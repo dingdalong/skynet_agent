@@ -8,7 +8,6 @@ resources:
   - network-policy-core.yaml
   - network-policy-apps.yaml
   - secret-registry.yaml
-  - mongodb.yaml
   - app-center.yaml
   - app-builder.yaml
   - sandbox-manager.yaml

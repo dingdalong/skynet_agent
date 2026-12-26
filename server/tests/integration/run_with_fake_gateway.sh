@@ -133,9 +133,14 @@ fake_sm_token="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 mkdir -p "$AGENT_WORKSPACE_ROOT"
 (
     umask 077
-    printf '%s\n' "$MONGO_ROOT_PASSWORD" >"$temp_dir/mongo-root.password"
+    mkdir -p "$temp_dir/mongo-config"
+    printf '%s\n' "$MONGO_HOST" >"$temp_dir/mongo-config/host"
+    printf '%s\n' "$MONGO_PORT" >"$temp_dir/mongo-config/port"
+    printf '%s\n' "root" >"$temp_dir/mongo-config/username"
+    printf '%s\n' "admin" >"$temp_dir/mongo-config/authdb"
+    printf '%s\n' "$MONGO_ROOT_PASSWORD" >"$temp_dir/mongo-config/password"
 )
-export MONGO_ROOT_PASSWORD_FILE="$temp_dir/mongo-root.password"
+export MONGO_CONFIG_DIR="$temp_dir/mongo-config"
 unset MONGO_ROOT_PASSWORD
 "$server_root/skynet_base/bin/lua" "$server_root/agent/tests/integration/fake_broker.lua" \
     "$server_root/agent" "$fake_sm_port_file" "$AGENT_WORKSPACE_ROOT" \
