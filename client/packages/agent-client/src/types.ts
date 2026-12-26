@@ -316,6 +316,13 @@ export interface PendingRequest {
     cursor?: string;
     page?: number;
     chain?: number;
+    runId?: string;
+    turnCount?: number;
+}
+export interface CancellingTaskEntry {
+    taskId: string;
+    runId: string;
+    turnCount: number;
 }
 export interface CloudStorageUsage {
     used_bytes: number;
@@ -380,7 +387,7 @@ export interface AgentState {
     drafts: Record<string, string>;
     draftVersion: number;
     chatAcceptedSeq?: number;
-    cancellingTasks?: Record<string, string[]>;
+    cancellingTasks?: Record<string, CancellingTaskEntry[]>;
     lastRollback?: {
         seq: number;
         sessionId: string;

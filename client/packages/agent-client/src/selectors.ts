@@ -269,9 +269,20 @@ export function isCancellingTask(
     sessionId: string,
     taskId: string,
 ): boolean {
+    const session = state.sessions[sessionId];
+    const activeRunId = session?.session.run_id ?? "";
+    if (!activeRunId) return false;
+    const runningTask = activeTasks(session).find((task) => task.id === taskId);
+    if (!runningTask) return false;
+    const runningTurn = runningTask.turn_count || 1;
     if (
         Array.isArray(state.cancellingTasks?.[sessionId]) &&
-        state.cancellingTasks[sessionId].includes(taskId)
+        state.cancellingTasks[sessionId].some(
+            (entry) =>
+                entry.taskId === taskId &&
+                entry.runId === activeRunId &&
+                entry.turnCount === runningTurn,
+        )
     ) {
         return true;
     }
@@ -279,7 +290,9 @@ export function isCancellingTask(
         (request) =>
             request.name === "AgentTaskCancelReq" &&
             request.target === sessionId &&
-            request.text === taskId,
+            request.text === taskId &&
+            request.runId === activeRunId &&
+            (request.turnCount || 1) === runningTurn,
     );
 }
 
@@ -287,12 +300,30 @@ export function cancellingTaskIds(
     state: AgentState,
     sessionId: string,
 ): Set<string> {
-    const ids = new Set<string>(state.cancellingTasks?.[sessionId] ?? []);
+    const ids = new Set<string>();
+    const session = state.sessions[sessionId];
+    const activeRunId = session?.session.run_id ?? "";
+    if (!activeRunId) return ids;
+    const runningTurns = new Map<string, number>();
+    for (const task of activeTasks(session)) {
+        runningTurns.set(task.id, task.turn_count || 1);
+    }
+    if (runningTurns.size === 0) return ids;
+    for (const entry of state.cancellingTasks?.[sessionId] ?? []) {
+        if (
+            entry.runId === activeRunId &&
+            runningTurns.get(entry.taskId) === entry.turnCount
+        ) {
+            ids.add(entry.taskId);
+        }
+    }
     for (const request of Object.values(state.connection.pending)) {
         if (
             request.name === "AgentTaskCancelReq" &&
             request.target === sessionId &&
-            request.text
+            request.text &&
+            request.runId === activeRunId &&
+            runningTurns.get(request.text) === (request.turnCount || 1)
         ) {
             ids.add(request.text);
         }

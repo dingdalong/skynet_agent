@@ -120,6 +120,7 @@ message AgentToolUpdatedNtf {
 message AgentTaskUpdatedNtf {
   string session_id = 1;
   string message_id = 2;
+  // task.run_id 为所属主轮次 Run ID（与目标助手消息的 run_id 一致）。
   AgentTask task = 3;
   uint32 revision = 4;
   string waiting_summary = 5;
@@ -127,6 +128,7 @@ message AgentTaskUpdatedNtf {
 
 message AgentTaskCancelReq {
   string session_id = 1;
+  // 目标异步任务所属的主轮次 Run ID（与 SessionState.run_id 一致）。
   string run_id = 2;
   string task_id = 3;
 }

@@ -1394,12 +1394,23 @@ describe("Agent 应用服务、会话与持久化", function()
         }
         session.run.scheduler.task_order = { "sub-1-aaaa1111" }
 
-        -- 触发任务卡片增量推送与 waiting_summary 快照
-        session:set_waiting_summary(session.run, "等待 1 个任务 · 可随时插话")
-        session:on_task_update(session.run, Scheduler.snapshot_task(session.run.scheduler.tasks["sub-1-aaaa1111"]))
+        -- 触发任务卡片增量推送与 waiting_summary 快照（验证经 Scheduler:_set_waiting_summary 真正触发发布，且 task.run_id 为主 Run ID）
+        local events_before_wait = #events
+        session.run.scheduler:_set_waiting_summary("等待 1 个任务 · 可随时插话")
+        assert.is_true(#events > events_before_wait)
+        assert.are.equal("AgentSessionUpdatedNtf", events[#events].name)
+        assert.are.equal("等待 1 个任务 · 可随时插话", events[#events].args.chat_session.session.waiting_summary)
+        -- 相同文案不重复推送
+        local events_same_wait = #events
+        session.run.scheduler:_set_waiting_summary("等待 1 个任务 · 可随时插话")
+        assert.are.equal(events_same_wait, #events)
+
+        session:on_task_update(session.run,
+            session.run.scheduler:snapshot_task(session.run.scheduler.tasks["sub-1-aaaa1111"]))
         local ntf = events[#events]
         assert.are.equal("AgentTaskUpdatedNtf", ntf.name)
         assert.are.equal("sub-1-aaaa1111", ntf.args.task.id)
+        assert.are.equal(session.run.id, ntf.args.task.run_id)
         assert.are.equal("等待 1 个任务 · 可随时插话", ntf.args.waiting_summary)
 
         local snap = session:snapshot()
@@ -1407,7 +1418,17 @@ describe("Agent 应用服务、会话与持久化", function()
         local decoded = protobuf.decode("skynet.agent.v1.ChatSession", encoded)
         assert.are.equal(1, #decoded.session.active_tasks)
         assert.are.equal("sub-1-aaaa1111", decoded.session.active_tasks[1].id)
+        assert.are.equal(session.run.id, decoded.session.active_tasks[1].run_id)
         assert.are.equal("等待 1 个任务 · 可随时插话", decoded.session.waiting_summary)
+
+        -- 取消态禁止写回非空 waiting_summary，清空时不重复广播
+        session.run.cancelled = true
+        session.run.waiting_summary = ""
+        local events_before_cancelled_wait = #events
+        session:set_waiting_summary(session.run, "不应写回的等待")
+        assert.are.equal("", session.run.waiting_summary)
+        assert.are.equal(events_before_cancelled_wait, #events)
+        session.run.cancelled = false
 
         -- 非法 task_id、空 run_id 与错配 run_id 均被拒绝
         local bad_id = request("AgentTaskCancelReq", {

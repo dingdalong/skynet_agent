@@ -297,16 +297,42 @@ describe("阶段 3：异步调度器、原地挂起 wait_tasks、独立子 Run�
         local wait_output = cjson.decode(wait_output_raw)
         luassert.are.equal("completed", wait_output.reason)
         luassert.are.equal(2, #wait_output.events)
+        for _, ev in ipairs(wait_output.events) do
+            luassert.are.equal("boolean", type(ev.resumable))
+        end
 
         -- 边界测试：无活跃任务且无 delay_seconds 立即同步返回；有 delay_seconds=1 挂起 1 秒后返回
         local sched2 = env.Scheduler:new(env.Run:new())
-        local immediate = sched2:wait_tasks({})
+        sched2.run.id = "run-main-explicit"
+        -- 核对 snapshot_task 输出主 Run ID，以及已终态带 resumable=true 的 wait_tasks 事件补齐 resumable 字段
+        local done_task = assert(sched2:launch({
+            id = "sub-resumable-1",
+            kind = enum.task_kind.subagent,
+            title = "可续跑任务",
+            position = 1,
+        }, function()
+            return { status = enum.task_status.completed, summary = "完成", resumable = true }
+        end))
+        env.pump()
+        luassert.are.equal("run-main-explicit", sched2:snapshot_task(done_task).run_id)
+        local immediate_done = sched2:wait_tasks({ task_ids = { "sub-resumable-1" } })
+        luassert.is_true(immediate_done.ok)
+        luassert.are.equal(1, #immediate_done.events)
+        luassert.is_true(immediate_done.events[1].resumable)
+        -- 已被消费后再次查询显式 task_id 仍带 resumable=true
+        local immediate_again = sched2:wait_tasks({ task_ids = { "sub-resumable-1" } })
+        luassert.is_true(immediate_again.ok)
+        luassert.are.equal(1, #immediate_again.events)
+        luassert.is_true(immediate_again.events[1].resumable)
+
+        local sched3 = env.Scheduler:new(env.Run:new())
+        local immediate = sched3:wait_tasks({})
         luassert.is_true(immediate.ok)
         luassert.are.equal("no_active_tasks", immediate.reason)
 
         local timer_done, timer_res = false, nil
         env.spawn(function()
-            timer_res = sched2:wait_tasks({ delay_seconds = 1 })
+            timer_res = sched3:wait_tasks({ delay_seconds = 1 })
             timer_done = true
         end)
         luassert.is_false(timer_done)
@@ -737,6 +763,7 @@ describe("阶段 3：异步调度器、原地挂起 wait_tasks、独立子 Run�
                 turn_count = 1,
                 output_path = ".skynet-tasks/sess-replay/sub-done-t1.md",
                 summary = "已完成摘要",
+                run_id = "r1:task:sub-done",
             },
         })
         Store.append(writer_session, "task_event", {
@@ -792,6 +819,8 @@ describe("阶段 3：异步调度器、原地挂起 wait_tasks、独立子 Run�
         local reloaded = assert(app.sessions["sess-replay"])
         luassert.is_false(reloaded.read_only)
         luassert.is_nil(reloaded.recovery_notice)
+        -- 旧历史残留的子 Run ID 在回放时强制归一为所属消息主 Run ID
+        luassert.are.equal("r1", reloaded.messages[2].tasks[1].run_id)
 
         -- 核查 saved_context：task_notification (source="task_event")、steer (source="user") 与 settle_tasks 的客观中断提醒 (source="environment") 均准确还原
         local found_ntf, found_steer, found_env = nil, nil, nil

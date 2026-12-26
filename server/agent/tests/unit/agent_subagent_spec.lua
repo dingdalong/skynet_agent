@@ -274,7 +274,7 @@ describe("阶段 4：复用 Agent 类的无状态只读子智能体与按轮不�
             end,
             find_task_state = function(self, tid)
                 if self.run and self.run.scheduler and self.run.scheduler.tasks[tid] then
-                    return Scheduler.snapshot_task(self.run.scheduler.tasks[tid])
+                    return self.run.scheduler:snapshot_task(self.run.scheduler.tasks[tid])
                 end
                 for i = #self.messages, 1, -1 do
                     for j = #(self.messages[i].tasks or {}), 1, -1 do

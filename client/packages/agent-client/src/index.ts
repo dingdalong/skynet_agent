@@ -41,6 +41,7 @@ import {
     MAX_PENDING_STEERS,
     MAX_QUESTION_OTHER_TEXT_BYTES,
     activeCloudProjects,
+    activeTasks,
     creatingProject,
     draftProject,
     isAnsweringQuestion,
@@ -284,6 +285,7 @@ class Turn {
             kind: "gateway.request",
             input: { data },
         });
+        return effectId;
     }
     onlineRequest(name: string, body: object = {}) {
         if (this.state.connection.status !== "online")
@@ -360,10 +362,14 @@ class Turn {
         )
             this.history();
     }
-    clearCancellingTask(sessionId: string, taskId: string) {
+    clearCancellingTask(sessionId: string, taskId: string, keepTurn?: number) {
         const list = this.state.cancellingTasks?.[sessionId];
         if (!list?.length) return;
-        const next = list.filter((id) => id !== taskId);
+        const next = list.filter(
+            (entry) =>
+                entry.taskId !== taskId ||
+                (keepTurn !== undefined && entry.turnCount === keepTurn),
+        );
         if (next.length > 0) this.state.cancellingTasks![sessionId] = next;
         else delete this.state.cancellingTasks![sessionId];
     }
@@ -436,14 +442,15 @@ class Turn {
         if (this.state.cancellingTasks?.[next.id]?.length) {
             if (!next.run_id || (old?.run_id && old.run_id !== next.run_id)) {
                 delete this.state.cancellingTasks[next.id];
-            } else if (Array.isArray(next.active_tasks)) {
-                const runningIds = new Set(
-                    next.active_tasks
-                        .filter((task) => task.status === "running")
-                        .map((task) => task.id),
-                );
+            } else {
+                const runningTurns = new Map<string, number>();
+                for (const task of activeTasks(chat)) {
+                    runningTurns.set(task.id, task.turn_count || 1);
+                }
                 const remaining = this.state.cancellingTasks[next.id].filter(
-                    (tid) => runningIds.has(tid),
+                    (entry) =>
+                        entry.runId === next.run_id &&
+                        runningTurns.get(entry.taskId) === entry.turnCount,
                 );
                 if (remaining.length > 0)
                     this.state.cancellingTasks[next.id] = remaining;
@@ -768,6 +775,12 @@ class Turn {
                 if (task.status === "running") {
                     if (activeIndex < 0) currentActive.push(task);
                     else currentActive[activeIndex] = task;
+                    // 若同一 task_id 进入新一轮追问，清除旧轮次遗留的取消中标记。
+                    this.clearCancellingTask(
+                        session.session.id,
+                        task.id,
+                        taskTurn,
+                    );
                 } else {
                     if (activeIndex >= 0) currentActive.splice(activeIndex, 1);
                     this.clearCancellingTask(session.session.id, task.id);
@@ -1182,10 +1195,35 @@ class Turn {
                 break;
             }
             case "AgentTaskCancelReq": {
-                if (pending.target && pending.text) {
-                    const map = (this.state.cancellingTasks ??= {});
-                    const list = (map[pending.target] ??= []);
-                    if (!list.includes(pending.text)) list.push(pending.text);
+                // 仅当目标任务仍属于同一主 Run、仍在运行且轮次未变更时才维持“正在取消”，防终态或追问先到导致误亮。
+                if (pending.target && pending.text && pending.runId) {
+                    const current = this.state.sessions[pending.target];
+                    const targetTurn = pending.turnCount || 1;
+                    const liveTask = activeTasks(current).find(
+                        (item) => item.id === pending.text,
+                    );
+                    if (
+                        current?.session.run_id === pending.runId &&
+                        liveTask &&
+                        (liveTask.turn_count || 1) === targetTurn
+                    ) {
+                        const map = (this.state.cancellingTasks ??= {});
+                        const list = (map[pending.target] ??= []);
+                        if (
+                            !list.some(
+                                (entry) =>
+                                    entry.taskId === pending.text &&
+                                    entry.runId === pending.runId &&
+                                    entry.turnCount === targetTurn,
+                            )
+                        ) {
+                            list.push({
+                                taskId: pending.text,
+                                runId: pending.runId,
+                                turnCount: targetTurn,
+                            });
+                        }
+                    }
                 }
                 break;
             }
@@ -1301,9 +1339,8 @@ class Turn {
                     this.rememberProject(name);
                 break;
             }
-            // Cancellation is acknowledged here, but the run/task stays active until its terminal update.
+            // Cancellation is acknowledged here, but the run stays active until its terminal update.
             case "AgentMessageCancelReq":
-            case "AgentTaskCancelReq":
                 break;
         }
     }
@@ -2674,13 +2711,18 @@ export function reduceAgent(
                     body.run_id ?? body.runId ?? activeRunId,
                 ).trim();
                 if (!activeRunId || (runId && activeRunId !== runId)) break;
+                const runningTask = activeTasks(session).find(
+                    (item) => item.id === taskId,
+                );
+                if (!runningTask) break;
+                const turnCount = runningTask.turn_count || 1;
                 if (
                     session?.session.cancelling ||
                     isCancellingTask(state, sessionId, taskId)
                 )
                     break;
                 state.error = "";
-                turn.request(
+                const effectId = turn.request(
                     "AgentTaskCancelReq",
                     {
                         session_id: sessionId,
@@ -2690,6 +2732,10 @@ export function reduceAgent(
                     sessionId,
                     taskId,
                 );
+                if (effectId && state.connection.pending[effectId]) {
+                    state.connection.pending[effectId].runId = activeRunId;
+                    state.connection.pending[effectId].turnCount = turnCount;
+                }
                 break;
             }
             case "error.dismiss":

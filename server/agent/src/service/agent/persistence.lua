@@ -730,7 +730,8 @@ local function apply(s, state, kind, d)
                     created_at = math.tointeger(raw.created_at) or s.updated_at,
                     finished_at = math.tointeger(raw.finished_at) or 0,
                     position = message_position(state, math.tointeger(raw.position)),
-                    run_id = type(raw.run_id) == "string" and raw.run_id or d.run,
+                    -- 回放强制归一为所属消息主 Run ID，消除旧历史残留子 Run ID。
+                    run_id = d.run,
                 }
                 msg.tasks[#msg.tasks + 1] = card
                 state.task_cards[card_key] = card

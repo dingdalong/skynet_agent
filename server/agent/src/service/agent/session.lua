@@ -405,7 +405,7 @@ end
 function AgentSession:find_task_state(task_id)
     if type(task_id) ~= "string" or task_id == "" then return nil end
     if self.run and self.run.scheduler and self.run.scheduler.tasks[task_id] then
-        return require("agent.scheduler").snapshot_task(self.run.scheduler.tasks[task_id])
+        return self.run.scheduler:snapshot_task(self.run.scheduler.tasks[task_id])
     end
     for msg_index = #self.messages, 1, -1 do
         local msg = self.messages[msg_index]
@@ -541,12 +541,11 @@ function AgentSession:_build_snapshot(start, messages)
     local context_tokens, context_compaction_tokens, context_window = self:context_metrics()
     local active_tasks = nil
     if self.run and self.run.scheduler then
-        local Scheduler = require("agent.scheduler")
         local list = {}
         for _, tid in ipairs(self.run.scheduler.task_order or {}) do
             local task = self.run.scheduler.tasks[tid]
             if task and task.status == enum.task_status.running then
-                list[#list + 1] = Scheduler.snapshot_task(task)
+                list[#list + 1] = self.run.scheduler:snapshot_task(task)
             end
         end
         if #list > 0 then active_tasks = list end
@@ -998,6 +997,7 @@ function AgentSession:on_task_update(run, task_record)
     if self.run ~= run or type(task_record) ~= "table" then return end
     run.assistant.tasks = run.assistant.tasks or {}
     local copy = table.deep_copy(task_record)
+    copy.run_id = run.id
     local copy_turn = math.tointeger(copy.turn_count) or 1
     local replaced = false
     for index, existing in ipairs(run.assistant.tasks) do
@@ -1032,6 +1032,7 @@ end
 function AgentSession:set_waiting_summary(run, summary)
     if self.run ~= run then return end
     local normalized = type(summary) == "string" and summary or ""
+    if run.cancelled and normalized ~= "" then return end
     if (run.waiting_summary or "") == normalized then return end
     run.waiting_summary = normalized
     self:_publish()

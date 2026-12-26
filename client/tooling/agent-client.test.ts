@@ -3341,7 +3341,19 @@ describe("Agent actor", () => {
             client.state.sessions.s1.session.messages[0].tasks?.[1].turn_count,
         ).toBe(2);
 
-        // 3c. run_id 错配的任务推送触发 resync，不静默污染卡片
+        // 3b-2. 客户端取消态绑定 (runId, turnCount)：第 2 轮取消请求发出后，第 2 轮终态先到、追问第 3 轮开启，
+        //       随后迟到的第 2 轮 AgentTaskCancelRes 绝不得让第 3 轮误亮“正在取消”
+        client.command("task.cancel", {
+            session_id: "s1",
+            run_id: "r1",
+            task_id: "sub-1-aaaa1111",
+        });
+        const lateTurn2CancelReq = client.pending("AgentTaskCancelReq")!;
+        expect(lateTurn2CancelReq).toBeTruthy();
+        expect(isCancellingTask(client.state, "s1", "sub-1-aaaa1111")).toBe(
+            true,
+        );
+        // 第 2 轮终态先到 -> 立即灭掉“正在取消”
         client.resource("AgentTaskUpdatedNtf", {
             session_id: "s1",
             message_id: "m1",
@@ -3350,15 +3362,69 @@ describe("Agent actor", () => {
             task: {
                 id: "sub-1-aaaa1111",
                 kind: "subagent",
+                title: "分析调度器（追问）",
+                status: "completed",
+                turn_count: 2,
+                output_path: ".skynet-tasks/s1/sub-1-aaaa1111-t2.md",
+                summary: "第2轮完成",
+                resumable: true,
+                created_at: 1700000005000,
+                finished_at: 1700000005500,
+                position: 4,
+                run_id: "r1",
+            },
+        });
+        expect(isCancellingTask(client.state, "s1", "sub-1-aaaa1111")).toBe(
+            false,
+        );
+        // 同主 Run 内立刻追问进入第 3 轮 -> 在途的第 2 轮取消请求不得污染第 3 轮
+        client.resource("AgentTaskUpdatedNtf", {
+            session_id: "s1",
+            message_id: "m1",
+            revision: 6,
+            waiting_summary: "等待 1 个任务 · 可随时插话",
+            task: {
+                id: "sub-1-aaaa1111",
+                kind: "subagent",
+                title: "分析调度器（再追问）",
+                status: "running",
+                turn_count: 3,
+                output_path: "",
+                summary: "",
+                resumable: false,
+                created_at: 1700000005600,
+                finished_at: 0,
+                position: 5,
+                run_id: "r1",
+            },
+        });
+        expect(isCancellingTask(client.state, "s1", "sub-1-aaaa1111")).toBe(
+            false,
+        );
+        // 第 2 轮的 AgentTaskCancelRes 迟到 -> 仍不误亮第 3 轮的“正在取消”
+        client.resource("AgentTaskCancelRes", { ret: 1 }, lateTurn2CancelReq);
+        expect(isCancellingTask(client.state, "s1", "sub-1-aaaa1111")).toBe(
+            false,
+        );
+
+        // 3c. run_id 错配的任务推送触发 resync，不静默污染卡片
+        client.resource("AgentTaskUpdatedNtf", {
+            session_id: "s1",
+            message_id: "m1",
+            revision: 7,
+            waiting_summary: "",
+            task: {
+                id: "sub-1-aaaa1111",
+                kind: "subagent",
                 title: "过期轮次任务",
                 status: "failed",
-                turn_count: 2,
+                turn_count: 3,
                 output_path: "",
                 summary: "",
                 resumable: false,
                 created_at: 1700000006000,
                 finished_at: 1700000007000,
-                position: 4,
+                position: 5,
                 run_id: "r-stale",
             },
         });

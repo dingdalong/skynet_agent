@@ -61,7 +61,6 @@ local MAX_CARD_SUMMARY_BYTES = 512
 ---@field task_seq integer
 ---@field waiter thread?
 ---@field wait_mode "sleep"|"wait_tasks"|nil
----@field waiting_summary string
 ---@field stop_waiters thread[]
 ---@field in_flight_coroutines integer
 ---@field in_flight_monitors integer
@@ -128,7 +127,6 @@ function Scheduler:ctor(run, options)
     self.task_seq = 0
     self.waiter = nil
     self.wait_mode = nil
-    self.waiting_summary = ""
     self.stop_waiters = {}
     self.in_flight_coroutines = 0
     self.in_flight_monitors = 0
@@ -215,7 +213,7 @@ end
 
 ---@param task agent.ScheduledTask
 ---@return table
-function Scheduler.snapshot_task(task)
+function Scheduler:snapshot_task(task)
     return {
         id = task.id,
         kind = task.kind,
@@ -230,7 +228,8 @@ function Scheduler.snapshot_task(task)
         created_at = task.created_at,
         finished_at = task.finished_at or 0,
         position = task.position,
-        run_id = task.child_run and task.child_run.id or "",
+        -- 对外统一透传所属主轮次 Run ID，服务端内部子 Run ID 仅用于单停与资源隔离。
+        run_id = (self.run and self.run.id) or "",
     }
 end
 
@@ -238,19 +237,19 @@ end
 function Scheduler:_publish_task(task)
     local owner = self.run.owner
     if owner and type(owner.on_task_update) == "function" then
-        pcall(owner.on_task_update, owner, self.run, Scheduler.snapshot_task(task))
+        pcall(owner.on_task_update, owner, self.run, self:snapshot_task(task))
     end
 end
 
 ---@param summary string
 function Scheduler:_set_waiting_summary(summary)
     local normalized = type(summary) == "string" and summary or ""
-    if self.waiting_summary == normalized then return end
-    self.waiting_summary = normalized
-    self.run.waiting_summary = normalized
-    local owner = self.run.owner
+    local owner = self.run and self.run.owner or nil
     if owner and type(owner.set_waiting_summary) == "function" then
         pcall(owner.set_waiting_summary, owner, self.run, normalized)
+    elseif self.run then
+        if self.run.cancelled and normalized ~= "" then return end
+        self.run.waiting_summary = normalized
     end
 end
 
@@ -589,6 +588,14 @@ function Scheduler:sleep_until_event()
     end
     local co = coroutine.running()
     self.wait_mode = "sleep"
+    local _wait_guard <close> = setmetatable({}, {
+        __close = function()
+            if self.waiter == co then self.waiter = nil end
+            self.wait_mode = nil
+            self:_set_waiting_summary("")
+        end,
+    })
+    local _ = _wait_guard
     while not self.run.cancelled
         and not self:has_pending_inbox()
         and #(self.run.pending_steers or {}) == 0
@@ -598,9 +605,6 @@ function Scheduler:sleep_until_event()
         self.waiter = co
         skynet.wait(co)
     end
-    if self.waiter == co then self.waiter = nil end
-    self.wait_mode = nil
-    self:_set_waiting_summary("")
 end
 
 ---消费收件箱中匹配 target_set（或 nil 表示全部）的事件，返回结构化事件列表并标为已消费防重复注入。
@@ -643,6 +647,7 @@ function Scheduler:_consume_matching_events(target_set)
                     summary = ev.summary,
                     exit_code = ev.exit_code,
                     error = ev.error,
+                    resumable = (ev.resumable == true) or (task ~= nil and task.resumable == true),
                 }
             end
         elseif not self.acked_events[ev.event_id] then
@@ -785,6 +790,7 @@ function Scheduler:wait_tasks(args)
                         summary = truncate_text(task.summary, MAX_SUMMARY_BYTES),
                         exit_code = task.exit_code,
                         error = task.error,
+                        resumable = task.resumable == true,
                     }
                 end
             end
@@ -818,24 +824,31 @@ function Scheduler:wait_tasks(args)
 
     local wait_filter = #target_ids > 0 and target_set or nil
     self.wait_mode = "wait_tasks"
-    while not self.run.cancelled
-        and not timed_out
-        and #(self.run.pending_steers or {}) == 0
-        and not self:_has_matching_monitor_alert(wait_filter)
-        and not condition_met() do
-        local running_now = self:_running_among(target_ids)
-        if #running_now > 0 then
-            self:_set_waiting_summary(string.format("等待 %d 个任务 · 可随时插话", #running_now))
-        else
-            self:_set_waiting_summary("定时等待中 · 可随时插话")
+    do
+        local _wait_guard <close> = setmetatable({}, {
+            __close = function()
+                timer_active = false
+                if self.waiter == co then self.waiter = nil end
+                self.wait_mode = nil
+                self:_set_waiting_summary("")
+            end,
+        })
+        local _ = _wait_guard
+        while not self.run.cancelled
+            and not timed_out
+            and #(self.run.pending_steers or {}) == 0
+            and not self:_has_matching_monitor_alert(wait_filter)
+            and not condition_met() do
+            local running_now = self:_running_among(target_ids)
+            if #running_now > 0 then
+                self:_set_waiting_summary(string.format("等待 %d 个任务 · 可随时插话", #running_now))
+            else
+                self:_set_waiting_summary("定时等待中 · 可随时插话")
+            end
+            self.waiter = co
+            skynet.wait(co)
         end
-        self.waiter = co
-        skynet.wait(co)
     end
-    timer_active = false
-    if self.waiter == co then self.waiter = nil end
-    self.wait_mode = nil
-    self:_set_waiting_summary("")
 
     local events = self:_consume_matching_events(wait_filter)
     local still_running = self:_running_among(target_ids)

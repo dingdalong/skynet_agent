@@ -185,6 +185,8 @@ message AgentTask {
   uint64 created_at = 11;
   uint64 finished_at = 12;
   uint32 position = 13;
+  // 所属主轮次 Run ID（与 SessionState.run_id 一致；服务端内部子 Run ID
+  // 不对外暴露）。
   string run_id = 14;
 }
 
@@ -212,6 +214,8 @@ message SessionState {
   bool title_locked = 14;
   ForkSource forked_from = 15;
   repeated AgentTask active_tasks = 16;
+  // 主 Agent 休眠或 wait_tasks 挂起时的单行等待提示，由 Session
+  // 统一维护并随状态推送同步。
   string waiting_summary = 17;
 }
 
