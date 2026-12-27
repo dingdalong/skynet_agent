@@ -27,11 +27,18 @@ describe("sandbox_manager 自有帧编解码", function()
         assert.are.equal("exec", decoded.channel)
     end)
 
-    it("正确编解码 stdout/stderr/exit/stdin/error 帧", function()
+    it("正确编解码 stdout/stderr/exit/stdin/meta/error 帧", function()
+        assert.are.equal(5, Wire.KIND_META)
+        assert.are.equal(6, Wire.KIND_ERROR)
         local stream = table.concat({
             Wire.encode_frame(Wire.KIND_STDIN, "hello"),
             Wire.encode_frame(Wire.KIND_STDOUT, "world"),
             Wire.encode_frame(Wire.KIND_STDERR, "warn"),
+            Wire.encode_meta({
+                lease_hash = "11223344",
+                pod_name = "sb-agent-1122-aa",
+                pod_uid = "uid-abc",
+            }),
             Wire.encode_exit(42),
             Wire.encode_error("file.lua:12: 拒绝访问\nstack traceback"),
         })
@@ -49,15 +56,23 @@ describe("sandbox_manager 自有帧编解码", function()
         assert.are.equal("warn", d3)
 
         local k4, d4 = Wire.read_frame(reader)
-        assert.are.equal(Wire.KIND_EXIT, k4)
-        assert.are.equal(42, d4:byte(1))
+        assert.are.equal(Wire.KIND_META, k4)
+        assert.same({
+            lease_hash = "11223344",
+            pod_name = "sb-agent-1122-aa",
+            pod_uid = "uid-abc",
+        }, Wire.decode_meta(d4))
 
         local k5, d5 = Wire.read_frame(reader)
-        assert.are.equal(Wire.KIND_ERROR, k5)
-        assert.are.equal("拒绝访问", d5)
+        assert.are.equal(Wire.KIND_EXIT, k5)
+        assert.are.equal(42, d5:byte(1))
 
-        local k6 = Wire.read_frame(reader)
-        assert.is_nil(k6)
+        local k6, d6 = Wire.read_frame(reader)
+        assert.are.equal(Wire.KIND_ERROR, k6)
+        assert.are.equal("拒绝访问", d6)
+
+        local k7 = Wire.read_frame(reader)
+        assert.is_nil(k7)
     end)
 
     it("拒绝超过帧上限或握手上限的畸形头部", function()

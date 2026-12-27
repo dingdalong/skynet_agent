@@ -13,6 +13,7 @@ M.MAX_SETTINGS = 64
 M.MAX_SANDBOX_CONCURRENT = 64
 M.MAX_SANDBOX_TEMPLATES = 8
 M.MAX_SANDBOX_CONTAINERS = 4
+M.MAX_SANDBOX_VOLUMES = 4
 M.MAX_SANDBOX_CHANNELS = 16
 M.MAX_SANDBOX_PORTS = 32
 M.MAX_SANDBOX_ARGV = 32
@@ -69,12 +70,14 @@ local CONTAINER_KEYS = {
     memoryMiB = true,
     shmMiB = true,
     tmpfsMiB = true,
-    mountAppVolume = true,
+    mountAppVolumes = true,
 }
 
 local MOUNT_APP_VOLUME_KEYS = {
+    name = true,
     mountPath = true,
     subpathRequired = true,
+    readOnly = true,
 }
 
 local CHANNEL_KEYS = {
@@ -293,18 +296,39 @@ local function parse_sandboxes(raw, has_app_volume)
                 c_label .. ".memoryMiB")
             local shm_mib = opt_int(c.shmMiB, nil, 16, 2048, c_label .. ".shmMiB")
             local tmpfs_mib = opt_int(c.tmpfsMiB, 256, 16, 4096, c_label .. ".tmpfsMiB")
-            local mount_app_volume = nil
-            if c.mountAppVolume ~= nil then
-                assert(has_app_volume, c_label .. ".mountAppVolume 需要主容器声明 main.volume")
-                assert(is_object(c.mountAppVolume), c_label .. ".mountAppVolume 必须是对象")
-                check_whitelist(c.mountAppVolume, MOUNT_APP_VOLUME_KEYS, c_label .. ".mountAppVolume")
-                assert(c.mountAppVolume.subpathRequired == true,
-                    c_label .. ".mountAppVolume.subpathRequired 必须为 true")
-                mount_app_volume = {
-                    mount_path = validate_mount_path(c.mountAppVolume.mountPath,
-                        c_label .. ".mountAppVolume.mountPath"),
-                    subpath_required = true,
-                }
+            local mount_app_volumes = nil
+            if c.mountAppVolumes ~= nil then
+                assert(has_app_volume, c_label .. ".mountAppVolumes 需要主容器声明 main.volume")
+                assert(is_array(c.mountAppVolumes) and #c.mountAppVolumes >= 1
+                    and #c.mountAppVolumes <= M.MAX_SANDBOX_VOLUMES,
+                    c_label .. ".mountAppVolumes 必须包含 1 到 " .. M.MAX_SANDBOX_VOLUMES .. " 个卷挂载")
+                mount_app_volumes = {}
+                local seen_vol_names = {}
+                local seen_mount_paths = {}
+                local vol_count = 0
+                for vol_index, vol in pairs(c.mountAppVolumes) do
+                    assert(math.type(vol_index) == "integer" and vol_index >= 1 and vol_index <= #c.mountAppVolumes,
+                        c_label .. ".mountAppVolumes 索引无效")
+                    vol_count = vol_count + 1
+                    local v_label = c_label .. ".mountAppVolumes[" .. tostring(vol_index) .. "]"
+                    assert(is_object(vol), v_label .. " 必须是对象")
+                    check_whitelist(vol, MOUNT_APP_VOLUME_KEYS, v_label)
+                    assert(valid_identifier(vol.name), v_label .. ".name 无效")
+                    assert(not seen_vol_names[vol.name], v_label .. ".name 重复: " .. vol.name)
+                    seen_vol_names[vol.name] = true
+                    local mount_path = validate_mount_path(vol.mountPath, v_label .. ".mountPath")
+                    assert(not seen_mount_paths[mount_path], v_label .. ".mountPath 重复: " .. mount_path)
+                    seen_mount_paths[mount_path] = true
+                    assert(vol.subpathRequired == true, v_label .. ".subpathRequired 必须为 true")
+                    local read_only = opt_bool(vol.readOnly, false, v_label .. ".readOnly")
+                    mount_app_volumes[vol_index] = {
+                        name = vol.name,
+                        mount_path = mount_path,
+                        subpath_required = true,
+                        read_only = read_only,
+                    }
+                end
+                assert(vol_count == #c.mountAppVolumes, c_label .. ".mountAppVolumes 不能包含空洞")
             end
 
             containers[index] = {
@@ -316,7 +340,7 @@ local function parse_sandboxes(raw, has_app_volume)
                 memory_mib = memory_mib,
                 shm_mib = shm_mib,
                 tmpfs_mib = tmpfs_mib,
-                mount_app_volume = mount_app_volume,
+                mount_app_volumes = mount_app_volumes,
             }
         end
         assert(container_count == #tpl.containers, tpl_label .. ".containers 不能包含空洞")

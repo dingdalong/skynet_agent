@@ -101,8 +101,8 @@ function K8sDriver.build_pod(project, apps_namespace, spec, pod_name)
             }
             mounts[#mounts + 1] = { name = shm_vol, mountPath = "/dev/shm" }
         end
-        if type(c.mount_app_volume) == "table" then
-            assert(type(spec.subpath) == "string" and spec.subpath ~= "", "沙盒容器要求提供合法 subpath")
+        if type(c.mount_app_volumes) == "table" and #c.mount_app_volumes > 0 then
+            assert(type(spec.mount_subpaths) == "table", "沙盒容器要求提供合法 mount_subpaths")
             if not has_app_vol then
                 has_app_vol = true
                 volumes[#volumes + 1] = {
@@ -112,11 +112,19 @@ function K8sDriver.build_pod(project, apps_namespace, spec, pod_name)
                     },
                 }
             end
-            mounts[#mounts + 1] = {
-                name = "app-vol",
-                mountPath = assert(c.mount_app_volume.mount_path, "缺少卷挂载路径"),
-                subPath = spec.subpath,
-            }
+            for _, vol in ipairs(c.mount_app_volumes) do
+                local sp = spec.mount_subpaths[vol.name]
+                assert(type(sp) == "string" and sp ~= "", "沙盒容器缺少挂载子路径: " .. tostring(vol.name))
+                local mount = {
+                    name = "app-vol",
+                    mountPath = assert(vol.mount_path, "缺少卷挂载路径"),
+                    subPath = sp,
+                }
+                if vol.read_only == true then
+                    mount.readOnly = true
+                end
+                mounts[#mounts + 1] = mount
+            end
         end
 
         local container_env = {
@@ -315,7 +323,7 @@ function K8sDriver:resolve_app_owner(app_id)
 end
 
 ---@param spec table
----@return { pod_name: string, lease_hash: string, owner_uid: string, containers: table<string, string>, expected: table<string, boolean> }
+---@return { pod_name: string, pod_uid: string, lease_hash: string, owner_uid: string, containers: table<string, string>, expected: table<string, boolean> }
 function K8sDriver:create_group(spec)
     local owner = assert(type(spec.owner) == "table" and spec.owner, "缺少归属应用 Pod 信息")
     local pod_name = names.sandbox_pod_name(spec.app_id, spec.lease_hash, crypto.random_hex(3))
@@ -338,8 +346,11 @@ function K8sDriver:create_group(spec)
         if pod then
             local ready, fatal = pod_status(pod, expected)
             if ready then
+                local pod_uid = type(pod.metadata) == "table" and pod.metadata.uid or nil
+                assert(type(pod_uid) == "string" and pod_uid ~= "", "沙盒 Pod 缺少 metadata.uid: " .. pod_name)
                 return {
                     pod_name = pod_name,
+                    pod_uid = pod_uid,
                     lease_hash = spec.lease_hash,
                     owner_uid = owner.uid,
                     containers = containers,
@@ -410,6 +421,68 @@ function K8sDriver:destroy_group(handle)
         }))
     end
     return true, nil
+end
+
+---精确实例级销毁确认：基于带应用与租约标签筛选的 Pod 列表成功解析核对目标 UID 消失，
+---绝不依赖模糊匹配 stderr 的 not_found，且严禁强制删除（仅正常 --grace-period=2）。
+---@param app_id string
+---@param lease_hash string
+---@param pod_name string
+---@param pod_uid string
+---@param max_wait_ticks integer?
+---@return "confirmed_destroyed" | "unconfirmed" state, string? err
+function K8sDriver:destroy_and_confirm_gone(app_id, lease_hash, pod_name, pod_uid, max_wait_ticks)
+    if type(app_id) ~= "string" or app_id == ""
+        or type(lease_hash) ~= "string" or lease_hash == ""
+        or type(pod_name) ~= "string" or pod_name == ""
+        or type(pod_uid) ~= "string" or pod_uid == "" then
+        return "unconfirmed", "invalid instance coordinates"
+    end
+
+    local selector = "skynet.io/sandbox-manager=" .. self.project
+        .. ",skynet.io/app=" .. app_id
+        .. ",skynet.io/sandbox-lease=" .. lease_hash
+    local deadline = skynet.now() + (max_wait_ticks or 1500)
+    local delete_sent = false
+
+    while true do
+        local list, err = kubectl.get_json(self.apps_namespace, "pods", nil, self:_kubectl_opts({
+            selector = selector,
+            timeout_ms = 10000,
+        }))
+        if type(list) ~= "table" or type(list.items) ~= "table" then
+            return "unconfirmed", tostring(err or "invalid pod list")
+        end
+
+        local target = nil
+        for _, pod in ipairs(list.items) do
+            local meta = type(pod) == "table" and pod.metadata or nil
+            if type(meta) == "table" and meta.name == pod_name and meta.uid == pod_uid then
+                target = pod
+                break
+            end
+        end
+
+        if not target then
+            return "confirmed_destroyed", nil
+        end
+
+        if not target.metadata.deletionTimestamp and not delete_sent then
+            local ok_del, del_err = kubectl.delete(self.apps_namespace, "pod", pod_name, self:_kubectl_opts({
+                grace_period = 2,
+                wait = false,
+            }))
+            if not ok_del then
+                return "unconfirmed", tostring(del_err or "delete failed")
+            end
+            delete_sent = true
+        end
+
+        if skynet.now() >= deadline then
+            return "unconfirmed", "destroy confirmation timeout"
+        end
+        skynet.sleep(50)
+    end
 end
 
 ---@param handle { pod_name: string, containers: table<string, string> }

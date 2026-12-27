@@ -350,6 +350,9 @@ assert(size <= wire.limit, "项目请求过长")
 local task = json.decode(wire.exact(0, size))
 if task.kind == "shell" then
     os.exit(run_shell(task))
+elseif task.kind == "external_kernel" or task.kind == "cli_auth" then
+    local kernel_exec = require("deploy.project.kernel_exec")
+    os.exit(kernel_exec.run(task, { launcher = launcher, sandbox = sandbox }))
 else
     local ok, result = pcall(run_tool, task)
     if ok and type(result) == "table" and result._cancelled then

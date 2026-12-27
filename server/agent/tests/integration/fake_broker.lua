@@ -28,6 +28,7 @@ local KIND_STDOUT = 1
 local KIND_STDERR = 2
 local KIND_EXIT = 3
 local KIND_STDIN = 4
+local KIND_META = 5
 local KIND_ERROR = 6
 
 local function write_frame(fd, kind, data)
@@ -51,7 +52,14 @@ local function read_exact(fd, size)
 end
 
 local function run_task(client, handshake)
-    local dir = work_root .. "/" .. handshake.subpath
+    local mounts = type(handshake.mountSubpaths) == "table" and handshake.mountSubpaths or {}
+    local ws_sub = mounts.workspace or mounts["cli-state"]
+    local dir = work_root .. "/" .. ws_sub
+    pcall(write_frame, client, KIND_META, json.encode({
+        lease_hash = tostring(handshake.lease_key or "fake"),
+        pod_name = "sb-fake-pod",
+        pod_uid = "fake-pod-uid",
+    }))
     local in_r, in_w = assert(unistd.pipe())
     local out_r, out_w = assert(unistd.pipe())
     local err_r, err_w = assert(unistd.pipe())
@@ -171,9 +179,26 @@ local function handle_client(client)
         pcall(write_frame, client, KIND_EXIT, "\0")
         return
     end
-    if type(hs.subpath) ~= "string" or not hs.subpath:match("^[a-z0-9/_-]+$") or hs.subpath:find("..", 1, true) then
+    if hs.op == "release_confirm" then
+        pcall(write_frame, client, KIND_META, json.encode({
+            state = "confirmed_destroyed",
+            lease_hash = tostring(hs.lease_key or "fake"),
+            pod_name = hs.pod_name,
+            pod_uid = hs.pod_uid,
+        }))
+        pcall(write_frame, client, KIND_EXIT, "\0")
+        return
+    end
+    local mounts = hs.mountSubpaths
+    if type(mounts) ~= "table" or next(mounts) == nil then
         pcall(write_frame, client, KIND_ERROR, "沙盒挂载子路径非法")
         return
+    end
+    for _, sp in pairs(mounts) do
+        if type(sp) ~= "string" or not sp:match("^[a-z0-9/_-]+$") or sp:find("..", 1, true) then
+            pcall(write_frame, client, KIND_ERROR, "沙盒挂载子路径非法")
+            return
+        end
     end
     local ok, code = pcall(run_task, client, hs)
     if ok then

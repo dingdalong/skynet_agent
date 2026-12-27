@@ -5,6 +5,7 @@ local M = {
     KIND_STDERR = 2,
     KIND_EXIT = 3,
     KIND_STDIN = 4,
+    KIND_META = 5,
     KIND_ERROR = 6,
     MAX_HANDSHAKE_BYTES = 64 * 1024,
     MAX_FRAME_BYTES = 4 * 1024 * 1024,
@@ -75,6 +76,26 @@ end
 function M.encode_exit(code)
     local exit_code = math.tointeger(code) or 125
     return M.encode_frame(M.KIND_EXIT, string.char(exit_code & 255))
+end
+
+---编码沙盒实例元信息帧（kind=5，UTF-8 JSON）。
+---@param meta table
+---@return string
+function M.encode_meta(meta)
+    assert(type(meta) == "table", "沙盒元信息必须是对象")
+    local body = json.encode(meta)
+    assert(#body <= M.MAX_HANDSHAKE_BYTES, "沙盒元信息帧过长")
+    return M.encode_frame(M.KIND_META, body)
+end
+
+---解码沙盒实例元信息帧。
+---@param data string
+---@return table
+function M.decode_meta(data)
+    assert(type(data) == "string" and #data > 0 and #data <= M.MAX_HANDSHAKE_BYTES, "沙盒元信息帧无效")
+    local ok, decoded = pcall(json.decode, data)
+    assert(ok and type(decoded) == "table", "沙盒元信息 JSON 无效")
+    return decoded
 end
 
 ---编码错误拒绝帧（kind=6）。

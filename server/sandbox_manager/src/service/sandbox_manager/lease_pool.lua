@@ -9,13 +9,13 @@ local Policy = require("policy")
 ---@field app_id string
 ---@field template_name string
 ---@field lease_key string
----@field subpath string?
+---@field mount_subpaths table<string, string>?
 ---@field owner_uid string
 ---@field idle_timeout_seconds integer
 ---@field handle table
 ---@field active integer
 ---@field last_used number
----@field execs table<integer, fun()>
+---@field execs table<integer, fun(reason?: string)>
 ---@field doomed boolean
 
 ---@class sandbox_manager.LeasePool
@@ -79,15 +79,31 @@ function LeasePool:_count_app_leases(app_id)
     return count
 end
 
+---@param a table<string, string>?
+---@param b table<string, string>?
+---@return boolean
+local function same_mount_subpaths(a, b)
+    if a == b then return true end
+    if type(a) ~= "table" or type(b) ~= "table" then return false end
+    for k, v in pairs(a) do
+        if b[k] ~= v then return false end
+    end
+    for k in pairs(b) do
+        if a[k] == nil then return false end
+    end
+    return true
+end
+
 ---@param lease sandbox_manager.Lease
-local function cancel_lease_execs(lease)
+---@param reason string?
+local function cancel_lease_execs(lease, reason)
     local callbacks = {}
     for exec_id, cancel in pairs(lease.execs) do
         callbacks[#callbacks + 1] = cancel
         lease.execs[exec_id] = nil
     end
     for _, cancel in ipairs(callbacks) do
-        pcall(cancel)
+        pcall(cancel, reason)
     end
 end
 
@@ -115,6 +131,13 @@ end
 function LeasePool:acquire(auth)
     local lease_hash = auth.lease_hash
     return self:_with_lock(lease_hash, function()
+        local existing = self.leases[lease_hash]
+        local max_concurrent = auth.app_policy.sandboxes.max_concurrent or 1
+        -- 对确认属于新租约且当前已满容量的请求，在调用 K8s API 之前直接返回机器可读错误码。
+        if not existing and not auth.existing_only and self:_count_app_leases(auth.app_id) >= max_concurrent then
+            error("sandbox_capacity_full: 沙盒并发数量已达上限", 0)
+        end
+
         local owner, owner_state = self.driver:resolve_app_owner(auth.app_id)
         if owner_state == "unknown" then
             error("沙盒状态暂时无法确认，请重试", 0)
@@ -126,7 +149,7 @@ function LeasePool:acquire(auth)
             error("应用实例未就绪，无法创建沙盒", 0)
         end
 
-        local existing = self.leases[lease_hash]
+        existing = self.leases[lease_hash]
         if existing then
             if existing.doomed then
                 if auth.existing_only then
@@ -134,7 +157,7 @@ function LeasePool:acquire(auth)
                 end
                 error("沙盒正在清理中，请稍后重试", 0)
             end
-            assert(existing.subpath == auth.subpath, "沙盒租约挂载子路径冲突")
+            assert(same_mount_subpaths(existing.mount_subpaths, auth.mount_subpaths), "沙盒租约挂载子路径冲突")
             if existing.owner_uid == owner.uid then
                 local state = self.driver:check_group(existing.handle)
                 if state == "unknown" then
@@ -177,9 +200,8 @@ function LeasePool:acquire(auth)
             end
         end
 
-        local max_concurrent = auth.app_policy.sandboxes.max_concurrent or 1
         if self:_count_app_leases(auth.app_id) >= max_concurrent then
-            error("沙盒并发数量已达上限", 0)
+            error("sandbox_capacity_full: 沙盒并发数量已达上限", 0)
         end
 
         self.pending_creates[lease_hash] = auth.app_id
@@ -187,7 +209,7 @@ function LeasePool:acquire(auth)
             app_id = auth.app_id,
             template_name = auth.template_name,
             lease_hash = lease_hash,
-            subpath = auth.subpath,
+            mount_subpaths = auth.mount_subpaths,
             display_name = auth.display_name,
             volume_name = auth.app_policy.volume_name,
             template = auth.template,
@@ -204,7 +226,7 @@ function LeasePool:acquire(auth)
             app_id = auth.app_id,
             template_name = auth.template_name,
             lease_key = auth.lease_key,
-            subpath = auth.subpath,
+            mount_subpaths = auth.mount_subpaths,
             owner_uid = owner.uid,
             idle_timeout_seconds = auth.template.idle_timeout_seconds or 300,
             handle = handle_or_err,
@@ -257,6 +279,51 @@ function LeasePool:release_lease(app_id, template_name, lease_key)
         local reason = not ok_call and tostring(ok_del) or tostring(err or "destroy_group failed")
         log.failure("sandbox_manager", "release_lease lease=" .. lease_hash, reason)
         return false, reason
+    end)
+end
+
+---精确实例级销毁确认：仅销毁匹配 (pod_name, pod_uid) 的旧实例，绝不误删同 lease_hash 已替换的新 Pod；
+---若命中当前共享实例则先向同实例其余活跃执行发送中断通知；内存为空（重启后）仍直查 K8s 完成核实。
+---@param app_id string
+---@param template_name string
+---@param lease_key string
+---@param pod_name string
+---@param pod_uid string
+---@return "confirmed_destroyed" | "unconfirmed" state, string? err
+function LeasePool:release_and_confirm_instance(app_id, template_name, lease_key, pod_name, pod_uid)
+    local lease_hash = Policy.lease_hash(app_id, template_name, lease_key)
+    return self:_with_lock(lease_hash, function()
+        local existing = self.leases[lease_hash]
+        local matched = existing ~= nil
+            and type(existing.handle) == "table"
+            and existing.handle.pod_name == pod_name
+            and existing.handle.pod_uid == pod_uid
+
+        if matched then
+            existing.doomed = true
+            cancel_lease_execs(existing, "sandbox_instance_destroyed")
+        end
+
+        local ok_call, state, err = pcall(
+            self.driver.destroy_and_confirm_gone,
+            self.driver,
+            app_id,
+            lease_hash,
+            pod_name,
+            pod_uid
+        )
+        if not ok_call then
+            local reason = tostring(state)
+            log.failure("sandbox_manager", "release_confirm lease=" .. lease_hash, reason)
+            return "unconfirmed", reason
+        end
+        if state == "confirmed_destroyed" then
+            if matched and self.leases[lease_hash] == existing then
+                self.leases[lease_hash] = nil
+            end
+            return "confirmed_destroyed", nil
+        end
+        return "unconfirmed", err
     end)
 end
 

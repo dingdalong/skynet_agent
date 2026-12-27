@@ -24,17 +24,38 @@ describe("Agent 工作区与内置工具", function()
         remove(root)
     end)
 
-    it("移除云端项目时仅删除当前账号的目录和其中的链接", function()
+    it("移除云端项目时仅删除当前账号的目录、独立项目 CLI 状态与其中的链接", function()
         local key = string.rep("a", 32)
+        local key_b = string.rep("b", 32)
         local path = workspace.create(root, "a", key)
         local other = workspace.create(root, "b", key)
+        local peer_same_user = workspace.create(root, "a", key_b)
         local marker = other .. "/keep"
         filesystem.atomic_write(marker, "keep", true)
         assert(lfs.link(other, path .. "/link", true))
+
+        -- 独立项目 CLI 状态位于 <user>/project-cli-state/<storage_key>/codex，完全脱离项目源码目录
+        local cli_state_a = workspace.ensure_project_cli_state(root, "a", key, "codex")
+        local cli_state_peer = workspace.ensure_project_cli_state(root, "a", key_b, "codex")
+        local cli_state_other = workspace.ensure_project_cli_state(root, "b", key, "codex")
+        assert.is_false(workspace.inside(cli_state_a.path, path))
+        assert.is_truthy(cli_state_a.subpath:match("^[0-9a-f]+/project%-cli%-state/" .. key .. "/codex$"))
+        filesystem.atomic_write(cli_state_a.path .. "/state.sqlite", "sqlite-a", true)
+        filesystem.atomic_write(cli_state_peer.path .. "/state.sqlite", "sqlite-peer", true)
+        filesystem.atomic_write(cli_state_other.path .. "/state.sqlite", "sqlite-other", true)
+
+        -- 项目源码目录内零 Codex SQLite 文件
+        assert.is_nil(lfs.attributes(path .. "/cli-state"))
+        assert.is_nil(lfs.attributes(path .. "/state.sqlite"))
+
         workspace.remove(root, "a", key)
         workspace.remove(root, "a", key)
         assert.is_nil(lfs.attributes(path))
+        assert.is_nil(lfs.attributes(workspace.project_cli_state_root(root, "a", key)))
         assert.equal("keep", filesystem.read_file(marker, 8))
+        assert.equal("sqlite-peer", filesystem.read_file(cli_state_peer.path .. "/state.sqlite", 32))
+        assert.equal("sqlite-other", filesystem.read_file(cli_state_other.path .. "/state.sqlite", 32))
+        assert.is_truthy(lfs.attributes(peer_same_user, "mode") == "directory")
     end)
 
     describe("静态注册内置工具与展示上限", function()

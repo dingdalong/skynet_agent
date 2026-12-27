@@ -4,7 +4,7 @@ local Policy = require("policy")
 describe("sandbox_manager 租约池与同生共死回收", function()
     local scope, LeasePool, driver, now, created, destroyed, alive_map
     local check_override, destroy_result, on_create, on_destroy, queue_factory
-    local current_owner, owner_status
+    local current_owner, owner_status, resolve_calls, confirm_calls, confirm_result
 
     local function make_policy(max_concurrent, image_id, extra_templates)
         local templates = {
@@ -18,7 +18,9 @@ describe("sandbox_manager 租约池与同生共死回收", function()
                         image = "ws:local",
                         image_id = image_id or "sha256:aaa",
                         user = "65532:65532",
-                        mount_app_volume = { mount_path = "/workspace", subpath_required = true },
+                        mount_app_volumes = {
+                            { name = "workspace", mount_path = "/workspace", subpath_required = true, read_only = false },
+                        },
                     },
                     {
                         name = "browser",
@@ -53,12 +55,16 @@ describe("sandbox_manager 租约池与同生共死回收", function()
 
     local function make_auth(policies, lease_key, template_name, opts)
         opts = opts or {}
+        local mount_subpaths = opts.mount_subpaths
+        if mount_subpaths == nil and opts.subpath ~= false then
+            mount_subpaths = { workspace = opts.subpath or "u1/p1" }
+        end
         return Policy.authorize(policies, {
             app_id = "agent",
             token = "tok",
             template = template_name or "workspace",
             lease_key = lease_key or "k1",
-            subpath = opts.subpath ~= false and (opts.subpath or "u1/p1") or nil,
+            mountSubpaths = mount_subpaths,
             channel = opts.channel or "exec",
             existing_only = opts.existing_only,
         })
@@ -70,6 +76,9 @@ describe("sandbox_manager 租约池与同生共死回收", function()
         check_override, destroy_result, on_create, on_destroy = nil, true, nil, nil
         current_owner = { name = "app-d4f0bc5a29de-pod1", uid = "uid-1" }
         owner_status = "ok"
+        resolve_calls = 0
+        confirm_calls = {}
+        confirm_result = "confirmed_destroyed"
         queue_factory = function()
             return function(fn, ...) return fn(...) end
         end
@@ -90,6 +99,7 @@ describe("sandbox_manager 租约池与同生共死回收", function()
         local seq = 0
         driver = {
             resolve_app_owner = function()
+                resolve_calls = resolve_calls + 1
                 if owner_status ~= "ok" then
                     return nil, owner_status
                 end
@@ -100,6 +110,8 @@ describe("sandbox_manager 租约池与同生共死回收", function()
                 seq = seq + 1
                 local handle = {
                     lease_hash = spec.lease_hash,
+                    pod_name = "sb-agent-pod-" .. seq,
+                    pod_uid = "pod-uid-" .. seq,
                     owner_uid = spec.owner and spec.owner.uid or nil,
                     containers = {
                         runner = "runner-" .. seq,
@@ -135,6 +147,18 @@ describe("sandbox_manager 租约池与同生共死回收", function()
                 end
                 return true
             end,
+            destroy_and_confirm_gone = function(_, app_id, lease_hash, pod_name, pod_uid)
+                confirm_calls[#confirm_calls + 1] = {
+                    app_id = app_id,
+                    lease_hash = lease_hash,
+                    pod_name = pod_name,
+                    pod_uid = pod_uid,
+                }
+                if confirm_result == "confirmed_destroyed" then
+                    return "confirmed_destroyed", nil
+                end
+                return "unconfirmed", "still terminating"
+            end,
             cleanup_orphans = function() end,
         }
     end)
@@ -161,9 +185,17 @@ describe("sandbox_manager 租约池与同生共死回收", function()
         pool:acquire(make_auth(policies, "k2", "workspace", { subpath = "u1/p2" }))
         assert.are.equal(2, #created)
 
+        -- 满容量新租约先于 resolve_app_owner 早退，返回机器可读 sandbox_capacity_full
+        local calls_before = resolve_calls
         assert.error_matches(function()
             pool:acquire(make_auth(policies, "k3", "workspace", { subpath = "u1/p3" }))
-        end, "并发数量已达上限")
+        end, "sandbox_capacity_full")
+        assert.are.equal(calls_before, resolve_calls)
+
+        -- 同 lease_hash 下 mount_subpaths 冲突直接拦截
+        assert.error_matches(function()
+            pool:acquire(make_auth(policies, "k1", "workspace", { subpath = "u1/other" }))
+        end, "挂载子路径冲突")
     end)
 
     it("同生共死：任一容器崩溃时整组销毁重建，existing_only 不触发创建", function()
@@ -382,68 +414,105 @@ describe("sandbox_manager 租约池与同生共死回收", function()
         assert.is_false(l2.doomed)
     end)
 
-    it("reap_idle 在 resolve_app_owner 让出期间并发增删租约不触发 invalid key to next，且 acquire 透传 resolved_internal_targets", function()
-        local policies = make_policy(4)
-        policies.agent.sandboxes.templates.workspace.resolved_internal_targets = {
-            platform_web = "web-client.skynet-agent-core.svc:18788",
-            platform_web_entry_port = "18788",
-        }
-        local seen_targets
-        on_create = function(spec)
-            seen_targets = spec.resolved_internal_targets
-        end
-        local pool = LeasePool:new(driver, function() return now end)
-        local auth1 = make_auth(policies, "k1")
-        local auth2 = make_auth(policies, "k2", "workspace", { subpath = "u1/p2" })
-        local l1 = pool:acquire(auth1)
-        assert.same({
-            platform_web = "web-client.skynet-agent-core.svc:18788",
-            platform_web_entry_port = "18788",
-        }, seen_targets)
-        pool:finish_exec(l1)
-        local l2 = pool:acquire(auth2)
-        pool:finish_exec(l2)
-
-        -- 构造多个不同 app_id 的租约，并在 resolve_app_owner 让出时删除并新增 pool.leases 键
-        pool.leases["other-hash"] = {
-            lease_hash = "other-hash",
-            app_id = "other-app",
-            template_name = "workspace",
-            lease_key = "ko",
-            owner_uid = "uid-other",
-            idle_timeout_seconds = 60,
-            handle = { lease_hash = "other-hash", containers = {} },
-            active = 0,
-            last_used = now,
-            execs = {},
-            doomed = false,
-        }
-        local orig_resolve = driver.resolve_app_owner
-        local mutated = false
-        driver.resolve_app_owner = function(self_drv, app_id)
-            if not mutated then
-                mutated = true
-                pool.leases[auth1.lease_hash] = nil
-                pool.leases["new-concurrent-hash"] = {
-                    lease_hash = "new-concurrent-hash",
-                    app_id = "new-app",
-                    template_name = "workspace",
-                    lease_key = "kn",
-                    owner_uid = "uid-new",
-                    idle_timeout_seconds = 60,
-                    handle = { lease_hash = "new-concurrent-hash", containers = {} },
-                    active = 1,
-                    last_used = now,
-                    execs = {},
-                    doomed = false,
-                }
+    it("reap_idle 在 resolve_app_owner 让出期间并发增删租约不触发 invalid key to next，且 acquire 透传 resolved_internal_targets",
+        function()
+            local policies = make_policy(4)
+            policies.agent.sandboxes.templates.workspace.resolved_internal_targets = {
+                platform_web = "web-client.skynet-agent-core.svc:18788",
+                platform_web_entry_port = "18788",
+            }
+            local seen_targets
+            on_create = function(spec)
+                seen_targets = spec.resolved_internal_targets
             end
-            return orig_resolve(self_drv, app_id)
-        end
+            local pool = LeasePool:new(driver, function() return now end)
+            local auth1 = make_auth(policies, "k1")
+            local auth2 = make_auth(policies, "k2", "workspace", { subpath = "u1/p2" })
+            local l1 = pool:acquire(auth1)
+            assert.same({
+                platform_web = "web-client.skynet-agent-core.svc:18788",
+                platform_web_entry_port = "18788",
+            }, seen_targets)
+            pool:finish_exec(l1)
+            local l2 = pool:acquire(auth2)
+            pool:finish_exec(l2)
 
-        assert.has_no.errors(function()
-            pool:reap_idle()
+            -- 构造多个不同 app_id 的租约，并在 resolve_app_owner 让出时删除并新增 pool.leases 键
+            pool.leases["other-hash"] = {
+                lease_hash = "other-hash",
+                app_id = "other-app",
+                template_name = "workspace",
+                lease_key = "ko",
+                owner_uid = "uid-other",
+                idle_timeout_seconds = 60,
+                handle = { lease_hash = "other-hash", containers = {} },
+                active = 0,
+                last_used = now,
+                execs = {},
+                doomed = false,
+            }
+            local orig_resolve = driver.resolve_app_owner
+            local mutated = false
+            driver.resolve_app_owner = function(self_drv, app_id)
+                if not mutated then
+                    mutated = true
+                    pool.leases[auth1.lease_hash] = nil
+                    pool.leases["new-concurrent-hash"] = {
+                        lease_hash = "new-concurrent-hash",
+                        app_id = "new-app",
+                        template_name = "workspace",
+                        lease_key = "kn",
+                        owner_uid = "uid-new",
+                        idle_timeout_seconds = 60,
+                        handle = { lease_hash = "new-concurrent-hash", containers = {} },
+                        active = 1,
+                        last_used = now,
+                        execs = {},
+                        doomed = false,
+                    }
+                end
+                return orig_resolve(self_drv, app_id)
+            end
+
+            assert.has_no.errors(function()
+                pool:reap_idle()
+            end)
+            assert.is_table(pool.leases["new-concurrent-hash"])
         end)
-        assert.is_table(pool.leases["new-concurrent-hash"])
+
+    it("release_and_confirm_instance 绑定具体实例：不误删新 Pod B、通知共享 Pod 其余执行、空内存重启直查 K8s", function()
+        local policies = make_policy(2)
+        local pool = LeasePool:new(driver, function() return now end)
+        local auth = make_auth(policies, "k1")
+
+        -- 创建 Pod A，并模拟共享 Pod 上存在另一个在途执行
+        local l1 = pool:acquire(auth)
+        local pod_a_name, pod_a_uid = l1.handle.pod_name, l1.handle.pod_uid
+        local sibling_reason = nil
+        pool:register_exec(l1, function(reason) sibling_reason = reason end)
+
+        -- 1. 销毁命中当前共享实例 Pod A -> 向同实例其余活跃执行发送 sandbox_instance_destroyed 并清除租约
+        local st1 = pool:release_and_confirm_instance("agent", "workspace", "k1", pod_a_name, pod_a_uid)
+        assert.are.equal("confirmed_destroyed", st1)
+        assert.are.equal("sandbox_instance_destroyed", sibling_reason)
+        assert.is_nil(pool.leases[auth.lease_hash])
+
+        -- 2. 同 lease_hash 重建新 Pod B；随后迟到的 Pod A release_confirm 绝不能碰新 Pod B
+        local l2 = pool:acquire(auth)
+        local pod_b_cancelled = false
+        pool:register_exec(l2, function() pod_b_cancelled = true end)
+        local st2 = pool:release_and_confirm_instance("agent", "workspace", "k1", pod_a_name, pod_a_uid)
+        assert.are.equal("confirmed_destroyed", st2)
+        assert.is_false(pod_b_cancelled)
+        assert.are.equal(l2, pool.leases[auth.lease_hash])
+        assert.is_false(l2.doomed)
+
+        -- 3. Sandbox Manager 重启（内存 pool.leases 为空）仍直查驱动核实旧实例
+        local fresh_pool = LeasePool:new(driver, function() return now end)
+        confirm_result = "unconfirmed"
+        local st3, err3 = fresh_pool:release_and_confirm_instance("agent", "workspace", "k1", pod_a_name, pod_a_uid)
+        assert.are.equal("unconfirmed", st3)
+        assert.is_string(err3)
+        assert.are.equal(3, #confirm_calls)
     end)
 end)

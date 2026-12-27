@@ -81,7 +81,7 @@ jq -n \
                                     command: ["/usr/bin/tini", "--", "/usr/bin/sleep", "infinity"],
                                     memory_mib: 2048,
                                     tmpfs_mib: 512,
-                                    mount_app_volume: { mount_path: "/workspace", subpath_required: true }
+                                    mount_app_volumes: [{ name: "workspace", mount_path: "/workspace", subpath_required: true, read_only: false }]
                                 },
                                 {
                                     name: "browser",
@@ -372,7 +372,7 @@ run_channel() {
     else dir=$dir_bb; pid="project/$key_bb"; fi
     hs=$(jq -cn \
         --arg tok "$token" --arg lk "$dir:$pid" --arg sp "$dir" --arg ch "$channel" --argjson eo "$existing_only" \
-        '{op:"exec",app_id:"agent",token:$tok,template:"workspace",lease_key:$lk,subpath:$sp,display_name:"demo",channel:$ch,existing_only:$eo}')
+        '{op:"exec",app_id:"agent",token:$tok,template:"workspace",lease_key:$lk,mountSubpaths:{workspace:$sp},display_name:"demo",channel:$ch,existing_only:$eo}')
     printf '%s' "$payload" | sm_call "$hs"
 }
 
@@ -554,7 +554,7 @@ if ! jq -e '.ok == true and .mime_type == "image/jpeg" and .width == 1280 and .h
 fi
 big_bytes=$(jq -r '.bytes' "$tmp/big_shot.json")
 write_bin_hs=$(jq -cn --arg tok "$token" --arg lk "$dir_aa:project/$key_aa" --arg sp "$dir_aa" \
-    '{op:"exec",app_id:"agent",token:$tok,template:"workspace",lease_key:$lk,subpath:$sp,display_name:"demo",channel:"exec"}')
+    '{op:"exec",app_id:"agent",token:$tok,template:"workspace",lease_key:$lk,mountSubpaths:{workspace:$sp},display_name:"demo",channel:"exec"}')
 jq -c '{kind:"write_binary",path:"shots/noise.jpg",data_base64:.image_base64}' "$tmp/big_shot.json" \
     | sm_call "$write_bin_hs" \
     | jq -e --argjson expected "$big_bytes" '.ok == true and .path == "shots/noise.jpg" and .bytes == $expected' >/dev/null
@@ -601,7 +601,7 @@ browser_task aa '{"kind":"browser","session_id":"s-hang","action":"navigate","ur
 
 browser_task aa '{"kind":"browser","session_id":"s-cancel","action":"navigate","url":"http://127.0.0.1:4173/delayed.html"}' | jq -e '.ok == true' >/dev/null
 cancel_hs=$(jq -cn --arg tok "$token" --arg lk "$dir_aa:project/$key_aa" --arg sp "$dir_aa" \
-    '{op:"exec",app_id:"agent",token:$tok,template:"workspace",lease_key:$lk,subpath:$sp,display_name:"demo",channel:"browser"}')
+    '{op:"exec",app_id:"agent",token:$tok,template:"workspace",lease_key:$lk,mountSubpaths:{workspace:$sp},display_name:"demo",channel:"browser"}')
 printf '%s' '{"kind":"browser","session_id":"s-cancel","action":"click","selector":"#delayed-btn","timeout_ms":10000}' | kctl -n "$APPS_NS" exec -i pod/${APP_POD} -- sh -c 'cat > /tmp/cancel.req'
 printf '%s\n' "$client_script" | kctl -n "$APPS_NS" exec -i pod/${APP_POD} -- sh -c 'cat > /tmp/cancel_client.lua'
 cancel_pid=$(kctl -n "$APPS_NS" exec pod/${APP_POD} -- env "SM_HOST=$SM_HOST" "SM_PORT=$SM_PORT" "SM_HS=$cancel_hs" sh -c "../skynet_base/bin/lua /tmp/cancel_client.lua </tmp/cancel.req >/tmp/cancel.out 2>&1 & echo \$!")

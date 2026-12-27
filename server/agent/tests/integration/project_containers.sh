@@ -87,10 +87,14 @@ write_policies() {
                                         command: ["/usr/bin/tini", "--", "/usr/bin/sleep", "infinity"],
                                         memory_mib: 2048,
                                         tmpfs_mib: 512,
-                                        mount_app_volume: {
-                                            mount_path: "/workspace",
-                                            subpath_required: true
-                                        }
+                                        mount_app_volumes: [
+                                            {
+                                                name: "workspace",
+                                                mount_path: "/workspace",
+                                                subpath_required: true,
+                                                read_only: false
+                                            }
+                                        ]
                                     }
                                 ],
                                 channels: {
@@ -396,7 +400,7 @@ task() {
     fi
     hs=$(jq -cn \
         --arg tok "$token" --arg lk "$dir:$pid" --arg sp "$dir" --arg dn "$display" \
-        '{op:"exec",app_id:"agent",token:$tok,template:"workspace",lease_key:$lk,subpath:$sp,display_name:$dn,channel:"exec"}')
+        '{op:"exec",app_id:"agent",token:$tok,template:"workspace",lease_key:$lk,mountSubpaths:{workspace:$sp},display_name:$dn,channel:"exec"}')
     printf '%s' "$2" | sm_call "$hs"
 }
 
@@ -419,7 +423,7 @@ test "$(shell_task aa 'cat peer-file')" = shared
 
 # 2. 校验伪造令牌、非法 subpath 与超出 maxConcurrent=2 均被拒绝
 bad_tok_hs=$(jq -cn --arg lk "$dir_aa:project/$key_aa" --arg sp "$dir_aa" \
-    '{op:"exec",app_id:"agent",token:"forged",template:"workspace",lease_key:$lk,subpath:$sp,channel:"exec"}')
+    '{op:"exec",app_id:"agent",token:"forged",template:"workspace",lease_key:$lk,mountSubpaths:{workspace:$sp},channel:"exec"}')
 if printf '{"kind":"cwd","cwd":"."}' | sm_call "$bad_tok_hs" >/dev/null 2>"$tmp/err_tok"; then
     echo '伪造令牌未被拒绝' >&2; exit 1
 fi
@@ -427,7 +431,7 @@ grep -q 'SANDBOX_ERR:' "$tmp/err_tok"
 
 for bad_sp in "../escape" "/leading" "trailing/" "a//b" "Upper/Case"; do
     bad_sp_hs=$(jq -cn --arg tok "$token" --arg lk "bad:$bad_sp" --arg sp "$bad_sp" \
-        '{op:"exec",app_id:"agent",token:$tok,template:"workspace",lease_key:$lk,subpath:$sp,channel:"exec"}')
+        '{op:"exec",app_id:"agent",token:$tok,template:"workspace",lease_key:$lk,mountSubpaths:{workspace:$sp},channel:"exec"}')
     if printf '{"kind":"cwd","cwd":"."}' | sm_call "$bad_sp_hs" >/dev/null 2>"$tmp/err_sp"; then
         echo "非法 subpath 未被拒绝: $bad_sp" >&2; exit 1
     fi

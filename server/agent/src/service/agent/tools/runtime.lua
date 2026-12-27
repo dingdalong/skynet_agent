@@ -3,6 +3,7 @@ local json = require("cjson")
 local skynet = require("skynet")
 local socket = require("skynet.socket")
 local dns = require("helper.dns")
+local crypto = require("helper.crypto")
 local enum = require("enum")
 local Run = require("agent.run")
 local TaskFiles = require("agent.task_files")
@@ -12,11 +13,13 @@ local DEFAULT_SANDBOX_ADDR = "127.0.0.1:18091"
 local DEFAULT_SANDBOX_TEMPLATE = "workspace"
 local WIRE_LIMIT = 2 * 1024 * 1024
 local MAX_FRAME_BYTES = 4 * 1024 * 1024
+local SENTINEL_PREFIX = "SKYNET_EXEC_TERMINATED:"
 
 local KIND_STDOUT = 1
 local KIND_STDERR = 2
 local KIND_EXIT = 3
 local KIND_STDIN = 4
+local KIND_META = 5
 local KIND_ERROR = 6
 
 ---@class agent.tools.RuntimeWaiter
@@ -50,6 +53,36 @@ local KIND_ERROR = 6
 ---@field browser_url string? 当前浏览器会话最近访问的页面 URL
 local Runtime = class()
 
+Runtime.PROJECT_TEMPLATES = {
+    "workspace",
+    "agy-rw",
+    "agy-ro",
+    "codex-rw",
+    "codex-ro",
+}
+
+function Runtime.is_capacity_full_error(message)
+    return type(message) == "string" and message:find("sandbox_capacity_full", 1, true) ~= nil
+end
+
+function Runtime.is_instance_destroyed_error(message)
+    return type(message) == "string" and message:find("sandbox_instance_destroyed", 1, true) ~= nil
+end
+
+function Runtime.generate_nonce()
+    return crypto.random_hex(16)
+end
+
+local function sanitized_error_tag(message)
+    if Runtime.is_capacity_full_error(message) then
+        return "sandbox_capacity_full"
+    end
+    if Runtime.is_instance_destroyed_error(message) then
+        return "sandbox_instance_destroyed"
+    end
+    return "sandbox_error"
+end
+
 local function text_bytes(bytes, final)
     local output, index = {}, 1
     while index <= #bytes do
@@ -79,17 +112,24 @@ local function lease_key(binding)
     return tostring(binding.directory) .. ":" .. tostring(binding.project_id)
 end
 
+Runtime.project_lease_key = lease_key
+
 local function encode_handshake(payload)
     local encoded = json.encode(payload)
     assert(#encoded <= 65536, "沙盒握手请求过长")
     return string.pack(">I4", #encoded) .. encoded
 end
 
+local function encode_stdin_frame(bytes)
+    assert(#bytes <= MAX_FRAME_BYTES, "沙盒 stdin 帧过长")
+    return string.pack(">BI4", KIND_STDIN, #bytes) .. bytes
+end
+
 local function encode_stdin_task(task)
     local encoded = json.encode(task)
     assert(#encoded <= WIRE_LIMIT, "项目请求过长")
     local inner = string.pack(">I4", #encoded) .. encoded
-    return string.pack(">BI4", KIND_STDIN, #inner) .. inner
+    return encode_stdin_frame(inner)
 end
 
 local function connect_sandbox(addr)
@@ -118,7 +158,7 @@ local function connect_sandbox(addr)
 end
 
 local function read_exit_code(sid, timeout_ticks)
-    local done, exit_code, err_message = false, nil, nil
+    local done, exit_code, err_message, meta = false, nil, nil, nil
     skynet.timeout(timeout_ticks, function()
         if not done then
             pcall(socket.shutdown, sid)
@@ -132,7 +172,12 @@ local function read_exit_code(sid, timeout_ticks)
             if length > MAX_FRAME_BYTES then break end
             local data = length > 0 and socket.read(sid, length) or ""
             if length > 0 and (not data or #data < length) then break end
-            if kind == KIND_EXIT then
+            if kind == KIND_META then
+                local ok_m, decoded = pcall(json.decode, data)
+                if ok_m and type(decoded) == "table" then
+                    meta = decoded
+                end
+            elseif kind == KIND_EXIT then
                 exit_code = data:byte(1) or 125
                 break
             elseif kind == KIND_ERROR then
@@ -144,23 +189,25 @@ local function read_exit_code(sid, timeout_ticks)
     end)
     done = true
     pcall(socket.close, sid)
-    if not ok then return nil, err end
-    return exit_code, err_message
+    if not ok then return nil, err, meta end
+    return exit_code, err_message, meta
 end
 
----经平台 Sandbox Manager 释放指定项目的沙盒组。
+---经平台 Sandbox Manager 释放指定项目的单个沙盒模板。
 ---@param project table
 ---@param tools_config agent.ToolConfig?
-function Runtime.release(project, tools_config)
+---@param template_name string?
+---@param custom_lease_key string?
+function Runtime.release(project, tools_config, template_name, custom_lease_key)
     local cfg = type(tools_config) == "table" and tools_config or {}
     local sid = connect_sandbox(cfg.sandbox_addr)
     local packet = encode_handshake({
         op = "release",
         app_id = cfg.app_id or "agent",
         token = cfg.sandbox_token,
-        template = cfg.sandbox_template or DEFAULT_SANDBOX_TEMPLATE,
-        lease_key = lease_key(project),
-        display_name = project.project_name,
+        template = template_name or cfg.sandbox_template or DEFAULT_SANDBOX_TEMPLATE,
+        lease_key = custom_lease_key or lease_key(project),
+        display_name = project and project.project_name or nil,
     })
     local ok, write_err = pcall(socket.write, sid, packet)
     if not ok or not write_err then
@@ -169,6 +216,464 @@ function Runtime.release(project, tools_config)
     end
     local code, err_msg = read_exit_code(sid, 6000)
     assert(code == 0, err_msg or "无法确认项目沙盒已释放，请重试")
+end
+
+---释放指定项目关联的全部沙盒模板（workspace + agy-rw/ro + codex-rw/ro）。
+---@param project table
+---@param tools_config agent.ToolConfig?
+function Runtime.release_all(project, tools_config)
+    for _, template_name in ipairs(Runtime.PROJECT_TEMPLATES) do
+        Runtime.release(project, tools_config, template_name)
+    end
+end
+
+---经平台 Sandbox Manager 按精确实例坐标 (template, lease_key, pod_name, pod_uid) 销毁并确认旧 Pod 彻底消失。
+---@param params { template: string, lease_key: string, pod_name: string, pod_uid: string, display_name?: string }
+---@param tools_config agent.ToolConfig?
+---@return "confirmed_destroyed" | "unconfirmed" state, string? err
+function Runtime.release_and_confirm(params, tools_config)
+    if type(params) ~= "table"
+        or type(params.template) ~= "string" or params.template == ""
+        or type(params.lease_key) ~= "string" or params.lease_key == ""
+        or type(params.pod_name) ~= "string" or params.pod_name == ""
+        or type(params.pod_uid) ~= "string" or params.pod_uid == "" then
+        return "unconfirmed", "invalid release_confirm params"
+    end
+    local cfg = type(tools_config) == "table" and tools_config or {}
+    local ok_conn, sid = pcall(connect_sandbox, cfg.sandbox_addr)
+    if not ok_conn or not sid then
+        return "unconfirmed", tostring(sid or "sandbox manager unavailable")
+    end
+    local packet = encode_handshake({
+        op = "release_confirm",
+        app_id = cfg.app_id or "agent",
+        token = cfg.sandbox_token,
+        template = params.template,
+        lease_key = params.lease_key,
+        pod_name = params.pod_name,
+        pod_uid = params.pod_uid,
+        display_name = params.display_name,
+    })
+    local ok_w, written = pcall(socket.write, sid, packet)
+    if not ok_w or not written then
+        pcall(socket.close, sid)
+        return "unconfirmed", "failed to send release_confirm"
+    end
+    local code, err_msg, meta = read_exit_code(sid, 3000)
+    if code == 0 and type(meta) == "table" and meta.state == "confirmed_destroyed" then
+        return "confirmed_destroyed", nil
+    end
+    local reason = (type(meta) == "table" and meta.error) or err_msg or "unconfirmed"
+    return "unconfirmed", tostring(reason)
+end
+
+---无项目绑定或指定模板的流式沙盒通道（支持两步屏障：先收 KIND_META 落库坐标再发载荷、
+---双向流式 stdin、skynet_exec_terminated(exec_nonce) 校验与抑制原始 stderr 凭据日志）。
+---@param tools_config agent.ToolConfig?
+---@param opts table
+---@return table? handle, table? err_info
+function Runtime.open_stream(tools_config, opts)
+    local cfg = type(tools_config) == "table" and tools_config or {}
+    assert(type(opts) == "table", "open_stream 缺少参数")
+    assert(type(opts.template) == "string" and opts.template ~= "", "open_stream 缺少 template")
+    assert(type(opts.channel) == "string" and opts.channel ~= "", "open_stream 缺少 channel")
+    assert(type(opts.lease_key) == "string" and opts.lease_key ~= "", "open_stream 缺少 lease_key")
+    assert(type(opts.task) == "table", "open_stream 缺少 task")
+
+    local run = opts.run
+    if run and run.cancelled then
+        return nil, {
+            error_kind = "cancelled",
+            dispatched_to_remote = false,
+            termination_state = "not_started",
+            message = "任务已取消",
+        }
+    end
+
+    local ok_conn, sid = pcall(connect_sandbox, cfg.sandbox_addr)
+    if not ok_conn or not sid then
+        return nil, {
+            error_kind = "runtime_unavailable",
+            dispatched_to_remote = false,
+            termination_state = "not_started",
+            message = tostring(sid or "沙盒执行环境不可用"),
+        }
+    end
+
+    local suppress_raw = opts.suppress_raw_stderr_log ~= false
+    local two_step = opts.two_step_barrier ~= false
+    local timeout_ms = math.max(1000, tonumber(opts.timeout_ms) or cfg.timeout_ms or 600000)
+    local handshake = encode_handshake({
+        op = "exec",
+        app_id = opts.app_id or cfg.app_id or "agent",
+        token = cfg.sandbox_token,
+        template = opts.template,
+        lease_key = opts.lease_key,
+        mountSubpaths = opts.mount_subpaths,
+        display_name = opts.display_name,
+        channel = opts.channel,
+        existing_only = opts.existing_only == true or nil,
+    })
+
+    local request_task = table.copy(opts.task)
+    local expect_terminated = opts.expect_exec_terminated ~= false
+    local exec_nonce = nil
+    if expect_terminated then
+        exec_nonce = request_task.exec_nonce or opts.exec_nonce or Runtime.generate_nonce()
+        request_task.exec_nonce = exec_nonce
+    end
+    if request_task.timeout_ms == nil then
+        request_task.timeout_ms = timeout_ms
+    end
+
+    local instance_meta = nil
+    if two_step then
+        local ok_hs, hs_written = pcall(socket.write, sid, handshake)
+        if not ok_hs or not hs_written then
+            pcall(socket.close, sid)
+            return nil, {
+                error_kind = "runtime_unavailable",
+                dispatched_to_remote = false,
+                termination_state = "not_started",
+                message = "沙盒握手发送失败",
+            }
+        end
+
+        local meta_done = false
+        local meta_timeout_ticks = math.max(100, math.ceil((opts.handshake_timeout_ms or 60000) / 10))
+        skynet.timeout(meta_timeout_ticks, function()
+            if not meta_done then
+                pcall(socket.shutdown, sid)
+            end
+        end)
+
+        local meta_err_body = nil
+        local ok_read_meta = pcall(function()
+            local header = socket.read(sid, 5)
+            if not header or #header < 5 then
+                meta_err_body = "沙盒握手未返回实例元信息"
+                return
+            end
+            local kind, length = string.unpack(">BI4", header)
+            if length > MAX_FRAME_BYTES then
+                meta_err_body = "沙盒元信息帧超出上限"
+                return
+            end
+            local body = length > 0 and socket.read(sid, length) or ""
+            if length > 0 and (not body or #body < length) then
+                meta_err_body = "沙盒元信息帧读取中断"
+                return
+            end
+            if kind == KIND_ERROR then
+                meta_err_body = body
+                return
+            end
+            if kind ~= KIND_META then
+                meta_err_body = "沙盒握手未返回 KIND_META"
+                return
+            end
+            local ok_dec, decoded = pcall(json.decode, body)
+            if not ok_dec or type(decoded) ~= "table" then
+                meta_err_body = "沙盒元信息 JSON 无效"
+                return
+            end
+            instance_meta = decoded
+        end)
+        meta_done = true
+
+        if not ok_read_meta or not instance_meta then
+            pcall(socket.close, sid)
+            local raw_err = meta_err_body or "沙盒握手失败"
+            local is_cap = Runtime.is_capacity_full_error(raw_err)
+            if not suppress_raw then
+                log.failure("agent.tools.runtime", "stream_handshake", raw_err)
+            else
+                log.info("agent.tools.runtime", "stream_handshake_rejected", "template=%s reason=%s",
+                    opts.template, sanitized_error_tag(raw_err))
+            end
+            return nil, {
+                error_kind = is_cap and "sandbox_capacity_full" or "runtime_unavailable",
+                capacity_full = is_cap,
+                sandbox_error = raw_err,
+                dispatched_to_remote = false,
+                termination_state = "not_started",
+                message = is_cap and "sandbox_capacity_full" or raw_err,
+            }
+        end
+
+        if run and run.cancelled then
+            pcall(socket.close, sid)
+            return nil, {
+                error_kind = "cancelled",
+                instance_meta = instance_meta,
+                dispatched_to_remote = false,
+                termination_state = "not_started",
+                message = "任务已取消",
+            }
+        end
+
+        -- 必须先由调用方确认持久化 Pod 坐标，失败则直接关连、绝不发送执行载荷。
+        if type(opts.on_instance_meta) == "function" then
+            local ok_cb, cb_res, cb_err = pcall(opts.on_instance_meta, instance_meta)
+            if not ok_cb or cb_res == false then
+                pcall(socket.close, sid)
+                return nil, {
+                    error_kind = "meta_persist_failed",
+                    instance_meta = instance_meta,
+                    dispatched_to_remote = false,
+                    termination_state = "not_started",
+                    message = tostring(cb_err or (not ok_cb and cb_res) or "持久化沙盒坐标失败"),
+                }
+            end
+        end
+
+        local ok_send, sent = pcall(socket.write, sid, encode_stdin_task(request_task))
+        if not ok_send or not sent then
+            pcall(socket.close, sid)
+            return nil, {
+                error_kind = "runtime_unavailable",
+                instance_meta = instance_meta,
+                dispatched_to_remote = false,
+                termination_state = "not_started",
+                message = "沙盒执行载荷发送失败",
+            }
+        end
+    else
+        local packet = handshake .. encode_stdin_task(request_task)
+        local ok_send, sent = pcall(socket.write, sid, packet)
+        if not ok_send or not sent then
+            pcall(socket.close, sid)
+            return nil, {
+                error_kind = "runtime_unavailable",
+                dispatched_to_remote = false,
+                termination_state = "not_started",
+                message = "沙盒执行请求发送失败",
+            }
+        end
+    end
+
+    local handle = {
+        sid = sid,
+        template = opts.template,
+        lease_key = opts.lease_key,
+        exec_nonce = exec_nonce,
+        expect_exec_terminated = expect_terminated,
+        instance_meta = instance_meta,
+        dispatched_to_remote = true,
+        suppress_raw_stderr_log = suppress_raw,
+        done = false,
+        closing = false,
+        stopping = false,
+        timed_out = false,
+        stdin_closed = false,
+        exit_code = nil,
+        cli_exit_code = nil,
+        exec_terminated_ok = false,
+        sandbox_error = nil,
+        instance_destroyed = false,
+        done_waiters = {},
+    }
+
+    function handle:write_stdin(data)
+        if self.done or self.closing or self.stdin_closed or not self.sid then
+            return false
+        end
+        if type(data) ~= "string" or #data == 0 then
+            return true
+        end
+        local pos = 1
+        while pos <= #data do
+            local part = data:sub(pos, pos + 65535)
+            local ok_w, res = pcall(socket.write, self.sid, encode_stdin_frame(part))
+            if not ok_w or not res then
+                return false
+            end
+            pos = pos + #part
+        end
+        return true
+    end
+
+    function handle:close_stdin()
+        if self.done or self.closing or self.stdin_closed or not self.sid then
+            return
+        end
+        self.stdin_closed = true
+        pcall(socket.write, self.sid, encode_stdin_frame(""))
+    end
+
+    function handle:terminate()
+        if not self.done and not self.closing and not self.stopping then
+            self.stopping = true
+            if self.sid then
+                pcall(socket.shutdown, self.sid)
+            end
+        end
+    end
+
+    function handle:wait(max_wait_ms)
+        if self.done then return true end
+        if max_wait_ms == 0 then return false end
+        local co = coroutine.running()
+        local timed_out = false
+        local timer_active = false
+        if max_wait_ms ~= nil then
+            timer_active = true
+            skynet.timeout(math.max(1, math.ceil(max_wait_ms / 10)), function()
+                if timer_active then
+                    timer_active = false
+                    timed_out = true
+                    skynet.wakeup(co)
+                end
+            end)
+        end
+        while not self.done and not timed_out do
+            local exists = false
+            for i = 1, #self.done_waiters do
+                if self.done_waiters[i] == co then
+                    exists = true
+                    break
+                end
+            end
+            if not exists then self.done_waiters[#self.done_waiters + 1] = co end
+            skynet.wait(co)
+        end
+        timer_active = false
+        for i = #self.done_waiters, 1, -1 do
+            if self.done_waiters[i] == co then
+                table.remove(self.done_waiters, i)
+            end
+        end
+        return self.done == true
+    end
+
+    function handle:is_confirmed_exited()
+        if not self.done or self.timed_out or self.sandbox_error ~= nil then
+            return false
+        end
+        if self.expect_exec_terminated then
+            return self.exec_terminated_ok == true and self.exit_code == 0
+        end
+        return self.exit_code == 0
+    end
+
+    skynet.timeout(math.max(1, math.ceil(timeout_ms / 10)), function()
+        if not handle.done and not handle.closing and not handle.stopping then
+            handle.timed_out = true
+            handle:terminate()
+        end
+    end)
+
+    skynet.fork(function()
+        local stderr_buf = ""
+        local function process_stderr_line(line, with_newline)
+            if handle.expect_exec_terminated and line:sub(1, #SENTINEL_PREFIX) == SENTINEL_PREFIX then
+                local ok_s, decoded = pcall(json.decode, line:sub(#SENTINEL_PREFIX + 1))
+                if ok_s and type(decoded) == "table"
+                    and decoded.event == "skynet_exec_terminated"
+                    and decoded.nonce == handle.exec_nonce then
+                    handle.exec_terminated_ok = true
+                    handle.cli_exit_code = math.tointeger(decoded.cli_exit_code)
+                    return
+                end
+            end
+            if type(opts.on_stderr) == "function" then
+                pcall(opts.on_stderr, with_newline and (line .. "\n") or line)
+            end
+        end
+
+        local ok_loop = pcall(function()
+            while true do
+                local header = socket.read(sid, 5)
+                if not header or #header < 5 then break end
+                local kind, length = string.unpack(">BI4", header)
+                if length > MAX_FRAME_BYTES then break end
+                if kind == KIND_EXIT then
+                    local body = length > 0 and socket.read(sid, length) or ""
+                    if body and #body >= 1 then
+                        handle.exit_code = body:byte(1)
+                    end
+                    break
+                elseif kind == KIND_ERROR then
+                    local body = length > 0 and socket.read(sid, length) or ""
+                    handle.sandbox_error = body
+                    handle.instance_destroyed = Runtime.is_instance_destroyed_error(body)
+                    handle.exit_code = 125
+                    if not handle.suppress_raw_stderr_log then
+                        log.failure("agent.tools.runtime", "stream_error", body)
+                    else
+                        log.info("agent.tools.runtime", "stream_error", "template=%s reason=%s",
+                            handle.template, sanitized_error_tag(body))
+                    end
+                    break
+                elseif kind == KIND_META then
+                    local body = length > 0 and socket.read(sid, length) or ""
+                    local ok_m, decoded = pcall(json.decode, body)
+                    if ok_m and type(decoded) == "table" then
+                        handle.instance_meta = decoded
+                        if type(opts.on_instance_meta) == "function" then
+                            pcall(opts.on_instance_meta, decoded)
+                        end
+                    end
+                else
+                    local remaining = length
+                    while remaining > 0 do
+                        local take = math.min(remaining, 32768)
+                        local chunk = socket.read(sid, take)
+                        if not chunk or #chunk < take then return end
+                        remaining = remaining - #chunk
+                        if kind == KIND_STDOUT then
+                            if type(opts.on_stdout) == "function" then
+                                pcall(opts.on_stdout, chunk)
+                            end
+                        elseif kind == KIND_STDERR then
+                            stderr_buf = stderr_buf .. chunk
+                            while true do
+                                local nl = stderr_buf:find("\n", 1, true)
+                                if not nl then break end
+                                local line = stderr_buf:sub(1, nl - 1)
+                                stderr_buf = stderr_buf:sub(nl + 1)
+                                process_stderr_line(line, true)
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+        if not ok_loop and not handle.suppress_raw_stderr_log then
+            log.failure("agent.tools.runtime", "stream_read", "stream read failed")
+        end
+        if #stderr_buf > 0 then
+            process_stderr_line(stderr_buf, false)
+            stderr_buf = ""
+        end
+
+        handle.closing = true
+        handle.sid = nil
+        pcall(socket.close, sid)
+        if handle.exit_code == nil then handle.exit_code = 125 end
+        handle.done = true
+        if #handle.done_waiters > 0 then
+            local waiters = handle.done_waiters
+            handle.done_waiters = {}
+            for _, co in ipairs(waiters) do
+                skynet.wakeup(co)
+            end
+        end
+    end)
+
+    return handle, nil
+end
+
+---在当前 Runtime 实例上打开受控流式沙盒通道（自动继承配置与可选项目绑定）。
+---@param opts table
+---@return table? handle, table? err_info
+function Runtime:start_stream(opts)
+    local req = table.copy(opts)
+    req.app_id = req.app_id or self.app_id
+    if req.display_name == nil and self.binding then
+        req.display_name = self.binding.project_name
+    end
+    return Runtime.open_stream(self.config, req)
 end
 
 function Runtime:ctor(options)
@@ -312,41 +817,55 @@ function Runtime:_read(process)
             if length > MAX_FRAME_BYTES then
                 error("沙盒返回帧超出上限")
             end
-            if kind == KIND_EXIT then
+            if kind == KIND_META then
+                local body = length > 0 and socket.read(sid, length) or ""
+                local ok_m, decoded = pcall(json.decode, body)
+                if ok_m and type(decoded) == "table" then
+                    process.instance_meta = decoded
+                    if type(process.on_instance_meta) == "function" then
+                        pcall(process.on_instance_meta, decoded)
+                    end
+                end
+            elseif kind == KIND_EXIT then
                 local body = length > 0 and socket.read(sid, length) or ""
                 if body and #body >= 1 then
                     process.exit_code = body:byte(1)
                 end
                 break
-            end
-            if kind == KIND_ERROR then
+            elseif kind == KIND_ERROR then
                 local body = length > 0 and socket.read(sid, length) or ""
                 process.sandbox_error = body
                 process.exit_code = 125
-                log.failure("agent.tools.runtime", "sandbox_error process=" .. process.id, body)
+                if process.suppress_raw_stderr_log then
+                    log.info("agent.tools.runtime", "sandbox_error", "process=%s reason=%s",
+                        process.id, sanitized_error_tag(body))
+                else
+                    log.failure("agent.tools.runtime", "sandbox_error process=" .. process.id, body)
+                end
                 break
-            end
-            local remaining = length
-            while remaining > 0 do
-                local take = math.min(remaining, 32768)
-                local chunk = socket.read(sid, take)
-                if not chunk or #chunk < take then return end
-                remaining = remaining - #chunk
-                if internal then
-                    if kind == KIND_STDOUT or (kind == KIND_STDERR and process.record.merge_stderr == true) then
-                        if raw_bytes + #chunk <= raw_cap then
-                            raw_chunks[#raw_chunks + 1] = chunk
-                            raw_bytes = raw_bytes + #chunk
-                        else
-                            process.truncated = true
+            else
+                local remaining = length
+                while remaining > 0 do
+                    local take = math.min(remaining, 32768)
+                    local chunk = socket.read(sid, take)
+                    if not chunk or #chunk < take then return end
+                    remaining = remaining - #chunk
+                    if internal then
+                        if kind == KIND_STDOUT or (kind == KIND_STDERR and process.record.merge_stderr == true) then
+                            if raw_bytes + #chunk <= raw_cap then
+                                raw_chunks[#raw_chunks + 1] = chunk
+                                raw_bytes = raw_bytes + #chunk
+                            else
+                                process.truncated = true
+                            end
+                        elseif kind == KIND_STDERR and not process.suppress_raw_stderr_log then
+                            log.failure("agent.tools.runtime", "stderr process=" .. process.id, chunk:sub(1, 512))
                         end
-                    elseif kind == KIND_STDERR then
-                        log.failure("agent.tools.runtime", "stderr process=" .. process.id, chunk:sub(1, 512))
+                    elseif kind == KIND_STDOUT or kind == KIND_STDERR then
+                        local text
+                        text, utf8_pending = text_bytes(utf8_pending .. chunk, false)
+                        self:_append(process, text)
                     end
-                elseif kind == KIND_STDOUT or kind == KIND_STDERR then
-                    local text
-                    text, utf8_pending = text_bytes(utf8_pending .. chunk, false)
-                    self:_append(process, text)
                 end
             end
         end
@@ -463,15 +982,24 @@ function Runtime:start(task, timeout, run, record, opts)
     local request_task = table.copy(task)
     request_task.timeout = timeout
     local is_browser = task.kind == "browser"
+    local opt_tbl = type(opts) == "table" and opts or {}
+    local target_template = opt_tbl.template or self.sandbox_template_override
+        or self.config.sandbox_template or DEFAULT_SANDBOX_TEMPLATE
+    local target_lease_key = opt_tbl.lease_key or self.lease_key_override or lease_key(self.binding)
+    local target_mounts = opt_tbl.mount_subpaths or { workspace = self.binding.directory }
+    local target_channel = opt_tbl.channel or (is_browser and "browser" or "exec")
+    local on_instance_meta = opt_tbl.on_instance_meta or self.on_instance_meta
+    local suppress_raw_stderr = opt_tbl.suppress_raw_stderr_log == true
+        or (type(record) == "table" and record.suppress_raw_stderr_log == true)
     local packet = encode_handshake({
         op = "exec",
         app_id = self.app_id,
         token = self.config.sandbox_token,
-        template = self.config.sandbox_template or DEFAULT_SANDBOX_TEMPLATE,
-        lease_key = lease_key(self.binding),
-        subpath = self.binding.directory,
+        template = target_template,
+        lease_key = target_lease_key,
+        mountSubpaths = target_mounts,
         display_name = self.binding.project_name,
-        channel = is_browser and "browser" or "exec",
+        channel = target_channel,
         existing_only = task.existing_only == true or nil,
     }) .. encode_stdin_task(request_task)
     local sid = connect_sandbox(self.config.sandbox_addr)
@@ -504,6 +1032,9 @@ function Runtime:start(task, timeout, run, record, opts)
         slot_released = false,
         exit_code = nil,
         sandbox_error = nil,
+        instance_meta = nil,
+        on_instance_meta = on_instance_meta,
+        suppress_raw_stderr_log = suppress_raw_stderr,
         done_waiters = {},
     }
     self.processes[id] = process
@@ -1073,7 +1604,7 @@ function Runtime:close()
                 token = self.config.sandbox_token,
                 template = self.config.sandbox_template or DEFAULT_SANDBOX_TEMPLATE,
                 lease_key = lease_key(self.binding),
-                subpath = self.binding.directory,
+                mountSubpaths = { workspace = self.binding.directory },
                 display_name = self.binding.project_name,
                 channel = "browser",
                 existing_only = true,

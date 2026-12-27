@@ -1,10 +1,12 @@
 local Scope = require("testkit.modules")
+local Wire = require("wire")
 
 describe("sandbox_manager 策略同步与 epoch+revision 对账", function()
-    local scope, SandboxManager, orphan_calls
+    local scope, SandboxManager, orphan_calls, written_frames
 
     before_each(function()
         orphan_calls = 0
+        written_frames = {}
         scope = Scope.new({
             skynet = {
                 now = function() return 1000 end,
@@ -21,7 +23,10 @@ describe("sandbox_manager 策略同步与 epoch+revision 对账", function()
                 close = function() end,
                 close_fd = function() end,
                 shutdown = function() end,
-                write = function() return true end,
+                write = function(fd, data)
+                    written_frames[#written_frames + 1] = { fd = fd, data = data }
+                    return true
+                end,
             },
             ["skynet.cluster"] = {
                 register = function() end,
@@ -125,7 +130,8 @@ describe("sandbox_manager 策略同步与 epoch+revision 对账", function()
                 create_group = function(_, spec)
                     return {
                         lease_hash = spec.lease_hash,
-                        pod_name = "sb-demo",
+                        pod_name = "sb-demo-1",
+                        pod_uid = "uid-pod-1",
                         owner_uid = spec.owner.uid,
                     }
                 end,
@@ -165,5 +171,86 @@ describe("sandbox_manager 策略同步与 epoch+revision 对账", function()
         assert.are.equal(0, lease.active)
         assert.is_nil(next(lease.execs))
         assert.is_true(closed_child)
+
+        -- 核验 _run_exec 在等待 poll 之前已先向客户端下发 KIND_META = 5 精确实例坐标
+        assert.are.equal(1, #written_frames)
+        local pos = 1
+        local raw = written_frames[1].data
+        local k, d = Wire.read_frame(function(n)
+            local out = raw:sub(pos, pos + n - 1)
+            pos = pos + n
+            return out
+        end)
+        assert.are.equal(Wire.KIND_META, k)
+        assert.same({
+            lease_hash = "1122334455667788",
+            pod_name = "sb-demo-1",
+            pod_uid = "uid-pod-1",
+        }, Wire.decode_meta(d))
+    end)
+
+    it("共享实例被 release_and_confirm_instance 销毁时向同实例活跃执行发出 sandbox_instance_destroyed 错误帧", function()
+        local terminated_child = false
+        local sm = SandboxManager:new({
+            driver = {
+                resolve_app_owner = function()
+                    return { name = "app-d4f0bc5a29de-pod1", uid = "uid-1" }, "ok"
+                end,
+                create_group = function(_, spec)
+                    return {
+                        lease_hash = spec.lease_hash,
+                        pod_name = "sb-shared-1",
+                        pod_uid = "uid-shared-1",
+                        owner_uid = spec.owner.uid,
+                    }
+                end,
+                check_group = function() return "alive" end,
+                destroy_group = function() return true end,
+                destroy_and_confirm_gone = function() return "confirmed_destroyed", nil end,
+                cleanup_orphans = function() end,
+                spawn_exec = function()
+                    return {
+                        fds = function() return -1, -1 end,
+                        stdin_fd = function() return -1 end,
+                        poll = function() return 0 end,
+                        terminate = function() terminated_child = true end,
+                        close = function() end,
+                    }
+                end,
+            },
+        })
+        local Policy = require("policy")
+        local lh = Policy.lease_hash("agent", "workspace", "k1")
+        local lease = sm.lease_pool:acquire({
+            op = "exec",
+            app_id = "agent",
+            app_policy = { sandboxes = { max_concurrent = 2 } },
+            template_name = "workspace",
+            template = { idle_timeout_seconds = 60 },
+            lease_key = "k1",
+            lease_hash = lh,
+            channel_name = "exec",
+            channel = { container = "runner", argv = { "/bin/true" } },
+        })
+        sm.lease_pool:register_exec(lease, function(reason)
+            if reason == "sandbox_instance_destroyed" then
+                written_frames[#written_frames + 1] = { fd = 88, data = Wire.encode_error(reason) }
+            end
+            terminated_child = true
+        end)
+        local st = sm.lease_pool:release_and_confirm_instance(
+            "agent", "workspace", "k1", "sb-shared-1", "uid-shared-1")
+        assert.are.equal("confirmed_destroyed", st)
+        assert.is_true(terminated_child)
+        assert.are.equal(1, #written_frames)
+        local pos = 1
+        local raw = written_frames[1].data
+        local k, d = Wire.read_frame(function(n)
+            local out = raw:sub(pos, pos + n - 1)
+            pos = pos + n
+            return out
+        end)
+        assert.are.equal(Wire.KIND_ERROR, k)
+        assert.are.equal("sandbox_instance_destroyed", d)
     end)
 end)

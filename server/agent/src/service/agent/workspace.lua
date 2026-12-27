@@ -109,11 +109,82 @@ local function project_path(root, user_id, storage_key)
     return path
 end
 
+---返回用户级外部 CLI 凭据/状态目录与相对子路径（<workspace_root>/<hex(user_id)>/cli-state/<kernel>）。
+---@param root string
+---@param user_id string
+---@param kernel_name string
+---@return { path: string, subpath: string }
+function Workspace.cli_state_dir(root, user_id, kernel_name)
+    assert(type(kernel_name) == "string" and kernel_name:match("^[a-z0-9][a-z0-9%-]*$"), "无效的外部内核名称")
+    local base = user_root(root, user_id) .. "/cli-state"
+    local path = base .. "/" .. kernel_name
+    assert(not lfs.symlinkattributes(path) or lfs.symlinkattributes(path, "mode") == "directory", "CLI 状态目录不可用")
+    local resolved_root = Workspace.resolve(root)
+    return {
+        path = path,
+        subpath = path:sub(#resolved_root + 2),
+    }
+end
+
+---确保用户级外部 CLI 状态目录存在。
+---@param root string
+---@param user_id string
+---@param kernel_name string
+---@return { path: string, subpath: string }
+function Workspace.ensure_cli_state(root, user_id, kernel_name)
+    local info = Workspace.cli_state_dir(root, user_id, kernel_name)
+    Workspace.mkdir(info.path)
+    return info
+end
+
+---返回独立于项目源码目录的项目级 CLI 状态根目录（<workspace_root>/<hex(user_id)>/project-cli-state/<storage_key>）。
+---@param root string
+---@param user_id string
+---@param storage_key string
+---@return string
+function Workspace.project_cli_state_root(root, user_id, storage_key)
+    assert(type(storage_key) == "string" and #storage_key == 32 and storage_key:match("^%x+$"), "无效的项目存储键")
+    local path = user_root(root, user_id) .. "/project-cli-state/" .. storage_key
+    assert(not lfs.symlinkattributes(path) or lfs.symlinkattributes(path, "mode") == "directory", "项目 CLI 状态目录不可用")
+    return path
+end
+
+---返回独立于项目源码目录的项目级 CLI 状态子目录与相对挂载子路径（<user>/project-cli-state/<storage_key>/<kernel>）。
+---@param root string
+---@param user_id string
+---@param storage_key string
+---@param kernel_name string
+---@return { path: string, subpath: string }
+function Workspace.project_cli_state_dir(root, user_id, storage_key, kernel_name)
+    assert(type(kernel_name) == "string" and kernel_name:match("^[a-z0-9][a-z0-9%-]*$"), "无效的外部内核名称")
+    local path = Workspace.project_cli_state_root(root, user_id, storage_key) .. "/" .. kernel_name
+    assert(not lfs.symlinkattributes(path) or lfs.symlinkattributes(path, "mode") == "directory", "项目 CLI 状态目录不可用")
+    local resolved_root = Workspace.resolve(root)
+    return {
+        path = path,
+        subpath = path:sub(#resolved_root + 2),
+    }
+end
+
+---确保独立于项目源码目录的项目级 CLI 状态目录存在。
+---@param root string
+---@param user_id string
+---@param storage_key string
+---@param kernel_name string
+---@return { path: string, subpath: string }
+function Workspace.ensure_project_cli_state(root, user_id, storage_key, kernel_name)
+    local info = Workspace.project_cli_state_dir(root, user_id, storage_key, kernel_name)
+    Workspace.mkdir(info.path)
+    return info
+end
+
 function Workspace.binding(root, user_id, item)
     local path = project_path(root, user_id, item.storage_key)
     return {
         directory = path:sub(#Workspace.resolve(root) + 2),
         project_id = item.id,
+        storage_key = item.storage_key,
+        user_id = user_id,
         project_name = item.display_name or item.cloud_project,
     }
 end
@@ -157,10 +228,14 @@ function Workspace.remove(root, user_id, storage_key)
         assert(os.rename(path, detached))
     end
     remove_tree(detached)
-    -- 同步清理对应的外部影子 Git 仓库，确保删项目后零残留。
+    -- 同步清理对应的外部影子 Git 仓库与独立项目级 CLI 状态目录，确保删项目后零残留。
     local repo = Workspace.checkpoint_repo(root, user_id, storage_key)
     if lfs.symlinkattributes(repo) then
         remove_tree(repo)
+    end
+    local cli_state_root = Workspace.project_cli_state_root(root, user_id, storage_key)
+    if lfs.symlinkattributes(cli_state_root) then
+        remove_tree(cli_state_root)
     end
 end
 

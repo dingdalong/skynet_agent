@@ -47,6 +47,29 @@ FROM node:26.7.0-trixie-slim AS agent-workspace-base
 RUN apt-get update && apt-get install -y --no-install-recommends git python3 ripgrep ffmpeg ca-certificates media-types tini libarchive13t64 libssl3t64 \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o 65532 -g 65532 /workspace
+ARG TARGETARCH
+RUN set -eu \
+    && case "${TARGETARCH}" in \
+        arm64) \
+            agy_url="https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/linux-arm/cli_linux_arm64.tar.gz"; \
+            agy_sha512="4ccca64dd7eb8aafcc0513350f4d7f3b46c71c2a71751eca329a0c492b4c59fe627d9e741786dcba0fb02c70143747392eb1380573ce0629690868afee409265" ;; \
+        amd64) \
+            agy_url="https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/linux-x64/cli_linux_x64.tar.gz"; \
+            agy_sha512="ec5844c3130cd78b9ccdb10ec9bf6f6ec960933b4cc3efe7c23c6a80b4635591d2a4b3cc9d8e25c5afe0b60adddca3452cbea67112bade42f09240ad5e1d3272" ;; \
+        *) echo "unsupported arch for agy: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && python3 -c "import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])" "${agy_url}" /tmp/agy.tar.gz \
+    && printf '%s  /tmp/agy.tar.gz\n' "${agy_sha512}" | sha512sum -c - \
+    && mkdir -p /tmp/agy-unpack \
+    && tar -xzf /tmp/agy.tar.gz -C /tmp/agy-unpack \
+    && agy_bin="$(find /tmp/agy-unpack -type f \( -name agy -o -name antigravity \) | head -n 1)" \
+    && test -n "${agy_bin}" \
+    && install -m 0755 "${agy_bin}" /usr/local/bin/agy \
+    && rm -rf /tmp/agy.tar.gz /tmp/agy-unpack \
+    && npm install -g @openai/codex@0.180.0 \
+    && rm -rf /root/.npm \
+    && chmod -R a+rX /usr/local/lib/node_modules/@openai/codex /usr/local/bin/codex \
+    && install -d -o 65532 -g 65532 /cli-state /proj-state
 
 FROM node:26.7.0-trixie-slim AS agent-browser-base
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \

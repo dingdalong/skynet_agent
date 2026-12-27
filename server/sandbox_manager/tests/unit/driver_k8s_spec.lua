@@ -26,7 +26,7 @@ describe("sandbox_manager.driver_k8s", function()
             app_id = "agent",
             template_name = "workspace",
             lease_hash = "1122334455667788",
-            subpath = "u1/projects-by-id/p1",
+            mount_subpaths = { workspace = "u1/projects-by-id/p1" },
             display_name = "示例项目",
             owner = owner,
             template = {
@@ -40,7 +40,9 @@ describe("sandbox_manager.driver_k8s", function()
                         command = { "/usr/bin/sleep", "infinity" },
                         memory_mib = 2048,
                         tmpfs_mib = 512,
-                        mount_app_volume = { mount_path = "/workspace", subpath_required = true },
+                        mount_app_volumes = {
+                            { name = "workspace", mount_path = "/workspace", subpath_required = true, read_only = false },
+                        },
                     },
                     {
                         name = "browser",
@@ -101,6 +103,59 @@ describe("sandbox_manager.driver_k8s", function()
         assert.are.equal(digest_b, browser.image)
         assert.are.equal("128Mi", browser.resources.requests.memory)
         assert.are.equal("1024Mi", browser.resources.limits.memory)
+    end)
+
+    it("同 app-vol PVC 多 subPath 编译：支持只读 /workspace、/cli-state 与独立 /proj-state 挂载", function()
+        local digest = "registry.local:15000/ws@sha256:" .. string.rep("3", 64)
+        local app_hash = names.app_hash("agent")
+        local owner = { name = "app-" .. app_hash .. "-pod1", uid = "uid-app-1" }
+        local pod = K8sDriver.build_pod("skynet-agent", "skynet-agent-apps", {
+            app_id = "agent",
+            template_name = "codex-ro",
+            lease_hash = "aabbccdd",
+            mount_subpaths = {
+                workspace = "u1/projects-by-id/p1",
+                ["cli-state"] = "u1/cli-state/codex",
+                ["proj-state"] = "u1/project-cli-state/p1/codex",
+            },
+            owner = owner,
+            template = {
+                egress_ports = { 53, 80, 443 },
+                containers = {
+                    {
+                        name = "runner",
+                        image_id = digest,
+                        user = "65532:65532",
+                        mount_app_volumes = {
+                            { name = "workspace",  mount_path = "/workspace",  subpath_required = true, read_only = true },
+                            { name = "cli-state",  mount_path = "/cli-state",  subpath_required = true, read_only = false },
+                            { name = "proj-state", mount_path = "/proj-state", subpath_required = true, read_only = false },
+                        },
+                    },
+                },
+            },
+        }, "sb-" .. app_hash .. "-aabbccdd-112233")
+
+        local pvc_count = 0
+        for _, v in ipairs(pod.spec.volumes) do
+            if v.persistentVolumeClaim then
+                pvc_count = pvc_count + 1
+                assert.are.equal("app-vol", v.name)
+                assert.are.equal("vol-" .. app_hash, v.persistentVolumeClaim.claimName)
+            end
+        end
+        assert.are.equal(1, pvc_count)
+
+        local by_path = {}
+        for _, m in ipairs(pod.spec.containers[1].volumeMounts) do
+            by_path[m.mountPath] = m
+        end
+        assert.are.equal("u1/projects-by-id/p1", by_path["/workspace"].subPath)
+        assert.is_true(by_path["/workspace"].readOnly)
+        assert.are.equal("u1/cli-state/codex", by_path["/cli-state"].subPath)
+        assert.is_nil(by_path["/cli-state"].readOnly)
+        assert.are.equal("u1/project-cli-state/p1/codex", by_path["/proj-state"].subPath)
+        assert.is_nil(by_path["/proj-state"].readOnly)
     end)
 
     it("拒绝未锁定 @sha256 摘要或缺少应用 Pod 归属的沙盒清单", function()
@@ -247,6 +302,126 @@ describe("sandbox_manager.driver_k8s", function()
             drv:cleanup_orphans()
             assert.are.equal(1, #failure_logs)
             assert.are.equal("cleanup_orphans", failure_logs[1].action)
+        end)
+        driver_scope:restore()
+        assert.is_true(ok_test, tostring(test_err))
+    end)
+
+    it("create_group 返回 pod_uid，destroy_and_confirm_gone 严格按标签列表核对 UID 消失、绝不误信伪 not_found 且禁强删", function()
+        local now_ticks = 100
+        local list_queue = {}
+        local del_calls = {}
+        local get_selectors = {}
+        local app_hash = names.app_hash("agent")
+        local digest = "registry.local:15000/ws@sha256:" .. string.rep("4", 64)
+        local driver_scope = Scope.new({
+            skynet = {
+                now = function() return now_ticks end,
+                sleep = function(ticks) now_ticks = now_ticks + (ticks or 50) end,
+            },
+            log = { failure = function() end },
+            ["k8s.kubectl"] = {
+                apply = function() return true, "", "" end,
+                get_json = function(_ns, resource, name, opts)
+                    if resource == "pod" and name then
+                        return {
+                            metadata = { name = name, uid = "uid-created-1" },
+                            status = {
+                                phase = "Running",
+                                containerStatuses = {
+                                    { name = "runner", ready = true, state = { running = {} } },
+                                },
+                            },
+                        }, nil
+                    end
+                    get_selectors[#get_selectors + 1] = opts and opts.selector or nil
+                    local item = table.remove(list_queue, 1)
+                    if item then
+                        return item.res, item.err
+                    end
+                    return { items = {} }, nil
+                end,
+                delete = function(ns, resource, target, opts)
+                    del_calls[#del_calls + 1] = { ns = ns, resource = resource, target = target, opts = opts }
+                    return true, ""
+                end,
+            },
+            ["sandbox_manager.driver_k8s"] = false,
+        })
+        local ok_test, test_err = pcall(function()
+            local Driver = require("sandbox_manager.driver_k8s")
+            local drv = Driver:new("skynet-agent", "skynet-agent-apps", 600)
+
+            -- create_group 返回 pod_uid
+            local h = drv:create_group({
+                app_id = "agent",
+                template_name = "workspace",
+                lease_hash = "11223344",
+                mount_subpaths = { workspace = "u1/p1" },
+                owner = { name = "app-" .. app_hash .. "-pod1", uid = "uid-owner-1" },
+                template = {
+                    egress_ports = { 53, 80, 443 },
+                    containers = {
+                        {
+                            name = "runner",
+                            image_id = digest,
+                            user = "65532:65532",
+                            mount_app_volumes = {
+                                { name = "workspace", mount_path = "/workspace", subpath_required = true },
+                            },
+                        },
+                    },
+                },
+            })
+            assert.are.equal("uid-created-1", h.pod_uid)
+
+            -- 1. 列表查询返回含 "not found" 的凭据/命令错误 -> 必须返 unconfirmed，绝不误判已销毁
+            list_queue = { { res = nil, err = "not_found" } }
+            local st1 = drv:destroy_and_confirm_gone("agent", "11223344", "sb-a", "uid-a", 500)
+            assert.are.equal("unconfirmed", st1)
+            assert.are.equal(0, #del_calls)
+            assert.are.equal(
+                "skynet.io/sandbox-manager=skynet-agent,skynet.io/app=agent,skynet.io/sandbox-lease=11223344",
+                get_selectors[#get_selectors]
+            )
+
+            -- 2. 列表返回畸形结构（缺少 items） -> 必须返 unconfirmed
+            list_queue = { { res = {}, err = nil } }
+            local st2 = drv:destroy_and_confirm_gone("agent", "11223344", "sb-a", "uid-a", 500)
+            assert.are.equal("unconfirmed", st2)
+
+            -- 3. 同 lease_hash 已替换为新 Pod B (uid-b) -> 不删 Pod B，确认旧 (sb-a, uid-a) 已消失
+            list_queue = {
+                { res = { items = { { metadata = { name = "sb-b", uid = "uid-b" }, status = { phase = "Running" } } } } },
+            }
+            local st3 = drv:destroy_and_confirm_gone("agent", "11223344", "sb-a", "uid-a", 500)
+            assert.are.equal("confirmed_destroyed", st3)
+            assert.are.equal(0, #del_calls)
+
+            -- 4. 目标仍在（Running -> Pending -> NotReady -> Terminating -> 消失）：只发一次正常删除（无 force），消失后确认
+            list_queue = {
+                { res = { items = { { metadata = { name = "sb-a", uid = "uid-a" }, status = { phase = "Running" } } } } },
+                { res = { items = { { metadata = { name = "sb-a", uid = "uid-a" }, status = { phase = "Pending" } } } } },
+                { res = { items = { { metadata = { name = "sb-a", uid = "uid-a", deletionTimestamp = "2026-12-27T00:00:00Z" }, status = { phase = "Running" } } } } },
+                { res = { items = {} } },
+            }
+            local st4 = drv:destroy_and_confirm_gone("agent", "11223344", "sb-a", "uid-a", 500)
+            assert.are.equal("confirmed_destroyed", st4)
+            assert.are.equal(1, #del_calls)
+            assert.are.equal("sb-a", del_calls[1].target)
+            assert.are.equal(2, del_calls[1].opts.grace_period)
+            assert.is_false(del_calls[1].opts.wait)
+            assert.is_nil(del_calls[1].opts.force)
+
+            -- 5. 一直处于 Terminating 超过超时上限 -> 返回 unconfirmed
+            now_ticks = 100
+            list_queue = {
+                { res = { items = { { metadata = { name = "sb-stuck", uid = "uid-s", deletionTimestamp = "2026-12-27T00:00:00Z" } } } } },
+                { res = { items = { { metadata = { name = "sb-stuck", uid = "uid-s", deletionTimestamp = "2026-12-27T00:00:00Z" } } } } },
+                { res = { items = { { metadata = { name = "sb-stuck", uid = "uid-s", deletionTimestamp = "2026-12-27T00:00:00Z" } } } } },
+            }
+            local st5 = drv:destroy_and_confirm_gone("agent", "11223344", "sb-stuck", "uid-s", 60)
+            assert.are.equal("unconfirmed", st5)
         end)
         driver_scope:restore()
         assert.is_true(ok_test, tostring(test_err))

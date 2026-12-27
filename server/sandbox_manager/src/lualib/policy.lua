@@ -37,6 +37,39 @@ function M.valid_subpath(subpath)
     return true
 end
 
+---校验挂载逻辑名称（RFC 1123 小写标识符，1..32 字符）。
+---@param name any
+---@return boolean
+function M.valid_mount_name(name)
+    if type(name) ~= "string" or #name < 1 or #name > 32 then
+        return false
+    end
+    if #name == 1 then
+        return name:match("^[a-z0-9]$") ~= nil
+    end
+    return name:match("^[a-z0-9][a-z0-9%-]*[a-z0-9]$") ~= nil
+end
+
+---校验沙盒 Pod 名称（仅允许 sb- 前缀的小写连字符标识符）。
+---@param pod_name any
+---@return boolean
+function M.valid_pod_name(pod_name)
+    if type(pod_name) ~= "string" or #pod_name < 4 or #pod_name > 253 then
+        return false
+    end
+    return pod_name:match("^sb%-[a-z0-9][a-z0-9%-]*[a-z0-9]$") ~= nil
+end
+
+---校验沙盒 Pod UID。
+---@param pod_uid any
+---@return boolean
+function M.valid_pod_uid(pod_uid)
+    if type(pod_uid) ~= "string" or #pod_uid < 1 or #pod_uid > 128 then
+        return false
+    end
+    return pod_uid:match("^[A-Za-z0-9._%-]+$") ~= nil
+end
+
 ---校验租约键。
 ---@param lease_key any
 ---@return boolean
@@ -138,16 +171,21 @@ function M.lease_hash(app_id, template_name, lease_key)
     return M.hash_hex(app_id .. "\0" .. template_name .. "\0" .. lease_key)
 end
 
----判断模板是否需要挂载应用私有卷子路径。
+---收集模板中全部容器声明的必填应用卷挂点名集合。
 ---@param template table
----@return boolean
-function M.needs_subpath(template)
+---@return table<string, boolean>
+function M.required_mounts(template)
+    local required = {}
     for _, c in ipairs(template.containers or {}) do
-        if c.mount_app_volume ~= nil then
-            return true
+        if type(c.mount_app_volumes) == "table" then
+            for _, vol in ipairs(c.mount_app_volumes) do
+                if type(vol) == "table" and type(vol.name) == "string" then
+                    required[vol.name] = true
+                end
+            end
         end
     end
-    return false
+    return required
 end
 
 ---按当前已同步策略校验首包鉴权请求，返回授权上下文。
@@ -160,7 +198,7 @@ function M.authorize(policies, req)
     if op == nil then
         op = "exec"
     end
-    assert(op == "exec" or op == "release", "不支持的沙盒操作")
+    assert(op == "exec" or op == "release" or op == "release_confirm", "不支持的沙盒操作")
     local app_id = req.app_id
     assert(Frame.valid_app(app_id), "应用 ID 无效")
     local app_policy = policies and policies[app_id]
@@ -190,20 +228,47 @@ function M.authorize(policies, req)
         }
     end
 
+    if op == "release_confirm" then
+        assert(M.valid_pod_name(req.pod_name), "沙盒实例 pod_name 无效")
+        assert(M.valid_pod_uid(req.pod_uid), "沙盒实例 pod_uid 无效")
+        return {
+            op = "release_confirm",
+            app_id = app_id,
+            app_policy = app_policy,
+            template_name = template_name,
+            template = template,
+            lease_key = req.lease_key,
+            lease_hash = lease_hash,
+            pod_name = req.pod_name,
+            pod_uid = req.pod_uid,
+            display_name = display_name,
+        }
+    end
+
     local channel_name = req.channel
     local channels = template.channels
     assert(type(channel_name) == "string" and type(channels) == "table" and type(channels[channel_name]) == "table",
         "沙盒通道未授权")
     local channel = channels[channel_name]
 
-    local subpath = nil
-    if M.needs_subpath(template) then
+    assert(req.subpath == nil, "沙盒握手已统一改用 mountSubpaths")
+    local required = M.required_mounts(template)
+    local mount_subpaths = nil
+    if next(required) ~= nil then
         assert(type(app_policy.volume_name) == "string" and app_policy.volume_name ~= "", "应用缺少私有卷声明")
-        assert(M.valid_subpath(req.subpath), "沙盒挂载子路径非法")
-        subpath = req.subpath
-    elseif req.subpath ~= nil and req.subpath ~= "" then
-        assert(M.valid_subpath(req.subpath), "沙盒挂载子路径非法")
-        subpath = req.subpath
+        assert(type(req.mountSubpaths) == "table", "沙盒挂载子路径非法")
+        mount_subpaths = {}
+        for mount_name, subpath in pairs(req.mountSubpaths) do
+            assert(M.valid_mount_name(mount_name) and required[mount_name],
+                "沙盒挂载名未在模板白名单中声明: " .. tostring(mount_name))
+            assert(M.valid_subpath(subpath), "沙盒挂载子路径非法")
+            mount_subpaths[mount_name] = subpath
+        end
+        for mount_name in pairs(required) do
+            assert(mount_subpaths[mount_name] ~= nil, "缺少必填沙盒挂载子路径: " .. mount_name)
+        end
+    elseif req.mountSubpaths ~= nil then
+        assert(type(req.mountSubpaths) == "table" and next(req.mountSubpaths) == nil, "沙盒模板未声明应用卷挂载")
     end
 
     local resolved_internal_targets = M.validate_internal_targets(template.resolved_internal_targets)
@@ -219,7 +284,7 @@ function M.authorize(policies, req)
         lease_hash = lease_hash,
         channel_name = channel_name,
         channel = channel,
-        subpath = subpath,
+        mount_subpaths = mount_subpaths,
         display_name = display_name,
         existing_only = req.existing_only == true,
     }

@@ -39,8 +39,10 @@ RUN AGENT_WORKSPACE_IMAGE="${AGENT_WORKSPACE_IMAGE}" AGENT_BROWSER_IMAGE="${AGEN
     local f = assert(io.open("/opt/skynet/deploy.json", "rb")); \
     local doc = json.decode(assert(f:read("a"))); \
     f:close(); \
-    for _, c in ipairs(doc.sandboxes.templates.workspace.containers) do \
-        if c.name == "runner" then c.image = ws elseif c.name == "browser" then c.image = br end \
+    for _, tpl in pairs(doc.sandboxes.templates) do \
+        for _, c in ipairs(tpl.containers or {}) do \
+            if c.name == "runner" then c.image = ws elseif c.name == "browser" then c.image = br end \
+        end \
     end; \
     local out = assert(io.open("/opt/skynet/deploy.json", "wb")); \
     assert(out:write(json.encode(doc), "\n")); \
@@ -64,7 +66,7 @@ COPY --from=platform-runtime /opt/skynet/server/skynet_base/luaclib/posix /usr/l
 COPY --from=platform-runtime /usr/share/doc/luaposix/copyright /usr/share/doc/luaposix/copyright
 COPY server/agent/deploy/browser/net_guard.mjs \
     /usr/local/libexec/skynet/lua_lib/deploy/browser/
-COPY server/agent/deploy/project/task.lua server/agent/deploy/project/readonly.lua server/agent/deploy/project/stream.lua server/agent/deploy/project/wire.lua server/agent/deploy/project/web_fetch.mjs server/agent/deploy/project/video_slice.lua \
+COPY server/agent/deploy/project/task.lua server/agent/deploy/project/kernel_exec.lua server/agent/deploy/project/readonly.lua server/agent/deploy/project/stream.lua server/agent/deploy/project/wire.lua server/agent/deploy/project/web_fetch.mjs server/agent/deploy/project/video_slice.lua \
     /usr/local/libexec/skynet/lua_lib/deploy/project/
 COPY server/agent/src/service/agent/workspace.lua server/agent/src/service/agent/base64.lua server/agent/src/service/agent/media_video.lua \
     /usr/local/libexec/skynet/lua_lib/agent/

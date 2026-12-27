@@ -37,10 +37,14 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
                                 "command": ["/usr/bin/tini", "--", "/usr/bin/sleep", "infinity"],
                                 "memoryMiB": 2048,
                                 "tmpfsMiB": 512,
-                                "mountAppVolume": {
-                                    "mountPath": "/workspace",
-                                    "subpathRequired": true
-                                }
+                                "mountAppVolumes": [
+                                    {
+                                        "name": "workspace",
+                                        "mountPath": "/workspace",
+                                        "subpathRequired": true,
+                                        "readOnly": false
+                                    }
+                                ]
                             },
                             {
                                 "name": "browser",
@@ -79,8 +83,42 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
         assert.are.equal(300, parsed.sandboxes.templates.workspace.idle_timeout_seconds)
         assert.same({ 53, 80, 443 }, parsed.sandboxes.templates.workspace.egress_ports)
         assert.are.equal("runner", parsed.sandboxes.templates.workspace.containers[1].name)
+        assert.same({
+            { name = "workspace", mount_path = "/workspace", subpath_required = true, read_only = false },
+        }, parsed.sandboxes.templates.workspace.containers[1].mount_app_volumes)
         assert.are.equal("browser", parsed.sandboxes.templates.workspace.containers[2].name)
         assert.are.equal(2, #deploy_manifest.sandbox_images(parsed))
+
+        -- 多挂载（含只读与项目级状态挂点）及合法连字符模板名
+        local multi = deploy_manifest.parse([[{
+            "schemaVersion": 1,
+            "main": { "schema": "agent/schema.proto", "volume": { "mountPath": "/work" } },
+            "sandboxes": {
+                "maxConcurrent": 20,
+                "templates": {
+                    "codex-ro": {
+                        "egress": true,
+                        "egressPorts": [53, 80, 443],
+                        "containers": [{
+                            "name": "runner",
+                            "image": "ws:local",
+                            "user": "65532:65532",
+                            "mountAppVolumes": [
+                                { "name": "workspace", "mountPath": "/workspace", "subpathRequired": true, "readOnly": true },
+                                { "name": "cli-state", "mountPath": "/cli-state", "subpathRequired": true },
+                                { "name": "proj-state", "mountPath": "/proj-state", "subpathRequired": true, "readOnly": false }
+                            ]
+                        }],
+                        "channels": { "kernel": { "container": "runner", "argv": ["/bin/true"] } }
+                    }
+                }
+            }
+        }]], { allow_sandboxes = true })
+        assert.same({
+            { name = "workspace",  mount_path = "/workspace",  subpath_required = true, read_only = true },
+            { name = "cli-state",  mount_path = "/cli-state",  subpath_required = true, read_only = false },
+            { name = "proj-state", mount_path = "/proj-state", subpath_required = true, read_only = false },
+        }, multi.sandboxes.templates["codex-ro"].containers[1].mount_app_volumes)
     end)
 
     it("拒绝非法 sandboxes 配置（非 65532 用户、无主卷挂应用卷、subpathRequired 非 true、未知通道容器）", function()
@@ -102,11 +140,31 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
             }]], platform_opts)
         end, "65532:65532")
 
-        -- mountAppVolume 需要 main.volume
+        -- mountAppVolumes 需要 main.volume
         assert.error_matches(function()
             deploy_manifest.parse([[{
                 "schemaVersion": 1,
                 "main": { "schema": "agent/schema.proto" },
+                "sandboxes": {
+                    "maxConcurrent": 2,
+                    "templates": {
+                        "t": {
+                            "containers": [{
+                                "name":"r","image":"img:1","user":"65532:65532",
+                                "mountAppVolumes":[{"name":"workspace","mountPath":"/workspace","subpathRequired":true}]
+                            }],
+                            "channels": {"c":{"container":"r","argv":["/bin/true"]}}
+                        }
+                    }
+                }
+            }]], platform_opts)
+        end, "需要主容器声明 main.volume")
+
+        -- 拒绝已废弃的旧 mountAppVolume 单挂点写法
+        assert.error_matches(function()
+            deploy_manifest.parse([[{
+                "schemaVersion": 1,
+                "main": { "schema": "agent/schema.proto", "volume": { "mountPath": "/work" } },
                 "sandboxes": {
                     "maxConcurrent": 2,
                     "templates": {
@@ -120,7 +178,115 @@ describe("deploy_manifest、app_environment 与部署清单路由", function()
                     }
                 }
             }]], platform_opts)
-        end, "需要主容器声明 main.volume")
+        end, "不支持的字段")
+
+        -- 拒绝非法挂载名、重复挂点名、重复 mountPath、超过 4 个挂载及非布尔 readOnly
+        assert.error_matches(function()
+            deploy_manifest.parse([[{
+                "schemaVersion": 1,
+                "main": { "schema": "agent/schema.proto", "volume": { "mountPath": "/work" } },
+                "sandboxes": {
+                    "maxConcurrent": 2,
+                    "templates": {
+                        "t": {
+                            "containers": [{
+                                "name":"r","image":"img:1","user":"65532:65532",
+                                "mountAppVolumes":[{"name":"cli_state","mountPath":"/cli-state","subpathRequired":true}]
+                            }],
+                            "channels": {"c":{"container":"r","argv":["/bin/true"]}}
+                        }
+                    }
+                }
+            }]], platform_opts)
+        end, "name 无效")
+
+        assert.error_matches(function()
+            deploy_manifest.parse([[{
+                "schemaVersion": 1,
+                "main": { "schema": "agent/schema.proto", "volume": { "mountPath": "/work" } },
+                "sandboxes": {
+                    "maxConcurrent": 2,
+                    "templates": {
+                        "t": {
+                            "containers": [{
+                                "name":"r","image":"img:1","user":"65532:65532",
+                                "mountAppVolumes":[
+                                    {"name":"a","mountPath":"/a","subpathRequired":true},
+                                    {"name":"a","mountPath":"/b","subpathRequired":true}
+                                ]
+                            }],
+                            "channels": {"c":{"container":"r","argv":["/bin/true"]}}
+                        }
+                    }
+                }
+            }]], platform_opts)
+        end, "name 重复")
+
+        assert.error_matches(function()
+            deploy_manifest.parse([[{
+                "schemaVersion": 1,
+                "main": { "schema": "agent/schema.proto", "volume": { "mountPath": "/work" } },
+                "sandboxes": {
+                    "maxConcurrent": 2,
+                    "templates": {
+                        "t": {
+                            "containers": [{
+                                "name":"r","image":"img:1","user":"65532:65532",
+                                "mountAppVolumes":[
+                                    {"name":"a","mountPath":"/same","subpathRequired":true},
+                                    {"name":"b","mountPath":"/same","subpathRequired":true}
+                                ]
+                            }],
+                            "channels": {"c":{"container":"r","argv":["/bin/true"]}}
+                        }
+                    }
+                }
+            }]], platform_opts)
+        end, "mountPath 重复")
+
+        assert.error_matches(function()
+            deploy_manifest.parse([[{
+                "schemaVersion": 1,
+                "main": { "schema": "agent/schema.proto", "volume": { "mountPath": "/work" } },
+                "sandboxes": {
+                    "maxConcurrent": 2,
+                    "templates": {
+                        "t": {
+                            "containers": [{
+                                "name":"r","image":"img:1","user":"65532:65532",
+                                "mountAppVolumes":[{"name":"a","mountPath":"/a","subpathRequired":true,"readOnly":"yes"}]
+                            }],
+                            "channels": {"c":{"container":"r","argv":["/bin/true"]}}
+                        }
+                    }
+                }
+            }]], platform_opts)
+        end, "readOnly 必须是布尔值")
+
+        assert.error_matches(function()
+            deploy_manifest.parse([[{
+                "schemaVersion": 1,
+                "main": { "schema": "agent/schema.proto", "volume": { "mountPath": "/work" } },
+                "sandboxes": {
+                    "maxConcurrent": 2,
+                    "templates": {
+                        "t": {
+                            "containers": [{
+                                "name":"r","image":"img:1","user":"65532:65532",
+                                "mountAppVolumes":[
+                                    {"name":"a","mountPath":"/a","subpathRequired":true},
+                                    {"name":"b","mountPath":"/b","subpathRequired":true},
+                                    {"name":"c","mountPath":"/c","subpathRequired":true},
+                                    {"name":"d","mountPath":"/d","subpathRequired":true},
+                                    {"name":"e","mountPath":"/e","subpathRequired":true}
+                                ]
+                            }],
+                            "channels": {"c":{"container":"r","argv":["/bin/true"]}}
+                        }
+                    }
+                }
+            }]], platform_opts)
+        end, "必须包含 1 到 4 个卷挂载")
 
         -- 禁止 optional 字段（同生共死模型）
         assert.error_matches(function()

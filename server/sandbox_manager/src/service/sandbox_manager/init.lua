@@ -293,11 +293,26 @@ function SandboxManager:_run_exec(fd, auth)
     if open_err then process_runner.set_nonblocking(open_err) end
     in_fd = child:stdin_fd()
 
-    exec_id = self.lease_pool:register_exec(lease, function()
+    exec_id = self.lease_pool:register_exec(lease, function(reason)
+        if reason == "sandbox_instance_destroyed" and not client_closed then
+            pcall(socket.write, fd, Wire.encode_error("sandbox_instance_destroyed"))
+        end
         client_closed = true
         terminate_child()
         pcall(socket.shutdown, fd)
     end)
+
+    -- 获取租约并建好远端通道后，先下发 KIND_META = 5 精确实例坐标，支撑客户端先持久化坐标再发载荷的两步屏障。
+    local meta_ok, meta_written = pcall(socket.write, fd, Wire.encode_meta({
+        lease_hash = lease.lease_hash,
+        pod_name = lease.handle and lease.handle.pod_name or nil,
+        pod_uid = lease.handle and lease.handle.pod_uid or nil,
+    }))
+    if not meta_ok or not meta_written then
+        client_closed = true
+        terminate_child()
+        return
+    end
 
     -- 非阻塞直读子进程管道并逐帧转发，避免 skynet.socket.bind 在 EOF 后将类型改为 HALFCLOSE_READ 引发 fd 双关。
     local function forward_pipe(pipe_fd, frame_kind)
@@ -472,6 +487,22 @@ function SandboxManager:_serve(fd, addr)
         if auth.op == "release" then
             local ok_rel = self.lease_pool:release_lease(auth.app_id, auth.template_name, auth.lease_key)
             pcall(socket.write, fd, Wire.encode_exit(ok_rel and 0 or 1))
+        elseif auth.op == "release_confirm" then
+            local state, rel_err = self.lease_pool:release_and_confirm_instance(
+                auth.app_id,
+                auth.template_name,
+                auth.lease_key,
+                auth.pod_name,
+                auth.pod_uid
+            )
+            pcall(socket.write, fd, Wire.encode_meta({
+                state = state,
+                lease_hash = auth.lease_hash,
+                pod_name = auth.pod_name,
+                pod_uid = auth.pod_uid,
+                error = rel_err,
+            }))
+            pcall(socket.write, fd, Wire.encode_exit(state == "confirmed_destroyed" and 0 or 1))
         else
             self:_run_exec(fd, auth)
         end

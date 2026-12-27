@@ -2852,7 +2852,7 @@ local hs = json.encode({
     token = assert(os.getenv("APP_SANDBOX_TOKEN")),
     template = "workspace",
     lease_key = "${sbLeaseKey}:project/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    subpath = "${sbLeaseKey}",
+    mountSubpaths = { workspace = "${sbLeaseKey}" },
     display_name = "audit",
     channel = "exec",
 })
@@ -2977,7 +2977,7 @@ local hs = json.encode({
     token = assert(os.getenv("APP_SANDBOX_TOKEN")),
     template = "workspace",
     lease_key = "${sbLeaseKey}:project/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    subpath = "${sbLeaseKey}",
+    mountSubpaths = { workspace = "${sbLeaseKey}" },
     display_name = "audit",
     channel = "browser",
 })
