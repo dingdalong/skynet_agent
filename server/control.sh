@@ -4,17 +4,17 @@ cd "$(dirname "$0")/.."
 
 . server/deploy/deploy-env.sh
 skynet_load_deploy_env
+. server/deploy/deploy-target.sh
 
 project="$SKYNET_PROJECT"
 core_ns="$SKYNET_CORE_NAMESPACE"
 apps_ns="$SKYNET_APPS_NAMESPACE"
 
+skynet_target_resolve "${KUBE_CONTEXT:-}" "${SKYNET_BOUND_CLUSTER_UID:-}"
+skynet_target_check_namespaces "$project" "$core_ns" "$apps_ns"
+
 kctl() {
-    if [ -n "${KUBE_CONTEXT:-}" ]; then
-        kubectl --context "$KUBE_CONTEXT" "$@"
-    else
-        kubectl "$@"
-    fi
+    kubectl --context "$SKYNET_RESOLVED_CONTEXT" "$@"
 }
 
 usage() {

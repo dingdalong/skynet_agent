@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -7,6 +7,8 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
+    CHILD_START_PASSTHROUGH_KEYS,
+    SENSITIVE_PASS_THROUGH_KEYS,
     buildMongoProbeScript,
     buildSyncGiteaCredsScript,
     checkK3sRegistryMirror,
@@ -17,13 +19,15 @@ import {
     computeSubmittedInputDigest,
     computeTargetIdentity,
     evaluateRerunGuard,
+    formatDeployEnvPrefix,
     generateMongoProbeName,
-    parseDeployEnvStrict,
+    parseDeployEnvResolveOutput,
+    parseDeployTargetInspectOutput,
     parseMongoProbeOutput,
     renderDeployEnv,
-    resolveEffectiveDeployConfig,
     sanitizeCleanupWarnings,
     sanitizeDiagnosticText,
+    shellQuoteArg,
     testExternalGitea,
     validateGiteaStepInput,
     validateMongoStepInput,
@@ -110,19 +114,50 @@ export function formatCanonicalLocalhostUrl(port) {
 }
 
 export function formatManualRestoreCommand({ coreNs, kubeContext = "", replicas = 1 }) {
-    const ctxPart = kubeContext ? `--context ${kubeContext} ` : "";
-    return `kubectl ${ctxPart}-n ${coreNs} scale deploy/local-entry --replicas=${replicas}`;
+    const ctxPart = kubeContext ? `--context ${shellQuoteArg(kubeContext)} ` : "";
+    return `kubectl ${ctxPart}-n ${shellQuoteArg(coreNs)} scale deploy/local-entry --replicas=${replicas}`;
 }
 
 export function formatFirstRunGuide({ coreNs, kubeContext = "" }) {
-    const ctxPart = kubeContext ? `--context ${kubeContext} ` : "";
-    const logsCmd = `kubectl ${ctxPart}-n ${coreNs} logs deploy/gateway`;
+    const ctxPart = kubeContext ? `--context ${shellQuoteArg(kubeContext)} ` : "";
+    const logsCmd = `kubectl ${ctxPart}-n ${shellQuoteArg(coreNs)} logs deploy/gateway`;
     return [
         "首次使用提示：系统尚未注册超级管理员。",
         "请在正式网页完成首个超级管理员注册，并在终端执行以下命令查看本次启动输出的「首次超管注册 key」：",
         `  ${logsCmd}`,
         "（说明：请仅使用本次启动日志中的注册 key；安装向导不会自动读取或传递该凭据。）",
     ].join("\n");
+}
+
+export function formatLifecycleCommands({ deployEnvFile = "server/.deploy.env" } = {}) {
+    const prefix = formatDeployEnvPrefix(deployEnvFile);
+    return {
+        start: `${prefix}./server/start.sh`,
+        status: `${prefix}./server/control.sh status`,
+        stop: `${prefix}./server/control.sh stop`,
+    };
+}
+
+function isCustomProjectIdentity({ project, coreNs, appsNs }) {
+    return (
+        project !== "skynet-agent" ||
+        coreNs !== "skynet-agent-core" ||
+        appsNs !== "skynet-agent-apps"
+    );
+}
+
+function isDefaultDeployEnvFile(rawEnvFile, envFilePath) {
+    const defaultPath = path.resolve(REPO_ROOT, "server/.deploy.env");
+    return path.resolve(REPO_ROOT, rawEnvFile || "server/.deploy.env") === defaultPath &&
+        path.resolve(envFilePath) === defaultPath;
+}
+
+function readFileHashOrMissing(filePath) {
+    if (!fs.existsSync(filePath)) return "missing";
+    if (!fs.statSync(filePath).isFile()) {
+        throw new Error(`部署配置路径不是普通文件：${filePath}`);
+    }
+    return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
 }
 
 export async function acquireHostDeployLock({
@@ -601,31 +636,45 @@ export function createK8sAdapter(options = {}) {
         throw new Error("DEPLOY_ENV_FILE 不能为空（来源：环境变量）");
     }
     const envFilePath = path.resolve(REPO_ROOT, rawEnvFile);
+    let pinnedTarget = null;
 
-    const resolveEffectiveConfig = () => {
-        const exists = fs.existsSync(envFilePath);
-        if (exists && !fs.statSync(envFilePath).isFile()) {
-            throw new Error(`部署配置路径不是普通文件：${rawEnvFile}`);
-        }
-        const fileText = exists ? fs.readFileSync(envFilePath, "utf8") : "";
-        const fileHash = exists
-            ? crypto.createHash("sha256").update(fileText).digest("hex")
-            : "missing";
+    const buildResolveEnv = () => {
         const overrideEnv = { ...baseEnv };
+        if (options.deployEnvFile !== undefined) {
+            overrideEnv.DEPLOY_ENV_FILE = rawEnvFile;
+        }
         if (options.appProject !== undefined) overrideEnv.APP_PROJECT = options.appProject;
         if (options.coreNamespace !== undefined) overrideEnv.CORE_NAMESPACE = options.coreNamespace;
         if (options.appsNamespace !== undefined) overrideEnv.APPS_NAMESPACE = options.appsNamespace;
         if (options.kubeContext !== undefined) overrideEnv.KUBE_CONTEXT = options.kubeContext;
-        const resolved = resolveEffectiveDeployConfig({
-            env: overrideEnv,
-            filePath: rawEnvFile,
-            fileText,
-            fileExists: exists,
-        });
-        return { ...resolved, fileHash };
+        return overrideEnv;
+    };
+
+    const resolveEffectiveConfig = () => {
+        const hashBefore = readFileHashOrMissing(envFilePath);
+        const resolveEnv = buildResolveEnv();
+        let stdout;
+        try {
+            stdout = execFileSync("sh", ["server/deploy/deploy-env.sh", "--resolve"], {
+                cwd: REPO_ROOT,
+                env: resolveEnv,
+                encoding: "utf8",
+                stdio: ["ignore", "pipe", "pipe"],
+            });
+        } catch (err) {
+            const msg = String(err?.stderr || err?.stdout || err?.message || "解析部署配置失败").trim();
+            throw new Error(msg);
+        }
+        const hashAfter = readFileHashOrMissing(envFilePath);
+        if (hashBefore !== hashAfter) {
+            throw new Error("部署配置文件在读取期间发生外部变更，请重新启动安装向导");
+        }
+        const resolved = parseDeployEnvResolveOutput(stdout);
+        return { ...resolved, fileHash: hashAfter };
     };
 
     const getKubeContext = () => {
+        if (pinnedTarget?.kubeContext) return pinnedTarget.kubeContext;
         if (options.kubeContext !== undefined) return options.kubeContext;
         try {
             return resolveEffectiveConfig().values.KUBE_CONTEXT || "";
@@ -640,16 +689,110 @@ export function createK8sAdapter(options = {}) {
             : (args, opts = {}) => {
                   const ctx = getKubeContext();
                   const fullArgs = ctx ? ["--context", ctx, ...args] : args;
-                  return execFileAsync("kubectl", fullArgs, opts);
+                  return execFileAsync("kubectl", fullArgs, {
+                      ...opts,
+                      env: opts.env ?? baseEnv,
+                  });
               };
 
-    const resolveProject = async () => {
+    const inspectTarget = async ({
+        project,
+        coreNs,
+        appsNs,
+        kubeContext = "",
+        boundClusterUid = "",
+        expected = null,
+    }) => {
+        if (typeof options.inspectTarget === "function") {
+            return options.inspectTarget({
+                project,
+                coreNs,
+                appsNs,
+                kubeContext,
+                boundClusterUid,
+                expected,
+            });
+        }
+        // 当单测注入假 kctl 时，直接通过 kctl 核对基础对象；真实环境统一走 server/deploy/deploy-target.sh。
+        if (typeof options.kctl === "function") {
+            const entry = await inspectLocalEntry(coreNs);
+            return {
+                kubeContext: kubeContext || "mock-ctx",
+                contextExplicit: Boolean(kubeContext),
+                clusterName: "mock-cluster",
+                clusterServer: "https://127.0.0.1:6443",
+                clusterUid: boundClusterUid || "mock-cluster-uid",
+                coreNsExists: true,
+                coreNsUid: "mock-core-uid",
+                appsNsExists: true,
+                appsNsUid: "mock-apps-uid",
+                policiesState: "absent",
+                localEntry: entry,
+            };
+        }
+        const targetEnv = { ...baseEnv };
+        if (expected?.kubeContext) targetEnv.SKYNET_EXPECTED_CONTEXT = expected.kubeContext;
+        if (expected?.clusterName) targetEnv.SKYNET_EXPECTED_CLUSTER_NAME = expected.clusterName;
+        if (expected?.clusterServer) targetEnv.SKYNET_EXPECTED_CLUSTER_SERVER = expected.clusterServer;
+        if (expected?.clusterUid) targetEnv.SKYNET_EXPECTED_CLUSTER_UID = expected.clusterUid;
+        const { stdout } = await execFileAsync(
+            "sh",
+            [
+                "server/deploy/deploy-target.sh",
+                "--inspect",
+                String(project),
+                String(coreNs),
+                String(appsNs),
+                String(kubeContext || ""),
+                String(boundClusterUid || ""),
+            ],
+            { env: targetEnv, timeoutMs: 30_000 },
+        );
+        return parseDeployTargetInspectOutput(stdout);
+    };
+
+    const resolveProject = async ({ verifyTarget = true } = {}) => {
         const effective = resolveEffectiveConfig();
+        const project = effective.values.APP_PROJECT;
+        const coreNs = effective.values.CORE_NAMESPACE;
+        const appsNs = effective.values.APPS_NAMESPACE;
+        const reqCtx = effective.values.KUBE_CONTEXT || "";
+        const boundClusterUid = effective.values.DEPLOY_CLUSTER_UID || "";
+        let targetInfo = null;
+        if (verifyTarget) {
+            targetInfo = await inspectTarget({
+                project,
+                coreNs,
+                appsNs,
+                kubeContext: reqCtx,
+                boundClusterUid,
+                expected: pinnedTarget,
+            });
+            if (!pinnedTarget) {
+                pinnedTarget = {
+                    kubeContext: targetInfo.kubeContext,
+                    contextExplicit: targetInfo.contextExplicit,
+                    clusterName: targetInfo.clusterName,
+                    clusterServer: targetInfo.clusterServer,
+                    clusterUid: targetInfo.clusterUid,
+                };
+            }
+        }
         return {
-            project: effective.values.APP_PROJECT,
-            coreNs: effective.values.CORE_NAMESPACE,
-            appsNs: effective.values.APPS_NAMESPACE,
-            kubeContext: effective.values.KUBE_CONTEXT,
+            project,
+            coreNs,
+            appsNs,
+            kubeContext: targetInfo?.kubeContext || reqCtx,
+            contextExplicit: targetInfo ? targetInfo.contextExplicit : Boolean(reqCtx),
+            clusterName: targetInfo?.clusterName || "",
+            clusterServer: targetInfo?.clusterServer || "",
+            clusterUid: targetInfo?.clusterUid || boundClusterUid,
+            coreNsExists: targetInfo ? targetInfo.coreNsExists : true,
+            coreNsUid: targetInfo?.coreNsUid || "",
+            appsNsExists: targetInfo ? targetInfo.appsNsExists : true,
+            appsNsUid: targetInfo?.appsNsUid || "",
+            policiesState: targetInfo?.policiesState || "absent",
+            localEntry: targetInfo?.localEntry || null,
             effective,
         };
     };
@@ -691,19 +834,27 @@ export function createK8sAdapter(options = {}) {
         };
     };
 
-    const ensureCoreNamespace = async (project, coreNs) => {
-        const manifest = JSON.stringify({
-            apiVersion: "v1",
-            kind: "Namespace",
-            metadata: {
-                name: coreNs,
-                labels: {
-                    "skynet.io/project": project,
-                    "skynet.io/plane": "core",
-                },
-            },
-        });
-        await kctl(["apply", "-f", "-"], { input: manifest });
+    const createCoreNamespaceFromManifest = async (project, coreNs) => {
+        const nsYamlPath = path.join(REPO_ROOT, "deploy/k8s/base/namespaces.yaml");
+        const raw = fs.readFileSync(nsYamlPath, "utf8");
+        const docs = raw
+            .split(/^---$/m)
+            .map((d) => d.trim())
+            .filter(Boolean);
+        const coreTemplate = docs.find((d) => d.includes("name: skynet-agent-core"));
+        if (!coreTemplate) {
+            throw new Error("未在 deploy/k8s/base/namespaces.yaml 找到核心 Namespace 模板");
+        }
+        const manifest = coreTemplate
+            .replace(/skynet-agent-core/g, coreNs)
+            .replace(/skynet-agent/g, project);
+        const { stdout } = await kctl(["create", "-f", "-", "-o", "json"], { input: manifest });
+        const created = JSON.parse(stdout || "{}");
+        const uid = String(created?.metadata?.uid || "");
+        if (!uid) {
+            throw new Error(`创建核心命名空间 ${coreNs} 后未返回有效 UID`);
+        }
+        return { uid };
     };
 
     const readSecret = async (ns, name) => {
@@ -721,22 +872,30 @@ export function createK8sAdapter(options = {}) {
         if (!trimmed) {
             return null;
         }
-        return decodeSecretData(JSON.parse(trimmed));
+        const parsed = JSON.parse(trimmed);
+        return decodeSecretData(parsed);
     };
 
-    const applySecret = async (ns, name, project, stringData) => {
+    const applySecret = async (ns, name, project, stringData, annotations = null) => {
+        const metadata = {
+            name,
+            namespace: ns,
+            labels: { "skynet.io/project": project },
+        };
+        if (annotations && Object.keys(annotations).length > 0) {
+            metadata.annotations = annotations;
+        }
         const manifest = JSON.stringify({
             apiVersion: "v1",
             kind: "Secret",
-            metadata: {
-                name,
-                namespace: ns,
-                labels: { "skynet.io/project": project },
-            },
+            metadata,
             type: "Opaque",
             stringData,
         });
-        await kctl(["apply", "-f", "-"], { input: manifest });
+        const { stdout } = await kctl(["apply", "-f", "-", "-o", "jsonpath={.metadata.resourceVersion}"], {
+            input: manifest,
+        });
+        return { resourceVersion: String(stdout || "").trim() };
     };
 
     const deleteSecret = async (ns, name) => {
@@ -831,8 +990,43 @@ export function createK8sAdapter(options = {}) {
         return stdout.trim().length > 0;
     };
 
-    const runEphemeralMongoPod = async ({ project, coreNs, script, envMap, timeoutSec = 90 }) => {
-        await ensureCoreNamespace(project, coreNs);
+    const runEphemeralMongoPod = async ({
+        project,
+        coreNs,
+        coreNsExists = true,
+        script,
+        envMap,
+        timeoutSec = 90,
+    }) => {
+        let probeNs = coreNs;
+        let createdTempNs = false;
+        let tempNsUid = "";
+        const podCleanupWarnings = [];
+
+        if (!coreNsExists) {
+            probeNs = `skynet-setup-probe-${crypto.randomBytes(6).toString("hex")}`;
+            const nsManifest = JSON.stringify({
+                apiVersion: "v1",
+                kind: "Namespace",
+                metadata: {
+                    name: probeNs,
+                    labels: {
+                        "skynet.io/project": project,
+                        "skynet.io/setup-probe-ns": "true",
+                    },
+                },
+            });
+            const { stdout: nsOut } = await kctl(["create", "-f", "-", "-o", "json"], {
+                input: nsManifest,
+            });
+            const nsObj = JSON.parse(nsOut || "{}");
+            tempNsUid = String(nsObj?.metadata?.uid || "");
+            if (!tempNsUid) {
+                throw new Error(`创建临时探测命名空间 ${probeNs} 未返回有效 UID`);
+            }
+            createdTempNs = true;
+        }
+
         const podName = `skynet-mongo-probe-${crypto.randomBytes(6).toString("hex")}`;
         const envList = Object.entries(envMap).map(([name, value]) => ({
             name,
@@ -843,7 +1037,7 @@ export function createK8sAdapter(options = {}) {
             kind: "Pod",
             metadata: {
                 name: podName,
-                namespace: coreNs,
+                namespace: probeNs,
                 labels: {
                     "skynet.io/project": project,
                     "skynet.io/setup-probe": "true",
@@ -880,15 +1074,14 @@ export function createK8sAdapter(options = {}) {
             },
         });
 
-        const podCleanupWarnings = [];
         try {
-            await kctl(["apply", "-f", "-"], { input: podManifest });
+            await kctl(["create", "-f", "-"], { input: podManifest });
             const deadline = Date.now() + timeoutSec * 1000;
             let phase = "";
             while (Date.now() < deadline) {
                 const { stdout } = await kctl([
                     "-n",
-                    coreNs,
+                    probeNs,
                     "get",
                     "pod",
                     podName,
@@ -902,7 +1095,7 @@ export function createK8sAdapter(options = {}) {
             if (phase !== "Succeeded" && phase !== "Failed") {
                 throw new Error(`临时 MongoDB 探测 Pod 超时（阶段=${phase || "未知"}）`);
             }
-            const { stdout: logs } = await kctl(["-n", coreNs, "logs", podName]).catch((err) => ({
+            const { stdout: logs } = await kctl(["-n", probeNs, "logs", podName]).catch((err) => ({
                 stdout: err.stdout || "",
             }));
             const parsed = parseMongoProbeOutput(logs);
@@ -911,7 +1104,7 @@ export function createK8sAdapter(options = {}) {
             try {
                 await kctl([
                     "-n",
-                    coreNs,
+                    probeNs,
                     "delete",
                     "pod",
                     podName,
@@ -922,21 +1115,52 @@ export function createK8sAdapter(options = {}) {
             } catch (err) {
                 podCleanupWarnings.push({
                     kind: "pod",
-                    namespace: coreNs,
+                    namespace: probeNs,
                     name: podName,
                     error: err instanceof Error ? err.message : String(err),
                 });
             }
+            if (createdTempNs) {
+                try {
+                    const { stdout: checkOut } = await kctl([
+                        "get",
+                        "namespace",
+                        probeNs,
+                        "-o",
+                        'jsonpath={.metadata.uid}{"\\t"}{.metadata.labels.skynet\\.io/project}{"\\t"}{.metadata.labels.skynet\\.io/setup-probe-ns}',
+                    ]);
+                    const [curUid, curProj, curFlag] = checkOut.trim().split("\t");
+                    if (curUid !== tempNsUid || curProj !== project || curFlag !== "true") {
+                        throw new Error(
+                            `临时探测命名空间 ${probeNs} 归属校验不一致（期望 UID=${tempNsUid}，实际=${curUid || "空"}），已停止自动删除`,
+                        );
+                    }
+                    await kctl([
+                        "delete",
+                        "namespace",
+                        probeNs,
+                        "--wait=true",
+                        "--timeout=45s",
+                    ]);
+                } catch (err) {
+                    podCleanupWarnings.push({
+                        kind: "namespace",
+                        name: probeNs,
+                        error: err instanceof Error ? err.message : String(err),
+                    });
+                }
+            }
         }
     };
 
-    const probeMongo = async ({ project, coreNs, mongo, mode = "full" }) => {
+    const probeMongo = async ({ project, coreNs, coreNsExists = true, mongo, mode = "full" }) => {
         const probeName = generateMongoProbeName();
         const pwd1 = `SkynetProbe1_${crypto.randomBytes(12).toString("hex")}`;
         const pwd2 = `SkynetProbe2_${crypto.randomBytes(12).toString("hex")}`;
         const { parsed, podCleanupWarnings } = await runEphemeralMongoPod({
             project,
             coreNs,
+            coreNsExists,
             script: buildMongoProbeScript(),
             envMap: {
                 PROBE_HOST: mongo.host,
@@ -959,10 +1183,11 @@ export function createK8sAdapter(options = {}) {
         return parsed;
     };
 
-    const syncGiteaCredsToMongo = async ({ project, coreNs, mongo, gitea }) => {
+    const syncGiteaCredsToMongo = async ({ project, coreNs, coreNsExists = true, mongo, gitea }) => {
         const { parsed, podCleanupWarnings } = await runEphemeralMongoPod({
             project,
             coreNs,
+            coreNsExists,
             script: buildSyncGiteaCredsScript(),
             envMap: {
                 PROBE_HOST: mongo.host,
@@ -1031,7 +1256,13 @@ export function createK8sAdapter(options = {}) {
         });
     };
 
-    const inspectExisting = async ({ project, coreNs, effective }) => {
+    const inspectExisting = async ({
+        project,
+        coreNs,
+        coreNsExists = true,
+        localEntry = null,
+        effective,
+    }) => {
         const eff = effective || resolveEffectiveConfig();
         const deployEnv = eff.fileValues || {};
         let mongoSec = null;
@@ -1040,18 +1271,23 @@ export function createK8sAdapter(options = {}) {
         let hasMongoPvc = false;
         let k8sReadFailed = false;
         let k8sReadError = "";
-        try {
-            mongoSec = await readSecret(coreNs, "skynet-mongo-config");
-            giteaSec = await readSecret(coreNs, "skynet-gitea-admin");
-            builtinMongoBackup = await readSecret(coreNs, "skynet-mongo-config-builtin-backup");
-            hasMongoPvc = await hasBuiltinMongoPvc(coreNs);
-        } catch (err) {
-            k8sReadFailed = true;
-            k8sReadError = sanitizeDiagnosticText(
-                err instanceof Error ? err.message : String(err),
-            );
+        if (coreNsExists) {
+            try {
+                mongoSec = await readSecret(coreNs, "skynet-mongo-config");
+                giteaSec = await readSecret(coreNs, "skynet-gitea-admin");
+                builtinMongoBackup = await readSecret(coreNs, "skynet-mongo-config-builtin-backup");
+                hasMongoPvc = await hasBuiltinMongoPvc(coreNs);
+            } catch (err) {
+                k8sReadFailed = true;
+                k8sReadError = sanitizeDiagnosticText(
+                    err instanceof Error ? err.message : String(err),
+                );
+            }
         }
-        const hasAnyConfig = Boolean(k8sReadFailed || mongoSec || giteaSec || hasMongoPvc);
+        const entryExists = Boolean(localEntry?.exists);
+        const hasAnyConfig = Boolean(
+            k8sReadFailed || mongoSec || giteaSec || builtinMongoBackup || hasMongoPvc || entryExists,
+        );
 
         const deployMode =
             mongoSec && mongoSec.host !== `mongodb.${coreNs}.svc`
@@ -1059,9 +1295,9 @@ export function createK8sAdapter(options = {}) {
                 : mongoSec
                   ? "local"
                   : deployEnv.DEPLOY_MODE || "local";
-        const existingGatewayPort = Number(deployEnv.GATEWAY_PORT || 18787);
-        const existingWebPort = Number(deployEnv.WEB_CLIENT_PORT || 18788);
-        const existingGiteaPort = Number(deployEnv.GITEA_REGISTRY_ENTRY_PORT || 18790);
+        const existingGatewayPort = entryExists ? Number(localEntry.gatewayPort || 0) || null : null;
+        const existingWebPort = entryExists ? Number(localEntry.webPort || 0) || null : null;
+        const existingGiteaPort = entryExists ? Number(localEntry.giteaPort || 0) || null : null;
 
         let initialized = false;
         let hasBusinessApps = false;
@@ -1078,6 +1314,7 @@ export function createK8sAdapter(options = {}) {
                 const probe = await probeMongo({
                     project,
                     coreNs,
+                    coreNsExists,
                     mongo: {
                         host: mongoSec.host,
                         port: Number(mongoSec.port || 27017),
@@ -1119,6 +1356,7 @@ export function createK8sAdapter(options = {}) {
         return {
             hasAnyConfig,
             k8sReadFailed,
+            localEntryExists: entryExists,
             deployMode,
             gatewayPort: existingGatewayPort,
             webClientPort: existingWebPort,
@@ -1345,17 +1583,33 @@ DOCKER_CONFIG="$AUTH_DIR" crane delete --insecure "${probeImage}" >/dev/null
         }
     };
 
-    const writeDeployEnv = (target) => {
+    const writeDeployEnv = (target, writeOpts = {}) => {
         const eff = resolveEffectiveConfig();
         if (eff.ignoreDeployEnv) {
             throw new Error(
                 "已设置 IGNORE_DEPLOY_ENV=1，向导不会覆盖已有部署文件；请改用独立的 DEPLOY_ENV_FILE 路径或取消 IGNORE_DEPLOY_ENV 后重开",
             );
         }
-        const existingEntries = fs.existsSync(envFilePath)
-            ? parseDeployEnvStrict(fs.readFileSync(envFilePath, "utf8"), rawEnvFile).entries
-            : [];
-        const content = renderDeployEnv(target, existingEntries);
+        const boundIdentity = writeOpts.boundIdentity || {
+            project: eff.values.APP_PROJECT,
+            coreNs: eff.values.CORE_NAMESPACE,
+            appsNs: eff.values.APPS_NAMESPACE,
+            kubeContext: pinnedTarget?.kubeContext || eff.values.KUBE_CONTEXT || "",
+            clusterUid: pinnedTarget?.clusterUid || eff.values.DEPLOY_CLUSTER_UID || "",
+        };
+        if (
+            isCustomProjectIdentity(boundIdentity) &&
+            isDefaultDeployEnvFile(rawEnvFile, envFilePath)
+        ) {
+            throw new Error(
+                `自定义项目（${boundIdentity.project}）禁止写入默认部署文件 server/.deploy.env；请使用独立的 DEPLOY_ENV_FILE 路径重新启动向导`,
+            );
+        }
+        const expectedHash = writeOpts.expectedFileHash;
+        if (expectedHash && eff.fileHash !== expectedHash) {
+            throw new Error("部署配置文件在写入前发生外部变更，已中止保存；请重启安装向导");
+        }
+        const content = renderDeployEnv(target, eff.fileEntries || [], boundIdentity);
         const dir = path.dirname(envFilePath);
         fs.mkdirSync(dir, { recursive: true });
         const tmpPath = path.join(
@@ -1370,7 +1624,23 @@ DOCKER_CONFIG="$AUTH_DIR" crane delete --insecure "${probeImage}" >/dev/null
             fs.closeSync(fd);
             fd = null;
             fs.chmodSync(tmpPath, 0o600);
-            fs.renameSync(tmpPath, envFilePath);
+            const curHash = readFileHashOrMissing(envFilePath);
+            if (expectedHash && curHash !== expectedHash) {
+                throw new Error("部署配置文件在替换前发生外部变更，已中止保存");
+            }
+            if (curHash === "missing") {
+                try {
+                    fs.linkSync(tmpPath, envFilePath);
+                    fs.unlinkSync(tmpPath);
+                } catch (linkErr) {
+                    if (linkErr?.code === "EEXIST") {
+                        throw new Error(`部署配置文件 ${rawEnvFile} 已被其他进程抢先创建，拒绝覆盖`);
+                    }
+                    throw linkErr;
+                }
+            } else {
+                fs.renameSync(tmpPath, envFilePath);
+            }
         } catch (err) {
             if (fd !== null) {
                 try {
@@ -1389,6 +1659,7 @@ DOCKER_CONFIG="$AUTH_DIR" crane delete --insecure "${probeImage}" >/dev/null
         project,
         coreNs,
         appsNs,
+        kubeContext = "",
         skipBuild,
         target,
         effective,
@@ -1396,24 +1667,49 @@ DOCKER_CONFIG="$AUTH_DIR" crane delete --insecure "${probeImage}" >/dev/null
         lockInfo = null,
     }) => {
         const eff = effective || resolveEffectiveConfig();
-        const childEnv = {
-            ...baseEnv,
-            APP_PROJECT: project,
-            CORE_NAMESPACE: coreNs,
-            APPS_NAMESPACE: appsNs,
-            DEPLOY_ENV_FILE: envFilePath,
-            IGNORE_DEPLOY_ENV: "0",
-            SKIP_BUILD: skipBuild ? "1" : "0",
-            LOCAL_ENTRY_CIDR: eff.values.LOCAL_ENTRY_CIDR,
-            PUBLIC_ORIGIN: eff.values.PUBLIC_ORIGIN,
-            REAL_IP_HEADER: eff.values.REAL_IP_HEADER,
-            REGISTRY: eff.values.REGISTRY,
-            LOCAL_REGISTRY_PUSH: eff.values.LOCAL_REGISTRY_PUSH,
-            SKYNET_WIZARD_HANDSHAKE: handshake ? "1" : "0",
-        };
-        if (eff.values.KUBE_CONTEXT) {
-            childEnv.KUBE_CONTEXT = eff.values.KUBE_CONTEXT;
+        const childEnv = { ...baseEnv };
+        // 子进程显式接收父进程确认的完整启动参数并忽略旧文件，避免二次读文件或继承陈旧环境变量。
+        delete childEnv.DEPLOY_CLUSTER_UID;
+        delete childEnv.SKYNET_WIZARD_HANDSHAKE;
+        delete childEnv.SKYNET_DEPLOY_LOCK_TOKEN;
+        delete childEnv.SKYNET_DEPLOY_LOCK_DIR;
+        for (const k of CHILD_START_PASSTHROUGH_KEYS) {
+            delete childEnv[k];
         }
+        delete childEnv.MONGO_EGRESS_CIDRS;
+        delete childEnv.GITEA_EGRESS_CIDRS;
+
+        childEnv.APP_PROJECT = project;
+        childEnv.CORE_NAMESPACE = coreNs;
+        childEnv.APPS_NAMESPACE = appsNs;
+        childEnv.DEPLOY_ENV_FILE = envFilePath;
+        childEnv.IGNORE_DEPLOY_ENV = "1";
+        childEnv.SKIP_BUILD = skipBuild ? "1" : "0";
+        childEnv.SKYNET_WIZARD_HANDSHAKE = handshake ? "1" : "0";
+
+        const resolvedCtx = kubeContext || pinnedTarget?.kubeContext || eff.values.KUBE_CONTEXT || "";
+        if (resolvedCtx) {
+            childEnv.KUBE_CONTEXT = resolvedCtx;
+        } else {
+            delete childEnv.KUBE_CONTEXT;
+        }
+
+        for (const k of CHILD_START_PASSTHROUGH_KEYS) {
+            const val = eff.values?.[k];
+            const setFlag = eff.isSet ? Boolean(eff.isSet[k]) : Boolean(val);
+            if (
+                setFlag ||
+                k === "REGISTRY" ||
+                k === "LOCAL_REGISTRY_PUSH" ||
+                k === "LOCAL_ENTRY_CIDR" ||
+                k === "REAL_IP_HEADER"
+            ) {
+                if (val !== undefined) {
+                    childEnv[k] = String(val);
+                }
+            }
+        }
+
         if (lockInfo?.token) {
             childEnv.SKYNET_DEPLOY_LOCK_TOKEN = lockInfo.token;
             if (lockInfo.lockDir) {
@@ -1430,9 +1726,6 @@ DOCKER_CONFIG="$AUTH_DIR" crane delete --insecure "${probeImage}" >/dev/null
             if (target.deployMode === "external-local") {
                 childEnv.MONGO_EGRESS_CIDRS = target.mongo.egressCidrs.join(",");
                 childEnv.GITEA_EGRESS_CIDRS = target.gitea.egressCidrs.join(",");
-            } else {
-                delete childEnv.MONGO_EGRESS_CIDRS;
-                delete childEnv.GITEA_EGRESS_CIDRS;
             }
         }
         return spawn("sh", ["server/start.sh"], {
@@ -1446,10 +1739,12 @@ DOCKER_CONFIG="$AUTH_DIR" crane delete --insecure "${probeImage}" >/dev/null
 
     return {
         envFilePath,
+        rawEnvFile,
         resolveEffectiveConfig,
+        inspectTarget,
         resolveProject,
         checkNodePidsLimit,
-        ensureCoreNamespace,
+        createCoreNamespaceFromManifest,
         readSecret,
         applySecret,
         deleteSecret,
@@ -1693,12 +1988,48 @@ export function createWizardServer(options = {}) {
             PUBLIC_ORIGIN: "",
             REAL_IP_HEADER: "X-Forwarded-For",
             LOCAL_ENTRY_CIDR: "10.42.0.1/32",
+            SKIP_BUILD: "0",
+            MONGO_EGRESS_CIDRS: "",
+            GITEA_EGRESS_CIDRS: "",
+            OFFLINE: "",
         },
         sources: {},
+        isSet: {},
         lockedEnv: {},
+        fileEntries: [],
         ignoreDeployEnv: false,
         fileHash: "none",
     });
+
+    const sanitizeSourcesForClient = (sources = {}) => {
+        const out = {};
+        for (const [k, v] of Object.entries(sources || {})) {
+            if (SENSITIVE_PASS_THROUGH_KEYS.has(k)) continue;
+            out[k] = v;
+        }
+        return out;
+    };
+
+    const sanitizeLockedKeysForClient = (lockedEnv = {}) =>
+        Object.keys(lockedEnv || {}).filter((k) => !SENSITIVE_PASS_THROUGH_KEYS.has(k));
+
+    const buildTargetIdentityFromInfo = (info, eff) => {
+        const deployEnvFileRel = path.relative(REPO_ROOT, adapter.envFilePath);
+        return computeTargetIdentity({
+            project: info.project,
+            coreNs: info.coreNs,
+            appsNs: info.appsNs,
+            kubeContext: info.kubeContext || "",
+            contextExplicit: Boolean(info.contextExplicit),
+            clusterName: info.clusterName || "",
+            clusterServer: info.clusterServer || "",
+            clusterUid: info.clusterUid || "",
+            coreNsUid: info.coreNsUid || "",
+            appsNsUid: info.appsNsUid || "",
+            deployEnvFile: deployEnvFileRel,
+            lockedEnv: eff.lockedEnv || {},
+        });
+    };
 
     const sanitizeExistingForClient = (existing) => {
         if (!existing) return null;
@@ -1757,26 +2088,41 @@ export function createWizardServer(options = {}) {
 
     const buildStatusPayload = (entry) => {
         const { info, eff, pids, existing, mirror, targetIdentity, portConflicts } = entry;
+        const deployEnvRel = path.relative(REPO_ROOT, adapter.envFilePath);
+        const suggestedMode =
+            eff.sources?.DEPLOY_MODE === "env" || eff.sources?.DEPLOY_MODE === "file"
+                ? eff.values.DEPLOY_MODE
+                : existing?.hasAnyConfig && !existing?.k8sReadFailed && existing?.deployMode
+                  ? existing.deployMode
+                  : eff.values.DEPLOY_MODE || "local";
         return {
             project: info.project,
             coreNamespace: info.coreNs,
             appsNamespace: info.appsNs,
             kubeContext: info.kubeContext || "",
-            deployEnvFile: path.relative(REPO_ROOT, adapter.envFilePath),
+            contextExplicit: Boolean(info.contextExplicit),
+            clusterName: info.clusterName || "",
+            clusterServer: info.clusterServer || "",
+            clusterUid: info.clusterUid || "",
+            deployEnvFile: deployEnvRel,
             ignoreDeployEnv: Boolean(eff.ignoreDeployEnv),
             targetIdentity,
             webPortLocked: true,
             effectiveConfig: {
-                deployMode: eff.values.DEPLOY_MODE,
+                deployMode: suggestedMode,
                 gatewayPort: Number(eff.values.GATEWAY_PORT),
                 webClientPort: Number(eff.values.WEB_CLIENT_PORT),
                 giteaRegistryEntryPort: Number(eff.values.GITEA_REGISTRY_ENTRY_PORT),
+                skipBuild: eff.values.SKIP_BUILD === "1",
                 publicOrigin: eff.values.PUBLIC_ORIGIN || "",
                 realIpHeader: eff.values.REAL_IP_HEADER || "X-Forwarded-For",
                 localEntryCidr: eff.values.LOCAL_ENTRY_CIDR || "10.42.0.1/32",
+                mongoEgressCidrs: eff.values.MONGO_EGRESS_CIDRS || "",
+                giteaEgressCidrs: eff.values.GITEA_EGRESS_CIDRS || "",
+                offline: eff.values.OFFLINE === "1",
             },
-            configSources: eff.sources,
-            lockedEnvKeys: Object.keys(eff.lockedEnv || {}),
+            configSources: sanitizeSourcesForClient(eff.sources),
+            lockedEnvKeys: sanitizeLockedKeysForClient(eff.lockedEnv),
             pids,
             existing: sanitizeExistingForClient(existing),
             mirror,
@@ -1789,6 +2135,8 @@ export function createWizardServer(options = {}) {
             maintenance: {
                 active: Boolean(maintenance.active),
                 originalWebPort: maintenance.originalWebPort || null,
+                originalGatewayPort: maintenance.originalGatewayPort || null,
+                originalGiteaPort: maintenance.originalGiteaPort || null,
                 originalReplicas: maintenance.originalReplicas || 0,
                 manualRestoreCmd: maintenance.manualRestoreCmd || "",
             },
@@ -1796,6 +2144,20 @@ export function createWizardServer(options = {}) {
             applying,
             persistentWriteStarted,
         };
+    };
+
+    const resolveEffectiveLocalEntryForExisting = (info) => {
+        if (maintenance.active && maintenance.originalWebPort) {
+            return {
+                exists: true,
+                uid: maintenance.originalUid || info.localEntry?.uid || "",
+                replicas: maintenance.originalReplicas || 0,
+                webPort: maintenance.originalWebPort,
+                gatewayPort: maintenance.originalGatewayPort,
+                giteaPort: maintenance.originalGiteaPort,
+            };
+        }
+        return info.localEntry || options.initialLocalEntry || null;
     };
 
     const loadLiveStatus = async (forceRefresh = false) => {
@@ -1807,17 +2169,10 @@ export function createWizardServer(options = {}) {
                 !forceRefresh && options.preflightPids
                     ? options.preflightPids
                     : await adapter.checkNodePidsLimit();
-            const existing = await adapter.inspectExisting(info);
+            const localEntry = resolveEffectiveLocalEntryForExisting(info);
+            const existing = await adapter.inspectExisting({ ...info, localEntry });
             const eff = info.effective || buildEffectiveFallback(existing);
-            const deployEnvFileRel = path.relative(REPO_ROOT, adapter.envFilePath);
-            const targetIdentity = computeTargetIdentity({
-                project: info.project,
-                coreNs: info.coreNs,
-                appsNs: info.appsNs,
-                kubeContext: info.kubeContext || "",
-                deployEnvFile: deployEnvFileRel,
-                lockedEnv: eff.lockedEnv || {},
-            });
+            const targetIdentity = buildTargetIdentityFromInfo(info, eff);
             const registryHost = `gitea.${info.coreNs}.svc:3000`;
             const mirror = await adapter.readK3sMirrorConfig(
                 registryHost,
@@ -1828,7 +2183,7 @@ export function createWizardServer(options = {}) {
                 gatewayPort: Number(eff.values.GATEWAY_PORT || 18787),
                 giteaPort: Number(eff.values.GITEA_REGISTRY_ENTRY_PORT || 18790),
                 lockedEnv: eff.lockedEnv || {},
-                localEntry: maintenance.active ? null : options.initialLocalEntry || null,
+                localEntry: maintenance.active ? null : localEntry,
                 ownListeningPort: getBoundPort() || Number(eff.values.WEB_CLIENT_PORT || 18788),
                 probePort,
             });
@@ -1907,13 +2262,47 @@ export function createWizardServer(options = {}) {
         return liveProbe;
     };
 
-    const writePersistentConfig = async ({ liveInfo, existing, target, mongoProbe, emit, pushWarnings }) => {
-        await adapter.ensureCoreNamespace(liveInfo.project, liveInfo.coreNs);
+    const writePersistentConfig = async ({
+        liveInfo,
+        expectedFileHash,
+        existing,
+        target,
+        mongoProbe,
+        emit,
+        pushWarnings,
+    }) => {
+        let coreNsUid = liveInfo.coreNsUid || "";
+        let coreNsExists = liveInfo.coreNsExists !== false;
+        const ensureCoreForSecretWrite = async () => {
+            if (coreNsExists) return;
+            if (typeof adapter.createCoreNamespaceFromManifest === "function") {
+                const created = await adapter.createCoreNamespaceFromManifest(
+                    liveInfo.project,
+                    liveInfo.coreNs,
+                );
+                coreNsUid = created?.uid || "";
+                coreNsExists = true;
+                emit({
+                    type: "log",
+                    line: `已按正式清单创建核心命名空间 ${liveInfo.coreNs}（UID=${coreNsUid || "未知"}）`,
+                });
+            } else if (typeof adapter.ensureCoreNamespace === "function") {
+                await adapter.ensureCoreNamespace(liveInfo.project, liveInfo.coreNs);
+                coreNsExists = true;
+            }
+        };
+
+        let mongoRv = "";
+        let giteaRv = "";
+        let cleanupBuiltin = false;
         const builtinMongoHost = `mongodb.${liveInfo.coreNs}.svc`;
         const builtinGiteaUrl = `http://gitea.${liveInfo.coreNs}.svc:3000`;
+
         if (target.deployMode === "external-local") {
+            await ensureCoreForSecretWrite();
             const curMongo = await adapter.readSecret(liveInfo.coreNs, "skynet-mongo-config");
             if (curMongo && curMongo.host === builtinMongoHost) {
+                cleanupBuiltin = true;
                 await adapter.applySecret(
                     liveInfo.coreNs,
                     "skynet-mongo-config-builtin-backup",
@@ -1930,6 +2319,7 @@ export function createWizardServer(options = {}) {
             }
             const curGitea = await adapter.readSecret(liveInfo.coreNs, "skynet-gitea-admin");
             if (curGitea && curGitea.url === builtinGiteaUrl) {
+                cleanupBuiltin = true;
                 await adapter.applySecret(
                     liveInfo.coreNs,
                     "skynet-gitea-admin-builtin-backup",
@@ -1941,7 +2331,7 @@ export function createWizardServer(options = {}) {
                     line: "已备份原内置 Gitea Secret（skynet-gitea-admin-builtin-backup）",
                 });
             }
-            await adapter.applySecret(
+            const mongoApplyRes = await adapter.applySecret(
                 liveInfo.coreNs,
                 "skynet-mongo-config",
                 liveInfo.project,
@@ -1955,6 +2345,7 @@ export function createWizardServer(options = {}) {
                     egress_cidrs: target.mongo.egressCidrs.join(","),
                 },
             );
+            mongoRv = mongoApplyRes?.resourceVersion || "";
             const giteaSecretData = {
                 url: target.gitea.url,
                 org: target.gitea.org,
@@ -1965,12 +2356,13 @@ export function createWizardServer(options = {}) {
             if (target.gitea.username) giteaSecretData.username = target.gitea.username;
             if (target.gitea.password) giteaSecretData.password = target.gitea.password;
             if (target.gitea.token) giteaSecretData.token = target.gitea.token;
-            await adapter.applySecret(
+            const giteaApplyRes = await adapter.applySecret(
                 liveInfo.coreNs,
                 "skynet-gitea-admin",
                 liveInfo.project,
                 giteaSecretData,
             );
+            giteaRv = giteaApplyRes?.resourceVersion || "";
             emit({
                 type: "log",
                 line: "已更新 K8s Secret：skynet-mongo-config 与 skynet-gitea-admin",
@@ -1983,6 +2375,7 @@ export function createWizardServer(options = {}) {
                 const syncRes = await adapter.syncGiteaCredsToMongo({
                     project: liveInfo.project,
                     coreNs: liveInfo.coreNs,
+                    coreNsExists,
                     mongo: target.mongo,
                     gitea: target.gitea,
                 });
@@ -1992,7 +2385,7 @@ export function createWizardServer(options = {}) {
                     line: "已同步 platform_settings 外部 Gitea 凭据",
                 });
             }
-        } else {
+        } else if (coreNsExists) {
             const mongoBackup = await adapter.readSecret(
                 liveInfo.coreNs,
                 "skynet-mongo-config-builtin-backup",
@@ -2001,12 +2394,13 @@ export function createWizardServer(options = {}) {
             if (mongoBackup) {
                 const restoredMongo = { ...mongoBackup };
                 delete restoredMongo.was_initialized;
-                await adapter.applySecret(
+                const mongoRes = await adapter.applySecret(
                     liveInfo.coreNs,
                     "skynet-mongo-config",
                     liveInfo.project,
                     restoredMongo,
                 );
+                mongoRv = mongoRes?.resourceVersion || "";
                 emit({
                     type: "log",
                     line: "已从备份恢复内置 MongoDB Secret（skynet-mongo-config）",
@@ -2024,12 +2418,13 @@ export function createWizardServer(options = {}) {
             );
             const curGitea = await adapter.readSecret(liveInfo.coreNs, "skynet-gitea-admin");
             if (giteaBackup) {
-                await adapter.applySecret(
+                const giteaRes = await adapter.applySecret(
                     liveInfo.coreNs,
                     "skynet-gitea-admin",
                     liveInfo.project,
                     giteaBackup,
                 );
+                giteaRv = giteaRes?.resourceVersion || "";
                 emit({
                     type: "log",
                     line: "已从备份恢复内置 Gitea Secret（skynet-gitea-admin）",
@@ -2042,11 +2437,28 @@ export function createWizardServer(options = {}) {
                 });
             }
         }
-        const writtenPath = adapter.writeDeployEnv(target);
+        const boundIdentity = {
+            project: liveInfo.project,
+            coreNs: liveInfo.coreNs,
+            appsNs: liveInfo.appsNs,
+            kubeContext: liveInfo.kubeContext || "",
+            clusterUid: liveInfo.clusterUid || "",
+        };
+        const writtenPath = adapter.writeDeployEnv(target, {
+            boundIdentity,
+            expectedFileHash,
+        });
         emit({
             type: "log",
             line: `已写入部署配置：${path.relative(REPO_ROOT, writtenPath)}`,
         });
+        return {
+            coreNsUid,
+            mongoRv,
+            giteaRv,
+            cleanupBuiltin,
+            clusterUid: liveInfo.clusterUid || "",
+        };
     };
 
     const server = http.createServer(async (req, res) => {
@@ -2168,9 +2580,13 @@ export function createWizardServer(options = {}) {
                     });
                     return;
                 }
+                const statusInfo = cachedStatus?.info || (await adapter.resolveProject());
+                const eff = statusInfo.effective || buildEffectiveFallback(null);
                 let mongo;
                 try {
-                    mongo = validateMongoStepInput(body.mongo ?? body);
+                    mongo = validateMongoStepInput(body.mongo ?? body, {
+                        lockedEnv: eff.lockedEnv,
+                    });
                 } catch (err) {
                     sendJson(res, 400, {
                         ok: false,
@@ -2180,10 +2596,11 @@ export function createWizardServer(options = {}) {
                     return;
                 }
                 const probe = await trackProbe(async () => {
-                    const info = cachedStatus?.info || (await adapter.resolveProject());
+                    const info = await adapter.resolveProject();
                     return adapter.probeMongo({
                         project: info.project,
                         coreNs: info.coreNs,
+                        coreNsExists: info.coreNsExists !== false,
                         mongo,
                         mode: "full",
                     });
@@ -2226,9 +2643,13 @@ export function createWizardServer(options = {}) {
                     });
                     return;
                 }
+                const statusInfo = cachedStatus?.info || (await adapter.resolveProject());
+                const eff = statusInfo.effective || buildEffectiveFallback(null);
                 let gitea;
                 try {
-                    gitea = validateGiteaStepInput(body.gitea ?? body);
+                    gitea = validateGiteaStepInput(body.gitea ?? body, {
+                        lockedEnv: eff.lockedEnv,
+                    });
                 } catch (err) {
                     sendJson(res, 400, {
                         ok: false,
@@ -2267,8 +2688,10 @@ export function createWizardServer(options = {}) {
                 const { info, eff, existing, mirror, targetIdentity, fileHash } = statusEntry;
                 const target = validateSetupInput(body, {
                     lockedEnv: eff.lockedEnv,
+                    fixedWebPort: Number(eff.values.WEB_CLIENT_PORT) || boundPort,
+                    defaultSkipBuild: eff.values.SKIP_BUILD === "1",
                 });
-                const skipBuild = Boolean(body.skipBuild);
+                const skipBuild = target.skipBuild;
                 const runLocalPullSelfTest =
                     target.deployMode === "local" && Boolean(body.runLocalPullSelfTest);
 
@@ -2504,15 +2927,7 @@ export function createWizardServer(options = {}) {
                     const liveInfo = await adapter.resolveProject();
                     const liveEff = liveInfo.effective || buildEffectiveFallback(null);
                     const liveFileHash = liveEff.fileHash ?? "none";
-                    const liveDeployEnvRel = path.relative(REPO_ROOT, adapter.envFilePath);
-                    const liveTargetIdentity = computeTargetIdentity({
-                        project: liveInfo.project,
-                        coreNs: liveInfo.coreNs,
-                        appsNs: liveInfo.appsNs,
-                        kubeContext: liveInfo.kubeContext || "",
-                        deployEnvFile: liveDeployEnvRel,
-                        lockedEnv: liveEff.lockedEnv || {},
-                    });
+                    const liveTargetIdentity = buildTargetIdentityFromInfo(liveInfo, liveEff);
 
                     if (liveTargetIdentity.idHash !== reviewed.targetIdentity.idHash) {
                         reviewedSnapshots.delete(reviewToken);
@@ -2534,8 +2949,10 @@ export function createWizardServer(options = {}) {
 
                     const target = validateSetupInput(body, {
                         lockedEnv: liveEff.lockedEnv,
+                        fixedWebPort: Number(liveEff.values.WEB_CLIENT_PORT) || boundPort,
+                        defaultSkipBuild: liveEff.values.SKIP_BUILD === "1",
                     });
-                    const skipBuild = Boolean(body.skipBuild);
+                    const skipBuild = target.skipBuild;
                     const runLocalPullSelfTest =
                         target.deployMode === "local" && Boolean(body.runLocalPullSelfTest);
 
@@ -2626,6 +3043,7 @@ export function createWizardServer(options = {}) {
                             project: liveInfo.project,
                             coreNs: liveInfo.coreNs,
                             appsNs: liveInfo.appsNs,
+                            kubeContext: liveInfo.kubeContext || "",
                             skipBuild,
                             target,
                             effective: liveEff,
@@ -2668,15 +3086,7 @@ export function createWizardServer(options = {}) {
                             const reInfo = await adapter.resolveProject();
                             const reEff = reInfo.effective || buildEffectiveFallback(null);
                             const reFileHash = reEff.fileHash ?? "none";
-                            const reDeployEnvRel = path.relative(REPO_ROOT, adapter.envFilePath);
-                            const reTargetIdentity = computeTargetIdentity({
-                                project: reInfo.project,
-                                coreNs: reInfo.coreNs,
-                                appsNs: reInfo.appsNs,
-                                kubeContext: reInfo.kubeContext || "",
-                                deployEnvFile: reDeployEnvRel,
-                                lockedEnv: reEff.lockedEnv || {},
-                            });
+                            const reTargetIdentity = buildTargetIdentityFromInfo(reInfo, reEff);
                             if (reTargetIdentity.idHash !== reviewed.targetIdentity.idHash) {
                                 preWriteRejection = {
                                     code: "TARGET_IDENTITY_CHANGED",
@@ -2701,7 +3111,7 @@ export function createWizardServer(options = {}) {
                                 gatewayPort: target.gatewayPort,
                                 giteaPort: target.giteaRegistryEntryPort,
                                 lockedEnv: reEff.lockedEnv || {},
-                                localEntry: maintenance.active ? null : options.initialLocalEntry || null,
+                                localEntry: maintenance.active ? null : resolveEffectiveLocalEntryForExisting(reInfo),
                                 ownListeningPort: boundPort || target.webClientPort,
                                 probePort,
                             });
@@ -2717,7 +3127,11 @@ export function createWizardServer(options = {}) {
                                 return;
                             }
 
-                            const existing = await adapter.inspectExisting(reInfo);
+                            const reLocalEntry = resolveEffectiveLocalEntryForExisting(reInfo);
+                            const existing = await adapter.inspectExisting({
+                                ...reInfo,
+                                localEntry: reLocalEntry,
+                            });
                             pushWarnings(existing.cleanupWarnings);
                             if (cachedStatus) {
                                 cachedStatus = {
@@ -2734,6 +3148,7 @@ export function createWizardServer(options = {}) {
                                 mongoProbe = await adapter.probeMongo({
                                     project: reInfo.project,
                                     coreNs: reInfo.coreNs,
+                                    coreNsExists: reInfo.coreNsExists !== false,
                                     mongo: target.mongo,
                                     mode: "full",
                                 });
@@ -2818,8 +3233,9 @@ export function createWizardServer(options = {}) {
                                 status: "running",
                                 message: "复核通过，正在写入 Secret 与部署配置…",
                             });
-                            await writePersistentConfig({
+                            const writeReceipt = await writePersistentConfig({
                                 liveInfo: reInfo,
+                                expectedFileHash: reviewed.fileHash,
                                 existing,
                                 target,
                                 mongoProbe,
@@ -2839,7 +3255,7 @@ export function createWizardServer(options = {}) {
                                 status: "running",
                                 message: "正在应用核心清单并等待集群服务就绪…",
                             });
-                            sendChildSignal("PROCEED_WRITE");
+                            sendChildSignal(`PROCEED_WRITE ${JSON.stringify(writeReceipt)}`);
                         };
 
                         const performPortHandoff = async () => {
@@ -3278,7 +3694,7 @@ export async function runSetupWizardCli(options = {}) {
 
     let info;
     try {
-        info = await adapter.resolveProject();
+        info = await adapter.resolveProject({ verifyTarget: false });
     } catch (err) {
         writeErr(`部署配置校验失败：${err instanceof Error ? err.message : String(err)}`);
         exitFn(1);
@@ -3294,11 +3710,23 @@ export async function runSetupWizardCli(options = {}) {
         return { exitCode: 1 };
     }
 
+    const deployEnvRel = path.relative(REPO_ROOT, adapter.envFilePath);
+    if (
+        isCustomProjectIdentity(info) &&
+        isDefaultDeployEnvFile(adapter.rawEnvFile || deployEnvRel, adapter.envFilePath)
+    ) {
+        writeErr(
+            `自定义项目（${info.project}）必须指定独立的 DEPLOY_ENV_FILE（例如 DEPLOY_ENV_FILE=server/.deploy-${info.project}.env），禁止覆盖日常默认文件 server/.deploy.env。`,
+        );
+        exitFn(1);
+        return { exitCode: 1 };
+    }
+
     const webPort = Number(eff.values.WEB_CLIENT_PORT);
     const gatewayPort = Number(eff.values.GATEWAY_PORT);
     const giteaPort = Number(eff.values.GITEA_REGISTRY_ENTRY_PORT);
 
-    // 1. 取得同项目本机原子互斥锁（先于任何维护操作或端口监听）
+    // 1. 取得同项目本机原子互斥锁（先于任何集群目标核查、维护操作或端口监听）
     let lockInfo = null;
     try {
         lockInfo = await acquireLock({
@@ -3325,7 +3753,18 @@ export async function runSetupWizardCli(options = {}) {
     };
 
     try {
-        // 2. 终端预检（纯只读：节点限制、集群可读性、项目归属、入口状态、端口占用）
+        // 2. 终端预检（取得项目锁后核实集群目标、命名空间、准入策略、local-entry 真实端口、节点限制与端口占用）
+        try {
+            info = await adapter.resolveProject({ verifyTarget: true });
+        } catch (err) {
+            writeErr(
+                `集群目标与归属预检失败（已停止操作）：${sanitizeDiagnosticText(err instanceof Error ? err.message : String(err))}`,
+            );
+            await safeReleaseLock();
+            exitFn(1);
+            return { exitCode: 1 };
+        }
+
         const pids = await adapter.checkNodePidsLimit();
         if (!pids.ok) {
             writeErr(
@@ -3338,10 +3777,12 @@ export async function runSetupWizardCli(options = {}) {
 
         let localEntry;
         try {
-            localEntry = await adapter.inspectLocalEntry(info.coreNs);
-            // 同时验证 Secret / PVC 读取可达，集群读取失败绝不按空集群放行
-            await adapter.readSecret(info.coreNs, "skynet-mongo-config");
-            await adapter.hasBuiltinMongoPvc(info.coreNs);
+            localEntry = info.localEntry || (await adapter.inspectLocalEntry(info.coreNs));
+            if (info.coreNsExists !== false) {
+                // 同时验证 Secret / PVC 读取可达，集群读取失败绝不按空集群放行
+                await adapter.readSecret(info.coreNs, "skynet-mongo-config");
+                await adapter.hasBuiltinMongoPvc(info.coreNs);
+            }
         } catch (err) {
             writeErr(
                 `读取集群目标（context=${info.kubeContext || "默认"}，core=${info.coreNs}）失败，已中止启动（不按空集群处理）：${sanitizeDiagnosticText(err instanceof Error ? err.message : String(err))}`,
@@ -3510,11 +3951,19 @@ export async function runSetupWizardCli(options = {}) {
                 writeOut("");
                 if (summary.ok && summary.webReady) {
                     writeOut(`部署与正式网页验证通过：${summary.webUrl}`);
-                    if (Array.isArray(summary.portDiff) && summary.portDiff.some((d) => d.key === "WEB_CLIENT_PORT")) {
+                    if (
+                        Array.isArray(summary.portDiff) &&
+                        summary.portDiff.some((d) => d.field === "webClientPort")
+                    ) {
                         writeOut(
                             `提示：正式 Web 端口已变更，请同步更新外网反向代理上游、SSH 端口转发与浏览器书签（新地址：${summary.webUrl}）。`,
                         );
                     }
+                    const cmds = formatLifecycleCommands({ deployEnvFile: deployEnvRel });
+                    writeOut("后续常用管理命令（已绑定当前部署文件）：");
+                    writeOut(`  重启：${cmds.start}`);
+                    writeOut(`  状态：${cmds.status}`);
+                    writeOut(`  停止：${cmds.stop}`);
                     if (summary.firstRun && summary.authStatus === "setup_required") {
                         writeOut("");
                         writeOut(

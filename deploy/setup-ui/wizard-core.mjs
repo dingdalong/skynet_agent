@@ -64,6 +64,9 @@ export function parsePort(raw, label, fallback, sourceLabel = "") {
         if (fallback !== undefined) return fallback;
         throw new Error(`${label} 不能为空${suffix}`);
     }
+    if (typeof raw !== "number" && typeof raw !== "string") {
+        throw new Error(`${label} 必须是 1-65535 的十进制整数${suffix}`);
+    }
     const text = String(raw).trim();
     if (text === "") {
         if (fallback !== undefined && !sourceLabel) return fallback;
@@ -79,81 +82,24 @@ export function parsePort(raw, label, fallback, sourceLabel = "") {
     return num;
 }
 
-export function normalizeProjectName(raw, sourceLabel = "") {
-    const suffix = sourceLabel ? `（来源：${sourceLabel}）` : "";
-    const text = raw === undefined || raw === null ? "skynet-agent" : String(raw);
-    const project = text.replace(/_/g, "-");
-    if (
-        !project ||
-        project.length > 40 ||
-        !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(project)
-    ) {
-        throw new Error(`无效的 K8s 项目前缀：${text || "（空）"}${suffix}`);
-    }
-    return project;
+export function sameCidrSet(a, b) {
+    const left = [...new Set(normalizeIpv4CidrList(a, "CIDR"))].sort();
+    const right = [...new Set(normalizeIpv4CidrList(b, "CIDR"))].sort();
+    return left.length === right.length && left.every((v, i) => v === right[i]);
 }
 
-export function validateDnsLabel(raw, label, sourceLabel = "") {
-    const suffix = sourceLabel ? `（来源：${sourceLabel}）` : "";
-    const text = String(raw ?? "");
-    if (
-        !text ||
-        text.length > 63 ||
-        !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(text)
-    ) {
-        throw new Error(`${label} 无效：${text || "（空）"}${suffix}`);
-    }
-    return text;
+export function shellQuoteArg(value) {
+    const s = String(value ?? "");
+    if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(s)) return s;
+    return `'${s.replace(/'/g, "'\\''")}'`;
 }
 
-export function validateIpv4HostCidr(raw, label = "LOCAL_ENTRY_CIDR", sourceLabel = "") {
-    const suffix = sourceLabel ? `（来源：${sourceLabel}）` : "";
-    const text = String(raw ?? "");
-    const parts = text.split("/");
-    if (parts.length !== 2 || parts[1] !== "32") {
-        throw new Error(`${label} 必须为精确 IPv4 /32（当前=${text || "（空）"}）${suffix}`);
+export function formatDeployEnvPrefix(deployEnvFile) {
+    const rel = String(deployEnvFile ?? "").trim();
+    if (!rel || rel === "server/.deploy.env" || rel === "./server/.deploy.env") {
+        return "";
     }
-    const octets = parts[0].split(".");
-    if (
-        octets.length !== 4 ||
-        octets.some((o) => !/^(0|[1-9][0-9]*)$/.test(o) || Number(o) < 0 || Number(o) > 255)
-    ) {
-        throw new Error(`${label} 必须为精确 IPv4 /32（当前=${text || "（空）"}）${suffix}`);
-    }
-    return text;
-}
-
-export function validatePublicOrigin(raw, sourceLabel = "") {
-    const suffix = sourceLabel ? `（来源：${sourceLabel}）` : "";
-    const text = String(raw ?? "");
-    if (!text.startsWith("https://")) {
-        throw new Error(`PUBLIC_ORIGIN 必须为精确 https://<host>[:<port>] 且不可为回环域名（当前=${text}）${suffix}`);
-    }
-    const auth = text.slice("https://".length);
-    if (!auth || /[\s/?#@*\[\]]/.test(auth) || auth.split(":").length > 2) {
-        throw new Error(`PUBLIC_ORIGIN 必须为精确 https://<host>[:<port>] 且不可为回环域名（当前=${text}）${suffix}`);
-    }
-    let host = auth;
-    if (auth.includes(":")) {
-        const idx = auth.indexOf(":");
-        host = auth.slice(0, idx);
-        const portStr = auth.slice(idx + 1);
-        parsePort(portStr, "PUBLIC_ORIGIN 端口", undefined, sourceLabel);
-    }
-    const labels = host.split(".");
-    if (
-        !host ||
-        host.length > 253 ||
-        !/^[A-Za-z0-9.-]+$/.test(host) ||
-        labels.some((l) => !l || l.length > 63 || l.startsWith("-") || l.endsWith("-"))
-    ) {
-        throw new Error(`PUBLIC_ORIGIN 主机名无效（当前=${text}）${suffix}`);
-    }
-    const lower = host.toLowerCase();
-    if (lower === "localhost" || lower.endsWith(".localhost") || lower === "127.0.0.1") {
-        throw new Error(`PUBLIC_ORIGIN 不能使用本机回环域名（当前=${text}）${suffix}`);
-    }
-    return text;
+    return `DEPLOY_ENV_FILE=${shellQuoteArg(rel)} `;
 }
 
 export function assertDistinctPorts(
@@ -218,7 +164,7 @@ function makeFieldError(field, message) {
     return err;
 }
 
-export function validateMongoStepInput(rawMongo) {
+export function validateMongoStepInput(rawMongo, opts = {}) {
     const m = rawMongo && typeof rawMongo === "object" ? rawMongo : {};
     const mongoHost = String(m.host ?? "").trim();
     if (!mongoHost) throw makeFieldError("mongoHost", "请填写外部 MongoDB 主机地址");
@@ -253,6 +199,30 @@ export function validateMongoStepInput(rawMongo) {
     } catch (err) {
         throw makeFieldError("mongoCidrs", err.message);
     }
+    const lockedEnv = opts?.lockedEnv;
+    if (
+        lockedEnv &&
+        Object.prototype.hasOwnProperty.call(lockedEnv, "MONGO_EGRESS_CIDRS")
+    ) {
+        const lockedRaw = String(lockedEnv.MONGO_EGRESS_CIDRS ?? "").trim();
+        if (!lockedRaw) {
+            throw makeFieldError(
+                "mongoCidrs",
+                "环境变量 MONGO_EGRESS_CIDRS 为空，无法用于外部 MongoDB",
+            );
+        }
+        const lockedNorm = normalizeIpv4CidrList(
+            lockedRaw,
+            "环境变量 MONGO_EGRESS_CIDRS",
+        );
+        if (!sameCidrSet(mongoEgressCidrs, lockedNorm)) {
+            throw makeFieldError(
+                "mongoCidrs",
+                `MongoDB 出网网段（MONGO_EGRESS_CIDRS=${lockedNorm.join(",")}）已由环境变量固定，禁止页面改写`,
+            );
+        }
+        mongoEgressCidrs = lockedNorm;
+    }
     return {
         host: mongoHost,
         port: mongoPort,
@@ -264,7 +234,7 @@ export function validateMongoStepInput(rawMongo) {
     };
 }
 
-export function validateGiteaStepInput(rawGitea) {
+export function validateGiteaStepInput(rawGitea, opts = {}) {
     const g = rawGitea && typeof rawGitea === "object" ? rawGitea : {};
     const giteaUrl = String(g.url ?? "")
         .trim()
@@ -319,6 +289,30 @@ export function validateGiteaStepInput(rawGitea) {
     } catch (err) {
         throw makeFieldError("giteaCidrs", err.message);
     }
+    const lockedEnv = opts?.lockedEnv;
+    if (
+        lockedEnv &&
+        Object.prototype.hasOwnProperty.call(lockedEnv, "GITEA_EGRESS_CIDRS")
+    ) {
+        const lockedRaw = String(lockedEnv.GITEA_EGRESS_CIDRS ?? "").trim();
+        if (!lockedRaw) {
+            throw makeFieldError(
+                "giteaCidrs",
+                "环境变量 GITEA_EGRESS_CIDRS 为空，无法用于外部 Gitea",
+            );
+        }
+        const lockedNorm = normalizeIpv4CidrList(
+            lockedRaw,
+            "环境变量 GITEA_EGRESS_CIDRS",
+        );
+        if (!sameCidrSet(giteaEgressCidrs, lockedNorm)) {
+            throw makeFieldError(
+                "giteaCidrs",
+                `Gitea 出网网段（GITEA_EGRESS_CIDRS=${lockedNorm.join(",")}）已由环境变量固定，禁止页面改写`,
+            );
+        }
+        giteaEgressCidrs = lockedNorm;
+    }
     return {
         url: giteaUrl,
         org: giteaOrg,
@@ -367,10 +361,17 @@ export function computeTargetIdentity({
     coreNs,
     appsNs,
     kubeContext = "",
+    contextExplicit = false,
+    clusterName = "",
+    clusterServer = "",
+    clusterUid = "",
+    coreNsUid = "",
+    appsNsUid = "",
     deployEnvFile = "",
     lockedEnv = {},
 }) {
     const sortedLocked = Object.keys(lockedEnv || {})
+        .filter((k) => k !== "BUILD_PROXY")
         .sort()
         .reduce((acc, k) => {
             acc[k] = String(lockedEnv[k]);
@@ -381,6 +382,12 @@ export function computeTargetIdentity({
         coreNs: String(coreNs ?? ""),
         appsNs: String(appsNs ?? ""),
         kubeContext: String(kubeContext ?? ""),
+        contextExplicit: Boolean(contextExplicit),
+        clusterName: String(clusterName ?? ""),
+        clusterServer: String(clusterServer ?? ""),
+        clusterUid: String(clusterUid ?? ""),
+        coreNsUid: String(coreNsUid ?? ""),
+        appsNsUid: String(appsNsUid ?? ""),
         deployEnvFile: String(deployEnvFile ?? ""),
         lockedEnv: sortedLocked,
     };
@@ -426,9 +433,9 @@ export function computeReviewedStateDigest({ existing, guard, portDiff }) {
 }
 
 /**
- * 校验向导提交的部署配置。
+ * 校验向导提交的部署配置（与预览共用同一套规范化规则；强制校验环境变量固定项、固定 Web 端口及 SKIP_BUILD 类型）。
  * @param {Record<string, any>} raw
- * @param {{ lockedEnv?: Record<string, string> }} [opts]
+ * @param {{ lockedEnv?: Record<string, string>, fixedWebPort?: number, defaultSkipBuild?: boolean }} [opts]
  */
 export function validateSetupInput(raw, opts = {}) {
     if (!raw || typeof raw !== "object") {
@@ -447,7 +454,11 @@ export function validateSetupInput(raw, opts = {}) {
         throw makeFieldError("gatewayPort", err.message);
     }
     try {
-        webClientPort = parsePort(raw.webClientPort, "Web 入口端口", 18788);
+        webClientPort = parsePort(
+            raw.webClientPort,
+            "Web 入口端口",
+            opts?.fixedWebPort ?? 18788,
+        );
     } catch (err) {
         throw makeFieldError("webClientPort", err.message);
     }
@@ -464,6 +475,26 @@ export function validateSetupInput(raw, opts = {}) {
         assertDistinctPorts({ gatewayPort, webClientPort, giteaRegistryEntryPort });
     } catch (err) {
         throw makeFieldError("gatewayPort", err.message);
+    }
+
+    if (
+        Number.isInteger(Number(opts?.fixedWebPort)) &&
+        Number(opts.fixedWebPort) > 0 &&
+        webClientPort !== Number(opts.fixedWebPort)
+    ) {
+        throw makeFieldError(
+            "webClientPort",
+            `Web 入口端口（${opts.fixedWebPort}）已在向导监听前固定，禁止页面改写为 ${webClientPort}`,
+        );
+    }
+
+    let skipBuild;
+    if (raw.skipBuild === undefined) {
+        skipBuild = Boolean(opts?.defaultSkipBuild);
+    } else if (typeof raw.skipBuild === "boolean") {
+        skipBuild = raw.skipBuild;
+    } else {
+        throw makeFieldError("skipBuild", "skipBuild 必须为布尔值");
     }
 
     const lockedEnv = opts?.lockedEnv;
@@ -487,6 +518,15 @@ export function validateSetupInput(raw, opts = {}) {
             "镜像入口端口",
             giteaRegistryEntryPort,
         );
+        if (Object.prototype.hasOwnProperty.call(lockedEnv, "SKIP_BUILD")) {
+            const expectedSkip = String(lockedEnv.SKIP_BUILD) === "1";
+            if (skipBuild !== expectedSkip) {
+                throw makeFieldError(
+                    "skipBuild",
+                    `跳过镜像构建（SKIP_BUILD=${lockedEnv.SKIP_BUILD}）已由环境变量固定，禁止页面改写`,
+                );
+            }
+        }
     }
 
     if (deployMode === "local") {
@@ -495,19 +535,21 @@ export function validateSetupInput(raw, opts = {}) {
             gatewayPort,
             webClientPort,
             giteaRegistryEntryPort,
+            skipBuild,
             mongo: null,
             gitea: null,
         };
     }
 
-    const mongo = validateMongoStepInput(raw.mongo);
-    const gitea = validateGiteaStepInput(raw.gitea);
+    const mongo = validateMongoStepInput(raw.mongo, { lockedEnv });
+    const gitea = validateGiteaStepInput(raw.gitea, { lockedEnv });
 
     return {
         deployMode,
         gatewayPort,
         webClientPort,
         giteaRegistryEntryPort,
+        skipBuild,
         mongo,
         gitea,
     };
@@ -912,85 +954,73 @@ export function evaluateRerunGuard({
 }
 
 /**
- * 计算新旧部署端口差异（与基础设施迁移差异分开展示，单改端口不要求勾选自行迁库）。
+ * 计算新旧部署端口差异（仅基于真实存在的 local-entry 端口，无旧入口绝不编造旧值；单改端口不要求勾选自行迁库）。
  */
 export function computePortDiff(existing, target) {
-    if (!existing || !existing.hasAnyConfig) return [];
+    if (!existing) return [];
+    const oldWeb = existing.localEntryExists === false ? null : existing.webClientPort;
+    const oldGw = existing.localEntryExists === false ? null : existing.gatewayPort;
+    const oldGitea = existing.localEntryExists === false ? null : existing.giteaRegistryEntryPort;
     const diff = [];
     const pushIfDiff = (field, label, oldVal, newVal, hint) => {
+        if (oldVal === null || oldVal === undefined || oldVal === "") return;
         const o = Number(oldVal);
         const n = Number(newVal);
-        if (Number.isInteger(o) && Number.isInteger(n) && o !== n) {
+        if (Number.isInteger(o) && o > 0 && Number.isInteger(n) && n > 0 && o !== n) {
             diff.push({ field, label, oldValue: String(o), newValue: String(n), hint });
         }
     };
     pushIfDiff(
         "webClientPort",
         "Web 入口端口",
-        existing.webClientPort,
+        oldWeb,
         target.webClientPort,
         "变更后需同步更新本机书签、SSH 端口转发及外网反向代理上游端口",
     );
     pushIfDiff(
         "gatewayPort",
         "Gateway 原生直连端口",
-        existing.gatewayPort,
+        oldGw,
         target.gatewayPort,
         "变更后原生客户端需更新连接的 Gateway 端口",
     );
     pushIfDiff(
         "giteaRegistryEntryPort",
         "镜像入口端口",
-        existing.giteaRegistryEntryPort,
+        oldGitea,
         target.giteaRegistryEntryPort,
         "变更后需同步更新 k3s 节点 /etc/rancher/k3s/registries.yaml 镜像转发端口",
     );
     return diff;
 }
 
-export function parseDeployEnvStrict(text, filePath = "server/.deploy.env") {
-    const values = {};
-    const entries = [];
-    const seen = new Set();
-    const lines = String(text ?? "").split(/\r?\n/);
-    for (let idx = 0; idx < lines.length; idx += 1) {
-        const rawLine = lines[idx];
-        const trimmed = rawLine.trim();
-        if (!trimmed || trimmed.startsWith("#")) continue;
-        const eq = rawLine.indexOf("=");
-        if (eq <= 0) {
-            throw new Error(`部署文件 ${filePath} 第 ${idx + 1} 行格式无效（缺少 '='）`);
-        }
-        const key = rawLine.slice(0, eq).trim();
-        const val = rawLine.slice(eq + 1).trim();
-        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
-            throw new Error(`部署文件 ${filePath} 第 ${idx + 1} 行字段名无效：${key}`);
-        }
-        if (seen.has(key)) {
-            throw new Error(`部署文件 ${filePath} 第 ${idx + 1} 行存在重复键：${key}`);
-        }
-        seen.add(key);
-        values[key] = val;
-        entries.push({ key, value: val, line: idx + 1 });
-    }
-    return { values, entries };
-}
+export const SENSITIVE_PASS_THROUGH_KEYS = new Set(["BUILD_PROXY"]);
 
-export function parseDeployEnv(text, filePath = "server/.deploy.env") {
-    return parseDeployEnvStrict(text, filePath).values;
-}
-
-const KNOWN_DEPLOY_KEYS = [
-    "DEPLOY_MODE",
-    "APP_PROJECT",
-    "CORE_NAMESPACE",
-    "APPS_NAMESPACE",
-    "KUBE_CONTEXT",
+export const CHILD_START_PASSTHROUGH_KEYS = [
     "REGISTRY",
     "LOCAL_REGISTRY_PUSH",
-    "GATEWAY_PORT",
-    "WEB_CLIENT_PORT",
-    "GITEA_REGISTRY_ENTRY_PORT",
+    "LOCAL_ENTRY_CIDR",
+    "PUBLIC_ORIGIN",
+    "REAL_IP_HEADER",
+    "AGENT_PUSH_IMAGE",
+    "AGENT_REF",
+    "DNS_RESOLVER",
+    "REGISTRY_EGRESS_CIDRS",
+    "OFFLINE",
+    "BUILD_PROXY",
+    "BASE_IMAGE_MODE",
+    "BASE_IMAGE_REGISTRY",
+    "BASE_IMAGE_TAG",
+    "BASE_IMAGE_PULL_ALWAYS",
+    "ENV_IMAGE_MODE",
+    "ENV_IMAGE_REGISTRY",
+    "ENV_IMAGE_TAG",
+    "ENV_IMAGE_PULL_ALWAYS",
+];
+
+const FILE_PRESERVABLE_DEPLOY_KEYS = new Set([
+    "REGISTRY",
+    "LOCAL_REGISTRY_PUSH",
     "LOCAL_ENTRY_CIDR",
     "PUBLIC_ORIGIN",
     "REAL_IP_HEADER",
@@ -998,197 +1028,118 @@ const KNOWN_DEPLOY_KEYS = [
     "AGENT_PUSH_IMAGE",
     "AGENT_REF",
     "DNS_RESOLVER",
-    "MONGO_EGRESS_CIDRS",
-    "GITEA_EGRESS_CIDRS",
     "REGISTRY_EGRESS_CIDRS",
-];
+    "OFFLINE",
+    "BASE_IMAGE_MODE",
+    "BASE_IMAGE_REGISTRY",
+    "BASE_IMAGE_TAG",
+    "BASE_IMAGE_PULL_ALWAYS",
+    "ENV_IMAGE_MODE",
+    "ENV_IMAGE_REGISTRY",
+    "ENV_IMAGE_TAG",
+    "ENV_IMAGE_PULL_ALWAYS",
+]);
 
 /**
- * 与 server/deploy/deploy-env.sh 保持完全一致的配置优先级与校验规则：
- * 显式环境变量（env） > 启用的部署文件（file） > 默认值（default）。
+ * 解析 server/deploy/deploy-env.sh --resolve 的无损结构化输出（全仓唯一配置解析来源）。
  */
-export function resolveEffectiveDeployConfig({
-    env = {},
-    filePath,
-    fileText = "",
-    fileExists = false,
-} = {}) {
-    const hasEnv = (key) => Object.prototype.hasOwnProperty.call(env, key) && env[key] !== undefined;
-
-    let deployEnvFile = filePath ?? "server/.deploy.env";
-    let deployEnvFileSource = "default";
-    if (filePath === undefined && hasEnv("DEPLOY_ENV_FILE")) {
-        if (String(env.DEPLOY_ENV_FILE) === "") {
-            throw new Error("DEPLOY_ENV_FILE 不能为空（来源：环境变量）");
-        }
-        deployEnvFile = String(env.DEPLOY_ENV_FILE);
-        deployEnvFileSource = "env";
-    }
-
-    let ignoreDeployEnv = false;
-    if (hasEnv("IGNORE_DEPLOY_ENV")) {
-        const rawIgnore = String(env.IGNORE_DEPLOY_ENV);
-        if (rawIgnore !== "0" && rawIgnore !== "1") {
-            throw new Error(`IGNORE_DEPLOY_ENV 仅支持 0 或 1（当前=${rawIgnore}，来源：环境变量）`);
-        }
-        ignoreDeployEnv = rawIgnore === "1";
-    }
-
-    const parsedFile =
-        !ignoreDeployEnv && fileExists
-            ? parseDeployEnvStrict(fileText, deployEnvFile)
-            : { values: {}, entries: [] };
-    const fileValues = parsedFile.values;
-
-    const sources = { DEPLOY_ENV_FILE: deployEnvFileSource };
-    const rawValues = {};
+export function parseDeployEnvResolveOutput(stdout) {
+    const values = {};
+    const sources = {};
+    const isSet = {};
     const lockedEnv = {};
-    for (const key of KNOWN_DEPLOY_KEYS) {
-        if (hasEnv(key)) {
-            sources[key] = "env";
-            rawValues[key] = String(env[key]);
-            lockedEnv[key] = String(env[key]);
-        } else if (Object.prototype.hasOwnProperty.call(fileValues, key)) {
-            sources[key] = "file";
-            rawValues[key] = fileValues[key];
-        } else {
-            sources[key] = "default";
-            rawValues[key] = undefined;
+    const fileValues = {};
+    const fileEntries = [];
+    let fileExists = false;
+
+    for (const rawLine of String(stdout ?? "").split("\n")) {
+        if (!rawLine) continue;
+        const parts = rawLine.split("\t");
+        const kind = parts[0];
+        if (kind === "META") {
+            if (parts[1] === "FILE_EXISTS") {
+                fileExists = parts[2] === "1";
+            }
+        } else if (kind === "VAR") {
+            const key = parts[1];
+            const src = parts[2];
+            const setFlag = parts[3] === "1";
+            const val = parts.slice(4).join("\t");
+            values[key] = val;
+            sources[key] = src;
+            isSet[key] = setFlag;
+            if (src === "env" && key !== "DEPLOY_ENV_FILE" && key !== "IGNORE_DEPLOY_ENV") {
+                lockedEnv[key] = val;
+            }
+        } else if (kind === "FILE") {
+            const key = parts[1];
+            const val = parts.slice(2).join("\t");
+            fileValues[key] = val;
+            fileEntries.push({ key, value: val });
         }
     }
 
-    const srcLabel = (key) => {
-        if (sources[key] === "env") return "环境变量";
-        if (sources[key] === "file") return `部署文件 ${deployEnvFile}`;
-        return "默认值";
-    };
-
-    if (sources.APP_PROJECT !== "default" && rawValues.APP_PROJECT === "") {
-        throw new Error(`APP_PROJECT 不能为空（来源：${srcLabel("APP_PROJECT")}）`);
-    }
-    const project = normalizeProjectName(
-        sources.APP_PROJECT === "default" ? "skynet-agent" : rawValues.APP_PROJECT,
-        srcLabel("APP_PROJECT"),
-    );
-
-    const coreNamespace =
-        sources.CORE_NAMESPACE === "default"
-            ? `${project}-core`
-            : validateDnsLabel(rawValues.CORE_NAMESPACE, "CORE_NAMESPACE", srcLabel("CORE_NAMESPACE"));
-
-    const appsNamespace =
-        sources.APPS_NAMESPACE === "default"
-            ? `${project}-apps`
-            : validateDnsLabel(rawValues.APPS_NAMESPACE, "APPS_NAMESPACE", srcLabel("APPS_NAMESPACE"));
-
-    const deployMode =
-        sources.DEPLOY_MODE === "default" ? "local" : rawValues.DEPLOY_MODE;
-    if (deployMode !== "local" && deployMode !== "external-local") {
-        throw new Error(
-            `不支持的 DEPLOY_MODE：${deployMode || "（空）"}（仅支持 local 或 external-local，来源：${srcLabel("DEPLOY_MODE")}）`,
-        );
-    }
-
-    const gatewayPort =
-        sources.GATEWAY_PORT === "default"
-            ? 18787
-            : parsePort(rawValues.GATEWAY_PORT, "GATEWAY_PORT", undefined, srcLabel("GATEWAY_PORT"));
-    const webClientPort =
-        sources.WEB_CLIENT_PORT === "default"
-            ? 18788
-            : parsePort(rawValues.WEB_CLIENT_PORT, "WEB_CLIENT_PORT", undefined, srcLabel("WEB_CLIENT_PORT"));
-    const giteaRegistryEntryPort =
-        sources.GITEA_REGISTRY_ENTRY_PORT === "default"
-            ? 18790
-            : parsePort(
-                  rawValues.GITEA_REGISTRY_ENTRY_PORT,
-                  "GITEA_REGISTRY_ENTRY_PORT",
-                  undefined,
-                  srcLabel("GITEA_REGISTRY_ENTRY_PORT"),
-              );
-    assertDistinctPorts(
-        { gatewayPort, webClientPort, giteaRegistryEntryPort },
-        {
-            GATEWAY_PORT: srcLabel("GATEWAY_PORT"),
-            WEB_CLIENT_PORT: srcLabel("WEB_CLIENT_PORT"),
-            GITEA_REGISTRY_ENTRY_PORT: srcLabel("GITEA_REGISTRY_ENTRY_PORT"),
-        },
-    );
-
-    const localEntryCidr =
-        sources.LOCAL_ENTRY_CIDR === "default"
-            ? "10.42.0.1/32"
-            : validateIpv4HostCidr(
-                  rawValues.LOCAL_ENTRY_CIDR,
-                  "LOCAL_ENTRY_CIDR",
-                  srcLabel("LOCAL_ENTRY_CIDR"),
-              );
-
-    const publicOrigin =
-        sources.PUBLIC_ORIGIN === "default" ? "" : rawValues.PUBLIC_ORIGIN;
-    const realIpHeader =
-        sources.REAL_IP_HEADER === "default" ? "X-Forwarded-For" : rawValues.REAL_IP_HEADER;
-    if (publicOrigin !== "") {
-        validatePublicOrigin(publicOrigin, srcLabel("PUBLIC_ORIGIN"));
-        if (realIpHeader !== "X-Forwarded-For" && realIpHeader !== "CF-Connecting-IP") {
-            throw new Error(
-                `REAL_IP_HEADER 仅支持 X-Forwarded-For 或 CF-Connecting-IP（当前=${realIpHeader || "（空）"}，来源：${srcLabel("REAL_IP_HEADER")}）`,
-            );
-        }
-    } else if (
-        sources.REAL_IP_HEADER !== "default" &&
-        realIpHeader !== "X-Forwarded-For" &&
-        realIpHeader !== "CF-Connecting-IP"
-    ) {
-        throw new Error(
-            `REAL_IP_HEADER 仅支持 X-Forwarded-For 或 CF-Connecting-IP（当前=${realIpHeader || "（空）"}，来源：${srcLabel("REAL_IP_HEADER")}）`,
-        );
-    }
-
-    const skipBuildRaw = sources.SKIP_BUILD === "default" ? "0" : rawValues.SKIP_BUILD;
-    if (skipBuildRaw !== "0" && skipBuildRaw !== "1") {
-        throw new Error(
-            `SKIP_BUILD 仅支持 0 或 1（当前=${skipBuildRaw || "（空）"}，来源：${srcLabel("SKIP_BUILD")}）`,
-        );
-    }
-
-    const values = {
-        DEPLOY_ENV_FILE: deployEnvFile,
-        DEPLOY_MODE: deployMode,
-        APP_PROJECT: project,
-        CORE_NAMESPACE: coreNamespace,
-        APPS_NAMESPACE: appsNamespace,
-        KUBE_CONTEXT: rawValues.KUBE_CONTEXT ?? "",
-        REGISTRY: rawValues.REGISTRY || "registry.skynet-registry.svc:15000",
-        LOCAL_REGISTRY_PUSH: rawValues.LOCAL_REGISTRY_PUSH || "127.0.0.1:15000",
-        GATEWAY_PORT: String(gatewayPort),
-        WEB_CLIENT_PORT: String(webClientPort),
-        GITEA_REGISTRY_ENTRY_PORT: String(giteaRegistryEntryPort),
-        LOCAL_ENTRY_CIDR: localEntryCidr,
-        PUBLIC_ORIGIN: publicOrigin,
-        REAL_IP_HEADER: realIpHeader,
-        SKIP_BUILD: skipBuildRaw,
-        MONGO_EGRESS_CIDRS: rawValues.MONGO_EGRESS_CIDRS ?? "",
-        GITEA_EGRESS_CIDRS: rawValues.GITEA_EGRESS_CIDRS ?? "",
-    };
-
-    // 将数值化后的有效端口和规范项目同步进 lockedEnv，确保页面锁定校验与规范值一致。
-    if (sources.DEPLOY_MODE === "env") lockedEnv.DEPLOY_MODE = deployMode;
-    if (sources.GATEWAY_PORT === "env") lockedEnv.GATEWAY_PORT = String(gatewayPort);
-    if (sources.WEB_CLIENT_PORT === "env") lockedEnv.WEB_CLIENT_PORT = String(webClientPort);
-    if (sources.GITEA_REGISTRY_ENTRY_PORT === "env") {
-        lockedEnv.GITEA_REGISTRY_ENTRY_PORT = String(giteaRegistryEntryPort);
+    if (!values.APP_PROJECT || !values.DEPLOY_MODE) {
+        throw new Error("解析 deploy-env.sh --resolve 输出失败：缺少核心部署字段");
     }
 
     return {
-        deployEnvFile,
-        ignoreDeployEnv,
+        deployEnvFile: values.DEPLOY_ENV_FILE || "server/.deploy.env",
+        ignoreDeployEnv: values.IGNORE_DEPLOY_ENV === "1",
+        fileExists,
         values,
         sources,
+        isSet,
         lockedEnv,
         fileValues,
-        fileEntries: parsedFile.entries,
-        ports: { gatewayPort, webClientPort, giteaRegistryEntryPort },
+        fileEntries,
+        ports: {
+            gatewayPort: Number(values.GATEWAY_PORT),
+            webClientPort: Number(values.WEB_CLIENT_PORT),
+            giteaRegistryEntryPort: Number(values.GITEA_REGISTRY_ENTRY_PORT),
+        },
+    };
+}
+
+/**
+ * 解析 server/deploy/deploy-target.sh --inspect 的结构化输出。
+ */
+export function parseDeployTargetInspectOutput(stdout) {
+    const map = {};
+    for (const rawLine of String(stdout ?? "").split("\n")) {
+        if (!rawLine) continue;
+        const tab = rawLine.indexOf("\t");
+        if (tab === -1) continue;
+        map[rawLine.slice(0, tab)] = rawLine.slice(tab + 1);
+    }
+    const toPort = (v) => {
+        const n = Number(v);
+        return Number.isInteger(n) && n > 0 ? n : null;
+    };
+    const entryExists = map.ENTRY_EXISTS === "1";
+    return {
+        kubeContext: map.RESOLVED_CONTEXT || "",
+        contextExplicit: map.CONTEXT_EXPLICIT === "1",
+        clusterName: map.CLUSTER_NAME || "",
+        clusterServer: map.CLUSTER_SERVER || "",
+        clusterUid: map.CLUSTER_UID || "",
+        coreNsExists: map.CORE_NS_EXISTS === "1",
+        coreNsUid: map.CORE_NS_UID || "",
+        appsNsExists: map.APPS_NS_EXISTS === "1",
+        appsNsUid: map.APPS_NS_UID || "",
+        policiesState: map.POLICIES_STATE || "absent",
+        localEntry: {
+            exists: entryExists,
+            uid: map.ENTRY_UID || "",
+            resourceVersion: map.ENTRY_RV || "",
+            projectLabel: map.ENTRY_PROJECT_LABEL || "",
+            replicas: entryExists ? Number(map.ENTRY_REPLICAS || 0) : 0,
+            readyReplicas: entryExists ? Number(map.ENTRY_READY_REPLICAS || 0) : 0,
+            webPort: entryExists ? toPort(map.ENTRY_WEB_PORT) : null,
+            gatewayPort: entryExists ? toPort(map.ENTRY_GATEWAY_PORT) : null,
+            giteaPort: entryExists ? toPort(map.ENTRY_GITEA_PORT) : null,
+            cmResourceVersion: map.ENTRY_CM_RV || "",
+        },
     };
 }
 
@@ -1199,6 +1150,11 @@ export const PRESERVED_EXTERNAL_ENV_KEYS = [
 ];
 
 const WIZARD_MANAGED_DEPLOY_KEYS = new Set([
+    "APP_PROJECT",
+    "CORE_NAMESPACE",
+    "APPS_NAMESPACE",
+    "KUBE_CONTEXT",
+    "DEPLOY_CLUSTER_UID",
     "DEPLOY_MODE",
     "GATEWAY_PORT",
     "WEB_CLIENT_PORT",
@@ -1208,22 +1164,36 @@ const WIZARD_MANAGED_DEPLOY_KEYS = new Set([
 ]);
 
 function isSensitiveEnvKey(key) {
-    return /(SECRET|PASSWORD|PASSWD|TOKEN|API_KEY|PRIVATE_KEY|_KEY$)/i.test(key);
+    return (
+        SENSITIVE_PASS_THROUGH_KEYS.has(key) ||
+        /(SECRET|PASSWORD|PASSWD|TOKEN|API_KEY|PRIVATE_KEY|_KEY$|PROXY)/i.test(key)
+    );
 }
 
 /**
- * 渲染部署配置文件（仅更新向导负责的非机密字段，按模式清理失效专属字段，
- * 保留文件中已有的项目、命名空间、上下文、镜像仓、外网配置及其他未托管非机密项，
- * 绝不落盘密码、令牌或机密键，也绝不把进程环境整体写回）。
+ * 渲染部署配置文件：
+ * - 固定写入目标身份（APP_PROJECT / CORE_NAMESPACE / APPS_NAMESPACE / KUBE_CONTEXT / DEPLOY_CLUSTER_UID）
+ *   与向导确认的模式、三端口及外部模式出网网段；
+ * - 仅保留原部署文件中白名单内的未托管非机密项（如外网、镜像仓、SKIP_BUILD、OFFLINE、环境镜像模式等）；
+ * - 绝不写入未知键、密码、令牌、代理等敏感值，也不把进程环境整体写回。
  */
-export function renderDeployEnv(target, preservedEnv = {}) {
+export function renderDeployEnv(target, preservedEnv = {}, boundIdentity = null) {
     const lines = [
         "# 由 ./server/setup-ui.sh 自动生成（请勿提交至 Git；机密凭据仅存入 K8s Secret）",
+    ];
+    if (boundIdentity && typeof boundIdentity === "object") {
+        if (boundIdentity.project) lines.push(`APP_PROJECT=${boundIdentity.project}`);
+        if (boundIdentity.coreNs) lines.push(`CORE_NAMESPACE=${boundIdentity.coreNs}`);
+        if (boundIdentity.appsNs) lines.push(`APPS_NAMESPACE=${boundIdentity.appsNs}`);
+        if (boundIdentity.kubeContext) lines.push(`KUBE_CONTEXT=${boundIdentity.kubeContext}`);
+        if (boundIdentity.clusterUid) lines.push(`DEPLOY_CLUSTER_UID=${boundIdentity.clusterUid}`);
+    }
+    lines.push(
         `DEPLOY_MODE=${target.deployMode}`,
         `GATEWAY_PORT=${target.gatewayPort}`,
         `WEB_CLIENT_PORT=${target.webClientPort}`,
         `GITEA_REGISTRY_ENTRY_PORT=${target.giteaRegistryEntryPort}`,
-    ];
+    );
     if (target.deployMode === "external-local") {
         lines.push(`MONGO_EGRESS_CIDRS=${target.mongo.egressCidrs.join(",")}`);
         lines.push(`GITEA_EGRESS_CIDRS=${target.gitea.egressCidrs.join(",")}`);
@@ -1237,11 +1207,11 @@ export function renderDeployEnv(target, preservedEnv = {}) {
     for (const item of entries) {
         if (!item || typeof item.key !== "string") continue;
         const key = item.key.trim();
-        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+        if (!FILE_PRESERVABLE_DEPLOY_KEYS.has(key)) continue;
         if (seen.has(key) || isSensitiveEnvKey(key)) continue;
         if (typeof item.value !== "string") continue;
         const value = item.value.trim();
-        if (value && !/[\r\n]/.test(value)) {
+        if (value && !/[\t\r\n]/.test(value)) {
             seen.add(key);
             lines.push(`${key}=${value}`);
         }

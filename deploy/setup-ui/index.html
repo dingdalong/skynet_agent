@@ -918,23 +918,41 @@
         $("optExternal").classList.toggle("disabled", modeLocked);
         $("modeEnvBadge").hidden = !modeLocked;
 
+        const skipBuildLocked = locked.has("SKIP_BUILD");
+        $("skipBuild").disabled = skipBuildLocked;
+        const mongoCidrsLocked = locked.has("MONGO_EGRESS_CIDRS");
+        $("mongoCidrs").disabled = mongoCidrsLocked;
+        const giteaCidrsLocked = locked.has("GITEA_EGRESS_CIDRS");
+        $("giteaCidrs").disabled = giteaCidrsLocked;
+
         if (!preserveUserInputs) {
           updateModeUI(eff.deployMode || ex.deployMode || "local");
-          $("webClientPort").value = eff.webClientPort || ex.webClientPort || 18788;
-          $("gatewayPort").value = eff.gatewayPort || ex.gatewayPort || 18787;
-          $("giteaRegistryEntryPort").value = eff.giteaRegistryEntryPort || ex.giteaRegistryEntryPort || 18790;
+          $("webClientPort").value = eff.webClientPort || 18788;
+          $("gatewayPort").value = eff.gatewayPort || 18787;
+          $("giteaRegistryEntryPort").value = eff.giteaRegistryEntryPort || 18790;
+          $("skipBuild").checked = Boolean(eff.skipBuild);
+          if (eff.mongoEgressCidrs) {
+            $("mongoCidrs").value = eff.mongoEgressCidrs;
+          }
+          if (eff.giteaEgressCidrs) {
+            $("giteaCidrs").value = eff.giteaEgressCidrs;
+          }
           if (ex.mongo && (eff.deployMode === "external-local" || ex.deployMode === "external-local")) {
             $("mongoHost").value = ex.mongo.host || "";
             $("mongoPort").value = ex.mongo.port || 27017;
             $("mongoAuthdb").value = ex.mongo.authdb || "admin";
             $("mongoName").value = ex.mongo.name || "skynet_agent";
-            $("mongoCidrs").value = (ex.mongo.egressCidrs || []).join(",");
+            if (!mongoCidrsLocked && !eff.mongoEgressCidrs) {
+              $("mongoCidrs").value = (ex.mongo.egressCidrs || []).join(",");
+            }
           }
           if (ex.gitea && (eff.deployMode === "external-local" || ex.deployMode === "external-local")) {
             $("giteaUrl").value = ex.gitea.url || "";
             $("giteaOrg").value = ex.gitea.org || "skynet-apps";
             $("giteaReg").value = ex.gitea.registryHost || "";
-            $("giteaCidrs").value = (ex.gitea.egressCidrs || []).join(",");
+            if (!giteaCidrsLocked && !eff.giteaEgressCidrs) {
+              $("giteaCidrs").value = (ex.gitea.egressCidrs || []).join(",");
+            }
             $("allowInsecureHttp").checked = Boolean(ex.gitea.insecure);
             state.giteaRegManual = Boolean(ex.gitea.registryHost);
           }
@@ -1119,6 +1137,9 @@
         let summaryRows =
           "<tr><th>目标项目</th><td><code>" + esc(data.targetIdentity?.project) + "</code>（<code>" +
           esc(data.targetIdentity?.coreNs) + "</code> / <code>" + esc(data.targetIdentity?.appsNs) + "</code>）</td></tr>" +
+          "<tr><th>集群与配置</th><td>上下文 <code>" + esc(data.targetIdentity?.kubeContext || "默认") + "</code>" +
+          (data.targetIdentity?.clusterName ? " · 集群 <code>" + esc(data.targetIdentity.clusterName) + "</code>" : "") +
+          " · 文件 <code>" + esc(data.targetIdentity?.deployEnvFile || "") + "</code></td></tr>" +
           "<tr><th>安装方式</th><td>" + esc(modeText) + "</td></tr>" +
           "<tr><th>正式访问网址</th><td><code>" + esc(data.webUrl) + "</code></td></tr>" +
           "<tr><th>生效端口</th><td>Web <code>" + esc(t.webClientPort) + "</code> · Gateway <code>" + esc(t.gatewayPort) +
@@ -1241,7 +1262,7 @@
 
       function renderActionableWarnings(ev) {
         const parts = [];
-        if (Array.isArray(ev.portDiff) && ev.portDiff.some((d) => d.key === "WEB_CLIENT_PORT")) {
+        if (Array.isArray(ev.portDiff) && ev.portDiff.some((d) => d.field === "webClientPort")) {
           parts.push(
             '<div class="banner info"><strong>正式 Web 端口已变更：</strong>请同步更新外网反向代理上游、SSH 端口转发及浏览器书签（新地址 <code>' +
             esc(ev.webUrl) + "</code>）。</div>"
