@@ -6,6 +6,7 @@ local error_code = require("error_code")
 local handler = require("agent.handler")
 local Provider = require("agent.model_provider")
 local KernelRegistry = require("agent.kernel.registry")
+local CliAuth = require("agent.cli_auth")
 local config = require("etc.cfg").agent
 
 local SNAPSHOT_FRAME_BUDGET = 192 * 1024
@@ -57,6 +58,8 @@ function App:ctor(identity, router, templates, tool_registry, skill_registry)
     self.sessions = {}
     self.session_order = {}
     self.prompt_templates = templates
+    self.cli_auth_status = CliAuth.default_status()
+    self.cli_auth_state = CliAuth.new_runtime_state()
     self.closed = false
 end
 
@@ -406,6 +409,7 @@ function App:rollback_workspace(args)
 end
 
 function App:close()
+    pcall(CliAuth.close, self)
     if next(self.active_streams) then
         require("agent.files_http").abort_all_streams(nil, self)
     end

@@ -20,6 +20,7 @@ Database.commands = setmetatable({
     search_history = true,
     inc_usage = true,
     query_usage = true,
+    clear_field_if = true,
 }, { __index = Base.commands })
 
 local CURSOR_GUARD_MT = {
@@ -77,7 +78,7 @@ function Database:init()
     self:ensure_indexes("history", {
         { keys = { { "user_id", 1 }, { "session_id", 1 }, { "_id", 1 } }, name = "user_session_id" },
         { keys = { { "user_id", 1 }, { "session_id", 1 }, { "seq", 1 } }, name = "user_session_seq" },
-        { keys = { { "user_id", 1 }, { "created_at", -1 } }, name = "user_created_at_desc" },
+        { keys = { { "user_id", 1 }, { "created_at", -1 } },              name = "user_created_at_desc" },
         {
             keys = { { "user_id", 1 }, { "session_id", 1 }, { "seq", 1 }, { "rewind_to", 1 } },
             name = "user_session_rewind_seq",
@@ -90,8 +91,47 @@ function Database:init()
     })
     self:ensure_collection(self.db, "usage_daily")
     self:ensure_indexes("usage_daily", {
-        { keys = { { "date", 1 }, { "user_id", 1 } }, name = "date_user_id" },
+        { keys = { { "date", 1 }, { "user_id", 1 } },  name = "date_user_id" },
         { keys = { { "user_id", 1 }, { "date", -1 } }, name = "user_date_desc" },
+    })
+end
+
+---按条件使用 MongoDB `$unset` 彻底删除指定字段（并可选同时 `$set` 其他字段），`upsert = false, multi = false`。
+---用于按 `exec_id` 条件清零 `codex.active_exec` 等需要真删字段而非置空的场景。
+---@param _ base.CommandContext
+---@param collection string
+---@param filter table
+---@param unset_fields table
+---@param set_fields table?
+---@return integer matched
+---@return integer? modified
+function Database:clear_field_if(_, collection, filter, unset_fields, set_fields)
+    assert(type(collection) == "string" and collection ~= "", "集合名必须是非空字符串")
+    assert(type(filter) == "table" and next(filter) ~= nil, "clear_field_if 过滤条件必须是非空 table")
+    assert(type(unset_fields) == "table" and next(unset_fields) ~= nil, "clear_field_if 待清除字段必须是非空 table")
+    local unset_doc = {}
+    for key, value in pairs(unset_fields) do
+        if type(key) == "number" then
+            assert(type(value) == "string" and value ~= "", "clear_field_if 字段名必须是非空字符串")
+            unset_doc[value] = ""
+        else
+            assert(type(key) == "string" and key ~= "", "clear_field_if 字段名必须是非空字符串")
+            unset_doc[key] = ""
+        end
+    end
+    assert(next(unset_doc) ~= nil, "clear_field_if 缺少有效的待清除字段")
+    local update_doc = { ["$unset"] = unset_doc }
+    if set_fields ~= nil then
+        assert(type(set_fields) == "table", "clear_field_if set_fields 必须是 table")
+        if next(set_fields) ~= nil then
+            update_doc["$set"] = set_fields
+        end
+    end
+    return self:write("update", collection, "updates", {
+        q = filter,
+        u = update_doc,
+        upsert = false,
+        multi = false,
     })
 end
 

@@ -313,4 +313,32 @@ function REQUEST:AgentCustomSkillDeleteReq(args)
     }
 end
 
+function REQUEST:AgentCliAuthStatusReq()
+    return require("agent.cli_auth").status(self)
+end
+
+function REQUEST:AgentCliAuthStartReq(args)
+    return require("agent.cli_auth").start(self, args)
+end
+
+function REQUEST:AgentCliAuthSubmitCodeReq(args)
+    return require("agent.cli_auth").submit_code(self, args)
+end
+
+function REQUEST:AgentCliAuthCancelReq(args)
+    return require("agent.cli_auth").cancel(self, args)
+end
+
+function REQUEST:AgentCliAuthRefreshReq(args)
+    return require("agent.cli_auth").refresh(self, args)
+end
+
+function REQUEST:AgentCliAuthLogoutReq(args)
+    return require("agent.cli_auth").logout(self, args)
+end
+
+function REQUEST:AgentCliAuthRecoverLockReq(args)
+    return require("agent.cli_auth").recover_lock(self, args)
+end
+
 return { REQUEST = REQUEST }

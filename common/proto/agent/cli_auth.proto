@@ -1,0 +1,136 @@
+syntax = "proto3";
+
+package skynet.agent.v1;
+
+import "common.proto";
+
+message CliAuthActiveExec {
+  string exec_id = 1;
+  // "starting" | "running" | "unconfirmed"
+  string state = 2;
+  string template_name = 3;
+  string lease_key = 4;
+  string pod_name = 5;
+  string pod_uid = 6;
+  uint64 started_at = 7;
+}
+
+message CliAuthModelInfo {
+  string id = 1;
+  string name = 2;
+  repeated string reasoning_efforts = 3;
+  bool image_input = 4;
+  uint32 context_window = 5;
+}
+
+message CliAuthKernelStatus {
+  // "agy" | "codex"
+  string kernel_type = 1;
+  bool authorized = 2;
+  // "" | "oauth" | "api_key" | "adc"
+  string auth_mode = 3;
+  string account_label = 4;
+  // "unauthorized" | "authorized" | "expired" | "pending_login" |
+  // "locked_unconfirmed"
+  string status = 5;
+  string message = 6;
+  uint64 updated_at = 7;
+  repeated CliAuthModelInfo models = 8;
+  string default_model_id = 9;
+  bool busy = 10;
+  CliAuthActiveExec active_exec = 11;
+  string quota_summary = 12;
+}
+
+message AgentCliAuthStatusReq {}
+
+message AgentCliAuthStatusRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  repeated CliAuthKernelStatus kernels = 3;
+}
+
+message AgentCliAuthStartReq {
+  // "agy" | "codex"
+  string kernel_type = 1;
+  // "oauth" | "api_key" | "adc"
+  string auth_mode = 2;
+  string api_key = 3;
+  string adc_json = 4;
+}
+
+message AgentCliAuthStartRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  string flow_id = 3;
+  string verification_url = 4;
+  string user_code = 5;
+  bool needs_callback_code = 6;
+  CliAuthKernelStatus status = 7;
+}
+
+message AgentCliAuthSubmitCodeReq {
+  string kernel_type = 1;
+  string flow_id = 2;
+  string code = 3;
+}
+
+message AgentCliAuthSubmitCodeRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  CliAuthKernelStatus status = 3;
+}
+
+message AgentCliAuthCancelReq {
+  string kernel_type = 1;
+  string flow_id = 2;
+}
+
+message AgentCliAuthCancelRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  CliAuthKernelStatus status = 3;
+}
+
+message AgentCliAuthRefreshReq {
+  string kernel_type = 1;
+}
+
+message AgentCliAuthRefreshRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  CliAuthKernelStatus status = 3;
+}
+
+message AgentCliAuthLogoutReq {
+  string kernel_type = 1;
+}
+
+message AgentCliAuthLogoutRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  CliAuthKernelStatus status = 3;
+}
+
+message AgentCliAuthRecoverLockReq {
+  string kernel_type = 1;
+}
+
+message AgentCliAuthRecoverLockRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  // "cleared" | "confirmed_destroyed" | "unconfirmed" | "busy"
+  string state = 3;
+  CliAuthKernelStatus status = 4;
+}
+
+message AgentCliAuthUpdatedNtf {
+  CliAuthKernelStatus status = 1;
+  string flow_id = 2;
+  // "" | "pending" | "completed" | "failed" | "cancelled"
+  string flow_state = 3;
+  string verification_url = 4;
+  string user_code = 5;
+  bool needs_callback_code = 6;
+  string message = 7;
+}

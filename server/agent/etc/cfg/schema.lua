@@ -83,6 +83,12 @@ function Schema.validate(config, loader)
     loader.integer_field(llm.paid_failure_threshold_ms, "agent.llm.paid_failure_threshold_ms", 1000, 600000)
     loader.integer_field(llm.paid_max_retries, "agent.llm.paid_max_retries", 0, 2)
     loader.integer_field(llm.retry_max_elapsed_ms, "agent.llm.retry_max_elapsed_ms", 0, 86400000)
+    local cli = loader.table_field(agent.cli, "agent.cli")
+    loader.integer_field(cli.turn_timeout_ms, "agent.cli.turn_timeout_ms", 10000, 1800000)
+    loader.integer_field(cli.auth_timeout_ms, "agent.cli.auth_timeout_ms", 10000, 1800000)
+    loader.integer_field(cli.agy_max_concurrent, "agent.cli.agy_max_concurrent", 1, 32)
+    loader.integer_field(cli.codex_oauth_max_concurrent, "agent.cli.codex_oauth_max_concurrent", 1, 1)
+    loader.integer_field(cli.codex_apikey_max_concurrent, "agent.cli.codex_apikey_max_concurrent", 1, 32)
 end
 
 return Schema

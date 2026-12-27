@@ -50,6 +50,13 @@ defaults.agent = {
         paid_max_retries = 1,
         retry_max_elapsed_ms = 0,
     },
+    cli = {
+        turn_timeout_ms = 600000,
+        auth_timeout_ms = 900000,
+        agy_max_concurrent = 4,
+        codex_oauth_max_concurrent = 1,
+        codex_apikey_max_concurrent = 4,
+    },
 }
 
 return defaults

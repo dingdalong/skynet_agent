@@ -1122,6 +1122,158 @@ function Store.settings(app, key, fields)
     assert(database("store_fields", "settings", filter, fields) == 1, "设置写入未确认")
 end
 
+local CLI_AUTH_KERNELS = { agy = true, codex = true }
+local CLI_AUTH_MUTABLE_FIELDS = {
+    "authorized",
+    "auth_mode",
+    "account_label",
+    "status",
+    "message",
+    "updated_at",
+    "models",
+    "default_model_id",
+    "quota_summary",
+}
+
+local function cli_auth_doc_id(user_id)
+    assert(type(user_id) == "string" and user_id ~= "", "缺少用户标识")
+    return user_id .. "/cli_auth_status"
+end
+
+local function ensure_cli_auth_doc(user_id)
+    local doc_id = cli_auth_doc_id(user_id)
+    local filter = { _id = doc_id, user_id = user_id, schema_version = 1 }
+    assert(database("store_fields", "settings", filter, { schema_version = 1 }) == 1, "CLI 授权记录初始化未确认")
+    return doc_id
+end
+
+---读取当前用户的持久化 CLI 授权文档（绝不跨用户，不启动任何沙盒）。
+---@param app agent.App
+---@return table?
+function Store.get_cli_auth_doc(app)
+    local user = app.identity.user_id
+    local doc = database("find_one", "settings", {
+        _id = cli_auth_doc_id(user),
+        user_id = user,
+    })
+    if type(doc) == "table" and doc.user_id == user and doc.schema_version == 1 then
+        return doc
+    end
+    return nil
+end
+
+---按点路径更新单个外部内核的非锁状态字段（绝不覆写 `codex.active_exec`）。
+---@param app agent.App
+---@param kernel_type "agy"|"codex"
+---@param fields table
+function Store.save_cli_auth_kernel(app, kernel_type, fields)
+    assert(CLI_AUTH_KERNELS[kernel_type], "不支持的外部内核类型")
+    assert(type(fields) == "table", "无效的 CLI 授权状态")
+    local user = app.identity.user_id
+    local doc_id = ensure_cli_auth_doc(user)
+    local set_fields = {}
+    for _, key in ipairs(CLI_AUTH_MUTABLE_FIELDS) do
+        if fields[key] ~= nil then
+            set_fields[kernel_type .. "." .. key] = fields[key]
+        end
+    end
+    assert(next(set_fields) ~= nil, "CLI 授权状态缺少可写入字段")
+    local matched = database("update_fields", "settings", {
+        _id = doc_id,
+        user_id = user,
+    }, set_fields)
+    assert(matched == 1, "CLI 授权状态写入未确认")
+end
+
+---仅在 `codex.active_exec` 不存在时原子预写 `starting` 锁（单次 RPC + 读后核实，绝不误覆盖他人锁）。
+---@param app agent.App
+---@param active_exec table
+---@return boolean acquired
+function Store.set_codex_active_exec_if_absent(app, active_exec)
+    assert(type(active_exec) == "table" and type(active_exec.exec_id) == "string" and active_exec.exec_id ~= "",
+        "active_exec 缺少 exec_id")
+    assert(active_exec.state == "starting", "预写 active_exec 状态必须为 starting")
+    local user = app.identity.user_id
+    local doc_id = ensure_cli_auth_doc(user)
+    local filter = {
+        _id = doc_id,
+        user_id = user,
+        ["codex.active_exec"] = { ["$exists"] = false },
+    }
+    local code, matched = rpc.call_timeout(attempt_ticks, ".database", "update_fields", "settings", filter, {
+        ["codex.active_exec"] = active_exec,
+    })
+    if code == error_code.succ then
+        return matched == 1
+    end
+    -- 超时后回读核实真实落库结果，避免盲目重试掩盖已写入事实。
+    local current = Store.get_cli_auth_doc(app)
+    local existing = current and type(current.codex) == "table" and current.codex.active_exec or nil
+    if type(existing) == "table" and existing.exec_id == active_exec.exec_id then
+        return true
+    end
+    if type(existing) == "table" then
+        return false
+    end
+    error(Run.error("db_unconfirmed", "预写 Codex 执行锁未确认"), 0)
+end
+
+---仅在 `codex.active_exec.exec_id` 匹配时更新锁状态/Pod 坐标。
+---@param app agent.App
+---@param exec_id string
+---@param fields table
+---@return boolean updated
+function Store.update_codex_active_exec_if(app, exec_id, fields)
+    assert(type(exec_id) == "string" and exec_id ~= "", "缺少 exec_id")
+    assert(type(fields) == "table" and next(fields) ~= nil, "缺少更新字段")
+    local user = app.identity.user_id
+    local doc_id = cli_auth_doc_id(user)
+    local set_fields = {}
+    for key, value in pairs(fields) do
+        set_fields["codex.active_exec." .. key] = value
+    end
+    local matched = database("update_fields", "settings", {
+        _id = doc_id,
+        user_id = user,
+        ["codex.active_exec.exec_id"] = exec_id,
+    }, set_fields)
+    return matched == 1
+end
+
+---仅在 `codex.active_exec.exec_id` 匹配时通过 MongoDB `$unset` 彻底删除该字段（绝不传 nil 给 $set）。
+---@param app agent.App
+---@param exec_id string
+---@return boolean cleared
+function Store.clear_codex_active_exec_if(app, exec_id)
+    assert(type(exec_id) == "string" and exec_id ~= "", "缺少 exec_id")
+    local user = app.identity.user_id
+    local doc_id = cli_auth_doc_id(user)
+    local filter = {
+        _id = doc_id,
+        user_id = user,
+        ["codex.active_exec.exec_id"] = exec_id,
+    }
+    local code, matched = rpc.call_timeout(attempt_ticks, ".database", "clear_field_if", "settings", filter, {
+        ["codex.active_exec"] = "",
+    })
+    if code == error_code.succ then
+        return matched == 1
+    end
+    -- 超时后回读核实：若字段已删除直接视作成功；若仍属于同一 exec_id 则安全补清一次。
+    local current = Store.get_cli_auth_doc(app)
+    local existing = current and type(current.codex) == "table" and current.codex.active_exec or nil
+    if existing == nil then
+        return true
+    end
+    if type(existing) ~= "table" or existing.exec_id ~= exec_id then
+        return false
+    end
+    local retry_matched = database("clear_field_if", "settings", filter, {
+        ["codex.active_exec"] = "",
+    })
+    return retry_matched == 1
+end
+
 function Store.restore(app)
     local user = app.identity.user_id
     local settings = database("find", "settings", { user_id = user })
@@ -1142,6 +1294,8 @@ function Store.restore(app)
                 if ok_decode and type(decoded) == "table" then
                     app.custom_skills = require("agent.skills").normalize_user_list(decoded, app.skill_registry)
                 end
+            elseif key == "cli_auth_status" then
+                require("agent.cli_auth").restore_from_doc(app, doc)
             end
         end
     end

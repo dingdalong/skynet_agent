@@ -1,0 +1,840 @@
+local cjson = require("cjson")
+local lfs = require("lfs")
+local Scope = require("testkit.modules")
+local error_code = require("error_code")
+
+local function deep_copy(v)
+    if type(v) ~= "table" then return v end
+    local out = {}
+    for k, val in pairs(v) do
+        out[k] = deep_copy(val)
+    end
+    return out
+end
+
+local function get_dot(doc, path)
+    local cur = doc
+    for seg in path:gmatch("[^.]+") do
+        if type(cur) ~= "table" then return nil end
+        cur = cur[seg]
+    end
+    return cur
+end
+
+local function set_dot(doc, path, val)
+    local parts = {}
+    for seg in path:gmatch("[^.]+") do parts[#parts + 1] = seg end
+    local cur = doc
+    for i = 1, #parts - 1 do
+        local k = parts[i]
+        if type(cur[k]) ~= "table" then cur[k] = {} end
+        cur = cur[k]
+    end
+    cur[parts[#parts]] = deep_copy(val)
+end
+
+local function unset_dot(doc, path)
+    local parts = {}
+    for seg in path:gmatch("[^.]+") do parts[#parts + 1] = seg end
+    local cur = doc
+    for i = 1, #parts - 1 do
+        local k = parts[i]
+        if type(cur[k]) ~= "table" then return end
+        cur = cur[k]
+    end
+    cur[parts[#parts]] = nil
+end
+
+local function matches_filter(doc, filter)
+    for k, cond in pairs(filter or {}) do
+        local val = get_dot(doc, k)
+        if type(cond) == "table" and cond["$exists"] ~= nil then
+            local exists = (val ~= nil)
+            if exists ~= cond["$exists"] then return false end
+        else
+            if val ~= cond then return false end
+        end
+    end
+    return true
+end
+
+local function create_mock_db()
+    local collections = { settings = {}, sessions = {}, history = {} }
+    local recorded_ops = {}
+
+    local function col_of(name)
+        collections[name] = collections[name] or {}
+        return collections[name]
+    end
+
+    local db = {
+        collections = collections,
+        recorded_ops = recorded_ops,
+    }
+
+    function db:handle(command, collection, ...)
+        recorded_ops[#recorded_ops + 1] = { command = command, collection = collection }
+        local col = col_of(collection)
+        if command == "find" then
+            local filter = select(1, ...)
+            local rows = {}
+            for _, doc in pairs(col) do
+                if matches_filter(doc, filter) then
+                    rows[#rows + 1] = deep_copy(doc)
+                end
+            end
+            return error_code.succ, rows
+        elseif command == "find_one" then
+            local filter = select(1, ...)
+            for _, doc in pairs(col) do
+                if matches_filter(doc, filter) then
+                    return error_code.succ, deep_copy(doc)
+                end
+            end
+            return error_code.succ, nil
+        elseif command == "store_fields" then
+            local key, fields = select(1, ...), select(2, ...)
+            local found = nil
+            for _, doc in pairs(col) do
+                if matches_filter(doc, key) then
+                    found = doc
+                    break
+                end
+            end
+            if not found then
+                found = deep_copy(key)
+                col[found._id or tostring(#col + 1)] = found
+            end
+            for fk, fv in pairs(fields or {}) do
+                set_dot(found, fk, fv)
+            end
+            return error_code.succ, 1
+        elseif command == "update_fields" then
+            local filter, fields = select(1, ...), select(2, ...)
+            for _, doc in pairs(col) do
+                if matches_filter(doc, filter) then
+                    for fk, fv in pairs(fields or {}) do
+                        set_dot(doc, fk, fv)
+                    end
+                    return error_code.succ, 1
+                end
+            end
+            return error_code.succ, 0
+        elseif command == "clear_field_if" then
+            local filter, unset_fields, set_fields = select(1, ...), select(2, ...), select(3, ...)
+            for _, doc in pairs(col) do
+                if matches_filter(doc, filter) then
+                    for uk, uv in pairs(unset_fields or {}) do
+                        local field = type(uk) == "number" and uv or uk
+                        unset_dot(doc, field)
+                    end
+                    for sk, sv in pairs(set_fields or {}) do
+                        set_dot(doc, sk, sv)
+                    end
+                    return error_code.succ, 1
+                end
+            end
+            return error_code.succ, 0
+        end
+        error("unsupported mock db command: " .. tostring(command))
+    end
+
+    return db
+end
+
+local function create_env(tmp_root)
+    local ready_queue = {}
+    local timers = {}
+    local db = create_mock_db()
+    local logs = { info = {}, failure = {} }
+    local open_stream_calls = {}
+    local release_confirm_calls = {}
+    local open_stream_handler = nil
+    local release_confirm_handler = nil
+    local next_rand = 0
+
+    local function enqueue(co)
+        ready_queue[#ready_queue + 1] = co
+    end
+
+    local function pump()
+        local guard = 0
+        while #ready_queue > 0 do
+            guard = guard + 1
+            assert(guard < 5000, "协程死循环")
+            local co = table.remove(ready_queue, 1)
+            if coroutine.status(co) == "suspended" then
+                local ok, err = coroutine.resume(co)
+                assert(ok, tostring(err))
+            end
+        end
+    end
+
+    local function fire_timers()
+        local pending = timers
+        timers = {}
+        for _, fn in ipairs(pending) do
+            fn()
+        end
+        pump()
+    end
+
+    local skynet_mock = {
+        now = function() return 100 end,
+        fork = function(fn, ...)
+            local args = { ... }
+            local co = coroutine.create(function() fn(table.unpack(args)) end)
+            enqueue(co)
+            return co
+        end,
+        wait = function() coroutine.yield() end,
+        wakeup = function(co)
+            if co and coroutine.status(co) == "suspended" then enqueue(co) end
+        end,
+        sleep = function()
+            enqueue(coroutine.running())
+            coroutine.yield()
+        end,
+        timeout = function(_ticks, fn)
+            timers[#timers + 1] = fn
+        end,
+    }
+
+    local runtime_mock = {
+        open_stream = function(cfg, opts)
+            open_stream_calls[#open_stream_calls + 1] = { cfg = cfg, opts = opts }
+            if open_stream_handler then
+                return open_stream_handler(cfg, opts)
+            end
+            return nil, {
+                error_kind = "runtime_unavailable",
+                dispatched_to_remote = false,
+                termination_state = "not_started",
+                message = "no mock handler",
+            }
+        end,
+        release_and_confirm = function(params, cfg)
+            release_confirm_calls[#release_confirm_calls + 1] = { params = params, cfg = cfg }
+            if release_confirm_handler then
+                return release_confirm_handler(params, cfg)
+            end
+            return "unconfirmed", "no mock handler"
+        end,
+    }
+
+    local scope = Scope.new({
+        skynet = skynet_mock,
+        ["skynet.crypt"] = {
+            randomkey = function()
+                next_rand = next_rand + 1
+                return string.format("rk%06d", next_rand)
+            end,
+            hexencode = function(s)
+                return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+            end,
+        },
+        ["helper.crypto"] = {
+            random_hex = function(n)
+                next_rand = next_rand + 1
+                return string.format("%0" .. tostring(n * 2) .. "x", next_rand):sub(1, n * 2)
+            end,
+        },
+        rpc = {
+            call_timeout = function(_ticks, target, command, collection, ...)
+                assert(target == ".database")
+                return db:handle(command, collection, ...)
+            end,
+        },
+        log = {
+            info = function(tag, action, fmt, ...)
+                logs.info[#logs.info + 1] = string.format("%s:%s:" .. tostring(fmt or ""), tag, action, ...)
+            end,
+            failure = function(tag, action, err)
+                logs.failure[#logs.failure + 1] = tostring(tag) .. ":" .. tostring(action) .. ":" .. tostring(err)
+            end,
+        },
+        ["etc.cfg"] = {
+            agent = {
+                tools = {
+                    sandbox_addr = "127.0.0.1:18091",
+                    workspace_root = tmp_root,
+                    app_id = "agent",
+                    timeout_ms = 60000,
+                },
+                cli = {
+                    turn_timeout_ms = 600000,
+                    auth_timeout_ms = 900000,
+                    agy_max_concurrent = 4,
+                    codex_oauth_max_concurrent = 1,
+                    codex_apikey_max_concurrent = 2,
+                },
+            },
+        },
+        ["agent.tools.runtime"] = runtime_mock,
+        ["agent.cli_auth"] = false,
+        ["agent.persistence"] = false,
+    })
+
+    local CliAuth = require("agent.cli_auth")
+    local Store = require("agent.persistence")
+
+    local function make_app(user_id)
+        local published = {}
+        local app = {
+            identity = { user_id = user_id, username = user_id .. "_name" },
+            sessions = {},
+            session_order = {},
+            project_catalog = { records = {} },
+            custom_skills = {},
+            cli_auth_status = CliAuth.default_status(),
+            cli_auth_state = CliAuth.new_runtime_state(),
+            closed = false,
+            published = published,
+            publish = function(_self, name, payload)
+                published[#published + 1] = { name = name, payload = deep_copy(payload) }
+            end,
+        }
+        Store.restore(app)
+        return app
+    end
+
+    local function make_fake_handle(spec)
+        spec = spec or {}
+        local waiters = {}
+        local handle = {
+            instance_meta = spec.instance_meta or {
+                lease_hash = "lh-auth",
+                pod_name = "sb-agent-auth-1",
+                pod_uid = "uid-auth-1",
+            },
+            dispatched_to_remote = true,
+            done = spec.done == true,
+            cli_exit_code = spec.cli_exit_code or 0,
+            exit_code = spec.exit_code or 0,
+            exec_terminated_ok = spec.exec_terminated_ok ~= false,
+            timed_out = false,
+            sandbox_error = nil,
+            stdin_written = {},
+            stdin_closed = false,
+            terminated = false,
+        }
+        function handle:write_stdin(data)
+            self.stdin_written[#self.stdin_written + 1] = data
+            if spec.on_write_stdin then spec.on_write_stdin(self, data) end
+            return true
+        end
+
+        function handle:close_stdin()
+            self.stdin_closed = true
+            if spec.on_close_stdin then spec.on_close_stdin(self) end
+        end
+
+        function handle:terminate()
+            self.terminated = true
+            self:finish(125, false)
+        end
+
+        function handle:finish(cli_code, confirmed)
+            if self.done then return end
+            self.cli_exit_code = cli_code
+            self.exec_terminated_ok = (confirmed ~= false)
+            self.exit_code = (confirmed ~= false) and 0 or 125
+            self.done = true
+            local list = waiters
+            waiters = {}
+            for _, co in ipairs(list) do
+                skynet_mock.wakeup(co)
+            end
+        end
+
+        function handle:wait()
+            while not self.done do
+                waiters[#waiters + 1] = coroutine.running()
+                skynet_mock.wait()
+            end
+            return true
+        end
+
+        function handle:is_confirmed_exited()
+            return self.done and self.exec_terminated_ok and self.exit_code == 0 and not self.timed_out
+        end
+
+        return handle
+    end
+
+    return {
+        scope = scope,
+        db = db,
+        logs = logs,
+        CliAuth = CliAuth,
+        Store = Store,
+        make_app = make_app,
+        make_fake_handle = make_fake_handle,
+        open_stream_calls = open_stream_calls,
+        release_confirm_calls = release_confirm_calls,
+        set_open_stream = function(fn) open_stream_handler = fn end,
+        set_release_confirm = function(fn) release_confirm_handler = fn end,
+        pump = pump,
+        fire_timers = fire_timers,
+        skynet = skynet_mock,
+    }
+end
+
+local function remove_dir_recursive(path)
+    local attr = lfs.symlinkattributes(path)
+    if not attr then return end
+    if attr.mode == "directory" then
+        for name in lfs.dir(path) do
+            if name ~= "." and name ~= ".." then
+                remove_dir_recursive(path .. "/" .. name)
+            end
+        end
+        pcall(lfs.rmdir, path)
+    else
+        pcall(os.remove, path)
+    end
+end
+
+describe("agent.database clear_field_if 与 agent.cli_auth 授权及 Codex 锁管理", function()
+    local tmp_root
+    local env
+
+    before_each(function()
+        tmp_root = "/tmp/skynet-cli-auth-spec-" .. tostring(os.time()) .. "-" .. tostring(math.random(100000, 999999))
+        assert(lfs.mkdir(tmp_root))
+        env = create_env(tmp_root)
+    end)
+
+    after_each(function()
+        env.scope:restore()
+        remove_dir_recursive(tmp_root)
+    end)
+
+    it("Database:clear_field_if 使用条件 $unset 且 upsert=false/multi=false，拒绝非法参数", function()
+        local captured = nil
+        local db_scope = Scope.new({
+            bson = {
+                encode = function(v) return v end,
+                encode_order = function(...) return { ... } end,
+            },
+            log = { info = function() end, failure = function() end },
+            ["database.base"] = {
+                commands = {},
+                write = function(_self, cmd, col, field, entry)
+                    captured = { cmd = cmd, col = col, field = field, entry = entry }
+                    return 1, 1
+                end,
+            },
+            database = false,
+        })
+        local ok_test, test_err = pcall(function()
+            local Database = require("database")
+            assert.is_true(Database.commands.clear_field_if)
+            local matched, modified = Database:clear_field_if(nil, "settings",
+                { _id = "u1/cli_auth_status", ["codex.active_exec.exec_id"] = "exec-1" },
+                { ["codex.active_exec"] = "" },
+                { ["codex.updated_at"] = 12345 })
+            assert.are.equal(1, matched)
+            assert.are.equal(1, modified)
+            assert.are.equal("update", captured.cmd)
+            assert.are.equal("settings", captured.col)
+            assert.is_false(captured.entry.upsert)
+            assert.is_false(captured.entry.multi)
+            assert.are.equal("", captured.entry.u["$unset"]["codex.active_exec"])
+            assert.are.equal(12345, captured.entry.u["$set"]["codex.updated_at"])
+
+            assert.has_error(function()
+                Database:clear_field_if(nil, "settings", {}, { ["codex.active_exec"] = "" })
+            end)
+            assert.has_error(function()
+                Database:clear_field_if(nil, "settings", { _id = "x" }, {})
+            end)
+        end)
+        db_scope:restore()
+        assert(ok_test, test_err)
+    end)
+
+    it("快照与状态查询零沙盒调用；条件 $unset 彻底删字段且拒绝不匹配 exec_id", function()
+        local app = env.make_app("user-1")
+        local res = env.CliAuth.status(app)
+        assert.are.equal(error_code.succ, res.ret)
+        assert.are.equal(2, #res.kernels)
+        assert.are.equal(0, #env.open_stream_calls)
+        assert.are.equal(0, #env.release_confirm_calls)
+
+        -- 写入 active_exec
+        assert.is_true(env.Store.set_codex_active_exec_if_absent(app, {
+            exec_id = "exec-A",
+            state = "starting",
+            template_name = "codex-rw",
+            lease_key = "proj-1",
+            lease_hash = "",
+            started_at = 1000,
+        }))
+        -- 不匹配 exec_id 拒绝清除
+        assert.is_false(env.Store.clear_codex_active_exec_if(app, "exec-B"))
+        local doc_before = env.Store.get_cli_auth_doc(app)
+        assert.are.equal("exec-A", doc_before.codex.active_exec.exec_id)
+
+        -- 匹配 exec_id 条件 $unset 彻底删除
+        assert.is_true(env.Store.clear_codex_active_exec_if(app, "exec-A"))
+        local doc_after = env.Store.get_cli_auth_doc(app)
+        assert.is_nil(doc_after.codex.active_exec)
+
+        -- 模拟 Agent 重启回读确认字段彻底消失
+        local restarted = env.make_app("user-1")
+        assert.is_nil(restarted.cli_auth_status.codex.active_exec)
+        assert.are.equal(0, #env.open_stream_calls)
+    end)
+
+    it("A 持有时 B 排队主动取消返 not_started 且绝不清 A 锁；设置页刷新/登出立刻报忙", function()
+        local app = env.make_app("user-2")
+
+        local slot_a, err_a = env.CliAuth.acquire_codex_single_slot(app, { kind = "turn", blocking = true })
+        assert.is_nil(err_a)
+        assert.is_true(slot_a:prewrite_starting({ template_name = "codex-rw", lease_key = "k-proj" }))
+        assert.is_true(slot_a:mark_running({
+            lease_hash = "lh-a",
+            pod_name = "sb-codex-a",
+            pod_uid = "uid-a",
+        }))
+
+        -- 设置页刷新与登出立刻返回 server_busy，不排队、不启沙盒
+        local ref_res = env.CliAuth.refresh(app, { kernel_type = "codex" })
+        assert.are.equal(error_code.server_busy, ref_res.ret)
+        local out_res = env.CliAuth.logout(app, { kernel_type = "codex" })
+        assert.are.equal(error_code.server_busy, out_res.ret)
+        assert.are.equal(0, #env.open_stream_calls)
+
+        -- 协程 B 排队等待，随后主动取消
+        local run_b = { cancelled = false, executions = {} }
+        local slot_b, err_b
+        env.skynet.fork(function()
+            slot_b, err_b = env.CliAuth.acquire_codex_single_slot(app, {
+                kind = "turn",
+                blocking = true,
+                run = run_b,
+            })
+        end)
+        env.pump()
+        assert.is_nil(slot_b)
+        assert.is_nil(err_b)
+
+        -- 取消 B：通过 run_b.executions 唤醒并退出等待
+        run_b.cancelled = true
+        for id, adapter in pairs(run_b.executions) do
+            adapter:terminate(id)
+        end
+        env.pump()
+
+        assert.is_nil(slot_b)
+        assert.are.equal("cancelled", err_b.error_kind)
+        assert.are.equal("not_started", err_b.termination_state)
+        assert.is_false(err_b.dispatched_to_remote)
+
+        -- A 的内存锁与 DB 锁均丝毫未损！
+        assert.are.equal(slot_a.exec_id, app.cli_auth_state.codex_owner.exec_id)
+        local db_doc = env.Store.get_cli_auth_doc(app)
+        assert.are.equal(slot_a.exec_id, db_doc.codex.active_exec.exec_id)
+        assert.are.equal("running", db_doc.codex.active_exec.state)
+
+        -- A 正常释放后彻底清零
+        assert.is_true(slot_a:release_clean())
+        local db_after = env.Store.get_cli_auth_doc(app)
+        assert.is_nil(db_after.codex.active_exec)
+    end)
+
+    it("崩溃重启区分 starting 与 running：starting 安全清零，running 持续拦截直至确认销毁解锁", function()
+        -- 1. starting 状态崩溃重启 -> 安全清零并放行
+        local app1 = env.make_app("user-crash")
+        local s1 = env.CliAuth.acquire_codex_single_slot(app1, { kind = "turn", blocking = true })
+        assert.is_true(s1:prewrite_starting({ template_name = "codex-rw", lease_key = "k-1" }))
+
+        -- 模拟 Agent 崩溃重启（全新 App 实例，内存 codex_owner 为 nil）
+        local app_after_starting = env.make_app("user-crash")
+        assert.are.equal("starting", app_after_starting.cli_auth_status.codex.active_exec.state)
+        local s2, err2 = env.CliAuth.acquire_codex_single_slot(app_after_starting, { kind = "turn", blocking = false })
+        assert.is_nil(err2)
+        assert.is_truthy(s2)
+        assert.are.equal(0, #env.release_confirm_calls)
+        assert.is_true(s2:release_clean())
+
+        -- 2. running 状态（含精确 pod_name/pod_uid）崩溃重启 -> fail-closed 拦截全部入口
+        local s3 = env.CliAuth.acquire_codex_single_slot(app_after_starting, { kind = "turn", blocking = true })
+        assert.is_true(s3:prewrite_starting({ template_name = "codex-rw", lease_key = "k-2" }))
+        assert.is_true(s3:mark_running({
+            lease_hash = "lh-2",
+            pod_name = "sb-agent-codex-2",
+            pod_uid = "uid-codex-2",
+        }))
+
+        -- 模拟 Agent 重启与 Sandbox Manager 重启
+        local app_restarted = env.make_app("user-crash")
+        local view = env.CliAuth.view_kernel(app_restarted, "codex")
+        assert.are.equal("locked_unconfirmed", view.status)
+        assert.are.equal("sb-agent-codex-2", view.active_exec.pod_name)
+
+        -- 聊天/编排、登录、刷新、登出全部被拦截
+        local _, turn_err = env.CliAuth.acquire_codex_single_slot(app_restarted, { kind = "turn", blocking = true })
+        assert.are.equal("codex_locked_unconfirmed", turn_err.error_kind)
+        assert.are.equal(error_code.fail,
+            env.CliAuth.start(app_restarted, { kernel_type = "codex", auth_mode = "oauth" }).ret)
+        assert.are.equal(error_code.fail, env.CliAuth.refresh(app_restarted, { kernel_type = "codex" }).ret)
+        assert.are.equal(error_code.fail, env.CliAuth.logout(app_restarted, { kernel_type = "codex" }).ret)
+
+        -- 首次核查仍返回 unconfirmed -> 严禁强制解锁，保持 unconfirmed 继续阻断
+        env.set_release_confirm(function(params)
+            assert.are.equal("codex-rw", params.template)
+            assert.are.equal("k-2", params.lease_key)
+            assert.are.equal("sb-agent-codex-2", params.pod_name)
+            assert.are.equal("uid-codex-2", params.pod_uid)
+            return "unconfirmed", "still terminating"
+        end)
+        local rec1 = env.CliAuth.recover_lock(app_restarted, { kernel_type = "codex" })
+        assert.are.equal(error_code.call_fail, rec1.ret)
+        assert.are.equal("unconfirmed", rec1.state)
+        local doc_still_locked = env.Store.get_cli_auth_doc(app_restarted)
+        assert.are.equal("unconfirmed", doc_still_locked.codex.active_exec.state)
+        local _, still_err = env.CliAuth.acquire_codex_single_slot(app_restarted, { kind = "turn", blocking = false })
+        assert.are.equal("codex_locked_unconfirmed", still_err.error_kind)
+
+        -- 再次核查返回 confirmed_destroyed -> 按 exec_id 条件 $unset 解锁
+        env.set_release_confirm(function()
+            return "confirmed_destroyed", nil
+        end)
+        local rec2 = env.CliAuth.recover_lock(app_restarted, { kernel_type = "codex" })
+        assert.are.equal(error_code.succ, rec2.ret)
+        assert.are.equal("confirmed_destroyed", rec2.state)
+        assert.is_nil(env.Store.get_cli_auth_doc(app_restarted).codex.active_exec)
+
+        -- 重启后确认彻底解锁并可重新获取槽位
+        local app_final = env.make_app("user-crash")
+        local s4, err4 = env.CliAuth.acquire_codex_single_slot(app_final, { kind = "turn", blocking = false })
+        assert.is_nil(err4)
+        assert.is_truthy(s4)
+        assert.is_true(s4:release_clean())
+    end)
+
+    it("运行期 mark_expired 直接落库标未授权且零沙盒调用", function()
+        local app = env.make_app("user-exp")
+        env.Store.save_cli_auth_kernel(app, "codex", {
+            authorized = true,
+            auth_mode = "oauth",
+            account_label = "ChatGPT",
+            status = "authorized",
+            message = "",
+            updated_at = 100,
+            models = { { id = "gpt-5", name = "GPT-5" } },
+            default_model_id = "gpt-5",
+            quota_summary = "",
+        })
+        env.Store.restore(app)
+        assert.is_true(app.cli_auth_status.codex.authorized)
+
+        env.CliAuth.mark_expired(app, "codex", "登录凭据已失效")
+        assert.are.equal(0, #env.open_stream_calls)
+        assert.is_false(app.cli_auth_status.codex.authorized)
+        assert.are.equal("expired", app.cli_auth_status.codex.status)
+        local db_doc = env.Store.get_cli_auth_doc(app)
+        assert.is_false(db_doc.codex.authorized)
+        assert.are.equal("expired", db_doc.codex.status)
+        assert.are.equal("AgentCliAuthUpdatedNtf", app.published[#app.published].name)
+    end)
+
+    it("模拟密钥 FAKE_SECRET_TOKEN 注入授权流程，断言日志、推送、返回与数据库零泄露", function()
+        local secret = "FAKE_SECRET_TOKEN"
+        local app = env.make_app("user-sec")
+        local responses = {}
+
+        -- 1. Codex API Key 授权（沙盒 stderr 混入 secret，登录成功 + 探测成功）
+        local call_idx = 0
+        env.set_open_stream(function(_cfg, opts)
+            assert.is_true(opts.suppress_raw_stderr_log)
+            call_idx = call_idx + 1
+            if opts.on_instance_meta then
+                assert.is_true(opts.on_instance_meta({
+                    lease_hash = "lh-sec",
+                    pod_name = "sb-sec-" .. call_idx,
+                    pod_uid = "uid-sec-" .. call_idx,
+                }))
+            end
+            if opts.on_stderr then
+                opts.on_stderr("debug leak: " .. secret .. "\n")
+            end
+            if call_idx == 1 then
+                -- codex login --with-api-key
+                return env.make_fake_handle({ done = true, cli_exit_code = 0 }), nil
+            else
+                -- codex app-server probe
+                local h = env.make_fake_handle({ done = false, cli_exit_code = 0 })
+                h.on_started_cb = function()
+                    opts.on_stdout(cjson.encode({
+                        jsonrpc = "2.0",
+                        id = 2,
+                        result = { account = { type = "apiKey" } },
+                    }) .. "\n")
+                    opts.on_stdout(cjson.encode({
+                        jsonrpc = "2.0",
+                        id = 3,
+                        result = {
+                            data = {
+                                {
+                                    id = "gpt-5.4",
+                                    displayName = "GPT-5.4",
+                                    supportedReasoningEfforts = { "low", "medium", "high" },
+                                    inputModalities = { "text", "image" },
+                                    contextWindow = 272000,
+                                },
+                            },
+                        },
+                    }) .. "\n")
+                    opts.on_stdout(cjson.encode({
+                        jsonrpc = "2.0",
+                        id = 4,
+                        result = { rateLimits = { planType = "api" } },
+                    }) .. "\n")
+                    h:finish(0, true)
+                end
+                env.skynet.fork(function() h.on_started_cb() end)
+                return h, nil
+            end
+        end)
+
+        local r1
+        env.skynet.fork(function()
+            r1 = env.CliAuth.start(app, {
+                kernel_type = "codex",
+                auth_mode = "api_key",
+                api_key = "sk-" .. secret,
+            })
+        end)
+        env.pump()
+        assert.are.equal(error_code.succ, r1.ret)
+        assert.is_true(r1.status.authorized)
+        assert.are.equal("api_key", r1.status.auth_mode)
+        assert.are.equal("gpt-5.4", r1.status.default_model_id)
+        responses[#responses + 1] = r1
+
+        -- 2. API Key 模式下无遗留锁时允许并发获取多个 turn 槽
+        local k1, e1 = env.CliAuth.acquire_kernel_slot(app, "codex", { kind = "turn", blocking = false })
+        local k2, e2 = env.CliAuth.acquire_kernel_slot(app, "codex", { kind = "turn", blocking = false })
+        assert.is_nil(e1)
+        assert.is_nil(e2)
+        assert.are.equal("counted", k1.mode)
+        assert.are.equal("counted", k2.mode)
+        k1:release_clean()
+        k2:release_clean()
+
+        -- 3. Agy ADC 失败场景（adc_json 与 stderr 均含 secret）
+        env.set_open_stream(function(_cfg, opts)
+            assert.is_true(opts.suppress_raw_stderr_log)
+            if opts.on_stderr then opts.on_stderr("adcAuth failed: " .. secret .. "\n") end
+            return env.make_fake_handle({ done = true, cli_exit_code = 1 }), nil
+        end)
+        local r2 = env.CliAuth.start(app, {
+            kernel_type = "agy",
+            auth_mode = "adc",
+            adc_json = cjson.encode({ type = "authorized_user", client_secret = secret }),
+        })
+        assert.are.equal(error_code.fail, r2.ret)
+        responses[#responses + 1] = r2
+
+        -- 4. Agy OAuth 交互流（stderr 含 secret，submit_code 含 secret）
+        local agy_login_handle = nil
+        local agy_step = 0
+        env.set_open_stream(function(_cfg, opts)
+            assert.is_true(opts.suppress_raw_stderr_log)
+            agy_step = agy_step + 1
+            if agy_step == 1 then
+                agy_login_handle = env.make_fake_handle({
+                    done = false,
+                    on_close_stdin = function(self)
+                        self:finish(0, true)
+                    end,
+                })
+                env.skynet.fork(function()
+                    opts.on_stderr("Open https://accounts.google.com/o/oauth2/auth?client=1 " .. secret .. "\n")
+                end)
+                return agy_login_handle, nil
+            elseif agy_step == 2 then
+                -- agy login --status
+                return env.make_fake_handle({ done = true, cli_exit_code = 0 }), nil
+            elseif agy_step == 3 then
+                -- agy models
+                env.skynet.fork(function()
+                    opts.on_stdout("gemini-3.1-pro  Gemini 3.1 Pro\n")
+                end)
+                return env.make_fake_handle({ done = true, cli_exit_code = 0 }), nil
+            else
+                -- agy usage --json
+                env.skynet.fork(function()
+                    opts.on_stdout('{"gemini-5h":{"remainingPercent":98}}')
+                end)
+                return env.make_fake_handle({ done = true, cli_exit_code = 0 }), nil
+            end
+        end)
+
+        local r3, r4
+        env.skynet.fork(function()
+            r3 = env.CliAuth.start(app, { kernel_type = "agy", auth_mode = "oauth" })
+        end)
+        env.pump()
+        assert.are.equal(error_code.succ, r3.ret)
+        assert.are.equal("https://accounts.google.com/o/oauth2/auth?client=1", r3.verification_url)
+        assert.is_true(r3.needs_callback_code)
+        responses[#responses + 1] = r3
+
+        env.skynet.fork(function()
+            r4 = env.CliAuth.submit_code(app, {
+                kernel_type = "agy",
+                flow_id = r3.flow_id,
+                code = "4/" .. secret,
+            })
+        end)
+        env.pump()
+        assert.are.equal(error_code.succ, r4.ret)
+        assert.is_true(r4.status.authorized)
+        assert.are.equal("oauth", r4.status.auth_mode)
+        responses[#responses + 1] = r4
+
+        -- 全面扫描日志、推送、返回值、MongoDB 集合：secret 零出现！
+        local serialized = table.concat({
+            cjson.encode(env.logs),
+            cjson.encode(app.published),
+            cjson.encode(responses),
+            cjson.encode(env.db.collections),
+        }, "\n")
+        assert.is_nil(serialized:find(secret, 1, true), "敏感密钥不应出现在日志、推送、返回值或数据库中")
+    end)
+
+    it("跨用户完全隔离：用户 A 锁定绝不影响用户 B，用户 B 无法读取或清除用户 A 锁", function()
+        local app_a = env.make_app("user-A")
+        local app_b = env.make_app("user-B")
+
+        local slot_a = env.CliAuth.acquire_codex_single_slot(app_a, { kind = "turn", blocking = false })
+        assert.is_true(slot_a:prewrite_starting({ template_name = "codex-rw", lease_key = "k-a" }))
+        assert.is_true(slot_a:mark_running({
+            lease_hash = "lh-a",
+            pod_name = "sb-a",
+            pod_uid = "uid-a",
+        }))
+
+        -- 模拟 A 崩溃重启进入锁定
+        local app_a_restarted = env.make_app("user-A")
+        assert.are.equal("locked_unconfirmed", env.CliAuth.view_kernel(app_a_restarted, "codex").status)
+
+        -- 用户 B 状态正常，可独立获取和释放锁，且 recover_lock 不会碰用户 A
+        assert.are.equal("unauthorized", env.CliAuth.view_kernel(app_b, "codex").status)
+        local rec_b = env.CliAuth.recover_lock(app_b, { kernel_type = "codex" })
+        assert.are.equal("cleared", rec_b.state)
+        assert.are.equal(0, #env.release_confirm_calls)
+
+        local slot_b, err_b = env.CliAuth.acquire_codex_single_slot(app_b, { kind = "turn", blocking = false })
+        assert.is_nil(err_b)
+        assert.is_truthy(slot_b)
+        assert.is_true(slot_b:release_clean())
+
+        -- 用户 A 仍处于锁定
+        assert.are.equal("running", env.Store.get_cli_auth_doc(app_a_restarted).codex.active_exec.state)
+    end)
+end)

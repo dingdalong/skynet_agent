@@ -28,6 +28,106 @@
                     "ret": { "id": 2, "type": "int32" }
                   }
                 },
+                "AgentCliAuthCancelReq": {
+                  "fields": {
+                    "flow_id": { "id": 2, "type": "string" },
+                    "kernel_type": { "id": 1, "type": "string" }
+                  }
+                },
+                "AgentCliAuthCancelRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "status": { "id": 3, "type": "CliAuthKernelStatus" }
+                  }
+                },
+                "AgentCliAuthLogoutReq": {
+                  "fields": { "kernel_type": { "id": 1, "type": "string" } }
+                },
+                "AgentCliAuthLogoutRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "status": { "id": 3, "type": "CliAuthKernelStatus" }
+                  }
+                },
+                "AgentCliAuthRecoverLockReq": {
+                  "fields": { "kernel_type": { "id": 1, "type": "string" } }
+                },
+                "AgentCliAuthRecoverLockRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "state": { "id": 3, "type": "string" },
+                    "status": { "id": 4, "type": "CliAuthKernelStatus" }
+                  }
+                },
+                "AgentCliAuthRefreshReq": {
+                  "fields": { "kernel_type": { "id": 1, "type": "string" } }
+                },
+                "AgentCliAuthRefreshRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "status": { "id": 3, "type": "CliAuthKernelStatus" }
+                  }
+                },
+                "AgentCliAuthStartReq": {
+                  "fields": {
+                    "adc_json": { "id": 4, "type": "string" },
+                    "api_key": { "id": 3, "type": "string" },
+                    "auth_mode": { "id": 2, "type": "string" },
+                    "kernel_type": { "id": 1, "type": "string" }
+                  }
+                },
+                "AgentCliAuthStartRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "flow_id": { "id": 3, "type": "string" },
+                    "needs_callback_code": { "id": 6, "type": "bool" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "status": { "id": 7, "type": "CliAuthKernelStatus" },
+                    "user_code": { "id": 5, "type": "string" },
+                    "verification_url": { "id": 4, "type": "string" }
+                  }
+                },
+                "AgentCliAuthStatusReq": { "fields": {} },
+                "AgentCliAuthStatusRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "kernels": {
+                      "id": 3,
+                      "rule": "repeated",
+                      "type": "CliAuthKernelStatus"
+                    },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AgentCliAuthSubmitCodeReq": {
+                  "fields": {
+                    "code": { "id": 3, "type": "string" },
+                    "flow_id": { "id": 2, "type": "string" },
+                    "kernel_type": { "id": 1, "type": "string" }
+                  }
+                },
+                "AgentCliAuthSubmitCodeRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "status": { "id": 3, "type": "CliAuthKernelStatus" }
+                  }
+                },
+                "AgentCliAuthUpdatedNtf": {
+                  "fields": {
+                    "flow_id": { "id": 2, "type": "string" },
+                    "flow_state": { "id": 3, "type": "string" },
+                    "message": { "id": 7, "type": "string" },
+                    "needs_callback_code": { "id": 6, "type": "bool" },
+                    "status": { "id": 1, "type": "CliAuthKernelStatus" },
+                    "user_code": { "id": 5, "type": "string" },
+                    "verification_url": { "id": 4, "type": "string" }
+                  }
+                },
                 "AgentCloudProjectCreateReq": {
                   "fields": { "name": { "id": 1, "type": "string" } }
                 },
@@ -681,6 +781,50 @@
                     "recovery_notice": { "id": 5, "type": "string" },
                     "session": { "id": 1, "type": "SessionState" },
                     "subagent_model_id": { "id": 13, "type": "string" }
+                  }
+                },
+                "CliAuthActiveExec": {
+                  "fields": {
+                    "exec_id": { "id": 1, "type": "string" },
+                    "lease_key": { "id": 4, "type": "string" },
+                    "pod_name": { "id": 5, "type": "string" },
+                    "pod_uid": { "id": 6, "type": "string" },
+                    "started_at": { "id": 7, "type": "uint64" },
+                    "state": { "id": 2, "type": "string" },
+                    "template_name": { "id": 3, "type": "string" }
+                  }
+                },
+                "CliAuthKernelStatus": {
+                  "fields": {
+                    "account_label": { "id": 4, "type": "string" },
+                    "active_exec": { "id": 11, "type": "CliAuthActiveExec" },
+                    "auth_mode": { "id": 3, "type": "string" },
+                    "authorized": { "id": 2, "type": "bool" },
+                    "busy": { "id": 10, "type": "bool" },
+                    "default_model_id": { "id": 9, "type": "string" },
+                    "kernel_type": { "id": 1, "type": "string" },
+                    "message": { "id": 6, "type": "string" },
+                    "models": {
+                      "id": 8,
+                      "rule": "repeated",
+                      "type": "CliAuthModelInfo"
+                    },
+                    "quota_summary": { "id": 12, "type": "string" },
+                    "status": { "id": 5, "type": "string" },
+                    "updated_at": { "id": 7, "type": "uint64" }
+                  }
+                },
+                "CliAuthModelInfo": {
+                  "fields": {
+                    "context_window": { "id": 5, "type": "uint32" },
+                    "id": { "id": 1, "type": "string" },
+                    "image_input": { "id": 4, "type": "bool" },
+                    "name": { "id": 2, "type": "string" },
+                    "reasoning_efforts": {
+                      "id": 3,
+                      "rule": "repeated",
+                      "type": "string"
+                    }
                   }
                 },
                 "CompactionBlock": {
