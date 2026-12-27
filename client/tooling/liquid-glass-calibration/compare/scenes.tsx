@@ -75,7 +75,7 @@ export type SampleId =
 export interface SceneDescriptor {
     readonly id: string;
     readonly label: string;
-    readonly kind: "wallpaper" | "stress";
+    readonly kind: "wallpaper" | "stress" | "optics";
     readonly wallpaper: Wallpaper;
     readonly appearance: "light" | "dark";
     readonly bgFile: string;
@@ -123,7 +123,7 @@ export interface ViewportGeometryReport {
 
 export interface CaptureRecord {
     readonly sceneId: string;
-    readonly sceneKind: "wallpaper" | "stress";
+    readonly sceneKind: "wallpaper" | "stress" | "optics";
     readonly heldOut?: boolean;
     readonly appearance: "light" | "dark";
     readonly viewportId: "wide" | "narrow";
@@ -384,6 +384,30 @@ export const SCENES: readonly SceneDescriptor[] = [
         wallpaper: "forest",
         appearance: "dark",
         bgFile: "stress-dense-text.png",
+    },
+    {
+        id: "optics-ramp-light",
+        label: "光学 · 单斜线/灰阶/色带（浅）",
+        kind: "optics",
+        wallpaper: "forest",
+        appearance: "light",
+        bgFile: "optics-ramp.png",
+    },
+    {
+        id: "optics-ramp-dark",
+        label: "光学 · 单斜线/灰阶/色带（深）",
+        kind: "optics",
+        wallpaper: "forest",
+        appearance: "dark",
+        bgFile: "optics-ramp.png",
+    },
+    {
+        id: "optics-unseen-light",
+        label: "光学 · 独立未见复验图",
+        kind: "optics",
+        wallpaper: "forest",
+        appearance: "light",
+        bgFile: "optics-unseen.png",
     },
 ];
 
@@ -849,7 +873,7 @@ function FormalSampleAView({
     // Synchronously set the wallpaper override BEFORE <Launchers /> renders so its initial
     // wallpaperArtworkSrc() call and useLayoutEffect S1 attachment receive the exact stress chart.
     window.__compareWallpaperOverride =
-        scene.kind === "stress" ? `./${scene.bgFile}` : null;
+        scene.kind !== "wallpaper" ? `./${scene.bgFile}` : null;
 
     useLayoutEffect(() => {
         document.documentElement.dataset.theme = scene.appearance;
@@ -1638,11 +1662,15 @@ async function runAutomatedSuite(
 ): Promise<void> {
     const rootEl = document.getElementById("root")!;
     const reactRoot = createRoot(rootEl);
+    const urlParams = new URLSearchParams(window.location.search);
+    const runProfile =
+        urlParams.get("profile") === "optics" ? "optics" : "full";
+    const skipPerf = urlParams.get("skipPerf") === "1";
 
     try {
         const env = probeEnvInfo(engine);
         hostLog(
-            `[COMPARE] Starting ${engine} suite (dpr=${env.dpr}, renderer=${env.renderer}, software=${env.softwareRenderer})`,
+            `[COMPARE] Starting ${engine} suite (profile=${runProfile}, skipPerf=${skipPerf}, dpr=${env.dpr}, renderer=${env.renderer}, software=${env.softwareRenderer})`,
         );
 
         // Preload all 9 unique background images upfront
@@ -2021,83 +2049,93 @@ async function runAutomatedSuite(
                 }
             }
 
-            // 1D. Capture Candidate D single-factor variants (d-token & d-scrim) across ALL 12 scenes
-            for (const scene of SCENES) {
-                for (const dv of CANDIDATE_VARIANTS) {
-                    const snap = makeFictionalSnapshot(
-                        scene.wallpaper,
-                        scene.appearance,
-                        35,
-                    );
-                    flushSync(() => {
-                        reactRoot.render(
-                            <CandidateDesktopView
-                                variant={dv.id}
-                                scene={scene}
-                                viewport={viewport}
-                                snapshot={snap}
-                                layer="full"
-                                motionDx={0}
-                                dockExtraWidth={0}
-                            />,
+            // 1D. Capture Candidate D single-factor variants (only in full profile; optics profile keeps text untouched)
+            if (runProfile === "full") {
+                for (const scene of SCENES) {
+                    if (scene.kind === "optics") continue;
+                    for (const dv of CANDIDATE_VARIANTS) {
+                        const snap = makeFictionalSnapshot(
+                            scene.wallpaper,
+                            scene.appearance,
+                            35,
                         );
-                    });
-                    const ready = await waitForFormalS1Ready(rootEl);
-                    const curGeom = measureStageGeometry(rootEl, viewport, "A");
-                    const deltaPx = maxPillGeometryDelta(formalGeom, curGeom);
-
-                    const fullRel = `${engine}/${viewport.id}/${scene.id}/${dv.id}-full.png`;
-                    await hostSnapshot(
-                        fullRel,
-                        viewport.width,
-                        viewport.height,
-                    );
-
-                    flushSync(() => {
-                        reactRoot.render(
-                            <CandidateDesktopView
-                                variant={dv.id}
-                                scene={scene}
-                                viewport={viewport}
-                                snapshot={snap}
-                                layer="backdrop"
-                                motionDx={0}
-                                dockExtraWidth={0}
-                            />,
+                        flushSync(() => {
+                            reactRoot.render(
+                                <CandidateDesktopView
+                                    variant={dv.id}
+                                    scene={scene}
+                                    viewport={viewport}
+                                    snapshot={snap}
+                                    layer="full"
+                                    motionDx={0}
+                                    dockExtraWidth={0}
+                                />,
+                            );
+                        });
+                        const ready = await waitForFormalS1Ready(rootEl);
+                        const curGeom = measureStageGeometry(
+                            rootEl,
+                            viewport,
+                            "A",
                         );
-                    });
-                    await waitFrames(3);
-                    const backdropRel = `${engine}/${viewport.id}/${scene.id}/${dv.id}-backdrop.png`;
-                    await hostSnapshot(
-                        backdropRel,
-                        viewport.width,
-                        viewport.height,
-                    );
+                        const deltaPx = maxPillGeometryDelta(
+                            formalGeom,
+                            curGeom,
+                        );
 
-                    captures.push({
-                        sceneId: scene.id,
-                        sceneKind: scene.kind,
-                        heldOut:
-                            scene.kind === "wallpaper" &&
-                            scene.wallpaper === HELD_OUT_WALLPAPER_ID,
-                        appearance: scene.appearance,
-                        viewportId: viewport.id,
-                        width: viewport.width,
-                        height: viewport.height,
-                        sampleId: dv.id,
-                        family: "D",
-                        variant: dv.label,
-                        fullImage: fullRel,
-                        backdropImage: backdropRel,
-                        maskImage: maskRelA,
-                        webglActive: ready.webglActive,
-                        fallbackReason: ready.webglActive
-                            ? null
-                            : `Candidate ${dv.id} WebGL inactive`,
-                        canvasCount: ready.canvasCount,
-                        geometryDeltaMaxPx: deltaPx,
-                    });
-                    await unmountAll();
+                        const fullRel = `${engine}/${viewport.id}/${scene.id}/${dv.id}-full.png`;
+                        await hostSnapshot(
+                            fullRel,
+                            viewport.width,
+                            viewport.height,
+                        );
+
+                        flushSync(() => {
+                            reactRoot.render(
+                                <CandidateDesktopView
+                                    variant={dv.id}
+                                    scene={scene}
+                                    viewport={viewport}
+                                    snapshot={snap}
+                                    layer="backdrop"
+                                    motionDx={0}
+                                    dockExtraWidth={0}
+                                />,
+                            );
+                        });
+                        await waitFrames(3);
+                        const backdropRel = `${engine}/${viewport.id}/${scene.id}/${dv.id}-backdrop.png`;
+                        await hostSnapshot(
+                            backdropRel,
+                            viewport.width,
+                            viewport.height,
+                        );
+
+                        captures.push({
+                            sceneId: scene.id,
+                            sceneKind: scene.kind,
+                            heldOut:
+                                scene.kind === "wallpaper" &&
+                                scene.wallpaper === HELD_OUT_WALLPAPER_ID,
+                            appearance: scene.appearance,
+                            viewportId: viewport.id,
+                            width: viewport.width,
+                            height: viewport.height,
+                            sampleId: dv.id,
+                            family: "D",
+                            variant: dv.label,
+                            fullImage: fullRel,
+                            backdropImage: backdropRel,
+                            maskImage: maskRelA,
+                            webglActive: ready.webglActive,
+                            fallbackReason: ready.webglActive
+                                ? null
+                                : `Candidate ${dv.id} WebGL inactive`,
+                            canvasCount: ready.canvasCount,
+                            geometryDeltaMaxPx: deltaPx,
+                        });
+                        await unmountAll();
+                    }
                 }
             }
             hostLog(
@@ -2197,47 +2235,49 @@ async function runAutomatedSuite(
                 });
             }
 
-            // D candidates no-WebGL fallback
-            for (const dv of CANDIDATE_VARIANTS) {
-                const snap = makeFictionalSnapshot(
-                    fallbackScene.wallpaper,
-                    fallbackScene.appearance,
-                    35,
-                );
-                flushSync(() => {
-                    reactRoot.render(
-                        <CandidateDesktopView
-                            variant={dv.id}
-                            scene={fallbackScene}
-                            viewport={wideVp}
-                            snapshot={snap}
-                            layer="full"
-                            motionDx={0}
-                            dockExtraWidth={0}
-                        />,
+            // D candidates no-WebGL fallback (full profile only)
+            if (runProfile === "full") {
+                for (const dv of CANDIDATE_VARIANTS) {
+                    const snap = makeFictionalSnapshot(
+                        fallbackScene.wallpaper,
+                        fallbackScene.appearance,
+                        35,
                     );
-                });
-                await waitFrames(6);
-                const dSnap = `${engine}/fallback-${dv.id}.png`;
-                await hostSnapshot(dSnap, wideVp.width, wideVp.height);
-                const dActivePills = rootEl.querySelectorAll(
-                    '[data-glass-surface="webgl"]',
-                ).length;
-                const dVisibleCanvas = Array.from(
-                    rootEl.querySelectorAll<HTMLCanvasElement>("canvas"),
-                ).filter((c) => c.style.display !== "none").length;
-                await unmountAll();
-                fallbackChecks.push({
-                    sampleId: dv.id,
-                    webglActive: dActivePills > 0,
-                    fallbackDetected:
-                        dActivePills === 0 && dVisibleCanvas === 0,
-                    canvasCount: dVisibleCanvas,
-                    error: null,
-                    snapshotImage: dSnap,
-                    remainingCanvasesAfterTeardown:
-                        document.querySelectorAll("canvas").length,
-                });
+                    flushSync(() => {
+                        reactRoot.render(
+                            <CandidateDesktopView
+                                variant={dv.id}
+                                scene={fallbackScene}
+                                viewport={wideVp}
+                                snapshot={snap}
+                                layer="full"
+                                motionDx={0}
+                                dockExtraWidth={0}
+                            />,
+                        );
+                    });
+                    await waitFrames(6);
+                    const dSnap = `${engine}/fallback-${dv.id}.png`;
+                    await hostSnapshot(dSnap, wideVp.width, wideVp.height);
+                    const dActivePills = rootEl.querySelectorAll(
+                        '[data-glass-surface="webgl"]',
+                    ).length;
+                    const dVisibleCanvas = Array.from(
+                        rootEl.querySelectorAll<HTMLCanvasElement>("canvas"),
+                    ).filter((c) => c.style.display !== "none").length;
+                    await unmountAll();
+                    fallbackChecks.push({
+                        sampleId: dv.id,
+                        webglActive: dActivePills > 0,
+                        fallbackDetected:
+                            dActivePills === 0 && dVisibleCanvas === 0,
+                        canvasCount: dVisibleCanvas,
+                        error: null,
+                        snapshotImage: dSnap,
+                        remainingCanvasesAfterTeardown:
+                            document.querySelectorAll("canvas").length,
+                    });
+                }
             }
         } finally {
             blockAllWebGL = false;
@@ -2263,203 +2303,211 @@ async function runAutomatedSuite(
             };
         };
 
-        for (const dv of CANDIDATE_VARIANTS) {
-            hostLog(
-                `[COMPARE] Auditing Candidate ${dv.id} consistency & a11y on held-out ${HELD_OUT_WALLPAPER_ID}...`,
-            );
-            // 1. Desktop held-out dark baseline styles
-            const darkSnap = makeFictionalSnapshot(
-                HELD_OUT_WALLPAPER_ID,
-                "dark",
-                35,
-            );
-            flushSync(() => {
-                reactRoot.render(
-                    <CandidateDesktopView
-                        variant={dv.id}
-                        scene={heldOutDarkScene}
-                        viewport={wideVp}
-                        snapshot={darkSnap}
-                        layer="full"
-                        motionDx={0}
-                        dockExtraWidth={0}
-                    />,
+        if (runProfile === "full") {
+            for (const dv of CANDIDATE_VARIANTS) {
+                hostLog(
+                    `[COMPARE] Auditing Candidate ${dv.id} consistency & a11y on held-out ${HELD_OUT_WALLPAPER_ID}...`,
                 );
-            });
-            await waitForFormalS1Ready(rootEl);
-            const desktopDark = readKbdAndPillStyles(rootEl);
+                // 1. Desktop held-out dark baseline styles
+                const darkSnap = makeFictionalSnapshot(
+                    HELD_OUT_WALLPAPER_ID,
+                    "dark",
+                    35,
+                );
+                flushSync(() => {
+                    reactRoot.render(
+                        <CandidateDesktopView
+                            variant={dv.id}
+                            scene={heldOutDarkScene}
+                            viewport={wideVp}
+                            snapshot={darkSnap}
+                            layer="full"
+                            motionDx={0}
+                            dockExtraWidth={0}
+                        />,
+                    );
+                });
+                await waitForFormalS1Ready(rootEl);
+                const desktopDark = readKbdAndPillStyles(rootEl);
 
-            // Light switch check on desktop
-            const lightSnap = makeFictionalSnapshot(
-                HELD_OUT_WALLPAPER_ID,
-                "light",
-                35,
-            );
-            flushSync(() => {
-                reactRoot.render(
-                    <CandidateDesktopView
-                        variant={dv.id}
-                        scene={heldOutLightScene}
-                        viewport={wideVp}
-                        snapshot={lightSnap}
-                        layer="full"
-                        motionDx={0}
-                        dockExtraWidth={0}
-                    />,
+                // Light switch check on desktop
+                const lightSnap = makeFictionalSnapshot(
+                    HELD_OUT_WALLPAPER_ID,
+                    "light",
+                    35,
                 );
-            });
-            await waitForFormalS1Ready(rootEl);
-            const desktopLight = readKbdAndPillStyles(rootEl);
-            const lightDarkSwitchVerified =
-                desktopDark.kbdColor !== "" &&
-                desktopLight.kbdColor !== "" &&
-                desktopDark.kbdColor !== desktopLight.kbdColor;
-
-            // Reduce motion 0 idle draws check
-            flushSync(() => {
-                reactRoot.render(
-                    <CandidateDesktopView
-                        variant={dv.id}
-                        scene={heldOutDarkScene}
-                        viewport={wideVp}
-                        snapshot={darkSnap}
-                        layer="full"
-                        motionDx={0}
-                        dockExtraWidth={0}
-                        reduceMotion={true}
-                    />,
-                );
-            });
-            await waitForFormalS1Ready(rootEl);
-            await waitMs(150);
-            resetWebglStats();
-            await waitMs(600);
-            const reduceMotionZeroIdleDraws = webglStats.drawCalls === 0;
-            await unmountAll();
-
-            // 2. Formal Settings <AppearanceSection /> preview check (held-out dusk-dark)
-            flushSync(() => {
-                reactRoot.render(
-                    <CandidateSettingsPreviewView
-                        variant={dv.id}
-                        wallpaper={HELD_OUT_WALLPAPER_ID}
-                        appearance="dark"
-                    />,
-                );
-            });
-            const stWait0 = performance.now();
-            let settingsWebglActive = false;
-            while (performance.now() - stWait0 < 4000) {
-                const pills = Array.from(
-                    rootEl.querySelectorAll<HTMLElement>(
-                        '[data-glass-preview="true"] [data-liquid-glass="true"]',
-                    ),
-                );
-                const cvs = rootEl.querySelector<HTMLCanvasElement>(
-                    '[data-glass-preview="true"] [data-liquid-glass-canvas]',
-                );
-                if (
-                    pills.length >= 2 &&
-                    pills.every((p) => p.dataset.glassSurface === "webgl") &&
-                    cvs &&
-                    cvs.width > 0 &&
-                    cvs.style.display !== "none"
-                ) {
-                    settingsWebglActive = true;
-                    break;
-                }
-                await nextFrame();
-            }
-            await waitFrames(3);
-            const settingsCanvasCount =
-                rootEl.querySelectorAll("canvas").length;
-            const settingsDark = readKbdAndPillStyles(rootEl);
-            const settingsSnapDark = `${engine}/audit-${dv.id}-settings-dark.png`;
-            await hostSnapshot(settingsSnapDark, 720, 560);
-
-            // 3. Reduce transparency fallback check on Settings preview
-            flushSync(() => {
-                reactRoot.render(
-                    <CandidateSettingsPreviewView
-                        variant={dv.id}
-                        wallpaper={HELD_OUT_WALLPAPER_ID}
-                        appearance="dark"
-                        reduceTransparency={true}
-                    />,
-                );
-            });
-            await waitFrames(5);
-            const rtStage = rootEl.querySelector<HTMLElement>(
-                '[data-glass-preview="true"]',
-            );
-            const rtVisibleCanvas = Array.from(
-                rootEl.querySelectorAll<HTMLCanvasElement>("canvas"),
-            ).filter((c) => getComputedStyle(c).display !== "none").length;
-            const rtBlocked = rtStage?.dataset.glassBlocked === "true";
-            const rtPill = rootEl.querySelector<HTMLElement>(
-                '[data-glass-preview="true"] [data-liquid-glass="true"]',
-            );
-            const rtSolidBg = rtPill
-                ? getComputedStyle(rtPill).backgroundColor !==
-                      "rgba(0, 0, 0, 0)" &&
-                  getComputedStyle(rtPill).backgroundColor !== "transparent"
-                : false;
-            const settingsSnapRt = `${engine}/audit-${dv.id}-settings-reduce-transparency.png`;
-            await hostSnapshot(settingsSnapRt, 720, 560);
-            const reduceTransparencyFallbackVerified =
-                rtBlocked && rtVisibleCanvas === 0 && rtSolidBg;
-
-            // 4. High contrast fallback verification
-            flushSync(() => {
-                reactRoot.render(
-                    <CandidateSettingsPreviewView
-                        variant={dv.id}
-                        wallpaper={HELD_OUT_WALLPAPER_ID}
-                        appearance="dark"
-                        highContrastSimulated={true}
-                    />,
-                );
-            });
-            await waitFrames(4);
-            const hcVisibleCanvas = Array.from(
-                rootEl.querySelectorAll<HTMLCanvasElement>("canvas"),
-            ).filter((c) => getComputedStyle(c).display !== "none").length;
-            const highContrastFallbackVerified = hcVisibleCanvas === 0;
-
-            await unmountAll();
-            delete document.documentElement.dataset.reduceTransparency;
-            delete document.documentElement.dataset.reduceMotion;
-
-            const fbEntry = fallbackChecks.find((f) => f.sampleId === dv.id);
-            candidateAudits.push({
-                variant: dv.id,
-                label: dv.label,
-                singleFactorDescription: dv.singleFactorDescription,
-                heldOutWallpaper: HELD_OUT_WALLPAPER_ID,
-                desktopKbdColorDark: desktopDark.kbdColor,
-                settingsKbdColorDark: settingsDark.kbdColor,
-                desktopVsSettingsColorMatch:
+                flushSync(() => {
+                    reactRoot.render(
+                        <CandidateDesktopView
+                            variant={dv.id}
+                            scene={heldOutLightScene}
+                            viewport={wideVp}
+                            snapshot={lightSnap}
+                            layer="full"
+                            motionDx={0}
+                            dockExtraWidth={0}
+                        />,
+                    );
+                });
+                await waitForFormalS1Ready(rootEl);
+                const desktopLight = readKbdAndPillStyles(rootEl);
+                const lightDarkSwitchVerified =
                     desktopDark.kbdColor !== "" &&
-                    desktopDark.kbdColor === settingsDark.kbdColor,
-                desktopPillBgDark: desktopDark.pillBg,
-                settingsPillBgDark: settingsDark.pillBg,
-                desktopVsSettingsSurfaceMatch:
-                    desktopDark.pillBg === settingsDark.pillBg,
-                settingsPreviewWebglActive: settingsWebglActive,
-                settingsPreviewCanvasCount: settingsCanvasCount,
-                lightDarkSwitchVerified,
-                reduceTransparencyFallbackVerified,
-                highContrastFallbackVerified,
-                reduceMotionZeroIdleDraws,
-                noWebglFallbackVerified: Boolean(
-                    fbEntry && !fbEntry.webglActive && fbEntry.fallbackDetected,
-                ),
-                settingsSnapshotDark: settingsSnapDark,
-                settingsSnapshotReduceTransparency: settingsSnapRt,
-                teardownZeroLeak:
-                    document.querySelectorAll("canvas").length === 0 &&
-                    getRetainedGlassImageCount() === 0,
-            });
+                    desktopLight.kbdColor !== "" &&
+                    desktopDark.kbdColor !== desktopLight.kbdColor;
+
+                // Reduce motion 0 idle draws check
+                flushSync(() => {
+                    reactRoot.render(
+                        <CandidateDesktopView
+                            variant={dv.id}
+                            scene={heldOutDarkScene}
+                            viewport={wideVp}
+                            snapshot={darkSnap}
+                            layer="full"
+                            motionDx={0}
+                            dockExtraWidth={0}
+                            reduceMotion={true}
+                        />,
+                    );
+                });
+                await waitForFormalS1Ready(rootEl);
+                await waitMs(150);
+                resetWebglStats();
+                await waitMs(600);
+                const reduceMotionZeroIdleDraws = webglStats.drawCalls === 0;
+                await unmountAll();
+
+                // 2. Formal Settings <AppearanceSection /> preview check (held-out dusk-dark)
+                flushSync(() => {
+                    reactRoot.render(
+                        <CandidateSettingsPreviewView
+                            variant={dv.id}
+                            wallpaper={HELD_OUT_WALLPAPER_ID}
+                            appearance="dark"
+                        />,
+                    );
+                });
+                const stWait0 = performance.now();
+                let settingsWebglActive = false;
+                while (performance.now() - stWait0 < 4000) {
+                    const pills = Array.from(
+                        rootEl.querySelectorAll<HTMLElement>(
+                            '[data-glass-preview="true"] [data-liquid-glass="true"]',
+                        ),
+                    );
+                    const cvs = rootEl.querySelector<HTMLCanvasElement>(
+                        '[data-glass-preview="true"] [data-liquid-glass-canvas]',
+                    );
+                    if (
+                        pills.length >= 2 &&
+                        pills.every(
+                            (p) => p.dataset.glassSurface === "webgl",
+                        ) &&
+                        cvs &&
+                        cvs.width > 0 &&
+                        cvs.style.display !== "none"
+                    ) {
+                        settingsWebglActive = true;
+                        break;
+                    }
+                    await nextFrame();
+                }
+                await waitFrames(3);
+                const settingsCanvasCount =
+                    rootEl.querySelectorAll("canvas").length;
+                const settingsDark = readKbdAndPillStyles(rootEl);
+                const settingsSnapDark = `${engine}/audit-${dv.id}-settings-dark.png`;
+                await hostSnapshot(settingsSnapDark, 720, 560);
+
+                // 3. Reduce transparency fallback check on Settings preview
+                flushSync(() => {
+                    reactRoot.render(
+                        <CandidateSettingsPreviewView
+                            variant={dv.id}
+                            wallpaper={HELD_OUT_WALLPAPER_ID}
+                            appearance="dark"
+                            reduceTransparency={true}
+                        />,
+                    );
+                });
+                await waitFrames(5);
+                const rtStage = rootEl.querySelector<HTMLElement>(
+                    '[data-glass-preview="true"]',
+                );
+                const rtVisibleCanvas = Array.from(
+                    rootEl.querySelectorAll<HTMLCanvasElement>("canvas"),
+                ).filter((c) => getComputedStyle(c).display !== "none").length;
+                const rtBlocked = rtStage?.dataset.glassBlocked === "true";
+                const rtPill = rootEl.querySelector<HTMLElement>(
+                    '[data-glass-preview="true"] [data-liquid-glass="true"]',
+                );
+                const rtSolidBg = rtPill
+                    ? getComputedStyle(rtPill).backgroundColor !==
+                          "rgba(0, 0, 0, 0)" &&
+                      getComputedStyle(rtPill).backgroundColor !== "transparent"
+                    : false;
+                const settingsSnapRt = `${engine}/audit-${dv.id}-settings-reduce-transparency.png`;
+                await hostSnapshot(settingsSnapRt, 720, 560);
+                const reduceTransparencyFallbackVerified =
+                    rtBlocked && rtVisibleCanvas === 0 && rtSolidBg;
+
+                // 4. High contrast fallback verification
+                flushSync(() => {
+                    reactRoot.render(
+                        <CandidateSettingsPreviewView
+                            variant={dv.id}
+                            wallpaper={HELD_OUT_WALLPAPER_ID}
+                            appearance="dark"
+                            highContrastSimulated={true}
+                        />,
+                    );
+                });
+                await waitFrames(4);
+                const hcVisibleCanvas = Array.from(
+                    rootEl.querySelectorAll<HTMLCanvasElement>("canvas"),
+                ).filter((c) => getComputedStyle(c).display !== "none").length;
+                const highContrastFallbackVerified = hcVisibleCanvas === 0;
+
+                await unmountAll();
+                delete document.documentElement.dataset.reduceTransparency;
+                delete document.documentElement.dataset.reduceMotion;
+
+                const fbEntry = fallbackChecks.find(
+                    (f) => f.sampleId === dv.id,
+                );
+                candidateAudits.push({
+                    variant: dv.id,
+                    label: dv.label,
+                    singleFactorDescription: dv.singleFactorDescription,
+                    heldOutWallpaper: HELD_OUT_WALLPAPER_ID,
+                    desktopKbdColorDark: desktopDark.kbdColor,
+                    settingsKbdColorDark: settingsDark.kbdColor,
+                    desktopVsSettingsColorMatch:
+                        desktopDark.kbdColor !== "" &&
+                        desktopDark.kbdColor === settingsDark.kbdColor,
+                    desktopPillBgDark: desktopDark.pillBg,
+                    settingsPillBgDark: settingsDark.pillBg,
+                    desktopVsSettingsSurfaceMatch:
+                        desktopDark.pillBg === settingsDark.pillBg,
+                    settingsPreviewWebglActive: settingsWebglActive,
+                    settingsPreviewCanvasCount: settingsCanvasCount,
+                    lightDarkSwitchVerified,
+                    reduceTransparencyFallbackVerified,
+                    highContrastFallbackVerified,
+                    reduceMotionZeroIdleDraws,
+                    noWebglFallbackVerified: Boolean(
+                        fbEntry &&
+                        !fbEntry.webglActive &&
+                        fbEntry.fallbackDetected,
+                    ),
+                    settingsSnapshotDark: settingsSnapDark,
+                    settingsSnapshotReduceTransparency: settingsSnapRt,
+                    teardownZeroLeak:
+                        document.querySelectorAll("canvas").length === 0 &&
+                        getRetainedGlassImageCount() === 0,
+                });
+            }
         }
 
         // ---- Phase 3: Dual-engine cold-start, hot motion trajectories & 2s idle benchmarks ----
@@ -2468,291 +2516,60 @@ async function runAutomatedSuite(
         const ROUNDS = 3;
         const FRAMES_PER_ROUND = 45;
 
-        // 3A. Formal S1 (A default 35)
-        {
-            hostLog(`[PERF] Benchmarking A (S1 default 35) on ${engine}...`);
-            const coldTrials: ColdStartTrial[] = [];
-            for (let t = 0; t < 3; t++) {
-                await unmountAll();
-                resetWebglStats();
-                const t0 = performance.now();
-                flushSync(() => {
-                    reactRoot.render(
-                        <FormalSampleAView
-                            scene={benchScene}
-                            viewport={wideVp}
-                            intensity={35}
-                            layer="full"
-                            motionDx={0}
-                            dockExtraWidth={0}
-                        />,
-                    );
-                });
-                const ready = await waitForFormalS1Ready(rootEl, 5000);
-                const totalMs = round2(performance.now() - t0);
-                coldTrials.push({
-                    trial: t + 1,
-                    totalMs,
-                    firstPresentMs: totalMs,
-                    firstDrawCpuMs:
-                        webglStats.drawCpuMs.length > 0
-                            ? Number(
-                                  webglStats.drawCpuMs
-                                      .reduce((a, b) => a + b, 0)
-                                      .toFixed(3),
-                              )
-                            : null,
-                    settled: ready.webglActive,
-                    marks: [],
-                });
-            }
-
-            // Keep mounted for hot motion tracks
-            const tracks: MotionTrackStats[] = [];
-            for (const track of ["topbar-motion", "dock-motion"] as const) {
-                const rafIntervals: number[] = [];
-                const scriptTimes: number[] = [];
-                let totalDraws = 0;
-                const allDrawCpu: number[] = [];
-                let totalReallocs = 0;
-                let totalTexUploads = 0;
-
-                for (let r = 0; r < ROUNDS; r++) {
-                    resetWebglStats();
-                    let prevTs = await nextFrame();
-                    for (let f = 0; f < FRAMES_PER_ROUND; f++) {
-                        const phase =
-                            (f / (FRAMES_PER_ROUND - 1)) * Math.PI * 2;
-                        const dx =
-                            track === "topbar-motion"
-                                ? Math.round(Math.sin(phase) * 18)
-                                : 0;
-                        const dw =
-                            track === "dock-motion"
-                                ? Math.round((1 - Math.cos(phase)) * 0.5 * 72)
-                                : 0;
-                        const s0 = performance.now();
-                        flushSync(() => {
-                            reactRoot.render(
-                                <FormalSampleAView
-                                    scene={benchScene}
-                                    viewport={wideVp}
-                                    intensity={35}
-                                    layer="full"
-                                    motionDx={dx}
-                                    dockExtraWidth={dw}
-                                />,
-                            );
-                        });
-                        scriptTimes.push(performance.now() - s0);
-                        const nowTs = await nextFrame();
-                        rafIntervals.push(nowTs - prevTs);
-                        prevTs = nowTs;
-                    }
-                    totalDraws += webglStats.drawCalls;
-                    allDrawCpu.push(...webglStats.drawCpuMs);
-                    totalReallocs += webglStats.canvasReallocs;
-                    totalTexUploads += webglStats.texUploads;
-                }
-
-                // Reset to resting geometry
-                flushSync(() => {
-                    reactRoot.render(
-                        <FormalSampleAView
-                            scene={benchScene}
-                            viewport={wideVp}
-                            intensity={35}
-                            layer="full"
-                            motionDx={0}
-                            dockExtraWidth={0}
-                        />,
-                    );
-                });
-                await waitFrames(4);
-
-                tracks.push({
-                    track,
-                    rounds: ROUNDS,
-                    framesPerRound: FRAMES_PER_ROUND,
-                    rafMedianMs: percentile(rafIntervals, 50),
-                    rafP95Ms: percentile(rafIntervals, 95),
-                    rafMaxMs: percentile(rafIntervals, 100),
-                    jankOver20ms: rafIntervals.filter((x) => x > 20).length,
-                    mainScriptMedianMs: percentile(scriptTimes, 50),
-                    mainScriptP95Ms: percentile(scriptTimes, 95),
-                    drawCallsTotal: totalDraws,
-                    drawCpuMedianMs:
-                        allDrawCpu.length > 0
-                            ? percentile(allDrawCpu, 50)
-                            : null,
-                    drawCpuP95Ms:
-                        allDrawCpu.length > 0
-                            ? percentile(allDrawCpu, 95)
-                            : null,
-                    canvasReallocs: totalReallocs,
-                    texUploads: totalTexUploads,
-                    workerPresentCount: null,
-                    workerPresentIntervalMedianMs: null,
-                    workerPresentIntervalP95Ms: null,
-                    telemetryTotals: null,
-                    workerTotals: null,
-                });
-            }
-
-            // 2s idle check
-            await waitMs(250);
-            resetWebglStats();
-            await waitMs(2000);
-            const idle2sDraws = webglStats.drawCalls;
-
-            await unmountAll();
-            benchmarks.push({
-                sampleId: "a-35",
-                family: "A",
-                variant: "S1 default (35)",
-                initialColdBootMs: initialColdBoot["a-35"]?.totalMs ?? null,
-                initialColdFirstPresentMs:
-                    initialColdBoot["a-35"]?.firstPresentMs ?? null,
-                initialColdMarks: initialColdBoot["a-35"]?.marks ?? [],
-                coldStartTrials: coldTrials,
-                coldStartMedianMs: percentile(
-                    coldTrials.map((c) => c.totalMs),
-                    50,
-                ),
-                coldStartFirstPresentMedianMs: percentile(
-                    coldTrials.map((c) => c.firstPresentMs ?? c.totalMs),
-                    50,
-                ),
-                tracks,
-                idle2sDraws,
-                idle2sWorkerPresents: null,
-                idle2sFrameCallbacks: null,
-                teardownRemainingCanvases:
-                    document.querySelectorAll("canvas").length,
-                teardownRetainedImages: getRetainedGlassImageCount(),
-            });
-        }
-
-        // 3B. LiquidUI (Mac Regular & Clear)
-        if (liquidUiAvailable) {
-            for (const bv of [
-                {
-                    id: "b-regular" as const,
-                    material: "regular" as LiquidUIMaterial,
-                    variant: "LiquidUI Mac Regular",
-                },
-                {
-                    id: "b-clear" as const,
-                    material: "clear" as LiquidUIMaterial,
-                    variant: "LiquidUI Mac Clear",
-                },
-            ]) {
-                hostLog(`[PERF] Benchmarking ${bv.variant} on ${engine}...`);
+        if (!skipPerf) {
+            // 3A. Formal S1 (A default 35)
+            {
+                hostLog(
+                    `[PERF] Benchmarking A (S1 default 35) on ${engine}...`,
+                );
                 const coldTrials: ColdStartTrial[] = [];
-                const activeBox: { current: MountedLiquidUIScene | null } = {
-                    current: null,
-                };
-
                 for (let t = 0; t < 3; t++) {
                     await unmountAll();
-                    activeBox.current = null;
-                    let errMsg: string | null = null;
+                    resetWebglStats();
                     const t0 = performance.now();
                     flushSync(() => {
                         reactRoot.render(
-                            <LiquidUISampleBView
+                            <FormalSampleAView
                                 scene={benchScene}
                                 viewport={wideVp}
-                                material={bv.material}
+                                intensity={35}
                                 layer="full"
                                 motionDx={0}
                                 dockExtraWidth={0}
-                                onMounted={(m, e) => {
-                                    activeBox.current = m;
-                                    errMsg = e;
-                                }}
                             />,
                         );
                     });
-                    const w0 = performance.now();
-                    while (
-                        !activeBox.current &&
-                        !errMsg &&
-                        performance.now() - w0 < 5000
-                    ) {
-                        await waitMs(10);
-                    }
-                    let settled = false;
-                    const mountedNow =
-                        activeBox.current as MountedLiquidUIScene | null;
-                    if (mountedNow) {
-                        const res = await mountedNow.waitDrawn(8000);
-                        settled = res.settled;
-                    }
+                    const ready = await waitForFormalS1Ready(rootEl, 5000);
                     const totalMs = round2(performance.now() - t0);
-                    const diag = mountedNow
-                        ? mountedNow.getDiagnostics()
-                        : null;
-                    const sceneMark = diag?.marks.find(
-                        (m) => m.name === "liquid-glass:scene",
-                    );
-                    const firstPresentMark = diag?.marks.find(
-                        (m) => m.name === "liquid-glass:first-present",
-                    );
-                    const firstPresentMs =
-                        sceneMark && firstPresentMark
-                            ? round2(
-                                  firstPresentMark.startTimeMs -
-                                      sceneMark.startTimeMs,
-                              )
-                            : null;
                     coldTrials.push({
                         trial: t + 1,
                         totalMs,
-                        firstPresentMs,
-                        firstDrawCpuMs: null,
-                        settled,
-                        marks: diag?.marks ?? [],
+                        firstPresentMs: totalMs,
+                        firstDrawCpuMs:
+                            webglStats.drawCpuMs.length > 0
+                                ? Number(
+                                      webglStats.drawCpuMs
+                                          .reduce((a, b) => a + b, 0)
+                                          .toFixed(3),
+                                  )
+                                : null,
+                        settled: ready.webglActive,
+                        marks: [],
                     });
                 }
 
-                // Hot motion tracks using the mounted LiquidUI scene
+                // Keep mounted for hot motion tracks
                 const tracks: MotionTrackStats[] = [];
                 for (const track of ["topbar-motion", "dock-motion"] as const) {
                     const rafIntervals: number[] = [];
                     const scriptTimes: number[] = [];
-                    const workerIntervals: number[] = [];
-                    let totalWorkerPresents = 0;
-                    const mergedTelemetry: Record<
-                        string,
-                        { count: number; ms: number }
-                    > = {};
-                    const mergedWorker: Record<
-                        string,
-                        { count: number; ms: number }
-                    > = {};
-
-                    const addMap = (
-                        dst: Record<string, { count: number; ms: number }>,
-                        src: Record<string, { count: number; ms: number }>,
-                    ) => {
-                        for (const [k, v] of Object.entries(src)) {
-                            if (dst[k]) {
-                                dst[k].count += v.count;
-                                dst[k].ms = Number(
-                                    (dst[k].ms + v.ms).toFixed(3),
-                                );
-                            } else {
-                                dst[k] = {
-                                    count: v.count,
-                                    ms: Number(v.ms.toFixed(3)),
-                                };
-                            }
-                        }
-                    };
+                    let totalDraws = 0;
+                    const allDrawCpu: number[] = [];
+                    let totalReallocs = 0;
+                    let totalTexUploads = 0;
 
                     for (let r = 0; r < ROUNDS; r++) {
-                        activeBox.current?.resetCounters();
+                        resetWebglStats();
                         let prevTs = await nextFrame();
                         for (let f = 0; f < FRAMES_PER_ROUND; f++) {
                             const phase =
@@ -2770,10 +2587,10 @@ async function runAutomatedSuite(
                             const s0 = performance.now();
                             flushSync(() => {
                                 reactRoot.render(
-                                    <LiquidUISampleBView
+                                    <FormalSampleAView
                                         scene={benchScene}
                                         viewport={wideVp}
-                                        material={bv.material}
+                                        intensity={35}
                                         layer="full"
                                         motionDx={dx}
                                         dockExtraWidth={dw}
@@ -2785,26 +2602,19 @@ async function runAutomatedSuite(
                             rafIntervals.push(nowTs - prevTs);
                             prevTs = nowTs;
                         }
-                        await waitMs(120);
-                        const stamps =
-                            activeBox.current?.getFrameTimestamps() ?? [];
-                        for (let i = 1; i < stamps.length; i++) {
-                            workerIntervals.push(stamps[i] - stamps[i - 1]);
-                        }
-                        totalWorkerPresents += stamps.length;
-                        const diag = activeBox.current?.getDiagnostics();
-                        if (diag) {
-                            addMap(mergedTelemetry, diag.telemetryTotals);
-                            addMap(mergedWorker, diag.workerTotals);
-                        }
+                        totalDraws += webglStats.drawCalls;
+                        allDrawCpu.push(...webglStats.drawCpuMs);
+                        totalReallocs += webglStats.canvasReallocs;
+                        totalTexUploads += webglStats.texUploads;
                     }
 
+                    // Reset to resting geometry
                     flushSync(() => {
                         reactRoot.render(
-                            <LiquidUISampleBView
+                            <FormalSampleAView
                                 scene={benchScene}
                                 viewport={wideVp}
-                                material={bv.material}
+                                intensity={35}
                                 layer="full"
                                 motionDx={0}
                                 dockExtraWidth={0}
@@ -2823,141 +2633,339 @@ async function runAutomatedSuite(
                         jankOver20ms: rafIntervals.filter((x) => x > 20).length,
                         mainScriptMedianMs: percentile(scriptTimes, 50),
                         mainScriptP95Ms: percentile(scriptTimes, 95),
-                        drawCallsTotal: totalWorkerPresents,
-                        drawCpuMedianMs: null,
-                        drawCpuP95Ms: null,
-                        canvasReallocs: 0,
-                        texUploads: 0,
-                        workerPresentCount: totalWorkerPresents,
-                        workerPresentIntervalMedianMs:
-                            workerIntervals.length > 0
-                                ? percentile(workerIntervals, 50)
+                        drawCallsTotal: totalDraws,
+                        drawCpuMedianMs:
+                            allDrawCpu.length > 0
+                                ? percentile(allDrawCpu, 50)
                                 : null,
-                        workerPresentIntervalP95Ms:
-                            workerIntervals.length > 0
-                                ? percentile(workerIntervals, 95)
+                        drawCpuP95Ms:
+                            allDrawCpu.length > 0
+                                ? percentile(allDrawCpu, 95)
                                 : null,
-                        telemetryTotals: mergedTelemetry,
-                        workerTotals: mergedWorker,
+                        canvasReallocs: totalReallocs,
+                        texUploads: totalTexUploads,
+                        workerPresentCount: null,
+                        workerPresentIntervalMedianMs: null,
+                        workerPresentIntervalP95Ms: null,
+                        telemetryTotals: null,
+                        workerTotals: null,
                     });
                 }
 
-                // 2s idle check: let trailing telemetry reports flush before resetting counters
-                await waitMs(1200);
-                activeBox.current?.resetCounters();
+                // 2s idle check
+                await waitMs(250);
+                resetWebglStats();
                 await waitMs(2000);
-                const idleDiag = activeBox.current?.getDiagnostics();
-                const idleCallbacks =
-                    activeBox.current?.getFrameTimestamps().length ?? 0;
-                const idleWorkerPresents =
-                    idleDiag?.workerTotals["worker.present"]?.count ??
-                    idleDiag?.telemetryTotals["worker.present"]?.count ??
-                    0;
+                const idle2sDraws = webglStats.drawCalls;
 
                 await unmountAll();
                 benchmarks.push({
-                    sampleId: bv.id,
-                    family: "B",
-                    variant: bv.variant,
-                    initialColdBootMs: initialColdBoot[bv.id]?.totalMs ?? null,
+                    sampleId: "a-35",
+                    family: "A",
+                    variant: "S1 default (35)",
+                    initialColdBootMs: initialColdBoot["a-35"]?.totalMs ?? null,
                     initialColdFirstPresentMs:
-                        initialColdBoot[bv.id]?.firstPresentMs ?? null,
-                    initialColdMarks: initialColdBoot[bv.id]?.marks ?? [],
+                        initialColdBoot["a-35"]?.firstPresentMs ?? null,
+                    initialColdMarks: initialColdBoot["a-35"]?.marks ?? [],
                     coldStartTrials: coldTrials,
                     coldStartMedianMs: percentile(
                         coldTrials.map((c) => c.totalMs),
                         50,
                     ),
-                    coldStartFirstPresentMedianMs: coldTrials.some(
-                        (c) => c.firstPresentMs !== null,
-                    )
-                        ? percentile(
-                              coldTrials
-                                  .map((c) => c.firstPresentMs)
-                                  .filter((x): x is number => x !== null),
-                              50,
-                          )
-                        : null,
+                    coldStartFirstPresentMedianMs: percentile(
+                        coldTrials.map((c) => c.firstPresentMs ?? c.totalMs),
+                        50,
+                    ),
                     tracks,
-                    idle2sDraws: idleCallbacks,
-                    idle2sWorkerPresents: idleWorkerPresents,
-                    idle2sFrameCallbacks: idleCallbacks,
+                    idle2sDraws,
+                    idle2sWorkerPresents: null,
+                    idle2sFrameCallbacks: null,
                     teardownRemainingCanvases:
                         document.querySelectorAll("canvas").length,
                     teardownRetainedImages: getRetainedGlassImageCount(),
                 });
             }
-        }
 
-        // 3C. Candidate D performance verification (must match A baseline with 0 idle draws & 0 extra contexts)
-        for (const dv of CANDIDATE_VARIANTS) {
-            hostLog(`[PERF] Benchmarking Candidate ${dv.id} on ${engine}...`);
-            const coldTrials: ColdStartTrial[] = [];
-            const benchSnap = makeFictionalSnapshot(
-                benchScene.wallpaper,
-                benchScene.appearance,
-                35,
-            );
-            for (let t = 0; t < 3; t++) {
-                await unmountAll();
-                resetWebglStats();
-                const t0 = performance.now();
-                flushSync(() => {
-                    reactRoot.render(
-                        <CandidateDesktopView
-                            variant={dv.id}
-                            scene={benchScene}
-                            viewport={wideVp}
-                            snapshot={benchSnap}
-                            layer="full"
-                            motionDx={0}
-                            dockExtraWidth={0}
-                        />,
+            // 3B. LiquidUI (Mac Regular & Clear)
+            if (liquidUiAvailable) {
+                for (const bv of [
+                    {
+                        id: "b-regular" as const,
+                        material: "regular" as LiquidUIMaterial,
+                        variant: "LiquidUI Mac Regular",
+                    },
+                    {
+                        id: "b-clear" as const,
+                        material: "clear" as LiquidUIMaterial,
+                        variant: "LiquidUI Mac Clear",
+                    },
+                ]) {
+                    hostLog(
+                        `[PERF] Benchmarking ${bv.variant} on ${engine}...`,
                     );
-                });
-                const ready = await waitForFormalS1Ready(rootEl, 5000);
-                const totalMs = round2(performance.now() - t0);
-                coldTrials.push({
-                    trial: t + 1,
-                    totalMs,
-                    firstPresentMs: totalMs,
-                    firstDrawCpuMs:
-                        webglStats.drawCpuMs.length > 0
-                            ? Number(
-                                  webglStats.drawCpuMs
-                                      .reduce((a, b) => a + b, 0)
-                                      .toFixed(3),
+                    const coldTrials: ColdStartTrial[] = [];
+                    const activeBox: { current: MountedLiquidUIScene | null } =
+                        {
+                            current: null,
+                        };
+
+                    for (let t = 0; t < 3; t++) {
+                        await unmountAll();
+                        activeBox.current = null;
+                        let errMsg: string | null = null;
+                        const t0 = performance.now();
+                        flushSync(() => {
+                            reactRoot.render(
+                                <LiquidUISampleBView
+                                    scene={benchScene}
+                                    viewport={wideVp}
+                                    material={bv.material}
+                                    layer="full"
+                                    motionDx={0}
+                                    dockExtraWidth={0}
+                                    onMounted={(m, e) => {
+                                        activeBox.current = m;
+                                        errMsg = e;
+                                    }}
+                                />,
+                            );
+                        });
+                        const w0 = performance.now();
+                        while (
+                            !activeBox.current &&
+                            !errMsg &&
+                            performance.now() - w0 < 5000
+                        ) {
+                            await waitMs(10);
+                        }
+                        let settled = false;
+                        const mountedNow =
+                            activeBox.current as MountedLiquidUIScene | null;
+                        if (mountedNow) {
+                            const res = await mountedNow.waitDrawn(8000);
+                            settled = res.settled;
+                        }
+                        const totalMs = round2(performance.now() - t0);
+                        const diag = mountedNow
+                            ? mountedNow.getDiagnostics()
+                            : null;
+                        const sceneMark = diag?.marks.find(
+                            (m) => m.name === "liquid-glass:scene",
+                        );
+                        const firstPresentMark = diag?.marks.find(
+                            (m) => m.name === "liquid-glass:first-present",
+                        );
+                        const firstPresentMs =
+                            sceneMark && firstPresentMark
+                                ? round2(
+                                      firstPresentMark.startTimeMs -
+                                          sceneMark.startTimeMs,
+                                  )
+                                : null;
+                        coldTrials.push({
+                            trial: t + 1,
+                            totalMs,
+                            firstPresentMs,
+                            firstDrawCpuMs: null,
+                            settled,
+                            marks: diag?.marks ?? [],
+                        });
+                    }
+
+                    // Hot motion tracks using the mounted LiquidUI scene
+                    const tracks: MotionTrackStats[] = [];
+                    for (const track of [
+                        "topbar-motion",
+                        "dock-motion",
+                    ] as const) {
+                        const rafIntervals: number[] = [];
+                        const scriptTimes: number[] = [];
+                        const workerIntervals: number[] = [];
+                        let totalWorkerPresents = 0;
+                        const mergedTelemetry: Record<
+                            string,
+                            { count: number; ms: number }
+                        > = {};
+                        const mergedWorker: Record<
+                            string,
+                            { count: number; ms: number }
+                        > = {};
+
+                        const addMap = (
+                            dst: Record<string, { count: number; ms: number }>,
+                            src: Record<string, { count: number; ms: number }>,
+                        ) => {
+                            for (const [k, v] of Object.entries(src)) {
+                                if (dst[k]) {
+                                    dst[k].count += v.count;
+                                    dst[k].ms = Number(
+                                        (dst[k].ms + v.ms).toFixed(3),
+                                    );
+                                } else {
+                                    dst[k] = {
+                                        count: v.count,
+                                        ms: Number(v.ms.toFixed(3)),
+                                    };
+                                }
+                            }
+                        };
+
+                        for (let r = 0; r < ROUNDS; r++) {
+                            activeBox.current?.resetCounters();
+                            let prevTs = await nextFrame();
+                            for (let f = 0; f < FRAMES_PER_ROUND; f++) {
+                                const phase =
+                                    (f / (FRAMES_PER_ROUND - 1)) * Math.PI * 2;
+                                const dx =
+                                    track === "topbar-motion"
+                                        ? Math.round(Math.sin(phase) * 18)
+                                        : 0;
+                                const dw =
+                                    track === "dock-motion"
+                                        ? Math.round(
+                                              (1 - Math.cos(phase)) * 0.5 * 72,
+                                          )
+                                        : 0;
+                                const s0 = performance.now();
+                                flushSync(() => {
+                                    reactRoot.render(
+                                        <LiquidUISampleBView
+                                            scene={benchScene}
+                                            viewport={wideVp}
+                                            material={bv.material}
+                                            layer="full"
+                                            motionDx={dx}
+                                            dockExtraWidth={dw}
+                                        />,
+                                    );
+                                });
+                                scriptTimes.push(performance.now() - s0);
+                                const nowTs = await nextFrame();
+                                rafIntervals.push(nowTs - prevTs);
+                                prevTs = nowTs;
+                            }
+                            await waitMs(120);
+                            const stamps =
+                                activeBox.current?.getFrameTimestamps() ?? [];
+                            for (let i = 1; i < stamps.length; i++) {
+                                workerIntervals.push(stamps[i] - stamps[i - 1]);
+                            }
+                            totalWorkerPresents += stamps.length;
+                            const diag = activeBox.current?.getDiagnostics();
+                            if (diag) {
+                                addMap(mergedTelemetry, diag.telemetryTotals);
+                                addMap(mergedWorker, diag.workerTotals);
+                            }
+                        }
+
+                        flushSync(() => {
+                            reactRoot.render(
+                                <LiquidUISampleBView
+                                    scene={benchScene}
+                                    viewport={wideVp}
+                                    material={bv.material}
+                                    layer="full"
+                                    motionDx={0}
+                                    dockExtraWidth={0}
+                                />,
+                            );
+                        });
+                        await waitFrames(4);
+
+                        tracks.push({
+                            track,
+                            rounds: ROUNDS,
+                            framesPerRound: FRAMES_PER_ROUND,
+                            rafMedianMs: percentile(rafIntervals, 50),
+                            rafP95Ms: percentile(rafIntervals, 95),
+                            rafMaxMs: percentile(rafIntervals, 100),
+                            jankOver20ms: rafIntervals.filter((x) => x > 20)
+                                .length,
+                            mainScriptMedianMs: percentile(scriptTimes, 50),
+                            mainScriptP95Ms: percentile(scriptTimes, 95),
+                            drawCallsTotal: totalWorkerPresents,
+                            drawCpuMedianMs: null,
+                            drawCpuP95Ms: null,
+                            canvasReallocs: 0,
+                            texUploads: 0,
+                            workerPresentCount: totalWorkerPresents,
+                            workerPresentIntervalMedianMs:
+                                workerIntervals.length > 0
+                                    ? percentile(workerIntervals, 50)
+                                    : null,
+                            workerPresentIntervalP95Ms:
+                                workerIntervals.length > 0
+                                    ? percentile(workerIntervals, 95)
+                                    : null,
+                            telemetryTotals: mergedTelemetry,
+                            workerTotals: mergedWorker,
+                        });
+                    }
+
+                    // 2s idle check: let trailing telemetry reports flush before resetting counters
+                    await waitMs(1200);
+                    activeBox.current?.resetCounters();
+                    await waitMs(2000);
+                    const idleDiag = activeBox.current?.getDiagnostics();
+                    const idleCallbacks =
+                        activeBox.current?.getFrameTimestamps().length ?? 0;
+                    const idleWorkerPresents =
+                        idleDiag?.workerTotals["worker.present"]?.count ??
+                        idleDiag?.telemetryTotals["worker.present"]?.count ??
+                        0;
+
+                    await unmountAll();
+                    benchmarks.push({
+                        sampleId: bv.id,
+                        family: "B",
+                        variant: bv.variant,
+                        initialColdBootMs:
+                            initialColdBoot[bv.id]?.totalMs ?? null,
+                        initialColdFirstPresentMs:
+                            initialColdBoot[bv.id]?.firstPresentMs ?? null,
+                        initialColdMarks: initialColdBoot[bv.id]?.marks ?? [],
+                        coldStartTrials: coldTrials,
+                        coldStartMedianMs: percentile(
+                            coldTrials.map((c) => c.totalMs),
+                            50,
+                        ),
+                        coldStartFirstPresentMedianMs: coldTrials.some(
+                            (c) => c.firstPresentMs !== null,
+                        )
+                            ? percentile(
+                                  coldTrials
+                                      .map((c) => c.firstPresentMs)
+                                      .filter((x): x is number => x !== null),
+                                  50,
                               )
                             : null,
-                    settled: ready.webglActive,
-                    marks: [],
-                });
+                        tracks,
+                        idle2sDraws: idleCallbacks,
+                        idle2sWorkerPresents: idleWorkerPresents,
+                        idle2sFrameCallbacks: idleCallbacks,
+                        teardownRemainingCanvases:
+                            document.querySelectorAll("canvas").length,
+                        teardownRetainedImages: getRetainedGlassImageCount(),
+                    });
+                }
             }
 
-            const tracks: MotionTrackStats[] = [];
-            for (const track of ["topbar-motion", "dock-motion"] as const) {
-                const rafIntervals: number[] = [];
-                const scriptTimes: number[] = [];
-                let totalDraws = 0;
-                const allDrawCpu: number[] = [];
-                let totalReallocs = 0;
-                let totalTexUploads = 0;
-
-                for (let r = 0; r < ROUNDS; r++) {
-                    resetWebglStats();
-                    let prevTs = await nextFrame();
-                    for (let f = 0; f < FRAMES_PER_ROUND; f++) {
-                        const phase =
-                            (f / (FRAMES_PER_ROUND - 1)) * Math.PI * 2;
-                        const dx =
-                            track === "topbar-motion"
-                                ? Math.round(Math.sin(phase) * 18)
-                                : 0;
-                        const dw =
-                            track === "dock-motion"
-                                ? Math.round((1 - Math.cos(phase)) * 0.5 * 72)
-                                : 0;
-                        const s0 = performance.now();
+            // 3C. Candidate D performance verification (full profile only)
+            if (runProfile === "full") {
+                for (const dv of CANDIDATE_VARIANTS) {
+                    hostLog(
+                        `[PERF] Benchmarking Candidate ${dv.id} on ${engine}...`,
+                    );
+                    const coldTrials: ColdStartTrial[] = [];
+                    const benchSnap = makeFictionalSnapshot(
+                        benchScene.wallpaper,
+                        benchScene.appearance,
+                        35,
+                    );
+                    for (let t = 0; t < 3; t++) {
+                        await unmountAll();
+                        resetWebglStats();
+                        const t0 = performance.now();
                         flushSync(() => {
                             reactRoot.render(
                                 <CandidateDesktopView
@@ -2966,97 +2974,163 @@ async function runAutomatedSuite(
                                     viewport={wideVp}
                                     snapshot={benchSnap}
                                     layer="full"
-                                    motionDx={dx}
-                                    dockExtraWidth={dw}
+                                    motionDx={0}
+                                    dockExtraWidth={0}
                                 />,
                             );
                         });
-                        scriptTimes.push(performance.now() - s0);
-                        const nowTs = await nextFrame();
-                        rafIntervals.push(nowTs - prevTs);
-                        prevTs = nowTs;
+                        const ready = await waitForFormalS1Ready(rootEl, 5000);
+                        const totalMs = round2(performance.now() - t0);
+                        coldTrials.push({
+                            trial: t + 1,
+                            totalMs,
+                            firstPresentMs: totalMs,
+                            firstDrawCpuMs:
+                                webglStats.drawCpuMs.length > 0
+                                    ? Number(
+                                          webglStats.drawCpuMs
+                                              .reduce((a, b) => a + b, 0)
+                                              .toFixed(3),
+                                      )
+                                    : null,
+                            settled: ready.webglActive,
+                            marks: [],
+                        });
                     }
-                    totalDraws += webglStats.drawCalls;
-                    allDrawCpu.push(...webglStats.drawCpuMs);
-                    totalReallocs += webglStats.canvasReallocs;
-                    totalTexUploads += webglStats.texUploads;
+
+                    const tracks: MotionTrackStats[] = [];
+                    for (const track of [
+                        "topbar-motion",
+                        "dock-motion",
+                    ] as const) {
+                        const rafIntervals: number[] = [];
+                        const scriptTimes: number[] = [];
+                        let totalDraws = 0;
+                        const allDrawCpu: number[] = [];
+                        let totalReallocs = 0;
+                        let totalTexUploads = 0;
+
+                        for (let r = 0; r < ROUNDS; r++) {
+                            resetWebglStats();
+                            let prevTs = await nextFrame();
+                            for (let f = 0; f < FRAMES_PER_ROUND; f++) {
+                                const phase =
+                                    (f / (FRAMES_PER_ROUND - 1)) * Math.PI * 2;
+                                const dx =
+                                    track === "topbar-motion"
+                                        ? Math.round(Math.sin(phase) * 18)
+                                        : 0;
+                                const dw =
+                                    track === "dock-motion"
+                                        ? Math.round(
+                                              (1 - Math.cos(phase)) * 0.5 * 72,
+                                          )
+                                        : 0;
+                                const s0 = performance.now();
+                                flushSync(() => {
+                                    reactRoot.render(
+                                        <CandidateDesktopView
+                                            variant={dv.id}
+                                            scene={benchScene}
+                                            viewport={wideVp}
+                                            snapshot={benchSnap}
+                                            layer="full"
+                                            motionDx={dx}
+                                            dockExtraWidth={dw}
+                                        />,
+                                    );
+                                });
+                                scriptTimes.push(performance.now() - s0);
+                                const nowTs = await nextFrame();
+                                rafIntervals.push(nowTs - prevTs);
+                                prevTs = nowTs;
+                            }
+                            totalDraws += webglStats.drawCalls;
+                            allDrawCpu.push(...webglStats.drawCpuMs);
+                            totalReallocs += webglStats.canvasReallocs;
+                            totalTexUploads += webglStats.texUploads;
+                        }
+
+                        flushSync(() => {
+                            reactRoot.render(
+                                <CandidateDesktopView
+                                    variant={dv.id}
+                                    scene={benchScene}
+                                    viewport={wideVp}
+                                    snapshot={benchSnap}
+                                    layer="full"
+                                    motionDx={0}
+                                    dockExtraWidth={0}
+                                />,
+                            );
+                        });
+                        await waitFrames(4);
+
+                        tracks.push({
+                            track,
+                            rounds: ROUNDS,
+                            framesPerRound: FRAMES_PER_ROUND,
+                            rafMedianMs: percentile(rafIntervals, 50),
+                            rafP95Ms: percentile(rafIntervals, 95),
+                            rafMaxMs: percentile(rafIntervals, 100),
+                            jankOver20ms: rafIntervals.filter((x) => x > 20)
+                                .length,
+                            mainScriptMedianMs: percentile(scriptTimes, 50),
+                            mainScriptP95Ms: percentile(scriptTimes, 95),
+                            drawCallsTotal: totalDraws,
+                            drawCpuMedianMs:
+                                allDrawCpu.length > 0
+                                    ? percentile(allDrawCpu, 50)
+                                    : null,
+                            drawCpuP95Ms:
+                                allDrawCpu.length > 0
+                                    ? percentile(allDrawCpu, 95)
+                                    : null,
+                            canvasReallocs: totalReallocs,
+                            texUploads: totalTexUploads,
+                            workerPresentCount: null,
+                            workerPresentIntervalMedianMs: null,
+                            workerPresentIntervalP95Ms: null,
+                            telemetryTotals: null,
+                            workerTotals: null,
+                        });
+                    }
+
+                    await waitMs(250);
+                    resetWebglStats();
+                    await waitMs(2000);
+                    const idle2sDraws = webglStats.drawCalls;
+
+                    await unmountAll();
+                    benchmarks.push({
+                        sampleId: dv.id,
+                        family: "D",
+                        variant: dv.label,
+                        initialColdBootMs: coldTrials[0]?.totalMs ?? null,
+                        initialColdFirstPresentMs:
+                            coldTrials[0]?.firstPresentMs ?? null,
+                        initialColdMarks: [],
+                        coldStartTrials: coldTrials,
+                        coldStartMedianMs: percentile(
+                            coldTrials.map((c) => c.totalMs),
+                            50,
+                        ),
+                        coldStartFirstPresentMedianMs: percentile(
+                            coldTrials.map(
+                                (c) => c.firstPresentMs ?? c.totalMs,
+                            ),
+                            50,
+                        ),
+                        tracks,
+                        idle2sDraws,
+                        idle2sWorkerPresents: null,
+                        idle2sFrameCallbacks: null,
+                        teardownRemainingCanvases:
+                            document.querySelectorAll("canvas").length,
+                        teardownRetainedImages: getRetainedGlassImageCount(),
+                    });
                 }
-
-                flushSync(() => {
-                    reactRoot.render(
-                        <CandidateDesktopView
-                            variant={dv.id}
-                            scene={benchScene}
-                            viewport={wideVp}
-                            snapshot={benchSnap}
-                            layer="full"
-                            motionDx={0}
-                            dockExtraWidth={0}
-                        />,
-                    );
-                });
-                await waitFrames(4);
-
-                tracks.push({
-                    track,
-                    rounds: ROUNDS,
-                    framesPerRound: FRAMES_PER_ROUND,
-                    rafMedianMs: percentile(rafIntervals, 50),
-                    rafP95Ms: percentile(rafIntervals, 95),
-                    rafMaxMs: percentile(rafIntervals, 100),
-                    jankOver20ms: rafIntervals.filter((x) => x > 20).length,
-                    mainScriptMedianMs: percentile(scriptTimes, 50),
-                    mainScriptP95Ms: percentile(scriptTimes, 95),
-                    drawCallsTotal: totalDraws,
-                    drawCpuMedianMs:
-                        allDrawCpu.length > 0
-                            ? percentile(allDrawCpu, 50)
-                            : null,
-                    drawCpuP95Ms:
-                        allDrawCpu.length > 0
-                            ? percentile(allDrawCpu, 95)
-                            : null,
-                    canvasReallocs: totalReallocs,
-                    texUploads: totalTexUploads,
-                    workerPresentCount: null,
-                    workerPresentIntervalMedianMs: null,
-                    workerPresentIntervalP95Ms: null,
-                    telemetryTotals: null,
-                    workerTotals: null,
-                });
             }
-
-            await waitMs(250);
-            resetWebglStats();
-            await waitMs(2000);
-            const idle2sDraws = webglStats.drawCalls;
-
-            await unmountAll();
-            benchmarks.push({
-                sampleId: dv.id,
-                family: "D",
-                variant: dv.label,
-                initialColdBootMs: coldTrials[0]?.totalMs ?? null,
-                initialColdFirstPresentMs:
-                    coldTrials[0]?.firstPresentMs ?? null,
-                initialColdMarks: [],
-                coldStartTrials: coldTrials,
-                coldStartMedianMs: percentile(
-                    coldTrials.map((c) => c.totalMs),
-                    50,
-                ),
-                coldStartFirstPresentMedianMs: percentile(
-                    coldTrials.map((c) => c.firstPresentMs ?? c.totalMs),
-                    50,
-                ),
-                tracks,
-                idle2sDraws,
-                idle2sWorkerPresents: null,
-                idle2sFrameCallbacks: null,
-                teardownRemainingCanvases:
-                    document.querySelectorAll("canvas").length,
-                teardownRetainedImages: getRetainedGlassImageCount(),
-            });
         }
 
         const finalCanvases = document.querySelectorAll("canvas").length;

@@ -63,7 +63,13 @@ final class OpticalNativeDelegate: NSObject, NSApplicationDelegate {
         return v
     }
 
-    func applyScene(chart: String, isDark: Bool, styleName: String, layout: String) {
+    func applyScene(
+        chart: String,
+        isDark: Bool,
+        styleName: String,
+        layout: String,
+        sceneTag: String = "legacy"
+    ) {
         var customSpec: CustomLayoutSpec? = nil
         if layout.hasPrefix("custom:") {
             let specPath = String(layout.dropFirst("custom:".count))
@@ -158,10 +164,34 @@ final class OpticalNativeDelegate: NSObject, NSApplicationDelegate {
                 addGlass(169, 688, 92, 92)
             }
         }
+
+        // Re-assert app & key window activation on every scene change so macOS NSGlassEffectView
+        // never silently degrades into its flat frosted inactive-window appearance.
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
         root.needsDisplay = true
         window.displayIfNeeded()
-        print("READY \(chart) \(isDark ? "dark" : "light") \(styleName) \(layout)")
-        fflush(stdout)
+
+        func emitReady(attempt: Int) {
+            let active = NSApp.isActive
+            let key = window.isKeyWindow
+            if (!active || !key) && attempt < 16 {
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(25)) {
+                    emitReady(attempt: attempt + 1)
+                }
+                return
+            }
+            root.needsDisplay = true
+            window.displayIfNeeded()
+            print(
+                "READY \(chart) \(isDark ? "dark" : "light") \(styleName) \(layout) tag=\(sceneTag) active=\(active ? 1 : 0) key=\(key ? 1 : 0) w=\(Int(winSize.width)) h=\(Int(winSize.height))"
+            )
+            fflush(stdout)
+        }
+        emitReady(attempt: 0)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -202,6 +232,19 @@ final class OpticalNativeDelegate: NSObject, NSApplicationDelegate {
         }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        let ws = NSWorkspace.shared
+        let prefs: [String: Any] = [
+            "reduceTransparency": ws.accessibilityDisplayShouldReduceTransparency,
+            "increaseContrast": ws.accessibilityDisplayShouldIncreaseContrast,
+            "reduceMotion": ws.accessibilityDisplayShouldReduceMotion,
+            "differentiateWithoutColor": ws.accessibilityDisplayShouldDifferentiateWithoutColor,
+            "appleInterfaceStyle": UserDefaults.standard.string(forKey: "AppleInterfaceStyle") ?? "Light",
+            "backingScaleFactor": Double(window.backingScaleFactor),
+        ]
+        if let jsonData = try? JSONSerialization.data(withJSONObject: prefs, options: [.sortedKeys]),
+           let jsonStr = String(data: jsonData, encoding: .utf8) {
+            print("SYSTEM_PREFS \(jsonStr)")
+        }
         print("WINDOW_ID \(window.windowNumber)")
         fflush(stdout)
 
@@ -210,8 +253,15 @@ final class OpticalNativeDelegate: NSObject, NSApplicationDelegate {
                 let parts = line.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ").map(String.init)
                 if parts.first == "QUIT" { exit(0) }
                 guard parts.count >= 4 else { continue }
+                let tag = parts.count >= 5 ? parts[4] : "legacy"
                 DispatchQueue.main.async {
-                    self.applyScene(chart: parts[0], isDark: parts[1] == "dark", styleName: parts[2], layout: parts[3])
+                    self.applyScene(
+                        chart: parts[0],
+                        isDark: parts[1] == "dark",
+                        styleName: parts[2],
+                        layout: parts[3],
+                        sceneTag: tag
+                    )
                 }
             }
         }

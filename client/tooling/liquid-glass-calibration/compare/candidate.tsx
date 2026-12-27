@@ -13,7 +13,7 @@ export type CandidateDVariant = "d-token" | "d-scrim";
 
 export interface CandidateSceneDescriptor {
     readonly id: string;
-    readonly kind: "wallpaper" | "stress";
+    readonly kind: "wallpaper" | "stress" | "optics";
     readonly wallpaper: Wallpaper;
     readonly appearance: "light" | "dark";
     readonly bgFile: string;
@@ -81,7 +81,7 @@ export function CandidateDesktopView({
     (
         window as unknown as { __compareWallpaperOverride?: string | null }
     ).__compareWallpaperOverride =
-        scene.kind === "stress" ? `./${scene.bgFile}` : null;
+        scene.kind !== "wallpaper" ? `./${scene.bgFile}` : null;
 
     useLayoutEffect(() => {
         const root = document.documentElement;

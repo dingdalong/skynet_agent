@@ -11,6 +11,10 @@ import type {
     SamplePerfBenchmark,
     ViewportGeometryReport,
 } from "./scenes.tsx";
+import {
+    analyzeOpticalBaseline,
+    type OpticalBaselineReport,
+} from "./optics.ts";
 
 // ---------- Zero-dependency 8-bit PNG Decoder & Encoder ----------
 
@@ -324,7 +328,7 @@ export interface AnomalyRecord {
 export interface CaptureAnalysisResult {
     readonly engine: "wkwebview" | "chromium";
     readonly sceneId: string;
-    readonly sceneKind: "wallpaper" | "stress";
+    readonly sceneKind: "wallpaper" | "stress" | "optics";
     readonly heldOut: boolean;
     readonly appearance: "light" | "dark";
     readonly viewportId: "wide" | "narrow";
@@ -763,6 +767,9 @@ export interface AnalyzeRunInput {
                 readonly status: string;
                 readonly capturedCount: number;
                 readonly expectedCount: number;
+                readonly invalidCount?: number;
+                readonly systemPrefs?: Record<string, unknown> | null;
+                readonly narrowOrderCrossCheck?: Record<string, unknown> | null;
                 readonly files?: Array<{
                     readonly vpId: "wide" | "narrow";
                     readonly sceneId: string;
@@ -772,6 +779,9 @@ export interface AnalyzeRunInput {
                     readonly filename: string;
                     readonly relPath: string;
                     readonly exists: boolean;
+                    readonly active?: boolean | null;
+                    readonly key?: boolean | null;
+                    readonly consecutiveFrameMae?: number | null;
                 }>;
             };
         };
@@ -801,6 +811,7 @@ export interface ComparisonReportData {
     }>;
     readonly captures: CaptureAnalysisResult[];
     readonly nativeComparisons: NativeComparisonEntry[];
+    readonly opticalAnalysis?: OpticalBaselineReport;
     readonly anomalies: AnomalyRecord[];
     readonly summary: {
         readonly formalA35WallpaperFailures: CaptureAnalysisResult[];
@@ -1180,7 +1191,11 @@ export async function analyzeComparisonRun(
                         scope: `${scope}/${el.id}`,
                         message: `元素 ${el.label} 不可比：${res.incomparableReason}`,
                     });
-                } else if (res.comparable && !res.pass) {
+                } else if (
+                    res.comparable &&
+                    !res.pass &&
+                    cap.sceneKind !== "optics"
+                ) {
                     anomalies.push({
                         code: "LOW_CONTRAST",
                         severity: "warn",
@@ -1571,17 +1586,38 @@ export async function analyzeComparisonRun(
         recommendationReason = `正式 S1 (默认 35) 在 ${formalA35WallpaperFailures.length} 组正式壁纸记录（最差 ${worstBySampleWallpaper["a-35"]?.element ?? "-"} ${worstBySampleWallpaper["a-35"]?.contrast ?? "-"}:1）与 ${formalA35StressFailures.length} 组压力图记录存在不达标，触发任务 3 局部增强候选 D 验证。`;
     }
 
+    const opticalAnalysis = analyzeOpticalBaseline({
+        webDir,
+        snapDir,
+        nativeManifest: input.manifest.engines.native ?? null,
+        engineResults: input.engineResults,
+        loadPng,
+    });
+    for (const audit of opticalAnalysis.nativeQuality.audits) {
+        if (!audit.valid) {
+            anomalies.push({
+                code: "MISSING_SAMPLE",
+                severity: "error",
+                scope: `native-quality/${audit.viewportId}/${audit.sceneId}/${audit.style}`,
+                message: `原生参照质量未通过：${audit.issues.join("; ")}`,
+            });
+        }
+    }
+
     return {
         runId: input.manifest.runId,
         createdAt: input.manifest.createdAt,
         scopeNotice:
             "本报告属于独立实验页光学与性能对照验证，不替代产品完整端到端验收；样本 C（macOS 原生 NSGlassEffectView）仅作无字底板折射与同前景叠图参照，不包含 AppKit/SwiftUI 原生 vibrancy 自适应变色。",
-        triPartyComplete,
+        triPartyComplete:
+            triPartyComplete &&
+            opticalAnalysis.nativeQuality.invalidPlates === 0,
         system: input.manifest.system,
         liquidUi: input.manifest.liquidUi,
         engines: enginesOut,
         captures: analyses,
         nativeComparisons,
+        opticalAnalysis,
         anomalies,
         summary: {
             formalA35WallpaperFailures,
@@ -1717,7 +1753,7 @@ function renderHtmlReport(report: ComparisonReportData): string {
             };
 
             return `<details ${meta.sceneId === "forest-light" || meta.sceneId === "stress-bw-split-light" || meta.sceneId === "stress-dense-text-light" ? "open" : ""}>
-                <summary><strong>${esc(meta.viewportId === "wide" ? "宽屏 1280×800" : "窄屏 430×800")} · ${esc(meta.sceneId)}</strong> (${meta.sceneKind === "wallpaper" ? "正式壁纸" : "压力图"} · ${meta.appearance}) — A(35) 最差：${bySample.get("a-35")?.worstElementLabel ?? "-"} <span class="${bySample.get("a-35")?.allElementsPass ? "pass" : "fail"}">${bySample.get("a-35")?.worstContrast ?? "-"}:1</span> · B(Regular) 最差：${bySample.get("b-regular")?.worstElementLabel ?? "-"} <span class="${bySample.get("b-regular")?.allElementsPass ? "pass" : "fail"}">${bySample.get("b-regular")?.worstContrast ?? "-"}:1</span></summary>
+                <summary><strong>${esc(meta.viewportId === "wide" ? "宽屏 1280×800" : "窄屏 430×800")} · ${esc(meta.sceneId)}</strong> (${meta.sceneKind === "wallpaper" ? "正式壁纸" : meta.sceneKind === "optics" ? "光学标定图" : "压力图"} · ${meta.appearance}) — A(35) 最差：${bySample.get("a-35")?.worstElementLabel ?? "-"} <span class="${bySample.get("a-35")?.allElementsPass ? "pass" : "fail"}">${bySample.get("a-35")?.worstContrast ?? "-"}:1</span> · B(Regular) 最差：${bySample.get("b-regular")?.worstElementLabel ?? "-"} <span class="${bySample.get("b-regular")?.allElementsPass ? "pass" : "fail"}">${bySample.get("b-regular")?.worstContrast ?? "-"}:1</span></summary>
                 <table class="grid-table">
                     <thead>
                         <tr>
@@ -1838,6 +1874,78 @@ function renderHtmlReport(report: ComparisonReportData): string {
                   )
                   .join("");
 
+    const opticsHtml = (() => {
+        const oa = report.opticalAnalysis;
+        if (!oa) return "";
+        const zonedRows = oa.zonedSummaries
+            .flatMap((g) =>
+                Object.entries(g.bySample).map(([sid, v]) => {
+                    const fmt = (n: number | null) =>
+                        n === null ? "-" : String(n);
+                    return `<tr>
+                        <td>${esc(g.engine)}</td>
+                        <td>${esc(g.viewportId)}</td>
+                        <td>${esc(g.sceneGroup)}</td>
+                        <td><strong>${esc(sid)}</strong></td>
+                        <td>${fmt(v.topbar.outer_0_1)} / ${fmt(v.dock.outer_0_1)}</td>
+                        <td>${fmt(v.topbar.inner_0_1)} / ${fmt(v.dock.inner_0_1)}</td>
+                        <td>${fmt(v.topbar.inner_1_4)} / ${fmt(v.dock.inner_1_4)}</td>
+                        <td>${fmt(v.topbar.inner_4_mid)} / ${fmt(v.dock.inner_4_mid)}</td>
+                        <td>${fmt(v.topbar.center)} / ${fmt(v.dock.center)}</td>
+                        <td>${fmt(v.dock.corners)}</td>
+                        <td>${fmt(v.dock.centerBiasMean)} (去偏 ${fmt(v.dock.centerBiasRemovedMae)})</td>
+                        <td>${fmt(v.topbar.legacyInset4Mae)} / ${fmt(v.dock.legacyInset4Mae)}</td>
+                    </tr>`;
+                }),
+            )
+            .join("");
+
+        const metRows = oa.metrologyByEngine
+            .flatMap((m) => {
+                const ids = [
+                    ...new Set([
+                        ...Object.keys(m.refractionGridWide.topbarTop),
+                        ...Object.keys(m.refractionSingleLineWide.topbarTop),
+                        ...Object.keys(m.stepTransitionWide.topbar),
+                    ]),
+                ];
+                return ids.map((sid) => {
+                    const gt = m.refractionGridWide.topbarTop[sid];
+                    const gd = m.refractionGridWide.dockTop[sid];
+                    const st = m.refractionSingleLineWide.topbarTop[sid];
+                    const sd = m.refractionSingleLineWide.dockTop[sid];
+                    const swT = m.stepTransitionWide.topbar[sid];
+                    const swD = m.stepTransitionWide.dock[sid];
+                    const elT = m.edgeLightingWide.topbarOverBlack[sid];
+                    const elD = m.edgeLightingWide.dockOverWhite[sid];
+                    const tp = m.tonePatchesWide[sid];
+                    return `<tr>
+                        <td>${esc(m.engine)}</td>
+                        <td><strong>${esc(sid)}</strong></td>
+                        <td>网格 ${gt?.at1_25Css ?? "-"}px (1-4误差 ${gt?.mae1to4VsNativeCss ?? "-"}) / 单线 ${st?.at1_25Css ?? "-"}px</td>
+                        <td>网格 ${gd?.at1_25Css ?? "-"} / ${gd?.at8_25Css ?? "-"}px · 单线 ${sd?.at1_25Css ?? "-"} / ${sd?.at8_25Css ?? "-"}px</td>
+                        <td>顶栏 ${swT?.width10to90Css ?? "-"}px / Dock ${swD?.width10to90Css ?? "-"}px (黑端 ${swD?.darkPlateauGray ?? "-"})</td>
+                        <td>顶栏内边 ${elT?.topInnerPx0Gray ?? "-"}/${elT?.topInnerPx1Gray ?? "-"} · Dock外侧 ${elD?.rightOuterPx0Gray ?? "-"}</td>
+                        <td>灰阶MAE ${tp?.meanGrayMae ?? "-"} / 彩色MAE ${tp?.meanColorMae ?? "-"}</td>
+                    </tr>`;
+                });
+            })
+            .join("");
+
+        return `<h2>六、光学分区误差与独立物理标定（Clear 同材质对比）</h2>
+        <p class="muted">完整性门禁：<strong class="${oa.complete ? "pass" : "fail"}">${oa.complete ? "完整有效" : `未完整 (${esc(oa.incompleteReasons.join(", "))})`}</strong> · 原生底片质量：${oa.nativeQuality.validPlates}/${oa.nativeQuality.totalPlates} 有效（异常 ${oa.nativeQuality.invalidPlates}）· 窄屏先采交叉校验：<code>${esc(JSON.stringify(oa.nativeQuality.narrowOrderCrossCheck))}</code></p>
+        <h3>1. 按引擎与 SDF 距离分区 MAE（顶栏 / Dock，0–255 色阶，旧内缩 4px 单独列在末列）</h3>
+        <table>
+          <thead><tr><th>引擎</th><th>视口</th><th>场景组</th><th>样本</th><th>外 0–1px</th><th>内 0–1px</th><th>内 1–4px</th><th>内 4–中</th><th>中央</th><th>Dock 四角</th><th>Dock 中央偏差</th><th>旧内缩4px</th></tr></thead>
+          <tbody>${zonedRows || '<tr><td colspan="12" class="muted">无分区数据</td></tr>'}</tbody>
+        </table>
+        <h3>2. 独立物理量测（宽屏：直边折射位移 / 10–90% 阶跃过渡 / 边光 / 灰阶与彩色块）</h3>
+        <table>
+          <thead><tr><th>引擎</th><th>样本</th><th>32px 顶栏 1.25px 位移</th><th>92px Dock 1.25 / 8.25px 位移</th><th>黑白阶跃过渡宽与黑端</th><th>亮边与外暗线灰度</th><th>optics-ramp 色块误差</th></tr></thead>
+          <tbody>${metRows || '<tr><td colspan="7" class="muted">无物理量测数据</td></tr>'}</tbody>
+        </table>`;
+    })();
+
     return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1938,6 +2046,7 @@ function renderHtmlReport(report: ComparisonReportData): string {
     <thead><tr><th>异常码</th><th>级别</th><th>位置</th><th>说明</th></tr></thead>
     <tbody>${anomalyRows}</tbody>
   </table>
+  ${opticsHtml}
 </body>
 </html>`;
 }

@@ -82,6 +82,21 @@ const NATIVE_SCENES = [
         appearance: "dark",
         bgFile: "stress-dense-text.png",
     },
+    {
+        id: "optics-ramp-light",
+        appearance: "light",
+        bgFile: "optics-ramp.png",
+    },
+    {
+        id: "optics-ramp-dark",
+        appearance: "dark",
+        bgFile: "optics-ramp.png",
+    },
+    {
+        id: "optics-unseen-light",
+        appearance: "light",
+        bgFile: "optics-unseen.png",
+    },
 ];
 
 const MIME = {
@@ -105,6 +120,9 @@ function parseArgs(argv) {
         skipWk: false,
         skipChromium: false,
         skipNative: false,
+        profile: "full",
+        skipPerf: false,
+        nativeStyles: ["regular", "clear"],
     };
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
@@ -119,6 +137,15 @@ function parseArgs(argv) {
             opts.liquiduiArchive = path.resolve(argv[++i]);
         } else if (arg === "--reuse-native" && argv[i + 1]) {
             opts.reuseNative = path.resolve(argv[++i]);
+        } else if (arg === "--profile" && argv[i + 1]) {
+            opts.profile = argv[++i];
+        } else if (arg === "--native-styles" && argv[i + 1]) {
+            opts.nativeStyles = argv[++i]
+                .split(",")
+                .map((s) => s.trim())
+                .filter((s) => s === "regular" || s === "clear");
+        } else if (arg === "--skip-perf") {
+            opts.skipPerf = true;
         } else if (arg === "--skip-wk") {
             opts.skipWk = true;
         } else if (arg === "--skip-chromium") {
@@ -183,6 +210,60 @@ function getSystemMeta() {
     } catch {
         screenCaptureAccess = false;
     }
+    const readOptionalCmd = (bin, args) => {
+        try {
+            return execFileSync(bin, args, {
+                encoding: "utf8",
+                stdio: ["ignore", "pipe", "ignore"],
+            }).trim();
+        } catch {
+            return null;
+        }
+    };
+    const gitStatusRaw = readOptionalCmd("git", [
+        "-C",
+        REPO_DIR,
+        "status",
+        "--short",
+    ]);
+    const gitDirtyFiles = gitStatusRaw
+        ? gitStatusRaw
+              .split("\n")
+              .map((l) => l.trim())
+              .filter(Boolean)
+        : [];
+    const s1CorePath = path.join(
+        CLIENT_DIR,
+        "packages/ui/src/liquidGlassCore.ts",
+    );
+    const macosDefaults = {
+        appleInterfaceStyle:
+            readOptionalCmd("defaults", [
+                "read",
+                "-g",
+                "AppleInterfaceStyle",
+            ]) ?? "Light",
+        reduceTransparency: readOptionalCmd("defaults", [
+            "read",
+            "com.apple.universalaccess",
+            "reduceTransparency",
+        ]),
+        increaseContrast: readOptionalCmd("defaults", [
+            "read",
+            "com.apple.universalaccess",
+            "increaseContrast",
+        ]),
+        reduceMotion: readOptionalCmd("defaults", [
+            "read",
+            "com.apple.universalaccess",
+            "reduceMotion",
+        ]),
+        solariumTinting: readOptionalCmd("defaults", [
+            "read",
+            "-g",
+            "NSGlassEffectTintingEnabled",
+        ]),
+    };
     return {
         osProduct: readCmd("sw_vers", ["-productName"]),
         osVersion: readCmd("sw_vers", ["-productVersion"]),
@@ -190,6 +271,12 @@ function getSystemMeta() {
         arch: os.arch(),
         nodeVersion: process.version,
         gitCommit: readCmd("git", ["-C", REPO_DIR, "rev-parse", "HEAD"]),
+        gitDirtyCount: gitDirtyFiles.length,
+        gitDirtySummary: gitDirtyFiles.slice(0, 20),
+        liquidGlassCoreSha256: fs.existsSync(s1CorePath)
+            ? sha256File(s1CorePath)
+            : null,
+        macosDefaults,
         screenCaptureAccess,
     };
 }
@@ -400,6 +487,10 @@ export function wallpaperBackgroundStyle(wallpaper, dark) {
         path.join(COMPARE_DIR, "index.html"),
         path.join(webDir, "index.html"),
     );
+
+    return {
+        bundleSha256: sha256File(path.join(webDir, "scenes.bundle.js")),
+    };
 }
 
 function startLoopbackServer(rootDir) {
@@ -452,6 +543,101 @@ function runAsyncChild(bin, args, opts = {}) {
     });
 }
 
+function parseKeyValueTokens(line) {
+    const out = {};
+    for (const tok of line.split(/\s+/)) {
+        const eq = tok.indexOf("=");
+        if (eq > 0) {
+            out[tok.slice(0, eq)] = tok.slice(eq + 1);
+        }
+    }
+    return out;
+}
+
+async function spawnNativeHost(nativeBin, webDir) {
+    const child = spawn(nativeBin, [webDir, "--borderless"], {
+        stdio: ["pipe", "pipe", "inherit"],
+    });
+    let lineBuffer = "";
+    const lineWaiters = [];
+    let systemPrefs = null;
+    child.stdout.on("data", (chunk) => {
+        lineBuffer += chunk.toString("utf8");
+        let idx;
+        while ((idx = lineBuffer.indexOf("\n")) >= 0) {
+            const line = lineBuffer.slice(0, idx).trim();
+            lineBuffer = lineBuffer.slice(idx + 1);
+            if (line.startsWith("SYSTEM_PREFS ")) {
+                try {
+                    systemPrefs = JSON.parse(
+                        line.slice("SYSTEM_PREFS ".length),
+                    );
+                } catch {
+                    // Ignore malformed line
+                }
+            }
+            for (let i = lineWaiters.length - 1; i >= 0; i--) {
+                if (lineWaiters[i].match(line)) {
+                    const w = lineWaiters.splice(i, 1)[0];
+                    w.resolve(line);
+                }
+            }
+        }
+    });
+    const waitForLine = (matcher, label, timeoutMs = 15000) =>
+        new Promise((resolve, reject) => {
+            const timer = setTimeout(
+                () =>
+                    reject(
+                        new Error(
+                            `Timeout waiting for native line ${label} (${timeoutMs}ms)`,
+                        ),
+                    ),
+                timeoutMs,
+            );
+            lineWaiters.push({
+                match: matcher,
+                resolve: (line) => {
+                    clearTimeout(timer);
+                    resolve(line);
+                },
+            });
+        });
+    const winLine = await waitForLine(
+        (l) => l.startsWith("WINDOW_ID "),
+        "WINDOW_ID",
+    );
+    const wid = winLine.split(/\s+/)[1];
+    if (!wid) {
+        throw new Error(`Invalid WINDOW_ID line: ${winLine}`);
+    }
+    const close = () => {
+        try {
+            child.stdin.write("QUIT\n");
+        } catch {
+            // Already closed
+        }
+        try {
+            child.kill("SIGTERM");
+        } catch {
+            // Already exited
+        }
+    };
+    return {
+        child,
+        wid,
+        getSystemPrefs: () => systemPrefs,
+        waitForReady: (expectedTag, timeoutMs = 15000) =>
+            waitForLine(
+                (l) =>
+                    l.startsWith("READY ") && l.includes(`tag=${expectedTag}`),
+                `READY(tag=${expectedTag})`,
+                timeoutMs,
+            ),
+        close,
+    };
+}
+
 async function captureNativeGroundTruth({
     outDir,
     webDir,
@@ -459,6 +645,7 @@ async function captureNativeGroundTruth({
     geometry,
     reuseNativeDir,
     screenCaptureAccess,
+    nativeStyles = ["regular", "clear"],
 }) {
     const nativeDir = path.join(webDir, "native");
     await fsp.mkdir(nativeDir, { recursive: true });
@@ -466,7 +653,7 @@ async function captureNativeGroundTruth({
     const expectedFiles = [];
     for (const vpId of ["wide", "narrow"]) {
         for (const sc of NATIVE_SCENES) {
-            for (const style of ["regular", "clear"]) {
+            for (const style of nativeStyles) {
                 expectedFiles.push({
                     vpId,
                     sceneId: sc.id,
@@ -492,10 +679,18 @@ async function captureNativeGroundTruth({
             status: copied === expectedFiles.length ? "reused" : "partial",
             capturedCount: copied,
             expectedCount: expectedFiles.length,
+            systemPrefs: null,
+            narrowOrderCrossCheck: null,
             files: expectedFiles.map((f) => ({
                 ...f,
                 relPath: `native/${f.filename}`,
                 exists: fs.existsSync(path.join(nativeDir, f.filename)),
+                active: null,
+                key: null,
+                consecutiveFrameMae: null,
+                interiorGradMean: null,
+                qualityValid: null,
+                qualityIssues: [],
             })),
         };
     }
@@ -505,6 +700,8 @@ async function captureNativeGroundTruth({
             status: "skipped-no-screen-recording-permission",
             capturedCount: 0,
             expectedCount: expectedFiles.length,
+            systemPrefs: null,
+            narrowOrderCrossCheck: null,
             files: [],
         };
     }
@@ -514,9 +711,15 @@ async function captureNativeGroundTruth({
             status: "skipped-missing-geometry",
             capturedCount: 0,
             expectedCount: expectedFiles.length,
+            systemPrefs: null,
+            narrowOrderCrossCheck: null,
             files: [],
         };
     }
+
+    const reportMod = await import(path.join(COMPARE_DIR, "report.ts"));
+    const opticsMod = await import(path.join(COMPARE_DIR, "optics.ts"));
+    const loadPng = (p) => reportMod.decodePng(fs.readFileSync(p));
 
     // Write custom layout specs derived directly from measured formal <Launchers /> DOM rects
     const specPaths = {};
@@ -551,94 +754,209 @@ async function captureNativeGroundTruth({
         "UniformTypeIdentifiers",
     ]);
 
-    // Launch borderless keyable NSGlassEffectView window
-    const child = spawn(nativeBin, [webDir, "--borderless"], {
-        stdio: ["pipe", "pipe", "inherit"],
-    });
+    const rawDir = path.join(outDir, "native-raw");
+    await fsp.mkdir(rawDir, { recursive: true });
 
-    let lineBuffer = "";
-    const lineWaiters = [];
-    child.stdout.on("data", (chunk) => {
-        lineBuffer += chunk.toString("utf8");
-        let idx;
-        while ((idx = lineBuffer.indexOf("\n")) >= 0) {
-            const line = lineBuffer.slice(0, idx).trim();
-            lineBuffer = lineBuffer.slice(idx + 1);
-            for (let i = lineWaiters.length - 1; i >= 0; i--) {
-                if (lineWaiters[i].match(line)) {
-                    const w = lineWaiters.splice(i, 1)[0];
-                    w.resolve(line);
-                }
-            }
-        }
-    });
-
-    const waitForLine = (prefix, timeoutMs = 15000) =>
-        new Promise((resolve, reject) => {
-            const timer = setTimeout(
-                () =>
-                    reject(
-                        new Error(`Timeout waiting for native line ${prefix}`),
-                    ),
-                timeoutMs,
-            );
-            lineWaiters.push({
-                match: (line) => line.startsWith(prefix),
-                resolve: (line) => {
-                    clearTimeout(timer);
-                    resolve(line);
-                },
-            });
-        });
-
+    let host = await spawnNativeHost(nativeBin, webDir);
+    const systemPrefs = host.getSystemPrefs();
     let capturedCount = 0;
-    try {
-        const winLine = await waitForLine("WINDOW_ID ");
-        const wid = winLine.split(/\s+/)[1];
-        if (!wid) {
-            throw new Error(`Invalid WINDOW_ID line: ${winLine}`);
+    const fileRecords = [];
+
+    const captureOnePlate = async (
+        activeHost,
+        item,
+        outPath,
+        tagSuffix = "",
+    ) => {
+        const tag = `${item.vpId}:${item.sceneId}:${item.style}${tagSuffix}`;
+        const readyPromise = activeHost.waitForReady(tag, 15000);
+        activeHost.child.stdin.write(
+            `${item.bgFile} ${item.appearance} ${item.style} custom:${specPaths[item.vpId]} ${tag}\n`,
+        );
+        const readyLine = await readyPromise;
+        const kv = parseKeyValueTokens(readyLine);
+        const active = kv.active === "1";
+        const key = kv.key === "1";
+
+        await new Promise((r) => setTimeout(r, 340));
+        const rawA = path.join(rawDir, `raw-a-${item.filename}`);
+        const rawB = path.join(rawDir, `raw-b-${item.filename}`);
+        const normA = path.join(rawDir, `norm-a-${item.filename}`);
+
+        let stableMae = 999;
+        let lastAudit = null;
+        for (let settleAttempt = 0; settleAttempt < 3; settleAttempt++) {
+            execFileSync(
+                "screencapture",
+                ["-x", "-o", "-l", activeHost.wid, rawA],
+                {
+                    stdio: "inherit",
+                },
+            );
+            execFileSync(normBin, [rawA, normA], { stdio: "inherit" });
+            await new Promise((r) => setTimeout(r, 140));
+            execFileSync(
+                "screencapture",
+                ["-x", "-o", "-l", activeHost.wid, rawB],
+                {
+                    stdio: "inherit",
+                },
+            );
+            execFileSync(normBin, [rawB, outPath], { stdio: "inherit" });
+
+            const imgA = loadPng(normA);
+            const imgB = loadPng(outPath);
+            const g = geometry[item.vpId];
+            lastAudit = opticsMod.auditNativePlateQuality({
+                sceneId: item.sceneId,
+                viewportId: item.vpId,
+                style: item.style,
+                img: imgB,
+                prevImg: imgA,
+                pills: g.pills,
+                viewportWidth: g.width,
+                dpr: 2,
+                active,
+                key,
+            });
+            stableMae = lastAudit.consecutiveFrameMae ?? 0;
+            if (stableMae <= 0.5) break;
+            await new Promise((r) => setTimeout(r, 260));
         }
+
+        return {
+            active,
+            key,
+            readyLine,
+            consecutiveFrameMae: stableMae,
+            interiorGradMean: lastAudit?.interiorGradMean ?? null,
+            rimEdgeContrast: lastAudit?.rimEdgeContrast ?? null,
+            qualityValid: Boolean(lastAudit?.valid),
+            qualityIssues: lastAudit?.issues ?? [],
+        };
+    };
+
+    try {
         console.log(
-            `[NATIVE] Capturing ${expectedFiles.length} macOS NSGlassEffectView plates (WID=${wid})...`,
+            `[NATIVE] Capturing ${expectedFiles.length} macOS NSGlassEffectView plates (WID=${host.wid}, prefs=${JSON.stringify(systemPrefs)})...`,
         );
 
-        const rawDir = path.join(outDir, "native-raw");
-        await fsp.mkdir(rawDir, { recursive: true });
-
+        let lastVpId = null;
         for (const item of expectedFiles) {
-            const readyPromise = waitForLine("READY ");
-            child.stdin.write(
-                `${item.bgFile} ${item.appearance} ${item.style} custom:${specPaths[item.vpId]}\n`,
-            );
-            await readyPromise;
-            await new Promise((r) => setTimeout(r, 320));
+            // Re-open a fresh native window on viewport transition (wide -> narrow) to eliminate
+            // any AppKit resize/material stale state.
+            if (lastVpId !== null && lastVpId !== item.vpId) {
+                host.close();
+                await new Promise((r) => setTimeout(r, 150));
+                host = await spawnNativeHost(nativeBin, webDir);
+                console.log(
+                    `[NATIVE] Respawned fresh native window for viewport=${item.vpId} (WID=${host.wid})`,
+                );
+            }
+            lastVpId = item.vpId;
 
-            const rawPath = path.join(rawDir, `raw-${item.filename}`);
             const outPath = path.join(nativeDir, item.filename);
-            execFileSync("screencapture", ["-x", "-o", "-l", wid, rawPath], {
-                stdio: "inherit",
-            });
-            execFileSync(normBin, [rawPath, outPath], { stdio: "inherit" });
+            let meta = await captureOnePlate(host, item, outPath);
+            let respawnedRetry = false;
+            if (!meta.qualityValid) {
+                console.warn(
+                    `[NATIVE] WARN ${item.vpId}/${item.sceneId}/${item.style} failed initial quality audit (${meta.qualityIssues.join("; ")}); respawning fresh window to retry...`,
+                );
+                host.close();
+                await new Promise((r) => setTimeout(r, 200));
+                host = await spawnNativeHost(nativeBin, webDir);
+                meta = await captureOnePlate(host, item, outPath, ":retry");
+                respawnedRetry = true;
+            }
             capturedCount += 1;
+            fileRecords.push({
+                ...item,
+                relPath: `native/${item.filename}`,
+                exists: fs.existsSync(outPath),
+                active: meta.active,
+                key: meta.key,
+                consecutiveFrameMae: meta.consecutiveFrameMae,
+                interiorGradMean: meta.interiorGradMean,
+                rimEdgeContrast: meta.rimEdgeContrast,
+                qualityValid: meta.qualityValid,
+                qualityIssues: meta.qualityIssues,
+                respawnedRetry,
+            });
         }
-        child.stdin.write("QUIT\n");
     } finally {
+        host.close();
+    }
+
+    // Explicit narrow-first fresh-window cross-check to diagnose/verify narrow-viewport material behavior
+    let narrowOrderCrossCheck = null;
+    const gridNarrowClear = expectedFiles.find(
+        (f) =>
+            f.vpId === "narrow" &&
+            f.sceneId === "stress-grid-light" &&
+            f.style === "clear",
+    );
+    if (gridNarrowClear) {
+        const freshHost = await spawnNativeHost(nativeBin, webDir);
         try {
-            child.kill("SIGTERM");
-        } catch {
-            // Already exited.
+            const crossPath = path.join(
+                nativeDir,
+                "srgb-native-narrow-first-stress-grid-light-clear.png",
+            );
+            const crossMeta = await captureOnePlate(
+                freshHost,
+                gridNarrowClear,
+                crossPath,
+                ":narrow-first",
+            );
+            const mainImg = loadPng(
+                path.join(nativeDir, gridNarrowClear.filename),
+            );
+            const crossImg = loadPng(crossPath);
+            const diffMae = opticsMod.computeImageRegionMae(
+                mainImg,
+                crossImg,
+                0,
+                0,
+                mainImg.width,
+                mainImg.height,
+                2,
+            );
+            narrowOrderCrossCheck = {
+                sceneId: gridNarrowClear.sceneId,
+                style: gridNarrowClear.style,
+                relPath:
+                    "native/srgb-native-narrow-first-stress-grid-light-clear.png",
+                active: crossMeta.active,
+                key: crossMeta.key,
+                consecutiveFrameMae: crossMeta.consecutiveFrameMae,
+                interiorGradMean: crossMeta.interiorGradMean,
+                rimEdgeContrast: crossMeta.rimEdgeContrast,
+                qualityValid: crossMeta.qualityValid,
+                qualityIssues: crossMeta.qualityIssues,
+                diffVsMainNarrowMae: diffMae,
+            };
+            console.log(
+                `[NATIVE] Narrow-first cross-check: valid=${crossMeta.qualityValid}, interiorGrad=${crossMeta.interiorGradMean}, diffVsMain=${diffMae}`,
+            );
+        } finally {
+            freshHost.close();
         }
     }
 
+    const invalidCount = fileRecords.filter((r) => !r.qualityValid).length;
     return {
-        status: capturedCount === expectedFiles.length ? "ok" : "partial",
+        status:
+            capturedCount === expectedFiles.length && invalidCount === 0
+                ? "ok"
+                : capturedCount === expectedFiles.length
+                  ? "ok-with-quality-warnings"
+                  : "partial",
         capturedCount,
         expectedCount: expectedFiles.length,
-        files: expectedFiles.map((f) => ({
-            ...f,
-            relPath: `native/${f.filename}`,
-            exists: fs.existsSync(path.join(nativeDir, f.filename)),
-        })),
+        invalidCount,
+        systemPrefs,
+        narrowOrderCrossCheck,
+        files: fileRecords,
     };
 }
 
@@ -751,10 +1069,13 @@ async function main() {
     }
 
     console.log("[3/6] Bundling formal comparison harness (esbuild)");
-    await bundleScenes(webDir);
+    const bundleMeta = await bundleScenes(webDir);
+    systemMeta.bundleSha256 = bundleMeta.bundleSha256;
+    systemMeta.profile = opts.profile;
 
     const { server, port } = await startLoopbackServer(webDir);
     const baseUrl = `http://127.0.0.1:${port}/index.html`;
+    const querySuffix = `&profile=${encodeURIComponent(opts.profile)}${opts.skipPerf ? "&skipPerf=1" : ""}`;
     let wkResult = null;
     let chromiumResult = null;
 
@@ -773,7 +1094,7 @@ async function main() {
             ]);
             const wkOutJson = path.join(outDir, "wk-result.json");
             await runAsyncChild(wkBin, [
-                `${baseUrl}?mode=capture&engine=wkwebview`,
+                `${baseUrl}?mode=capture&engine=wkwebview${querySuffix}`,
                 wkOutJson,
                 snapDir,
             ]);
@@ -787,7 +1108,7 @@ async function main() {
             const chOutJson = path.join(outDir, "chromium-result.json");
             await runAsyncChild(process.execPath, [
                 path.join(COMPARE_DIR, "chromium-compare.mjs"),
-                `${baseUrl}?mode=capture&engine=chromium`,
+                `${baseUrl}?mode=capture&engine=chromium${querySuffix}`,
                 chOutJson,
                 snapDir,
             ]);
@@ -815,6 +1136,7 @@ async function main() {
             geometry: geom,
             reuseNativeDir: opts.reuseNative,
             screenCaptureAccess: systemMeta.screenCaptureAccess,
+            nativeStyles: opts.nativeStyles,
         });
     }
 

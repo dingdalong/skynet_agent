@@ -86,7 +86,7 @@ bash client/tooling/liquid-glass-calibration/shared/run-shared-verify.sh \
     - 锁定提交：`01f29ff73e0e64cae9b8481ed23d9cc4cb596c75`（`liquidui@0.4.0`）
     - 压缩包 SHA-256：`44341896c0ace1de6aad49a30ac1441bff4322b2ea3e65c0b71dbd4d7f98ac13`
     - 许可证：MIT（解包保留 `LICENSE` 至隔离运行目录，禁用任何安装与构建脚本）
-- **样本 C（macOS 原生）**：调用 `native-optical.swift --borderless` 按实测 DOM 几何 JSON 采集 `NSGlassEffectView`（`.regular` / `.clear`）无字光学底板并经 `normalize-srgb.swift` 归一化到 sRGB（仅作底板折射与同前景叠图参照，不含原生 vibrancy 自动变色）。
+- **样本 C（macOS 原生）**：调用 `native-optical.swift --borderless` 按实测 DOM 几何 JSON 采集 `NSGlassEffectView`（`.regular` / `.clear`）无字光学底板并经 `normalize-srgb.swift` 归一化到 sRGB（每次切场显式重申应用激活与 key 窗口、校验 `active=1 key=1`、连续双帧稳态检查、Clear 清晰信号门禁与宽/窄窗口隔离及窄屏先采交叉校验）。仅作底板折射与同前景叠图参照，不含原生 vibrancy 自动变色。
 - **样本 D（局部增强候选，`compare/candidate.tsx`）**：仅因任务 2 测出正式 S1 (35) 在深色壁纸 `⌘K`（`2.79~3.44:1`）及压力图（`1.0~2.3:1`）存在可复现差距而触发。保留 `dusk`（暮色）作为未参与调优的留出复验壁纸，单因素分列验证：
     - `d-token`（D1）：仅将顶栏及设置预览胶囊内次要文字令牌重映射到 Astryx 主前景语义令牌 `--color-text-primary`，零着色器改动、零 Dock 改动；
     - `d-scrim`（D2）：仅对顶栏及设置预览激活态 S1 胶囊叠加单层语义表面轻衬底（浅色 44% / 深色 52% `--color-background-surface`），保留边缘折射、不改全局默认强度 `35` 或 Dock 默认值。
@@ -108,7 +108,8 @@ node client/tooling/liquid-glass-calibration/compare/run.mjs --preview
 ### 报告指标口径与门禁
 
 - **固定掩膜对比度（`compare/report.ts`）**：通过纯白底+纯黑字固定高对比掩膜图锁定字形/图标覆盖区（向内 1px 腐蚀排除抗锯齿边缘），再从同布局真实成图与 `visibility: hidden` 无前景底图分别提取实测前景与底板像素计算 WCAG 2.1 对比度；以 `min(P10, 最差局部窗口均值)` 判定门槛（文字 `4.5:1`、图标 `3.0:1`），禁止用全图均值掩盖局部失败，也不会在低对比糊底场景漏检。
-- **自动异常拦截（`compare/report.test.ts`，随 `make client-check` 自动执行）**：自动识别并拦截隐藏前景引起底板材质变化（`MAE > 3.5` 标为不可比）、几何偏差 `> 1px`、裸背景色域/裁切失配、CSS 回退冒充 WebGL、软件渲染冒充硬件计时、空白/损坏图像及样本缺失。
+- **光学分区与物理计量（`compare/optics.ts` / `compare/optics.test.ts`，随 `make client-check` 自动执行）**：按 2× 像素中心与正式 S1 圆角矩形精确 SDF 划分为外侧 0–1px、内侧 0–1px、1–4px、4–中、中央、整个轮廓内与四角 7 个区域（旧 4px 内缩矩形统计单独保留），按引擎分列对比原生 Clear；另测 `stress-grid` 周期斜线与 `optics-ramp` 非重复单斜线直边位移、黑白阶跃 10%–90% 过渡宽、亮边/外暗线灰度、9 块灰阶与饱和色块偏差，以及独立未见复验图 `optics-unseen.png`。
+- **自动异常拦截（`compare/report.test.ts`，随 `make client-check` 自动执行）**：自动识别并拦截隐藏前景引起底板材质变化（`MAE > 3.5` 标为不可比）、几何偏差 `> 1px`、裸背景色域/裁切失配、CSS 回退冒充 WebGL、软件渲染冒充硬件计时、非活跃磨砂窗口冒充 Clear、空白/损坏图像及样本缺失。
 - **性能分列口径**：首次真冷启与热缓存重挂载分列；热态 `topbar-motion` / `dock-motion` 3 轮×45 帧的 `rAF` 间隔、主线程脚本耗时、WebGL `drawArrays` 与 LiquidUI Worker 分项耗时及 `subscribeFrames` 呈现间隔严格分列，不与 `calibrator.ts` 批量绘制加同步 `readPixels` 耗时混算。
 
 所有输出写入已 gitignore 的独立目录 `client/test-artifacts/liquid-glass/compare/<run>/`（报告入口为 `<run>/web/report.html` 与 `<run>/report.json`）。
