@@ -2,27 +2,12 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-deploy_env_file="${DEPLOY_ENV_FILE:-server/.deploy.env}"
-if [ "${IGNORE_DEPLOY_ENV:-0}" != "1" ] && [ -f "$deploy_env_file" ]; then
-    while IFS= read -r line || [ -n "$line" ]; do
-        case "$line" in
-            ""|\#*) continue ;;
-        esac
-        key=${line%%=*}
-        val=${line#*=}
-        case "$key" in
-            *[!A-Za-z0-9_]*|"") continue ;;
-        esac
-        eval "cur=\${$key+set}"
-        if [ -z "$cur" ]; then
-            eval "export $key=\$val"
-        fi
-    done < "$deploy_env_file"
-fi
+. server/deploy/deploy-env.sh
+skynet_load_deploy_env
 
-project=$(sh server/deploy/project-name.sh)
-core_ns="${CORE_NAMESPACE:-${project}-core}"
-apps_ns="${APPS_NAMESPACE:-${project}-apps}"
+project="$SKYNET_PROJECT"
+core_ns="$SKYNET_CORE_NAMESPACE"
+apps_ns="$SKYNET_APPS_NAMESPACE"
 
 kctl() {
     if [ -n "${KUBE_CONTEXT:-}" ]; then

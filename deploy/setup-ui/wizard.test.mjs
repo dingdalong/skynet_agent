@@ -6,11 +6,14 @@ import test from "node:test";
 import {
     PROBE_JSON_MARKER,
     checkK3sRegistryMirror,
+    computePortDiff,
     evaluateRerunGuard,
     normalizeIpv4CidrList,
     parseDeployEnv,
+    parseDeployEnvStrict,
     parseMongoProbeOutput,
     renderDeployEnv,
+    resolveEffectiveDeployConfig,
     testExternalGitea,
     validateSetupInput,
 } from "./wizard-core.mjs";
@@ -731,6 +734,174 @@ test("createK8sAdapter.writeDeployEnv 覆写 .deploy.env 时无损保留已有�
         assert.equal(saved.PUBLIC_ORIGIN, "https://skynet.example.com");
         assert.equal(saved.REAL_IP_HEADER, "CF-Connecting-IP");
         assert.equal(saved.LOCAL_ENTRY_CIDR, "10.42.0.1/32");
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test("统一配置来源区分、三端口校验、external-local 保存镜像端口、重复键与原子写入失败保护", () => {
+    // 1. external-local 必须保存并回读自定义 GITEA_REGISTRY_ENTRY_PORT（如 28790），且拒绝三端口冲突
+    const ext28790 = validateSetupInput({
+        deployMode: "external-local",
+        gatewayPort: 28787,
+        webClientPort: 28788,
+        giteaRegistryEntryPort: 28790,
+        mongo: {
+            host: "10.0.0.10",
+            username: "root",
+            password: "pw",
+            egressCidrs: "10.0.0.10",
+        },
+        gitea: {
+            url: "https://git.example.com:3000",
+            org: "skynet-apps",
+            username: "admin",
+            password: "pw",
+            egressCidrs: "10.0.0.20",
+        },
+    });
+    const renderedExt = renderDeployEnv(ext28790, [
+        { key: "APP_PROJECT", value: "demo-inst" },
+        { key: "CORE_NAMESPACE", value: "demo-inst-core" },
+        { key: "APPS_NAMESPACE", value: "demo-inst-apps" },
+        { key: "KUBE_CONTEXT", value: "skynet-k3s" },
+        { key: "REGISTRY", value: "registry.internal:5000" },
+        { key: "PUBLIC_ORIGIN", value: "https://demo.example.com:8443" },
+        { key: "REAL_IP_HEADER", value: "CF-Connecting-IP" },
+        { key: "LOCAL_ENTRY_CIDR", value: "10.42.0.9/32" },
+        { key: "CUSTOM_BUILD_NOTE", value: "keep-me" },
+        { key: "API_TOKEN", value: "never-persist" },
+        { key: "DB_PASSWORD", value: "never-persist" },
+    ]);
+    const parsedExt = parseDeployEnv(renderedExt);
+    assert.equal(parsedExt.DEPLOY_MODE, "external-local");
+    assert.equal(parsedExt.GITEA_REGISTRY_ENTRY_PORT, "28790");
+    assert.equal(parsedExt.APP_PROJECT, "demo-inst");
+    assert.equal(parsedExt.KUBE_CONTEXT, "skynet-k3s");
+    assert.equal(parsedExt.REGISTRY, "registry.internal:5000");
+    assert.equal(parsedExt.PUBLIC_ORIGIN, "https://demo.example.com:8443");
+    assert.equal(parsedExt.CUSTOM_BUILD_NOTE, "keep-me");
+    assert.equal(parsedExt.API_TOKEN, undefined);
+    assert.equal(parsedExt.DB_PASSWORD, undefined);
+
+    assert.throws(
+        () =>
+            validateSetupInput({
+                deployMode: "external-local",
+                gatewayPort: 28787,
+                webClientPort: 28788,
+                giteaRegistryEntryPort: 28788,
+                mongo: {
+                    host: "10.0.0.10",
+                    username: "root",
+                    password: "pw",
+                    egressCidrs: "10.0.0.10",
+                },
+                gitea: {
+                    url: "https://git.example.com:3000",
+                    org: "skynet-apps",
+                    username: "admin",
+                    password: "pw",
+                    egressCidrs: "10.0.0.20",
+                },
+            }),
+        /端口冲突/,
+    );
+
+    // 2. 区分 env / file / default，显式环境变量固定项拒绝页面改写
+    const eff = resolveEffectiveDeployConfig({
+        env: { WEB_CLIENT_PORT: "29088", DEPLOY_MODE: "local" },
+        filePath: "tmp/.deploy.env",
+        fileExists: true,
+        fileText: "DEPLOY_MODE=external-local\nGATEWAY_PORT=29087\nGITEA_REGISTRY_ENTRY_PORT=29090\nAPP_PROJECT=team_a\n",
+    });
+    assert.equal(eff.values.APP_PROJECT, "team-a");
+    assert.equal(eff.values.WEB_CLIENT_PORT, "29088");
+    assert.equal(eff.values.GATEWAY_PORT, "29087");
+    assert.equal(eff.sources.WEB_CLIENT_PORT, "env");
+    assert.equal(eff.sources.DEPLOY_MODE, "env");
+    assert.equal(eff.sources.GATEWAY_PORT, "file");
+    assert.equal(eff.sources.GITEA_REGISTRY_ENTRY_PORT, "file");
+    assert.equal(eff.sources.LOCAL_ENTRY_CIDR, "default");
+
+    assert.throws(
+        () =>
+            validateSetupInput(
+                {
+                    deployMode: "local",
+                    gatewayPort: 29087,
+                    webClientPort: 18788,
+                    giteaRegistryEntryPort: 29090,
+                },
+                { lockedEnv: eff.lockedEnv },
+            ),
+        /已由环境变量固定/,
+    );
+
+    // 3. 重复键、显式空端口、前导零端口均当场报错
+    assert.throws(
+        () => parseDeployEnvStrict("GATEWAY_PORT=18787\nGATEWAY_PORT=18799\n", "dup.env"),
+        /重复键：GATEWAY_PORT/,
+    );
+    assert.throws(
+        () =>
+            resolveEffectiveDeployConfig({
+                env: { WEB_CLIENT_PORT: "" },
+                filePath: "empty.env",
+                fileExists: false,
+            }),
+        /WEB_CLIENT_PORT.*不能为空.*环境变量/,
+    );
+    assert.throws(
+        () =>
+            resolveEffectiveDeployConfig({
+                env: {},
+                filePath: "zero.env",
+                fileExists: true,
+                fileText: "GATEWAY_PORT=018787\n",
+            }),
+        /GATEWAY_PORT.*十进制整数/,
+    );
+
+    // 4. 端口变更单列为 portDiff，不混入基础设施迁移差异
+    const portDiff = computePortDiff(
+        { hasAnyConfig: true, gatewayPort: 18787, webClientPort: 18788, giteaRegistryEntryPort: 18790 },
+        { gatewayPort: 18787, webClientPort: 28788, giteaRegistryEntryPort: 28790 },
+    );
+    assert.equal(portDiff.length, 2);
+    assert.equal(portDiff[0].field, "webClientPort");
+    assert.equal(portDiff[1].field, "giteaRegistryEntryPort");
+
+    // 5. IGNORE_DEPLOY_ENV=1 不覆盖已有部署文件；部分写入失败（目录只读）时原文件保持完好无残留
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "skynet-wizard-atomic-"));
+    const envPath = path.join(tmpDir, ".deploy.env");
+    try {
+        const original = "DEPLOY_MODE=local\nGATEWAY_PORT=18787\nWEB_CLIENT_PORT=18788\nGITEA_REGISTRY_ENTRY_PORT=18790\n";
+        fs.writeFileSync(envPath, original, "utf8");
+        const ignoreAdapter = createK8sAdapter({
+            deployEnvFile: envPath,
+            env: { IGNORE_DEPLOY_ENV: "1" },
+        });
+        assert.throws(
+            () => ignoreAdapter.writeDeployEnv(validateSetupInput({ deployMode: "local" })),
+            /IGNORE_DEPLOY_ENV=1/,
+        );
+        assert.equal(fs.readFileSync(envPath, "utf8"), original);
+
+        // 将父目录设为只读模拟临时文件写入失败，验证原文件丝毫未损且无 .tmp 残留
+        const roDir = path.join(tmpDir, "ro");
+        fs.mkdirSync(roDir, { mode: 0o700 });
+        const roEnv = path.join(roDir, ".deploy.env");
+        fs.writeFileSync(roEnv, original, "utf8");
+        fs.chmodSync(roDir, 0o500);
+        try {
+            const roAdapter = createK8sAdapter({ deployEnvFile: roEnv, env: {} });
+            assert.throws(() => roAdapter.writeDeployEnv(validateSetupInput({ deployMode: "local" })));
+            assert.equal(fs.readFileSync(roEnv, "utf8"), original);
+            assert.deepEqual(fs.readdirSync(roDir), [".deploy.env"]);
+        } finally {
+            fs.chmodSync(roDir, 0o700);
+        }
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }

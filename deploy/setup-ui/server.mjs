@@ -8,11 +8,13 @@ import {
     buildMongoProbeScript,
     buildSyncGiteaCredsScript,
     checkK3sRegistryMirror,
+    computePortDiff,
     evaluateRerunGuard,
     generateMongoProbeName,
-    parseDeployEnv,
+    parseDeployEnvStrict,
     parseMongoProbeOutput,
     renderDeployEnv,
+    resolveEffectiveDeployConfig,
     testExternalGitea,
     validateSetupInput,
 } from "./wizard-core.mjs";
@@ -74,36 +76,64 @@ function decodeSecretData(secretObj) {
 }
 
 export function createK8sAdapter(options = {}) {
-    const kubeContext = options.kubeContext ?? process.env.KUBE_CONTEXT ?? "";
-    const envFilePath = path.resolve(
-        REPO_ROOT,
-        options.deployEnvFile ?? process.env.DEPLOY_ENV_FILE ?? "server/.deploy.env",
-    );
+    const baseEnv = options.env ?? process.env;
+    const rawEnvFile =
+        options.deployEnvFile ??
+        (Object.prototype.hasOwnProperty.call(baseEnv, "DEPLOY_ENV_FILE") &&
+        baseEnv.DEPLOY_ENV_FILE !== undefined
+            ? baseEnv.DEPLOY_ENV_FILE
+            : "server/.deploy.env");
+    if (!rawEnvFile) {
+        throw new Error("DEPLOY_ENV_FILE 不能为空（来源：环境变量）");
+    }
+    const envFilePath = path.resolve(REPO_ROOT, rawEnvFile);
+
+    const resolveEffectiveConfig = () => {
+        const exists = fs.existsSync(envFilePath);
+        if (exists && !fs.statSync(envFilePath).isFile()) {
+            throw new Error(`部署配置路径不是普通文件：${rawEnvFile}`);
+        }
+        const fileText = exists ? fs.readFileSync(envFilePath, "utf8") : "";
+        const overrideEnv = { ...baseEnv };
+        if (options.appProject !== undefined) overrideEnv.APP_PROJECT = options.appProject;
+        if (options.coreNamespace !== undefined) overrideEnv.CORE_NAMESPACE = options.coreNamespace;
+        if (options.appsNamespace !== undefined) overrideEnv.APPS_NAMESPACE = options.appsNamespace;
+        if (options.kubeContext !== undefined) overrideEnv.KUBE_CONTEXT = options.kubeContext;
+        return resolveEffectiveDeployConfig({
+            env: overrideEnv,
+            filePath: rawEnvFile,
+            fileText,
+            fileExists: exists,
+        });
+    };
+
+    const getKubeContext = () => {
+        if (options.kubeContext !== undefined) return options.kubeContext;
+        try {
+            return resolveEffectiveConfig().values.KUBE_CONTEXT || "";
+        } catch {
+            return baseEnv.KUBE_CONTEXT ?? "";
+        }
+    };
 
     const kctl =
         typeof options.kctl === "function"
             ? options.kctl
             : (args, opts = {}) => {
-                  const fullArgs = kubeContext ? ["--context", kubeContext, ...args] : args;
+                  const ctx = getKubeContext();
+                  const fullArgs = ctx ? ["--context", ctx, ...args] : args;
                   return execFileAsync("kubectl", fullArgs, opts);
               };
 
     const resolveProject = async () => {
-        const { stdout } = await execFileAsync("sh", [
-            "server/deploy/project-name.sh",
-        ], {
-            env: { ...process.env, ...(options.appProject ? { APP_PROJECT: options.appProject } : {}) },
-        });
-        const project = stdout.trim();
-        const coreNs =
-            options.coreNamespace ||
-            process.env.CORE_NAMESPACE ||
-            `${project}-core`;
-        const appsNs =
-            options.appsNamespace ||
-            process.env.APPS_NAMESPACE ||
-            `${project}-apps`;
-        return { project, coreNs, appsNs };
+        const effective = resolveEffectiveConfig();
+        return {
+            project: effective.values.APP_PROJECT,
+            coreNs: effective.values.CORE_NAMESPACE,
+            appsNs: effective.values.APPS_NAMESPACE,
+            kubeContext: effective.values.KUBE_CONTEXT,
+            effective,
+        };
     };
 
     const checkNodePidsLimit = async () => {
@@ -376,6 +406,7 @@ export function createK8sAdapter(options = {}) {
             `/var/lib/rancher/k3s/agent/etc/containerd/certs.d/${registryHost}/hosts.toml`,
         );
         // macOS OrbStack 本机 k3s VM 兜底只读检测
+        const kubeContext = getKubeContext();
         if (!registriesYaml && !certsHostsToml && process.platform === "darwin" && kubeContext) {
             try {
                 const { stdout: ry } = await execFileAsync("orb", [
@@ -410,10 +441,9 @@ export function createK8sAdapter(options = {}) {
         });
     };
 
-    const inspectExisting = async ({ project, coreNs }) => {
-        const deployEnv = fs.existsSync(envFilePath)
-            ? parseDeployEnv(fs.readFileSync(envFilePath, "utf8"))
-            : {};
+    const inspectExisting = async ({ project, coreNs, effective }) => {
+        const eff = effective || resolveEffectiveConfig();
+        const deployEnv = eff.fileValues || {};
         let mongoSec = null;
         let giteaSec = null;
         let hasMongoPvc = false;
@@ -431,11 +461,16 @@ export function createK8sAdapter(options = {}) {
         // 若集群确认无 Secret 且无内置 MongoDB 数据卷，即使上次首次安装中途失败遗留了 .deploy.env，仍按首次安装放行。
         const hasAnyConfig = Boolean(k8sReadFailed || mongoSec || giteaSec || hasMongoPvc);
 
+        // 现状判定仅依据集群真实 Secret 与已有文件，不让环境变量指定的目标模式或端口冒充现状。
         const deployMode =
-            deployEnv.DEPLOY_MODE ||
             (mongoSec && mongoSec.host !== `mongodb.${coreNs}.svc`
                 ? "external-local"
-                : "local");
+                : mongoSec
+                  ? "local"
+                  : deployEnv.DEPLOY_MODE || "local");
+        const existingGatewayPort = Number(deployEnv.GATEWAY_PORT || 18787);
+        const existingWebPort = Number(deployEnv.WEB_CLIENT_PORT || 18788);
+        const existingGiteaPort = Number(deployEnv.GITEA_REGISTRY_ENTRY_PORT || 18790);
 
         let initialized = false;
         let businessAppCount = 0;
@@ -490,9 +525,9 @@ export function createK8sAdapter(options = {}) {
             hasAnyConfig,
             k8sReadFailed,
             deployMode,
-            gatewayPort: Number(deployEnv.GATEWAY_PORT || 18787),
-            webClientPort: Number(deployEnv.WEB_CLIENT_PORT || 18788),
-            giteaRegistryEntryPort: Number(deployEnv.GITEA_REGISTRY_ENTRY_PORT || 18790),
+            gatewayPort: existingGatewayPort,
+            webClientPort: existingWebPort,
+            giteaRegistryEntryPort: existingGiteaPort,
             initialized,
             inspectFailed,
             businessAppCount,
@@ -694,32 +729,86 @@ DOCKER_CONFIG="$AUTH_DIR" crane delete --insecure "${probeImage}" >/dev/null 2>&
     };
 
     const writeDeployEnv = (target) => {
-        const existingEnv = fs.existsSync(envFilePath)
-            ? parseDeployEnv(fs.readFileSync(envFilePath, "utf8"))
-            : {};
-        const content = renderDeployEnv(target, existingEnv);
-        fs.mkdirSync(path.dirname(envFilePath), { recursive: true });
-        fs.writeFileSync(envFilePath, content, { mode: 0o600 });
+        const eff = resolveEffectiveConfig();
+        if (eff.ignoreDeployEnv) {
+            throw new Error(
+                "已设置 IGNORE_DEPLOY_ENV=1，向导不会覆盖已有部署文件；请改用独立的 DEPLOY_ENV_FILE 路径或取消 IGNORE_DEPLOY_ENV 后重开",
+            );
+        }
+        const existingEntries = fs.existsSync(envFilePath)
+            ? parseDeployEnvStrict(fs.readFileSync(envFilePath, "utf8"), rawEnvFile).entries
+            : [];
+        const content = renderDeployEnv(target, existingEntries);
+        const dir = path.dirname(envFilePath);
+        fs.mkdirSync(dir, { recursive: true });
+        const tmpPath = path.join(
+            dir,
+            `.${path.basename(envFilePath)}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`,
+        );
+        let fd = null;
+        try {
+            fd = fs.openSync(tmpPath, "wx", 0o600);
+            fs.writeFileSync(fd, content, "utf8");
+            fs.fsyncSync(fd);
+            fs.closeSync(fd);
+            fd = null;
+            fs.chmodSync(tmpPath, 0o600);
+            fs.renameSync(tmpPath, envFilePath);
+        } catch (err) {
+            if (fd !== null) {
+                try {
+                    fs.closeSync(fd);
+                } catch {}
+            }
+            try {
+                if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+            } catch {}
+            throw err;
+        }
         return envFilePath;
     };
 
-    const spawnStartScript = ({ project, coreNs, appsNs, skipBuild }) => {
+    const spawnStartScript = ({ project, coreNs, appsNs, skipBuild, target, effective }) => {
+        const eff = effective || resolveEffectiveConfig();
+        const childEnv = {
+            ...baseEnv,
+            APP_PROJECT: project,
+            CORE_NAMESPACE: coreNs,
+            APPS_NAMESPACE: appsNs,
+            DEPLOY_ENV_FILE: envFilePath,
+            IGNORE_DEPLOY_ENV: "0",
+            SKIP_BUILD: skipBuild ? "1" : "0",
+            LOCAL_ENTRY_CIDR: eff.values.LOCAL_ENTRY_CIDR,
+            PUBLIC_ORIGIN: eff.values.PUBLIC_ORIGIN,
+            REAL_IP_HEADER: eff.values.REAL_IP_HEADER,
+            REGISTRY: eff.values.REGISTRY,
+            LOCAL_REGISTRY_PUSH: eff.values.LOCAL_REGISTRY_PUSH,
+        };
+        if (eff.values.KUBE_CONTEXT) {
+            childEnv.KUBE_CONTEXT = eff.values.KUBE_CONTEXT;
+        }
+        if (target) {
+            childEnv.DEPLOY_MODE = target.deployMode;
+            childEnv.GATEWAY_PORT = String(target.gatewayPort);
+            childEnv.WEB_CLIENT_PORT = String(target.webClientPort);
+            childEnv.GITEA_REGISTRY_ENTRY_PORT = String(target.giteaRegistryEntryPort);
+            if (target.deployMode === "external-local") {
+                childEnv.MONGO_EGRESS_CIDRS = target.mongo.egressCidrs.join(",");
+                childEnv.GITEA_EGRESS_CIDRS = target.gitea.egressCidrs.join(",");
+            } else {
+                delete childEnv.MONGO_EGRESS_CIDRS;
+                delete childEnv.GITEA_EGRESS_CIDRS;
+            }
+        }
         return spawn("sh", ["server/start.sh"], {
             cwd: REPO_ROOT,
-            env: {
-                ...process.env,
-                APP_PROJECT: project,
-                CORE_NAMESPACE: coreNs,
-                APPS_NAMESPACE: appsNs,
-                DEPLOY_ENV_FILE: envFilePath,
-                ...(kubeContext ? { KUBE_CONTEXT: kubeContext } : {}),
-                ...(skipBuild ? { SKIP_BUILD: "1" } : {}),
-            },
+            env: childEnv,
         });
     };
 
     return {
         envFilePath,
+        resolveEffectiveConfig,
         resolveProject,
         checkNodePidsLimit,
         ensureCoreNamespace,
@@ -842,17 +931,41 @@ export function createWizardServer(options = {}) {
                 const info = await adapter.resolveProject();
                 const pids = await adapter.checkNodePidsLimit();
                 const existing = await adapter.inspectExisting(info);
+                const eff = info.effective || {
+                    values: {
+                        DEPLOY_MODE: existing.deployMode || "local",
+                        GATEWAY_PORT: String(existing.gatewayPort || 18787),
+                        WEB_CLIENT_PORT: String(existing.webClientPort || 18788),
+                        GITEA_REGISTRY_ENTRY_PORT: String(existing.giteaRegistryEntryPort || 18790),
+                    },
+                    sources: {},
+                    lockedEnv: {},
+                    ignoreDeployEnv: false,
+                };
                 const registryHost = `gitea.${info.coreNs}.svc:3000`;
                 const mirror = await adapter.readK3sMirrorConfig(
                     registryHost,
-                    existing.giteaRegistryEntryPort || 18790,
+                    Number(eff.values.GITEA_REGISTRY_ENTRY_PORT || existing.giteaRegistryEntryPort || 18790),
                 );
                 // 仅返回脱敏摘要，绝不泄露旧密码或 Token
                 sendJson(res, 200, {
                     project: info.project,
                     coreNamespace: info.coreNs,
                     appsNamespace: info.appsNs,
+                    kubeContext: info.kubeContext || "",
                     deployEnvFile: path.relative(REPO_ROOT, adapter.envFilePath),
+                    ignoreDeployEnv: Boolean(eff.ignoreDeployEnv),
+                    effectiveConfig: {
+                        deployMode: eff.values.DEPLOY_MODE,
+                        gatewayPort: Number(eff.values.GATEWAY_PORT),
+                        webClientPort: Number(eff.values.WEB_CLIENT_PORT),
+                        giteaRegistryEntryPort: Number(eff.values.GITEA_REGISTRY_ENTRY_PORT),
+                        publicOrigin: eff.values.PUBLIC_ORIGIN || "",
+                        realIpHeader: eff.values.REAL_IP_HEADER || "X-Forwarded-For",
+                        localEntryCidr: eff.values.LOCAL_ENTRY_CIDR || "10.42.0.1/32",
+                    },
+                    configSources: eff.sources,
+                    lockedEnvKeys: Object.keys(eff.lockedEnv || {}),
                     pids,
                     existing: {
                         ...existing,
@@ -921,8 +1034,10 @@ export function createWizardServer(options = {}) {
 
             if (req.method === "POST" && pathname === "/api/check-apply") {
                 const body = await readJsonBody(req);
-                const target = validateSetupInput(body);
                 const info = await adapter.resolveProject();
+                const target = validateSetupInput(body, {
+                    lockedEnv: info.effective?.lockedEnv,
+                });
                 const existing = await adapter.inspectExisting(info);
                 const guard = evaluateRerunGuard({
                     existing,
@@ -931,7 +1046,22 @@ export function createWizardServer(options = {}) {
                     mongoProbe: body.mongoProbe ?? null,
                     confirmManualMigration: Boolean(body.confirmManualMigration),
                 });
-                sendJson(res, 200, { target: { ...target, mongo: target.mongo ? { ...target.mongo, password: "***" } : null, gitea: target.gitea ? { ...target.gitea, password: target.gitea.password ? "***" : "", token: target.gitea.token ? "***" : "" } : null }, guard });
+                const portDiff = computePortDiff(existing, target);
+                sendJson(res, 200, {
+                    target: {
+                        ...target,
+                        mongo: target.mongo ? { ...target.mongo, password: "***" } : null,
+                        gitea: target.gitea
+                            ? {
+                                  ...target.gitea,
+                                  password: target.gitea.password ? "***" : "",
+                                  token: target.gitea.token ? "***" : "",
+                              }
+                            : null,
+                    },
+                    guard,
+                    portDiff,
+                });
                 return;
             }
 
@@ -941,8 +1071,16 @@ export function createWizardServer(options = {}) {
                     return;
                 }
                 const body = await readJsonBody(req);
-                const target = validateSetupInput(body);
                 const info = await adapter.resolveProject();
+                if (info.effective?.ignoreDeployEnv) {
+                    sendJson(res, 400, {
+                        error: "已设置 IGNORE_DEPLOY_ENV=1，向导不会覆盖已有部署文件；请改用独立 DEPLOY_ENV_FILE 路径或取消 IGNORE_DEPLOY_ENV 后重开",
+                    });
+                    return;
+                }
+                const target = validateSetupInput(body, {
+                    lockedEnv: info.effective?.lockedEnv,
+                });
                 const pids = await adapter.checkNodePidsLimit();
                 if (!pids.ok) {
                     sendJson(res, 400, {
@@ -1179,6 +1317,8 @@ export function createWizardServer(options = {}) {
                             coreNs: info.coreNs,
                             appsNs: info.appsNs,
                             skipBuild: Boolean(body.skipBuild),
+                            target,
+                            effective: info.effective,
                         });
                         const pump = (stream) => {
                             let buf = "";

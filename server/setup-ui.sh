@@ -11,4 +11,11 @@ if ! command -v kubectl >/dev/null 2>&1; then
     exit 1
 fi
 
+# 在子 shell 中复用共享配置解析器做预检（校验部署文件格式、重复键、三端口与目标项目），
+# 保持原始进程环境变量纯净，让向导精确区分“显式环境变量”与“部署文件项”。
+(
+    . server/deploy/deploy-env.sh
+    skynet_load_deploy_env
+)
+
 exec node deploy/setup-ui/server.mjs "$@"

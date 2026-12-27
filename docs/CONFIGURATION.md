@@ -10,7 +10,12 @@ Kubernetes 部署清单位于 `deploy/k8s/`（`base`、`components/{builtin-mong
 - `DEPLOY_MODE=local`（默认）：启动全套内置依赖（内置 MongoDB 8.0 StatefulSet + 内置 Gitea 28.5 rootless 含私有 OCI 镜像仓 + `local-entry` 回环转发）。
 - `DEPLOY_MODE=external-local`：零内置 MongoDB/Gitea 容器与 PVC，对接外部 MongoDB（第一层暂不支持强制 TLS / `mongodb+srv://`）与外部 HTTPS Gitea（严格校验证书），要求外部依赖提供稳定 IPv4 地址或 CIDR（单 IP 自动转 `/32`）。
 
-推荐使用宿主机一次性本地网页向导 `./server/setup-ui.sh`（仅监听 `127.0.0.1` + 一次性防 CSRF 令牌）选择模式、实测外部 MongoDB 权限与外部 Gitea/OCI 连通性、生成 gitignored `server/.deploy.env` 与 K8s Secret 并流式执行 `./server/start.sh`。直接运行 `./server/start.sh` 时，脚本先校验所有节点已启用 kubelet `podPidsLimit`，在 `local` 模式下于 `<project>-core` 按“已存在不覆盖”原则自动创建 `skynet-cluster-key`、`skynet-mongo-config` 与 `skynet-gitea-admin` Secret，MongoDB、Gateway 与 App Center 统一以只读挂载读取 `/mongo-config/`，App Center 读取 `/gitea-admin/`；从 `local` 切至 `external-local` 时自动有序停清旧内置工作负载并保留旧 PVC。以下部署变量可通过同名环境变量或 `server/.deploy.env` 覆盖。
+推荐使用宿主机本地向导 `./server/setup-ui.sh` 选择模式、实测外部 MongoDB 权限与外部 Gitea/OCI 连通性、原子更新 gitignored 部署配置文件（`DEPLOY_ENV_FILE`，默认 `server/.deploy.env`）与 K8s Secret 并执行 `./server/start.sh`。`./server/start.sh`、`./server/control.sh` 与 `./server/setup-ui.sh` 共用 `server/deploy/deploy-env.sh` 与 `server/deploy/project-name.sh` 解析配置：
+
+- **来源优先级**：显式环境变量 > 启用的部署文件 > 默认值；部署文件按纯数据解析（禁用任意 shell 执行），存在格式错误或重复键时立即中止并指出文件与行号。
+- **端口与只读规则**：`GATEWAY_PORT`（默认 `18787`）、`WEB_CLIENT_PORT`（默认 `18788`）与 `GITEA_REGISTRY_ENTRY_PORT`（默认 `18790`）在两种模式下均须为 1–65535 的合法十进制端口且互不相同，仅在省略时取默认值（显式空串或非法值立即报错并指出来源）；清单渲染按资源与字段一次性精确映射，Gateway 宿主机入口端口可变而集群内部仍固定 18787。显式环境变量固定的项在向导中只读拒绝页面改写；向导持久化仅更新受管非机密项，按模式清理失效专属项，保留文件中已有的项目、命名空间、上下文、镜像仓、外网及其他未托管非机密配置。若设置 `IGNORE_DEPLOY_ENV=1`，部署文件不参与取值也不被覆盖（直接启动仍可忽略已有文件，向导提示改用独立 `DEPLOY_ENV_FILE` 或取消忽略）。
+
+直接运行 `./server/start.sh` 时，脚本先校验所有节点已启用 kubelet `podPidsLimit`，在 `local` 模式下于 `<project>-core` 按“已存在不覆盖”原则自动创建 `skynet-cluster-key`、`skynet-mongo-config` 与 `skynet-gitea-admin` Secret，MongoDB、Gateway 与 App Center 统一以只读挂载读取 `/mongo-config/`，App Center 读取 `/gitea-admin/`；从 `local` 切至 `external-local` 时自动有序停清旧内置工作负载并保留旧 PVC。以下部署变量可通过同名环境变量或部署文件覆盖。
 
 | 变量 | 用途与可用值 |
 | --- | --- |
@@ -24,7 +29,7 @@ Kubernetes 部署清单位于 `deploy/k8s/`（`base`、`components/{builtin-mong
 | `OFFLINE` / `EXPORT_PLATFORM` | `OFFLINE=1` 启用纯离线构建与测试（强制 `prebuilt` + 关闭代理 + `--network=none`）；`EXPORT_PLATFORM` 可指定 `make -C server export-env` 导出的目标架构（如 `linux/amd64`） |
 | `GATEWAY_PORT` | 本地 `local-entry` 转发到 Gateway 的主机回环端口，默认 18787 |
 | `WEB_CLIENT_PORT` | 本地 `local-entry` 与 `web-client` 对外 Web 页面及同源 `/agent` 代理端口，默认 18788 |
-| `GITEA_REGISTRY_ENTRY_PORT` | `local` 模式下 `local-entry` 转发到内置 Gitea OCI 镜像仓的回环端口（默认 18790），配合 k3s `/etc/rancher/k3s/registries.yaml` 供节点拉取业务子应用镜像 |
+| `GITEA_REGISTRY_ENTRY_PORT` | `local-entry` 转发到内置 Gitea OCI 镜像仓的回环端口（默认 18790，两种模式均校验、保留并渲染），配合 k3s `/etc/rancher/k3s/registries.yaml` 供节点拉取业务子应用镜像 |
 | `PUBLIC_ORIGIN` | 可选外网单一 HTTPS 访问来源（如 `https://skynet.example.com` 或 `https://skynet.example.com:8443`，默认留空即纯本机模式；域名自动规范小写并去掉 `:443`，拒绝 `http://`、路径、通配符与回环地址）；`./server/setup-ui.sh` 重跑时自动无损保留 |
 | `REAL_IP_HEADER` | `PUBLIC_ORIGIN` 非空时 `web-client` 还原客户端真实 IP 的请求头：默认 `X-Forwarded-For`，可选 `CF-Connecting-IP`（拒绝 `X-Real-IP` 等其他值）；`./server/setup-ui.sh` 重跑时自动无损保留 |
 | `LOCAL_ENTRY_CIDR` | K8s 中 `local-entry` 到达 `web-client` 与 `gateway` 的精确单主机 IPv4 `/32` 来源地址（默认 `10.42.0.1/32`，启动期拒绝宽网段与非 IPv4）；`./server/setup-ui.sh` 重跑时自动无损保留 |

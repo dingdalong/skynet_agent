@@ -2,137 +2,26 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-# 仅在调用方未通过环境变量覆盖时加载本地部署状态 server/.deploy.env（gitignored）。
-deploy_env_file="${DEPLOY_ENV_FILE:-server/.deploy.env}"
-if [ "${IGNORE_DEPLOY_ENV:-0}" != "1" ] && [ -f "$deploy_env_file" ]; then
-    while IFS= read -r line || [ -n "$line" ]; do
-        case "$line" in
-            ""|\#*) continue ;;
-        esac
-        key=${line%%=*}
-        val=${line#*=}
-        case "$key" in
-            *[!A-Za-z0-9_]*|"") continue ;;
-        esac
-        eval "cur=\${$key+set}"
-        if [ -z "$cur" ]; then
-            eval "export $key=\$val"
-        fi
-    done < "$deploy_env_file"
-fi
+# 复用共享配置解析器（按纯数据加载 DEPLOY_ENV_FILE、区分来源、规范项目名并统一校验三端口与外网参数）。
+. server/deploy/deploy-env.sh
+skynet_load_deploy_env
 
-deploy_mode="${DEPLOY_MODE:-local}"
-case "$deploy_mode" in
-    local|external-local) ;;
-    *)
-        echo "不支持的 DEPLOY_MODE: ${deploy_mode}（仅支持 local 或 external-local）" >&2
-        exit 1
-        ;;
-esac
-
-project=$(sh server/deploy/project-name.sh)
-core_ns="${CORE_NAMESPACE:-${project}-core}"
-apps_ns="${APPS_NAMESPACE:-${project}-apps}"
+deploy_mode="$SKYNET_DEPLOY_MODE"
+project="$SKYNET_PROJECT"
+core_ns="$SKYNET_CORE_NAMESPACE"
+apps_ns="$SKYNET_APPS_NAMESPACE"
 registry="${REGISTRY:-registry.skynet-registry.svc:15000}"
 push_registry="${LOCAL_REGISTRY_PUSH:-127.0.0.1:15000}"
-gateway_port="${GATEWAY_PORT:-18787}"
-web_port="${WEB_CLIENT_PORT:-18788}"
-gitea_registry_port="${GITEA_REGISTRY_ENTRY_PORT:-18790}"
-entry_cidr="${LOCAL_ENTRY_CIDR:-10.42.0.1/32}"
-public_origin="${PUBLIC_ORIGIN:-}"
-real_ip_header="${REAL_IP_HEADER:-X-Forwarded-For}"
+gateway_port="$SKYNET_GATEWAY_PORT"
+web_port="$SKYNET_WEB_CLIENT_PORT"
+gitea_registry_port="$SKYNET_GITEA_REGISTRY_ENTRY_PORT"
+entry_cidr="$SKYNET_LOCAL_ENTRY_CIDR"
+public_origin="$SKYNET_PUBLIC_ORIGIN"
+real_ip_header="$SKYNET_REAL_IP_HEADER"
 skip_build="${SKIP_BUILD:-0}"
 agent_push="${AGENT_PUSH_IMAGE:-${push_registry}/${project}-agent:local}"
 agent_ref="${AGENT_REF:-${registry}/${agent_push#${push_registry}/}}"
 overlay_dir="deploy/k8s/overlays/${deploy_mode}"
-
-validate_ipv4_host_cidr() {
-    val=$1
-    case "$val" in
-        */*) ;;
-        *) return 1 ;;
-    esac
-    [ "${val#*/}" = "32" ] || return 1
-    ip=${val%/*}
-    case "$ip" in
-        *[!0-9.]*|""|.*|*.|*..*) return 1 ;;
-    esac
-    old_ifs=$IFS
-    IFS=.
-    set -- $ip
-    IFS=$old_ifs
-    [ "$#" -eq 4 ] || return 1
-    for oct in "$@"; do
-        case "$oct" in
-            ""|0[0-9]*) return 1 ;;
-        esac
-        [ "$oct" -ge 0 ] && [ "$oct" -le 255 ] || return 1
-    done
-    return 0
-}
-
-validate_public_origin() {
-    val=$1
-    case "$val" in
-        https://*) ;;
-        *) return 1 ;;
-    esac
-    auth=${val#https://}
-    case "$auth" in
-        ""|*[[:space:]]*|*/*|*\?*|*\#*|*@*|*\**|*\[*|*\]*|*:*:*) return 1 ;;
-    esac
-    case "$auth" in
-        *:*)
-            host=${auth%:*}
-            port=${auth#*:}
-            case "$port" in
-                ""|0*|*[!0-9]*) return 1 ;;
-            esac
-            [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
-            ;;
-        *)
-            host=$auth
-            ;;
-    esac
-    [ -n "$host" ] && [ "${#host}" -le 253 ] || return 1
-    case "$host" in
-        *[!A-Za-z0-9.-]*|.*|*.|*..*) return 1 ;;
-    esac
-    old_ifs=$IFS
-    IFS=.
-    set -- $host
-    IFS=$old_ifs
-    for label in "$@"; do
-        [ -n "$label" ] && [ "${#label}" -le 63 ] || return 1
-        case "$label" in
-            -*|*-) return 1 ;;
-        esac
-    done
-    lower_host=$(printf '%s' "$host" | tr 'A-Z' 'a-z')
-    case "$lower_host" in
-        localhost|*.localhost|127.0.0.1) return 1 ;;
-    esac
-    return 0
-}
-
-if ! validate_ipv4_host_cidr "$entry_cidr"; then
-    echo "LOCAL_ENTRY_CIDR 必须为精确 IPv4 /32（当前=${entry_cidr}）" >&2
-    exit 1
-fi
-
-if [ -n "$public_origin" ]; then
-    if ! validate_public_origin "$public_origin"; then
-        echo "PUBLIC_ORIGIN 必须为精确 https://<host>[:<port>] 且不可为回环域名（当前=${public_origin}）" >&2
-        exit 1
-    fi
-    case "$real_ip_header" in
-        X-Forwarded-For|CF-Connecting-IP) ;;
-        *)
-            echo "REAL_IP_HEADER 仅支持 X-Forwarded-For 或 CF-Connecting-IP（当前=${real_ip_header}）" >&2
-            exit 1
-            ;;
-    esac
-fi
 
 kctl() {
     if [ -n "${KUBE_CONTEXT:-}" ]; then
@@ -311,30 +200,258 @@ if [ "$deploy_mode" = "external-local" ]; then
     cleanup_builtin_workloads
 fi
 
-rendered=$(kubectl kustomize "$overlay_dir" | sed \
-    -e "s#registry\.skynet-registry\.svc:15000#${registry}#g" \
-    -e "s#skynet-agent-core#${core_ns}#g" \
-    -e "s#skynet-agent-apps#${apps_ns}#g" \
-    -e "s#skynet-agent#${project}#g" \
-    -e "s#${registry}/${project}-agent:local#${agent_ref}#g" \
-    -e "s#127\.0\.0\.1:18787#127.0.0.1:${gateway_port}#g" \
-    -e "s#127\.0\.0\.1:18790#127.0.0.1:${gitea_registry_port}#g" \
-    -e "s#18788#${web_port}#g" \
-    -e "s#10\.43\.0\.10#${dns_resolver}#g" \
-    -e "s#10\.42\.0\.1/32#${entry_cidr}#g" | awk -v po="$public_origin" -v rh="$real_ip_header" '
-    {
-        if (prev == "PUBLIC_ORIGIN") {
-            sub(/value: ""/, "value: \"" po "\"")
-            prev = ""
-        } else if (prev == "REAL_IP_HEADER") {
-            sub(/value: X-Forwarded-For/, "value: \"" rh "\"")
-            prev = ""
-        }
-        if ($0 ~ /- name: PUBLIC_ORIGIN$/) prev = "PUBLIC_ORIGIN"
-        else if ($0 ~ /- name: REAL_IP_HEADER$/) prev = "REAL_IP_HEADER"
-        print
+# 一次性精确映射 Kustomize 渲染清单：按资源（kind/name）与具体字段上下文单次替换，
+# 绝不对已写入结果执行二次全局数字替换（三默认端口互换或 PUBLIC_ORIGIN 含端口号/项目名均不串台），
+# 渲染结束时核对全部必需字段命中计数，任一缺失立即在写入集群前中止。
+raw_kustomize=$(kubectl kustomize "$overlay_dir")
+rendered=$(printf '%s\n' "$raw_kustomize" | awk \
+    -v registry="$registry" \
+    -v core_ns="$core_ns" \
+    -v apps_ns="$apps_ns" \
+    -v project="$project" \
+    -v agent_ref="$agent_ref" \
+    -v gateway_port="$gateway_port" \
+    -v web_port="$web_port" \
+    -v gitea_port="$gitea_registry_port" \
+    -v dns_resolver="$dns_resolver" \
+    -v entry_cidr="$entry_cidr" \
+    -v public_origin="$public_origin" \
+    -v real_ip_header="$real_ip_header" '
+function replace_lit(s, from, to,    pos, out, flen) {
+    flen = length(from)
+    if (flen == 0) return s
+    out = ""
+    while ((pos = index(s, from)) > 0) {
+        out = out substr(s, 1, pos - 1) to
+        s = substr(s, pos + flen)
     }
-')
+    return out s
+}
+function replace_tokens(s,    out, best_pos, best_len, best_to, p, i) {
+    out = ""
+    while (length(s) > 0) {
+        best_pos = 0
+        best_len = 0
+        best_to = ""
+        for (i = 1; i <= n_tok; i++) {
+            p = index(s, tok_from[i])
+            if (p > 0 && (best_pos == 0 || p < best_pos || (p == best_pos && tok_len[i] > best_len))) {
+                best_pos = p
+                best_len = tok_len[i]
+                best_to = tok_to[i]
+            }
+        }
+        if (best_pos == 0) {
+            out = out s
+            break
+        }
+        out = out substr(s, 1, best_pos - 1) best_to
+        s = substr(s, best_pos + best_len)
+    }
+    return out
+}
+function process_doc(    idx, line, handled, prev_env, env_name) {
+    prev_env = ""
+    for (idx = 1; idx <= doc_n; idx++) {
+        line = doc_lines[idx]
+        handled = 0
+
+        # 1. 精确环境变量值映射（基于上一行 - name: <ENV_NAME>）
+        if (prev_env != "") {
+            if (kind == "Deployment" && name == "web-client" && prev_env == "PUBLIC_ORIGIN") {
+                if (index(line, "value: \"\"") > 0) {
+                    line = replace_lit(line, "value: \"\"", "value: \"" public_origin "\"")
+                    c_public_origin++
+                    handled = 1
+                }
+            } else if (kind == "Deployment" && name == "web-client" && prev_env == "REAL_IP_HEADER") {
+                if (index(line, "value: X-Forwarded-For") > 0) {
+                    line = replace_lit(line, "value: X-Forwarded-For", "value: \"" real_ip_header "\"")
+                    c_real_ip++
+                    handled = 1
+                }
+            } else if (kind == "Deployment" && name == "web-client" && prev_env == "WEB_CLIENT_PORT") {
+                if (index(line, "value: \"18788\"") > 0) {
+                    line = replace_lit(line, "value: \"18788\"", "value: \"" web_port "\"")
+                    c_web_env++
+                    handled = 1
+                }
+            } else if (kind == "Deployment" && name == "web-client" && prev_env == "GATEWAY_UPSTREAM") {
+                if (index(line, "gateway.skynet-agent-core.svc.cluster.local:18787") > 0) {
+                    line = replace_lit(line, "gateway.skynet-agent-core.svc.cluster.local:18787", "gateway." core_ns ".svc.cluster.local:18787")
+                    c_web_gw_up++
+                    handled = 1
+                }
+            } else if (kind == "Deployment" && name == "local-entry" && prev_env == "LOCAL_WEB_LISTEN") {
+                if (index(line, "value: 127.0.0.1:18788") > 0) {
+                    line = replace_lit(line, "value: 127.0.0.1:18788", "value: 127.0.0.1:" web_port)
+                    c_le_web_env++
+                    handled = 1
+                }
+            } else if (kind == "Deployment" && name == "local-entry" && prev_env == "LOCAL_GATEWAY_LISTEN") {
+                if (index(line, "value: 127.0.0.1:18787") > 0) {
+                    line = replace_lit(line, "value: 127.0.0.1:18787", "value: 127.0.0.1:" gateway_port)
+                    c_le_gw_env++
+                    handled = 1
+                }
+            } else if (kind == "Deployment" && name == "local-entry" && prev_env == "LOCAL_GITEA_REGISTRY_LISTEN") {
+                if (index(line, "value: 127.0.0.1:18790") > 0) {
+                    line = replace_lit(line, "value: 127.0.0.1:18790", "value: 127.0.0.1:" gitea_port)
+                    c_le_gitea_env++
+                    handled = 1
+                }
+            } else if (kind == "Deployment" && name == "app-center" && prev_env == "PLATFORM_WEB_TARGET") {
+                if (index(line, "web-client.skynet-agent-core.svc.cluster.local:18788") > 0) {
+                    line = replace_lit(line, "web-client.skynet-agent-core.svc.cluster.local:18788", "web-client." core_ns ".svc.cluster.local:" web_port)
+                    c_ac_web_target++
+                    handled = 1
+                }
+            } else if (kind == "Deployment" && name == "app-center" && prev_env == "WEB_ENTRY_PORT") {
+                if (index(line, "value: \"18788\"") > 0) {
+                    line = replace_lit(line, "value: \"18788\"", "value: \"" web_port "\"")
+                    c_ac_web_entry++
+                    handled = 1
+                }
+            } else if (kind == "Deployment" && name == "app-center" && prev_env == "APP_CENTER_PLATFORM_APPS") {
+                if (index(line, "registry.skynet-registry.svc:15000/skynet-agent-agent:local") > 0) {
+                    line = replace_lit(line, "registry.skynet-registry.svc:15000/skynet-agent-agent:local", agent_ref)
+                    c_agent_ref++
+                    handled = 1
+                }
+            }
+            prev_env = ""
+            if (handled) {
+                print line
+                continue
+            }
+        }
+
+        if (line ~ /- name: [A-Z0-9_]+$/) {
+            env_name = line
+            sub(/^.*- name: /, "", env_name)
+            prev_env = env_name
+        }
+
+        # 2. 精确资源端口与流转发配置映射
+        if (kind == "ConfigMap" && name == "local-entry-nginx") {
+            if (index(line, "listen 127.0.0.1:18788;") > 0) {
+                line = replace_lit(line, "listen 127.0.0.1:18788;", "listen 127.0.0.1:" web_port ";")
+                c_le_web_listen++
+                print line; continue
+            }
+            if (index(line, "listen 127.0.0.1:18787;") > 0) {
+                line = replace_lit(line, "listen 127.0.0.1:18787;", "listen 127.0.0.1:" gateway_port ";")
+                c_le_gw_listen++
+                print line; continue
+            }
+            if (index(line, "listen 127.0.0.1:18790;") > 0) {
+                line = replace_lit(line, "listen 127.0.0.1:18790;", "listen 127.0.0.1:" gitea_port ";")
+                c_le_gitea_listen++
+                print line; continue
+            }
+            if (index(line, "web-client.skynet-agent-core.svc.cluster.local:18788") > 0) {
+                line = replace_lit(line, "web-client.skynet-agent-core.svc.cluster.local:18788", "web-client." core_ns ".svc.cluster.local:" web_port)
+                c_le_web_up++
+                print line; continue
+            }
+            if (index(line, "gateway.skynet-agent-core.svc.cluster.local:18787") > 0) {
+                line = replace_lit(line, "gateway.skynet-agent-core.svc.cluster.local:18787", "gateway." core_ns ".svc.cluster.local:18787")
+                c_le_gw_up++
+                print line; continue
+            }
+            if (index(line, "gitea.skynet-agent-core.svc.cluster.local:3000") > 0) {
+                line = replace_lit(line, "gitea.skynet-agent-core.svc.cluster.local:3000", "gitea." core_ns ".svc.cluster.local:3000")
+                c_le_gitea_up++
+                print line; continue
+            }
+        } else if (kind == "Service" && name == "web-client") {
+            if (line ~ /^    port: 18788$/) {
+                line = replace_lit(line, "18788", web_port)
+                c_web_svc_port++
+                print line; continue
+            }
+            if (line ~ /^    targetPort: 18788$/) {
+                line = replace_lit(line, "18788", web_port)
+                c_web_svc_target++
+                print line; continue
+            }
+        } else if (kind == "Deployment" && name == "web-client") {
+            if (line ~ /containerPort: 18788$/) {
+                line = replace_lit(line, "18788", web_port)
+                c_web_cport++
+                print line; continue
+            }
+        } else if (kind == "NetworkPolicy" && name == "web-client-ingress") {
+            if (line ~ /port: 18788$/) {
+                line = replace_lit(line, "18788", web_port)
+                c_web_np_port++
+                print line; continue
+            }
+        }
+
+        print replace_tokens(line)
+    }
+    doc_n = 0
+    kind = ""
+    name = ""
+    in_meta = 0
+}
+BEGIN {
+    doc_n = 0; kind = ""; name = ""; in_meta = 0
+    n_tok = 6
+    tok_from[1] = "registry.skynet-registry.svc:15000"; tok_to[1] = registry;     tok_len[1] = length(tok_from[1])
+    tok_from[2] = "skynet-agent-core";                  tok_to[2] = core_ns;      tok_len[2] = length(tok_from[2])
+    tok_from[3] = "skynet-agent-apps";                  tok_to[3] = apps_ns;      tok_len[3] = length(tok_from[3])
+    tok_from[4] = "skynet-agent";                       tok_to[4] = project;      tok_len[4] = length(tok_from[4])
+    tok_from[5] = "10.43.0.10";                         tok_to[5] = dns_resolver; tok_len[5] = length(tok_from[5])
+    tok_from[6] = "10.42.0.1/32";                       tok_to[6] = entry_cidr;   tok_len[6] = length(tok_from[6])
+}
+/^---$/ {
+    process_doc()
+    print "---"
+    next
+}
+{
+    doc_lines[++doc_n] = $0
+    if ($0 ~ /^kind: /) {
+        kind = substr($0, 7)
+        in_meta = 0
+    } else if ($0 == "metadata:") {
+        in_meta = 1
+    } else if (in_meta && $0 ~ /^  name: /) {
+        name = substr($0, 9)
+    } else if (in_meta && $0 ~ /^[^ ]/) {
+        in_meta = 0
+    }
+}
+END {
+    process_doc()
+    err = ""
+    if (c_le_web_listen != 1) err = err " local-entry-nginx.web_listen(" c_le_web_listen+0 ")"
+    if (c_le_gw_listen != 1) err = err " local-entry-nginx.gateway_listen(" c_le_gw_listen+0 ")"
+    if (c_le_gitea_listen != 1) err = err " local-entry-nginx.gitea_listen(" c_le_gitea_listen+0 ")"
+    if (c_le_web_up != 1) err = err " local-entry-nginx.web_upstream(" c_le_web_up+0 ")"
+    if (c_le_gw_up != 1) err = err " local-entry-nginx.gateway_upstream(" c_le_gw_up+0 ")"
+    if (c_le_gitea_up != 1) err = err " local-entry-nginx.gitea_upstream(" c_le_gitea_up+0 ")"
+    if (c_le_web_env != 1) err = err " local-entry.LOCAL_WEB_LISTEN(" c_le_web_env+0 ")"
+    if (c_le_gw_env != 1) err = err " local-entry.LOCAL_GATEWAY_LISTEN(" c_le_gw_env+0 ")"
+    if (c_le_gitea_env != 1) err = err " local-entry.LOCAL_GITEA_REGISTRY_LISTEN(" c_le_gitea_env+0 ")"
+    if (c_web_svc_port != 1) err = err " svc/web-client.port(" c_web_svc_port+0 ")"
+    if (c_web_svc_target != 1) err = err " svc/web-client.targetPort(" c_web_svc_target+0 ")"
+    if (c_web_cport != 1) err = err " deploy/web-client.containerPort(" c_web_cport+0 ")"
+    if (c_web_env != 1) err = err " deploy/web-client.WEB_CLIENT_PORT(" c_web_env+0 ")"
+    if (c_web_gw_up != 1) err = err " deploy/web-client.GATEWAY_UPSTREAM(" c_web_gw_up+0 ")"
+    if (c_web_np_port != 1) err = err " np/web-client-ingress.port(" c_web_np_port+0 ")"
+    if (c_ac_web_target != 1) err = err " deploy/app-center.PLATFORM_WEB_TARGET(" c_ac_web_target+0 ")"
+    if (c_ac_web_entry != 1) err = err " deploy/app-center.WEB_ENTRY_PORT(" c_ac_web_entry+0 ")"
+    if (c_agent_ref != 1) err = err " deploy/app-center.APP_CENTER_PLATFORM_APPS(" c_agent_ref+0 ")"
+    if (c_public_origin != 1) err = err " deploy/web-client.PUBLIC_ORIGIN(" c_public_origin+0 ")"
+    if (c_real_ip != 1) err = err " deploy/web-client.REAL_IP_HEADER(" c_real_ip+0 ")"
+    if (err != "") {
+        print "K8s 清单渲染失败：以下必需字段未精确匹配:" err > "/dev/stderr"
+        exit 1
+    }
+}')
 
 printf '%s\n' "$rendered" | kctl apply -f - >/dev/null
 
