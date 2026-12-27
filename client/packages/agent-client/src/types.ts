@@ -2,6 +2,185 @@ export type ReasoningEffort =
     "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent";
 export type KernelType = "native" | "agy" | "codex";
 export type ExternalKernelType = "agy" | "codex";
+export type AgentScope = "chat" | "workbench";
+export type WorkflowRole =
+    "planner" | "drafter" | "reviewer" | "final_reviewer" | "developer";
+export type WorkflowProjectStatus = "proposal" | "active" | "archived";
+export type WorkflowFlowMode = "standard" | "fast_track";
+export type WorkflowWorkspaceAction = "keep" | "rollback";
+export type WorkflowProposalKind =
+    | "update_proposal"
+    | "add_milestone"
+    | "add_task"
+    | "split_task"
+    | "update_task";
+export type WorkflowRecoverAction =
+    | "redraft"
+    | "rereview"
+    | "approve_plan"
+    | "continue_implement"
+    | "rollback_and_redo"
+    | "resume_stage";
+
+export interface WorkflowRoleBinding {
+    role: WorkflowRole | string;
+    kernel_type: KernelType | string;
+    model_id: string;
+    reasoning_effort?: string;
+    fast_mode?: boolean;
+}
+
+export interface WorkflowActiveExec {
+    exec_id: string;
+    state: "starting" | "running" | "unconfirmed" | string;
+    template_name: string;
+    lease_key: string;
+    pod_name: string;
+    pod_uid: string;
+    started_at: number;
+}
+
+export interface WorkflowStageSession {
+    stage: string;
+    session_id: string;
+}
+
+export interface WorkflowChangeNote {
+    note: string;
+    created_at: number;
+    source: string;
+}
+
+export interface WorkflowSubTaskInput {
+    title: string;
+    description?: string;
+    acceptance_criteria?: string;
+    flow_mode?: WorkflowFlowMode | string;
+    milestone_id?: string;
+    order?: number;
+}
+
+export interface WorkflowProject {
+    id: string;
+    status: WorkflowProjectStatus | string;
+    name: string;
+    proposal_doc: string;
+    cloud_project_id: string;
+    role_bindings: WorkflowRoleBinding[];
+    confirm_before_implement: boolean;
+    planner_session_id: string;
+    revision: number;
+    updated_at: number;
+}
+
+export interface WorkflowMilestone {
+    id: string;
+    project_id: string;
+    title: string;
+    goal: string;
+    order: number;
+    status: "draft" | "active" | "completed" | "dropped" | string;
+    source_proposal_id: string;
+    revision: number;
+    updated_at: number;
+}
+
+export interface WorkflowTask {
+    id: string;
+    project_id: string;
+    milestone_id: string;
+    title: string;
+    description: string;
+    acceptance_criteria: string;
+    flow_mode: WorkflowFlowMode | string;
+    order: number;
+    stage: string;
+    round: number;
+    status: string;
+    blocked_reason: string;
+    plan_content: string;
+    plan_version: number;
+    review_summary: string;
+    base_checkpoint_id: string;
+    current_run_id: string;
+    implement_dispatched: boolean;
+    active_exec?: WorkflowActiveExec | null;
+    step_auto_resume_count: number;
+    change_notes: WorkflowChangeNote[];
+    parent_task_id: string;
+    split_into_task_ids: string[];
+    stage_sessions: WorkflowStageSession[];
+    cooldown_until: number;
+    source_proposal_id: string;
+    revision: number;
+    updated_at: number;
+}
+
+export interface WorkflowProposal {
+    id: string;
+    project_id: string;
+    source_session_id: string;
+    source_task_id: string;
+    target_task_revision: number;
+    kind: WorkflowProposalKind | string;
+    rationale: string;
+    payload_json: string;
+    status: "pending" | "approved" | "rejected" | string;
+    revision: number;
+    created_at: number;
+    updated_at: number;
+}
+
+export interface WorkflowRun {
+    id: string;
+    project_id: string;
+    task_id: string;
+    stage: string;
+    round: number;
+    plan_version: number;
+    role: string;
+    kernel_type: string;
+    model_id: string;
+    session_id: string;
+    agent_run_id: string;
+    status: string;
+    verdict: string;
+    summary: string;
+    blocking_issues: string[];
+    result_committed: boolean;
+    checkpoint_id: string;
+    revision: number;
+    started_at: number;
+    finished_at: number;
+}
+
+export interface WorkflowState {
+    status: "idle" | "loading" | "ready" | "error";
+    projects: WorkflowProject[];
+    selectedProjectId: string;
+    loadingProjectId: string;
+    loadedProjects: Record<string, boolean>;
+    milestonesByProject: Record<string, WorkflowMilestone[]>;
+    tasksByProject: Record<string, WorkflowTask[]>;
+    proposalsByProject: Record<string, WorkflowProposal[]>;
+    runsByTask: Record<string, WorkflowRun[]>;
+    needsReload?: boolean;
+    error: string;
+    notice: string;
+    lastPlannerOpen?: {
+        seq: number;
+        projectId: string;
+        sessionId: string;
+    } | null;
+    lastTaskAction?: {
+        seq: number;
+        action: string;
+        taskId: string;
+        projectId: string;
+        ok: boolean;
+        message: string;
+    } | null;
+}
 
 export interface KernelCapabilities {
     supports_steer: boolean;
@@ -299,6 +478,10 @@ export interface ChatSession {
         forked_from?: ForkSource | null;
         active_tasks?: AgentTask[];
         waiting_summary?: string;
+        scope?: AgentScope | string;
+        workflow_role?: string;
+        workflow_project_id?: string;
+        workflow_task_id?: string;
     };
     model_id: string;
     permission_model_id: string;
@@ -375,6 +558,7 @@ export interface AgentProject {
     pinned?: boolean;
     removed?: boolean;
     cloud_project?: string;
+    scope?: AgentScope | string;
 }
 export interface AgentSnapshot {
     projects?: AgentProject[];
@@ -421,6 +605,9 @@ export interface PendingRequest {
     runId?: string;
     turnCount?: number;
     searchSeq?: number;
+    scope?: AgentScope;
+    projectId?: string;
+    rollbackAction?: boolean;
     rollbackResync?: boolean;
     rollbackResyncAttempt?: number;
 }
@@ -449,9 +636,11 @@ export interface SessionSearchHit {
     cloud_project: string;
     snippet: string;
     matched_at: number;
+    project_id?: string;
 }
 export interface SessionSearchState {
     query: string;
+    scope?: AgentScope;
     status: "idle" | "loading" | "ready" | "error";
     hits: SessionSearchHit[];
     error: string;
@@ -533,6 +722,7 @@ export interface AgentState {
     usageStats?: UsageStatsState;
     customSkills?: CustomSkillsState;
     cliAuth?: CliAuthState;
+    workflow?: WorkflowState;
     cloudStorage: CloudStorage;
     modelProvider: {
         settings: AgentModelProvider | null;

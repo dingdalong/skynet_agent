@@ -1,4 +1,5 @@
 import type {
+    AgentProject,
     AgentState,
     AgentTask,
     ChatMessage,
@@ -10,6 +11,12 @@ import type {
     PendingQuestion,
     ReasoningEffort,
     SteerMessage,
+    WorkflowMilestone,
+    WorkflowProject,
+    WorkflowProposal,
+    WorkflowRole,
+    WorkflowRun,
+    WorkflowTask,
 } from "./types";
 
 export const DEFAULT_NATIVE_CAPABILITIES: KernelCapabilities = {
@@ -308,45 +315,208 @@ export function projectPreferenceKey(state: AgentState): string {
     ]);
 }
 
+export const WORKFLOW_ROLES: readonly WorkflowRole[] = [
+    "planner",
+    "drafter",
+    "reviewer",
+    "final_reviewer",
+    "developer",
+];
+
+export const WORKFLOW_OCCUPYING_STATUSES = new Set<string>([
+    "queued",
+    "running",
+    "cooling_down",
+    "pending_start",
+    "needs_human",
+    "awaiting_acceptance",
+]);
+
+export function isWorkbenchProject(
+    project?: Pick<AgentProject, "scope"> | null,
+): boolean {
+    return project?.scope === "workbench";
+}
+
+export function isWorkbenchSession(
+    session?: Pick<ChatSession, "session"> | null,
+): boolean {
+    return session?.session?.scope === "workbench";
+}
+
+export function isWorkflowAutomatedSession(
+    session?: Pick<ChatSession, "session"> | null,
+): boolean {
+    return (
+        isWorkbenchSession(session) &&
+        session?.session?.workflow_role !== "planner"
+    );
+}
+
+export function activeChatProjects(
+    state: Pick<AgentState, "projects">,
+): AgentProject[] {
+    return state.projects.filter(
+        (project) => !project.removed && !isWorkbenchProject(project),
+    );
+}
+
+export function activeWorkbenchProjects(
+    state: Pick<AgentState, "projects">,
+): AgentProject[] {
+    return state.projects.filter(
+        (project) => !project.removed && isWorkbenchProject(project),
+    );
+}
+
 export function activeCloudProjects(
     state: Pick<AgentState, "projects">,
 ): string[] {
     const names: string[] = [];
-    for (const project of state.projects) {
-        if (
-            !project.removed &&
-            project.cloud_project &&
-            !names.includes(project.cloud_project)
-        ) {
+    for (const project of activeChatProjects(state)) {
+        if (project.cloud_project && !names.includes(project.cloud_project)) {
             names.push(project.cloud_project);
         }
     }
     return names;
 }
 
-export function draftProject(state: AgentState): string {
+export function findChatProject(
+    state: Pick<AgentState, "projects">,
+    idOrName?: string | null,
+): AgentProject | undefined {
+    if (!idOrName) return undefined;
+    const chatProjects = activeChatProjects(state);
+    const byId = chatProjects.find((item) => item.id === idOrName);
+    if (byId) return byId;
+    return chatProjects.find((item) => item.cloud_project === idOrName);
+}
+
+export function draftProjectRecord(
+    state: AgentState,
+): AgentProject | undefined {
     const selected = state.projectPreferences[projectPreferenceKey(state)];
-    return selected && activeCloudProjects(state).includes(selected)
-        ? selected
-        : "";
+    return findChatProject(state, selected);
+}
+
+export function draftProjectId(state: AgentState): string {
+    return draftProjectRecord(state)?.id ?? "";
+}
+
+export function draftProject(state: AgentState): string {
+    return draftProjectRecord(state)?.cloud_project ?? "";
 }
 
 export function activeProjectId(
     state: AgentState,
     session?: ChatSession,
 ): string {
-    if (session?.project_id) {
-        const direct = state.projects.find(
-            (item) => !item.removed && item.id === session.project_id,
+    if (session) {
+        if (session.project_id) {
+            const direct = state.projects.find(
+                (item) => !item.removed && item.id === session.project_id,
+            );
+            return direct?.id ?? "";
+        }
+        if (!session.cloud_project) return "";
+        const wantWorkbench = isWorkbenchSession(session);
+        return (
+            state.projects.find(
+                (item) =>
+                    !item.removed &&
+                    isWorkbenchProject(item) === wantWorkbench &&
+                    item.cloud_project === session.cloud_project,
+            )?.id ?? ""
         );
-        if (direct) return direct.id;
     }
-    const cloudName = session ? session.cloud_project : draftProject(state);
-    if (!cloudName) return "";
-    return (
-        state.projects.find(
-            (item) => !item.removed && item.cloud_project === cloudName,
-        )?.id ?? ""
+    return draftProjectId(state);
+}
+
+export function isWorkflowTaskOccupying(
+    task?: Pick<WorkflowTask, "status" | "base_checkpoint_id"> | null,
+): boolean {
+    if (!task) return false;
+    if (WORKFLOW_OCCUPYING_STATUSES.has(task.status)) return true;
+    return task.status === "paused" && Boolean(task.base_checkpoint_id);
+}
+
+export function selectedWorkflowProject(
+    state: Pick<AgentState, "workflow">,
+): WorkflowProject | undefined {
+    const wf = state.workflow;
+    if (!wf || !wf.selectedProjectId) return undefined;
+    return wf.projects.find((item) => item.id === wf.selectedProjectId);
+}
+
+export function workflowProjectMilestones(
+    state: Pick<AgentState, "workflow">,
+    projectId?: string | null,
+): WorkflowMilestone[] {
+    if (!projectId) return [];
+    return state.workflow?.milestonesByProject[projectId] ?? [];
+}
+
+export function workflowProjectTasks(
+    state: Pick<AgentState, "workflow">,
+    projectId?: string | null,
+): WorkflowTask[] {
+    if (!projectId) return [];
+    return state.workflow?.tasksByProject[projectId] ?? [];
+}
+
+export function workflowProjectProposals(
+    state: Pick<AgentState, "workflow">,
+    projectId?: string | null,
+): WorkflowProposal[] {
+    if (!projectId) return [];
+    return state.workflow?.proposalsByProject[projectId] ?? [];
+}
+
+export function workflowProjectPendingProposals(
+    state: Pick<AgentState, "workflow">,
+    projectId?: string | null,
+): WorkflowProposal[] {
+    return workflowProjectProposals(state, projectId).filter(
+        (item) => item.status === "pending",
+    );
+}
+
+export function workflowTaskRuns(
+    state: Pick<AgentState, "workflow">,
+    taskId?: string | null,
+): WorkflowRun[] {
+    if (!taskId) return [];
+    return state.workflow?.runsByTask[taskId] ?? [];
+}
+
+export function isWorkflowProjectOccupied(
+    state: Pick<AgentState, "workflow">,
+    projectId?: string | null,
+): boolean {
+    return workflowProjectTasks(state, projectId).some((task) =>
+        isWorkflowTaskOccupying(task),
+    );
+}
+
+export function isWorkflowRequestPending(
+    state: Pick<AgentState, "connection">,
+    nameOrPrefix?: string,
+    target?: string,
+): boolean {
+    return Object.values(state.connection.pending).some(
+        (request) =>
+            request.name.startsWith(nameOrPrefix || "AgentWorkflow") &&
+            (!target ||
+                request.target === target ||
+                request.projectId === target),
+    );
+}
+
+export function structuredOutputKernels(
+    state: Pick<AgentState, "kernels">,
+): KernelInfo[] {
+    return (state.kernels ?? []).filter(
+        (item) => item.capabilities?.supports_structured_output !== false,
     );
 }
 

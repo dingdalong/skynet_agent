@@ -8,6 +8,7 @@ import {
 import type {
     AgentModelProvider,
     AgentProject,
+    AgentScope,
     AgentSnapshot,
     AgentState,
     AgentTask,
@@ -37,6 +38,14 @@ import type {
     UsageScope,
     UsageStatsState,
     UsageUserEntry,
+    WorkflowMilestone,
+    WorkflowProject,
+    WorkflowProposal,
+    WorkflowRoleBinding,
+    WorkflowRun,
+    WorkflowState,
+    WorkflowSubTaskInput,
+    WorkflowTask,
 } from "./types";
 export type * from "./types";
 import {
@@ -45,7 +54,6 @@ import {
     MAX_CHAT_ATTACHMENTS,
     MAX_PENDING_STEERS,
     MAX_QUESTION_OTHER_TEXT_BYTES,
-    activeCloudProjects,
     activeFastMode,
     activeKernelCapabilities,
     activeKernelInfo,
@@ -55,7 +63,8 @@ import {
     activeReasoningEffort,
     activeTasks,
     creatingProject,
-    draftProject,
+    draftProjectRecord,
+    findChatProject,
     isAnsweringQuestion,
     isCancellingRun,
     isCancellingTask,
@@ -64,6 +73,9 @@ import {
     isRewindingSession,
     isRollingBackWorkspace,
     isSending,
+    isWorkbenchProject,
+    isWorkbenchSession,
+    isWorkflowAutomatedSession,
     kernelDisplayName,
     modelReasoningEfforts,
     normalizeKernelType,
@@ -137,6 +149,270 @@ function emptyCliAuth(): CliAuthState {
     };
 }
 
+const VALID_TREE_ID_RE = /^[0-9a-f]{40}$/;
+
+function emptyWorkflowState(): WorkflowState {
+    return {
+        status: "idle",
+        projects: [],
+        selectedProjectId: "",
+        loadingProjectId: "",
+        loadedProjects: {},
+        milestonesByProject: {},
+        tasksByProject: {},
+        proposalsByProject: {},
+        runsByTask: {},
+        needsReload: false,
+        error: "",
+        notice: "",
+        lastPlannerOpen: null,
+        lastTaskAction: null,
+    };
+}
+
+function resetWorkflowForReconnect(prev?: WorkflowState): WorkflowState {
+    const base = prev ?? emptyWorkflowState();
+    const hadActivity =
+        base.needsReload === true ||
+        base.status !== "idle" ||
+        base.projects.length > 0 ||
+        Boolean(base.selectedProjectId);
+    return {
+        ...base,
+        status: "idle",
+        loadingProjectId: "",
+        needsReload: hadActivity,
+        error: "",
+        notice: "",
+    };
+}
+
+function sortWorkflowProjects(list: WorkflowProject[]): WorkflowProject[] {
+    return list.slice().sort((left, right) => {
+        const diff = (right.updated_at || 0) - (left.updated_at || 0);
+        return diff !== 0 ? diff : left.id.localeCompare(right.id);
+    });
+}
+
+function sortByOrderAsc<T extends { order?: number; id: string }>(
+    list: T[],
+): T[] {
+    return list.slice().sort((left, right) => {
+        const diff = (left.order || 0) - (right.order || 0);
+        return diff !== 0 ? diff : left.id.localeCompare(right.id);
+    });
+}
+
+function sortWorkflowProposals(list: WorkflowProposal[]): WorkflowProposal[] {
+    return list.slice().sort((left, right) => {
+        const diff = (right.created_at || 0) - (left.created_at || 0);
+        return diff !== 0 ? diff : left.id.localeCompare(right.id);
+    });
+}
+
+function sortWorkflowRuns(list: WorkflowRun[]): WorkflowRun[] {
+    return list.slice().sort((left, right) => {
+        const diff = (left.started_at || 0) - (right.started_at || 0);
+        return diff !== 0 ? diff : left.id.localeCompare(right.id);
+    });
+}
+
+function upsertWorkflowProject(
+    wf: WorkflowState,
+    incoming?: WorkflowProject | null,
+): boolean {
+    if (!incoming || !incoming.id) return false;
+    const idx = wf.projects.findIndex((item) => item.id === incoming.id);
+    if (idx >= 0) {
+        const existing = wf.projects[idx];
+        if ((incoming.revision || 0) < (existing.revision || 0)) return false;
+        const copy = wf.projects.slice();
+        copy[idx] = incoming;
+        wf.projects = sortWorkflowProjects(copy);
+        return true;
+    }
+    wf.projects = sortWorkflowProjects([...wf.projects, incoming]);
+    return true;
+}
+
+function removeWorkflowProject(wf: WorkflowState, projectId: string) {
+    if (!projectId) return;
+    wf.projects = wf.projects.filter((item) => item.id !== projectId);
+    const oldTasks = wf.tasksByProject[projectId] ?? [];
+    for (const task of oldTasks) {
+        delete wf.runsByTask[task.id];
+    }
+    delete wf.milestonesByProject[projectId];
+    delete wf.tasksByProject[projectId];
+    delete wf.proposalsByProject[projectId];
+    delete wf.loadedProjects[projectId];
+    if (wf.loadingProjectId === projectId) wf.loadingProjectId = "";
+    if (wf.selectedProjectId === projectId) {
+        wf.selectedProjectId = wf.projects[0]?.id ?? "";
+    }
+}
+
+function upsertWorkflowMilestone(
+    wf: WorkflowState,
+    incoming?: WorkflowMilestone | null,
+): boolean {
+    if (!incoming || !incoming.id || !incoming.project_id) return false;
+    const list = wf.milestonesByProject[incoming.project_id] ?? [];
+    const idx = list.findIndex((item) => item.id === incoming.id);
+    if (idx >= 0) {
+        if ((incoming.revision || 0) < (list[idx].revision || 0)) return false;
+        const copy = list.slice();
+        copy[idx] = incoming;
+        wf.milestonesByProject[incoming.project_id] = sortByOrderAsc(copy);
+        return true;
+    }
+    wf.milestonesByProject[incoming.project_id] = sortByOrderAsc([
+        ...list,
+        incoming,
+    ]);
+    return true;
+}
+
+function upsertWorkflowTask(
+    wf: WorkflowState,
+    incoming?: WorkflowTask | null,
+): boolean {
+    if (!incoming || !incoming.id || !incoming.project_id) return false;
+    const list = wf.tasksByProject[incoming.project_id] ?? [];
+    const idx = list.findIndex((item) => item.id === incoming.id);
+    if (idx >= 0) {
+        if ((incoming.revision || 0) < (list[idx].revision || 0)) return false;
+        const copy = list.slice();
+        copy[idx] = incoming;
+        wf.tasksByProject[incoming.project_id] = sortByOrderAsc(copy);
+        return true;
+    }
+    wf.tasksByProject[incoming.project_id] = sortByOrderAsc([
+        ...list,
+        incoming,
+    ]);
+    return true;
+}
+
+function upsertWorkflowProposal(
+    wf: WorkflowState,
+    incoming?: WorkflowProposal | null,
+): boolean {
+    if (!incoming || !incoming.id || !incoming.project_id) return false;
+    const list = wf.proposalsByProject[incoming.project_id] ?? [];
+    const idx = list.findIndex((item) => item.id === incoming.id);
+    if (idx >= 0) {
+        if ((incoming.revision || 0) < (list[idx].revision || 0)) return false;
+        const copy = list.slice();
+        copy[idx] = incoming;
+        wf.proposalsByProject[incoming.project_id] =
+            sortWorkflowProposals(copy);
+        return true;
+    }
+    wf.proposalsByProject[incoming.project_id] = sortWorkflowProposals([
+        ...list,
+        incoming,
+    ]);
+    return true;
+}
+
+function upsertWorkflowRuns(
+    wf: WorkflowState,
+    taskId: string,
+    incomingRuns?: readonly WorkflowRun[] | null,
+) {
+    if (!taskId || !Array.isArray(incomingRuns) || incomingRuns.length === 0)
+        return;
+    const byId = new Map<string, WorkflowRun>();
+    for (const run of wf.runsByTask[taskId] ?? []) {
+        byId.set(run.id, run);
+    }
+    for (const run of incomingRuns) {
+        if (!run || !run.id) continue;
+        const existing = byId.get(run.id);
+        if (existing && (run.revision || 0) < (existing.revision || 0))
+            continue;
+        byId.set(run.id, run);
+    }
+    wf.runsByTask[taskId] = sortWorkflowRuns([...byId.values()]);
+}
+
+function findWorkflowProjectIdByTaskId(
+    wf: WorkflowState | undefined,
+    taskId: string,
+): string {
+    if (!wf || !taskId) return "";
+    for (const [projectId, tasks] of Object.entries(wf.tasksByProject)) {
+        if (tasks.some((item) => item.id === taskId)) return projectId;
+    }
+    return wf.selectedProjectId || "";
+}
+
+function findWorkflowProjectIdByProposalId(
+    wf: WorkflowState | undefined,
+    proposalId: string,
+): string {
+    if (!wf || !proposalId) return "";
+    for (const [projectId, list] of Object.entries(wf.proposalsByProject)) {
+        if (list.some((item) => item.id === proposalId)) return projectId;
+    }
+    return wf.selectedProjectId || "";
+}
+
+function normalizeRoleBindings(raw: unknown): WorkflowRoleBinding[] {
+    if (!Array.isArray(raw)) return [];
+    const list: WorkflowRoleBinding[] = [];
+    for (const item of raw) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const rec = item as Record<string, unknown>;
+        const role = String(rec.role ?? "").trim();
+        const kernelType = String(rec.kernel_type ?? "").trim();
+        const modelId = String(rec.model_id ?? "").trim();
+        if (!role || !kernelType) continue;
+        list.push({
+            role,
+            kernel_type: kernelType,
+            model_id: modelId,
+            ...(typeof rec.reasoning_effort === "string" && rec.reasoning_effort
+                ? { reasoning_effort: rec.reasoning_effort }
+                : {}),
+            ...(rec.fast_mode === true ? { fast_mode: true } : {}),
+        });
+    }
+    return list;
+}
+
+function normalizeSubTasks(raw: unknown): WorkflowSubTaskInput[] {
+    if (!Array.isArray(raw)) return [];
+    const list: WorkflowSubTaskInput[] = [];
+    for (const item of raw) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const rec = item as Record<string, unknown>;
+        const title = String(rec.title ?? "").trim();
+        if (!title) throw Error("子任务标题不能为空");
+        const flowMode =
+            rec.flow_mode === "fast_track" ? "fast_track" : "standard";
+        const orderNum = Number(rec.order);
+        list.push({
+            title,
+            ...(typeof rec.description === "string"
+                ? { description: rec.description }
+                : {}),
+            ...(typeof rec.acceptance_criteria === "string"
+                ? { acceptance_criteria: rec.acceptance_criteria }
+                : {}),
+            flow_mode: flowMode,
+            ...(typeof rec.milestone_id === "string" && rec.milestone_id
+                ? { milestone_id: rec.milestone_id }
+                : {}),
+            ...(Number.isInteger(orderNum) && orderNum >= 0
+                ? { order: orderNum }
+                : {}),
+        });
+    }
+    return list;
+}
+
 function cliAuthModelsToOptions(
     kernelType: string,
     models?: readonly CliAuthModelInfo[],
@@ -204,6 +480,7 @@ export function initialAgentState(): AgentState {
         usageStats: emptyUsageStats(),
         customSkills: emptyCustomSkills(),
         cliAuth: emptyCliAuth(),
+        workflow: emptyWorkflowState(),
         cloudStorage: emptyStorage(),
         modelProvider: emptyModelProvider(),
     };
@@ -253,6 +530,7 @@ class Turn {
         this.state.usageStats = emptyUsageStats();
         this.state.customSkills = emptyCustomSkills();
         this.state.cliAuth = emptyCliAuth();
+        this.state.workflow = resetWorkflowForReconnect(this.state.workflow);
         this.state.cloudStorage = emptyStorage();
         this.state.modelProvider = emptyModelProvider();
         if (!configuration.enabled || !configuration.userId) {
@@ -300,6 +578,7 @@ class Turn {
         this.state.usageStats = emptyUsageStats();
         this.state.customSkills = emptyCustomSkills();
         this.state.cliAuth = emptyCliAuth();
+        this.state.workflow = resetWorkflowForReconnect(this.state.workflow);
         this.state.cloudStorage = emptyStorage();
         this.state.modelProvider = emptyModelProvider();
         if (retry && this.state.configuration.enabled) {
@@ -611,15 +890,20 @@ class Turn {
         const selectedProject = this.state.projectPreferences[prefKey];
         if (selectedProject) {
             for (const project of this.state.projects) {
+                if (isWorkbenchProject(project)) continue;
                 const replaced =
                     project.cloud_project &&
                     previousProjects.some(
                         (old) =>
+                            !isWorkbenchProject(old) &&
                             old.cloud_project === project.cloud_project &&
                             old.id !== project.id,
                     );
                 if (!project.removed && !replaced) continue;
-                if (project.cloud_project === selectedProject) {
+                if (
+                    project.id === selectedProject ||
+                    project.cloud_project === selectedProject
+                ) {
                     this.state.drafts[""] = "";
                     this.state.projectPreferences[prefKey] = "";
                 }
@@ -682,6 +966,31 @@ class Turn {
             this.state.filesRefreshSeq = (this.state.filesRefreshSeq ?? 0) + 1;
         }
         if (this.state.selectedId) this.history();
+        const wf = this.state.workflow;
+        if (
+            login &&
+            wf?.needsReload &&
+            this.state.connection.status === "online" &&
+            this.state.connection.gatewayOnline
+        ) {
+            wf.needsReload = false;
+            if (Object.keys(this.state.connection.pending).length < 15) {
+                wf.status = "loading";
+                wf.error = "";
+                this.request("AgentWorkflowProjectListReq", {});
+            }
+            if (
+                wf.selectedProjectId &&
+                Object.keys(this.state.connection.pending).length < 15
+            ) {
+                wf.loadingProjectId = wf.selectedProjectId;
+                this.request(
+                    "AgentWorkflowProjectDetailReq",
+                    { project_id: wf.selectedProjectId },
+                    wf.selectedProjectId,
+                );
+            }
+        }
         const buffered = this.state.buffered;
         this.state.buffered = [];
         for (const packet of buffered) this.notification(packet);
@@ -704,6 +1013,7 @@ class Turn {
         this.state.usageStats = emptyUsageStats();
         this.state.customSkills = emptyCustomSkills();
         this.state.cliAuth = emptyCliAuth();
+        this.state.workflow = emptyWorkflowState();
         this.state.cloudStorage = emptyStorage();
         this.state.modelProvider = emptyModelProvider();
     }
@@ -897,6 +1207,37 @@ class Turn {
             }
             return;
         }
+        if (packet.name === "AgentWorkflowProjectUpdatedNtf") {
+            const wf = (this.state.workflow ??= emptyWorkflowState());
+            const projectId = String(body.project_id ?? "");
+            if (body.deleted) {
+                removeWorkflowProject(wf, projectId);
+            } else {
+                const project = body.project as WorkflowProject | undefined;
+                if (project?.id) upsertWorkflowProject(wf, project);
+            }
+            return;
+        }
+        if (packet.name === "AgentWorkflowTaskUpdatedNtf") {
+            const wf = (this.state.workflow ??= emptyWorkflowState());
+            const task = body.task as WorkflowTask | undefined;
+            if (task?.id) {
+                const accepted = upsertWorkflowTask(wf, task);
+                const runs = body.runs as WorkflowRun[] | undefined;
+                if (accepted && Array.isArray(runs) && runs.length > 0) {
+                    upsertWorkflowRuns(wf, task.id, runs);
+                }
+            }
+            return;
+        }
+        if (packet.name === "AgentWorkflowProposalUpdatedNtf") {
+            const wf = (this.state.workflow ??= emptyWorkflowState());
+            const proposal = body.proposal as WorkflowProposal | undefined;
+            if (proposal?.id) {
+                upsertWorkflowProposal(wf, proposal);
+            }
+            return;
+        }
         const session = this.state.sessions[String(body.session_id)];
         if (body.session_id !== this.state.selectedId) return;
         const revision = Number(body.revision);
@@ -1034,11 +1375,14 @@ class Turn {
     addCloudProject(name: string, project?: AgentProject) {
         const cloudName = project?.cloud_project || name;
         if (!cloudName) return;
-        const existingIndex = this.state.projects.findIndex(
-            (item) =>
-                (project?.id && item.id === project.id) ||
-                item.cloud_project === cloudName,
-        );
+        const incomingWorkbench = isWorkbenchProject(project);
+        const existingIndex = this.state.projects.findIndex((item) => {
+            if (project?.id) return item.id === project.id;
+            return (
+                isWorkbenchProject(item) === incomingWorkbench &&
+                item.cloud_project === cloudName
+            );
+        });
         if (existingIndex >= 0) {
             const existing = this.state.projects[existingIndex];
             this.state.projects[existingIndex] = {
@@ -1055,7 +1399,15 @@ class Turn {
             );
         }
         for (const chat of Object.values(this.state.sessions)) {
-            if (chat.cloud_project === cloudName && chat.needs_workspace) {
+            const matched = project?.id
+                ? chat.project_id === project.id ||
+                  (!chat.project_id &&
+                      isWorkbenchSession(chat) === incomingWorkbench &&
+                      chat.cloud_project === cloudName)
+                : !chat.project_id &&
+                  isWorkbenchSession(chat) === incomingWorkbench &&
+                  chat.cloud_project === cloudName;
+            if (matched && chat.needs_workspace) {
                 chat.needs_workspace = false;
                 if (
                     chat.recovery_notice ===
@@ -1102,6 +1454,7 @@ class Turn {
             ) {
                 this.state.sessionSearch = {
                     query: pending.text,
+                    scope: pending.scope ?? "chat",
                     status: "error",
                     hits: [],
                     error: message,
@@ -1168,6 +1521,35 @@ class Turn {
         ) {
             this.state.cloudStorage.adminError = message;
             this.state.cloudStorage.policy = null;
+            return true;
+        }
+        if (pending.name.startsWith("AgentWorkflow")) {
+            const wf = (this.state.workflow ??= emptyWorkflowState());
+            if (pending.name === "AgentWorkflowProjectListReq") {
+                wf.status = "error";
+            }
+            if (
+                pending.name === "AgentWorkflowProjectDetailReq" &&
+                wf.loadingProjectId === pending.target
+            ) {
+                wf.loadingProjectId = "";
+            }
+            wf.error = message;
+            wf.notice = "";
+            if (
+                pending.name !== "AgentWorkflowProjectListReq" &&
+                pending.name !== "AgentWorkflowProjectDetailReq"
+            ) {
+                const nextSeq = (wf.lastTaskAction?.seq ?? 0) + 1;
+                wf.lastTaskAction = {
+                    seq: nextSeq,
+                    action: pending.name,
+                    taskId: pending.target,
+                    projectId: pending.projectId ?? "",
+                    ok: false,
+                    message,
+                };
+            }
             return true;
         }
         if (pending.name === "AgentSessionHistoryReq") {
@@ -1288,6 +1670,11 @@ class Turn {
             }
             const error = packet.body.error as { message?: string } | null;
             const message = error?.message || "服务器拒绝了请求";
+            if (packet.name === "RoutingError" && pending.rollbackAction) {
+                const wf = (this.state.workflow ??= emptyWorkflowState());
+                wf.notice =
+                    "工作台回滚结果尚未确认，请先刷新核查工作区与任务状态；为避免重复操作，客户端不会自动重试。";
+            }
             if (this.handleCommonRequestFailure(pending, message)) return;
             if (packet.name === "RoutingError") {
                 if (pending.name === "AgentWorkspaceRollbackReq") {
@@ -1654,6 +2041,7 @@ class Turn {
                 ) {
                     this.state.sessionSearch = {
                         query: pending.text,
+                        scope: pending.scope ?? "chat",
                         status: "ready",
                         hits:
                             (packet.body.hits as
@@ -1752,7 +2140,7 @@ class Turn {
                     !this.state.selectedId &&
                     this.state.draftVersion === pending.draftVersion
                 )
-                    this.rememberProject(name);
+                    this.rememberProject(project?.id || name);
                 break;
             }
             // Cancellation is acknowledged here, but the run stays active until its terminal update.
@@ -1844,6 +2232,331 @@ class Turn {
                 cliAuth.kernelNotices[kernelKey] = "已退出登录并清理凭据";
                 break;
             }
+            case "AgentWorkflowProjectListReq": {
+                const wf = (this.state.workflow ??= emptyWorkflowState());
+                const projects =
+                    (packet.body.projects as WorkflowProject[] | undefined) ??
+                    [];
+                wf.projects = sortWorkflowProjects(projects);
+                wf.status = "ready";
+                wf.error = "";
+                if (
+                    wf.selectedProjectId &&
+                    !wf.projects.some(
+                        (item) => item.id === wf.selectedProjectId,
+                    )
+                ) {
+                    wf.selectedProjectId = wf.projects[0]?.id ?? "";
+                } else if (!wf.selectedProjectId && wf.projects.length > 0) {
+                    wf.selectedProjectId = wf.projects[0].id;
+                }
+                if (
+                    wf.selectedProjectId &&
+                    !wf.loadedProjects[wf.selectedProjectId] &&
+                    !Object.values(this.state.connection.pending).some(
+                        (req) =>
+                            req.name === "AgentWorkflowProjectDetailReq" &&
+                            req.target === wf.selectedProjectId,
+                    ) &&
+                    Object.keys(this.state.connection.pending).length < 15
+                ) {
+                    wf.loadingProjectId = wf.selectedProjectId;
+                    this.request(
+                        "AgentWorkflowProjectDetailReq",
+                        { project_id: wf.selectedProjectId },
+                        wf.selectedProjectId,
+                    );
+                }
+                break;
+            }
+            case "AgentWorkflowProjectDetailReq": {
+                const wf = (this.state.workflow ??= emptyWorkflowState());
+                const project = packet.body.project as
+                    WorkflowProject | undefined;
+                const projectId = project?.id || pending.target;
+                if (project?.id) upsertWorkflowProject(wf, project);
+                const milestones =
+                    (packet.body.milestones as
+                        WorkflowMilestone[] | undefined) ?? [];
+                const tasks =
+                    (packet.body.tasks as WorkflowTask[] | undefined) ?? [];
+                const proposals =
+                    (packet.body.proposals as WorkflowProposal[] | undefined) ??
+                    [];
+                const runs =
+                    (packet.body.runs as WorkflowRun[] | undefined) ?? [];
+                if (projectId) {
+                    wf.milestonesByProject[projectId] =
+                        sortByOrderAsc(milestones);
+                    wf.tasksByProject[projectId] = sortByOrderAsc(tasks);
+                    wf.proposalsByProject[projectId] =
+                        sortWorkflowProposals(proposals);
+                    const runsByTaskMap = new Map<string, WorkflowRun[]>();
+                    for (const run of runs) {
+                        if (!run?.task_id) continue;
+                        const bucket = runsByTaskMap.get(run.task_id) ?? [];
+                        bucket.push(run);
+                        runsByTaskMap.set(run.task_id, bucket);
+                    }
+                    for (const task of tasks) {
+                        wf.runsByTask[task.id] = sortWorkflowRuns(
+                            runsByTaskMap.get(task.id) ?? [],
+                        );
+                    }
+                    wf.loadedProjects[projectId] = true;
+                    if (wf.loadingProjectId === projectId) {
+                        wf.loadingProjectId = "";
+                    }
+                }
+                wf.error = "";
+                break;
+            }
+            case "AgentWorkflowProjectCreateReq": {
+                const wf = (this.state.workflow ??= emptyWorkflowState());
+                const project = packet.body.project as
+                    WorkflowProject | undefined;
+                if (project?.id) {
+                    upsertWorkflowProject(wf, project);
+                    wf.selectedProjectId = project.id;
+                    wf.milestonesByProject[project.id] = [];
+                    wf.tasksByProject[project.id] = [];
+                    wf.proposalsByProject[project.id] = [];
+                    wf.loadedProjects[project.id] = true;
+                    wf.status = "ready";
+                    wf.error = "";
+                    wf.notice = `已创建工作台项目「${project.name}」`;
+                    if (
+                        Object.keys(this.state.connection.pending).length < 15
+                    ) {
+                        this.onlineRequest("AgentSnapshotReq");
+                    }
+                }
+                break;
+            }
+            case "AgentWorkflowProjectUpdateReq":
+            case "AgentWorkflowProjectApproveProposalReq":
+            case "AgentWorkflowProjectArchiveReq": {
+                const wf = (this.state.workflow ??= emptyWorkflowState());
+                const project = packet.body.project as
+                    WorkflowProject | undefined;
+                if (project?.id) upsertWorkflowProject(wf, project);
+                wf.error = "";
+                wf.notice =
+                    pending.name === "AgentWorkflowProjectApproveProposalReq"
+                        ? "立项书已批准，项目已进入推进状态"
+                        : pending.name === "AgentWorkflowProjectArchiveReq"
+                          ? "工作台项目已归档"
+                          : "工作台项目配置已更新";
+                break;
+            }
+            case "AgentWorkflowProjectDeleteReq": {
+                const wf = (this.state.workflow ??= emptyWorkflowState());
+                removeWorkflowProject(wf, pending.target);
+                wf.error = "";
+                wf.notice = "工作台项目已删除";
+                if (Object.keys(this.state.connection.pending).length < 15) {
+                    this.onlineRequest("AgentSnapshotReq");
+                }
+                break;
+            }
+            case "AgentWorkflowPlannerOpenReq": {
+                const wf = (this.state.workflow ??= emptyWorkflowState());
+                const chat = packet.body.chat_session as
+                    ChatSession | undefined;
+                const sessionId = String(
+                    packet.body.session_id ?? chat?.session?.id ?? "",
+                );
+                if (chat?.session?.id) {
+                    this.updateSession(chat);
+                    this.select(chat.session.id);
+                } else if (sessionId && this.state.sessions[sessionId]) {
+                    this.select(sessionId);
+                }
+                if (pending.target && sessionId) {
+                    const existing = wf.projects.find(
+                        (item) => item.id === pending.target,
+                    );
+                    if (existing) {
+                        existing.planner_session_id = sessionId;
+                    }
+                    wf.lastPlannerOpen = {
+                        seq: (wf.lastPlannerOpen?.seq ?? 0) + 1,
+                        projectId: pending.target,
+                        sessionId,
+                    };
+                }
+                wf.error = "";
+                break;
+            }
+            case "AgentWorkflowMilestoneCreateReq":
+            case "AgentWorkflowMilestoneUpdateReq": {
+                const wf = (this.state.workflow ??= emptyWorkflowState());
+                const milestone = packet.body.milestone as
+                    WorkflowMilestone | undefined;
+                if (milestone?.id) upsertWorkflowMilestone(wf, milestone);
+                wf.error = "";
+                wf.notice =
+                    pending.name === "AgentWorkflowMilestoneCreateReq"
+                        ? "已创建里程碑"
+                        : "里程碑已更新";
+                break;
+            }
+            case "AgentWorkflowTaskCreateReq":
+            case "AgentWorkflowTaskUpdateReq":
+            case "AgentWorkflowTaskApproveReq":
+            case "AgentWorkflowTaskPauseReq":
+            case "AgentWorkflowTaskResumeReq":
+            case "AgentWorkflowTaskConfirmStartReq":
+            case "AgentWorkflowTaskAcceptReq":
+            case "AgentWorkflowTaskRejectAcceptanceReq":
+            case "AgentWorkflowTaskRequestChangeReq":
+            case "AgentWorkflowTaskRecoverNeedsHumanReq":
+            case "AgentWorkflowTaskDropReq": {
+                const wf = (this.state.workflow ??= emptyWorkflowState());
+                const task = packet.body.task as WorkflowTask | undefined;
+                if (task?.id) upsertWorkflowTask(wf, task);
+                if (pending.rollbackAction) {
+                    this.state.filesRefreshSeq =
+                        (this.state.filesRefreshSeq ?? 0) + 1;
+                }
+                wf.error = "";
+                const noticeByReq: Record<string, string> = {
+                    AgentWorkflowTaskCreateReq: "已新建任务",
+                    AgentWorkflowTaskUpdateReq: "任务已更新",
+                    AgentWorkflowTaskApproveReq: "已批准任务并进入调度队列",
+                    AgentWorkflowTaskPauseReq: "任务已暂停",
+                    AgentWorkflowTaskResumeReq: "任务已恢复",
+                    AgentWorkflowTaskConfirmStartReq: "已确认开工",
+                    AgentWorkflowTaskAcceptReq: "任务已验收完成",
+                    AgentWorkflowTaskRejectAcceptanceReq: "已打回返工",
+                    AgentWorkflowTaskRequestChangeReq: "已提交在途需求变更",
+                    AgentWorkflowTaskRecoverNeedsHumanReq: "已提交人工恢复操作",
+                    AgentWorkflowTaskDropReq: "任务已作废",
+                };
+                const msg = noticeByReq[pending.name] ?? "任务状态已更新";
+                wf.notice = msg;
+                wf.lastTaskAction = {
+                    seq: (wf.lastTaskAction?.seq ?? 0) + 1,
+                    action: pending.name,
+                    taskId: task?.id ?? pending.target,
+                    projectId: task?.project_id ?? pending.projectId ?? "",
+                    ok: true,
+                    message: msg,
+                };
+                break;
+            }
+            case "AgentWorkflowTaskRetryDestroyReq": {
+                const wf = (this.state.workflow ??= emptyWorkflowState());
+                const task = packet.body.task as WorkflowTask | undefined;
+                if (task?.id) upsertWorkflowTask(wf, task);
+                const stateLabel = String(packet.body.state ?? "");
+                const msg =
+                    stateLabel === "confirmed_destroyed" ||
+                    stateLabel === "cleared"
+                        ? "已确认旧沙盒彻底销毁并清除锁定"
+                        : "仍无法确认旧沙盒已销毁，已保持锁定保护工作区";
+                wf.error = "";
+                wf.notice = msg;
+                wf.lastTaskAction = {
+                    seq: (wf.lastTaskAction?.seq ?? 0) + 1,
+                    action: pending.name,
+                    taskId: task?.id ?? pending.target,
+                    projectId: task?.project_id ?? pending.projectId ?? "",
+                    ok:
+                        stateLabel === "confirmed_destroyed" ||
+                        stateLabel === "cleared",
+                    message: msg,
+                };
+                break;
+            }
+            case "AgentWorkflowTaskSplitReq": {
+                const wf = (this.state.workflow ??= emptyWorkflowState());
+                const task = packet.body.task as WorkflowTask | undefined;
+                if (task?.id) upsertWorkflowTask(wf, task);
+                if (pending.rollbackAction) {
+                    this.state.filesRefreshSeq =
+                        (this.state.filesRefreshSeq ?? 0) + 1;
+                }
+                const projectId = task?.project_id || pending.projectId || "";
+                if (
+                    projectId &&
+                    Object.keys(this.state.connection.pending).length < 15
+                ) {
+                    wf.loadingProjectId = projectId;
+                    this.request(
+                        "AgentWorkflowProjectDetailReq",
+                        { project_id: projectId },
+                        projectId,
+                    );
+                }
+                wf.error = "";
+                wf.notice = "任务已拆分，正在同步新子任务";
+                wf.lastTaskAction = {
+                    seq: (wf.lastTaskAction?.seq ?? 0) + 1,
+                    action: pending.name,
+                    taskId: task?.id ?? pending.target,
+                    projectId,
+                    ok: true,
+                    message: wf.notice,
+                };
+                break;
+            }
+            case "AgentWorkflowProposalApproveReq": {
+                const wf = (this.state.workflow ??= emptyWorkflowState());
+                const proposal = packet.body.proposal as
+                    WorkflowProposal | undefined;
+                const task = packet.body.task as WorkflowTask | undefined;
+                if (proposal?.id) upsertWorkflowProposal(wf, proposal);
+                if (task?.id) upsertWorkflowTask(wf, task);
+                if (pending.rollbackAction) {
+                    this.state.filesRefreshSeq =
+                        (this.state.filesRefreshSeq ?? 0) + 1;
+                }
+                const projectId =
+                    proposal?.project_id ||
+                    task?.project_id ||
+                    pending.projectId ||
+                    "";
+                if (
+                    projectId &&
+                    Object.keys(this.state.connection.pending).length < 15
+                ) {
+                    wf.loadingProjectId = projectId;
+                    this.request(
+                        "AgentWorkflowProjectDetailReq",
+                        { project_id: projectId },
+                        projectId,
+                    );
+                }
+                wf.error = "";
+                wf.notice = "已批准变更提案并同步工作台";
+                wf.lastTaskAction = {
+                    seq: (wf.lastTaskAction?.seq ?? 0) + 1,
+                    action: pending.name,
+                    taskId: proposal?.id ?? pending.target,
+                    projectId,
+                    ok: true,
+                    message: wf.notice,
+                };
+                break;
+            }
+            case "AgentWorkflowProposalRejectReq": {
+                const wf = (this.state.workflow ??= emptyWorkflowState());
+                const proposal = packet.body.proposal as
+                    WorkflowProposal | undefined;
+                if (proposal?.id) upsertWorkflowProposal(wf, proposal);
+                wf.error = "";
+                wf.notice = "已拒绝变更提案";
+                wf.lastTaskAction = {
+                    seq: (wf.lastTaskAction?.seq ?? 0) + 1,
+                    action: pending.name,
+                    taskId: proposal?.id ?? pending.target,
+                    projectId: proposal?.project_id ?? pending.projectId ?? "",
+                    ok: true,
+                    message: wf.notice,
+                };
+                break;
+            }
             case "AgentCliAuthRecoverLockReq": {
                 const cliAuth = (this.state.cliAuth ??= emptyCliAuth());
                 const kernelKey = pending.target;
@@ -1893,6 +2606,11 @@ class Turn {
             if (pending.name === "AgentWorkspaceRollbackReq") {
                 this.handleRollbackUnconfirmed(pending, message);
                 return;
+            }
+            if (pending.rollbackAction) {
+                const wf = (this.state.workflow ??= emptyWorkflowState());
+                wf.notice =
+                    "工作台回滚结果尚未确认，请先刷新核查工作区与任务状态；为避免重复操作，客户端不会自动重试。";
             }
             if (pending.name === "AgentSessionRewindReq") {
                 this.state.notice =
@@ -1975,6 +2693,7 @@ export function startAgent(previous: AgentState): Transition<AgentState> {
     turn.state.usageStats = emptyUsageStats();
     turn.state.customSkills = emptyCustomSkills();
     turn.state.cliAuth = emptyCliAuth();
+    turn.state.workflow = resetWorkflowForReconnect(turn.state.workflow);
     turn.state.cloudStorage = emptyStorage();
     turn.state.modelProvider = emptyModelProvider();
     return turn.finish();
@@ -2100,6 +2819,7 @@ export function reduceAgent(
                     state.sessionSearch = emptySessionSearch();
                     state.usageStats = emptyUsageStats();
                     state.cliAuth = emptyCliAuth();
+                    state.workflow = emptyWorkflowState();
                 }
                 if (state.connection.gatewayOnline) turn.restoreSnapshot();
                 break;
@@ -2156,6 +2876,8 @@ export function reduceAgent(
                 if (!sessionId || !state.sessions[sessionId])
                     throw Error("会话不存在");
                 const session = state.sessions[sessionId];
+                if (isWorkbenchSession(session))
+                    throw Error("工作台会话不支持分叉");
                 if (!activeKernelCapabilities(state, session).supports_fork)
                     throw Error("当前引擎不支持会话分叉");
                 if (session.needs_workspace)
@@ -2187,6 +2909,8 @@ export function reduceAgent(
                 const messageId = String(body.message_id ?? "").trim();
                 const text = typeof body.text === "string" ? body.text : "";
                 const session = assertEditableSession(state, sessionId);
+                if (isWorkbenchSession(session))
+                    throw Error("工作台会话不支持回溯重发");
                 if (!activeKernelCapabilities(state, session).supports_rewind)
                     throw Error(
                         "当前外部引擎不支持回溯重发，请使用「从此分叉」",
@@ -2225,6 +2949,8 @@ export function reduceAgent(
                 const sessionId = String(body.session_id ?? "").trim();
                 const messageId = String(body.message_id ?? "").trim();
                 const session = assertEditableSession(state, sessionId);
+                if (isWorkbenchSession(session))
+                    throw Error("工作台会话不支持重新生成");
                 if (!activeKernelCapabilities(state, session).supports_rewind)
                     throw Error(
                         "当前外部引擎不支持重新生成，请使用「从此分叉」",
@@ -2278,16 +3004,22 @@ export function reduceAgent(
                 if (!/^[0-9a-f]{40}$/.test(expectedTreeId))
                     throw Error("缺少有效的回滚预览凭据，请先刷新预览");
                 const session = state.sessions[sessionId];
+                if (isWorkbenchSession(session))
+                    throw Error(
+                        "工作台会话请通过工作台任务操作回滚代码，不支持普通会话直接回滚",
+                    );
                 if (session.read_only)
                     throw Error("此会话仅可阅读，请另开会话");
                 if (session.needs_workspace)
                     throw Error("原项目目录不可用，请先重建项目目录");
                 for (const peer of Object.values(state.sessions)) {
-                    if (
-                        peer.session.run_id &&
-                        peer.cloud_project &&
-                        peer.cloud_project === session.cloud_project
-                    ) {
+                    const sameProject = session.project_id
+                        ? peer.project_id === session.project_id
+                        : !peer.project_id &&
+                          !isWorkbenchSession(peer) &&
+                          Boolean(peer.cloud_project) &&
+                          peer.cloud_project === session.cloud_project;
+                    if (peer.session.run_id && sameProject) {
                         throw Error(
                             "当前项目有任务正在执行，请先停止或等待完成后再回滚代码",
                         );
@@ -2320,6 +3052,8 @@ export function reduceAgent(
                 const runId = String(body.run_id ?? "").trim();
                 const steerId = String(body.steer_id ?? "").trim();
                 const session = state.sessions[sessionId];
+                if (isWorkflowAutomatedSession(session))
+                    throw Error("工作台自动编排步骤会话不允许手动操作插话");
                 if (
                     !session ||
                     !session.session.run_id ||
@@ -2349,6 +3083,8 @@ export function reduceAgent(
                 const steerId = String(body.steer_id ?? "").trim();
                 const text = typeof body.text === "string" ? body.text : "";
                 const session = state.sessions[sessionId];
+                if (isWorkflowAutomatedSession(session))
+                    throw Error("工作台自动编排步骤会话不允许手动编辑插话");
                 if (
                     !session ||
                     !session.session.run_id ||
@@ -2376,6 +3112,8 @@ export function reduceAgent(
             }
             case "session.search": {
                 const query = String(body.query ?? "").trim();
+                const scope: AgentScope =
+                    body.scope === "workbench" ? "workbench" : "chat";
                 if (!query) {
                     turn.discardSearchRequests();
                     state.sessionSearch = emptySessionSearch();
@@ -2385,6 +3123,7 @@ export function reduceAgent(
                     turn.discardSearchRequests();
                     state.sessionSearch = {
                         query,
+                        scope,
                         status: "idle",
                         hits: [],
                         error: "",
@@ -2403,13 +3142,16 @@ export function reduceAgent(
                 ).find(
                     (request) =>
                         request.name === "AgentSessionSearchReq" &&
-                        request.text === query,
+                        request.text === query &&
+                        (request.scope ?? "chat") === scope,
                 );
                 state.sessionSearch = {
                     query,
+                    scope,
                     status: "loading",
                     hits:
-                        state.sessionSearch?.query === query
+                        state.sessionSearch?.query === query &&
+                        (state.sessionSearch?.scope ?? "chat") === scope
                             ? state.sessionSearch.hits
                             : [],
                     error: "",
@@ -2421,11 +3163,12 @@ export function reduceAgent(
                     state.activeSearchSeq = searchSeq;
                     const effectId = turn.request(
                         "AgentSessionSearchReq",
-                        { query, limit },
+                        { query, limit, scope },
                         "",
                         query,
                     );
                     state.connection.pending[effectId].searchSeq = searchSeq;
+                    state.connection.pending[effectId].scope = scope;
                 } else {
                     state.activeSearchSeq = inFlightEntry.searchSeq;
                 }
@@ -2816,9 +3559,15 @@ export function reduceAgent(
                         name: trimmed,
                     });
                 } else {
-                    if (id && !activeCloudProjects(state).includes(id))
-                        throw Error("云端项目不可用");
-                    turn.rememberProject(id);
+                    if (id) {
+                        const matched = findChatProject(state, id);
+                        if (!matched) throw Error("云端项目不可用");
+                        turn.rememberProject(
+                            matched.id || matched.cloud_project || id,
+                        );
+                    } else {
+                        turn.rememberProject("");
+                    }
                     state.draftVersion++;
                 }
                 state.error = "";
@@ -2860,22 +3609,32 @@ export function reduceAgent(
                     )
                         throw Error("请等待当前请求完成");
                     const id = String(body.id ?? "");
-                    if (id && !activeCloudProjects(state).includes(id))
-                        throw Error("云端项目不可用");
+                    if (id) {
+                        const matched = findChatProject(state, id);
+                        if (!matched) throw Error("云端项目不可用");
+                        turn.rememberProject(
+                            matched.id || matched.cloud_project || id,
+                        );
+                    } else {
+                        turn.rememberProject("");
+                    }
                     state.draftVersion++;
-                    turn.rememberProject(id);
                     state.error = "";
                 } else {
                     const current = state.sessions[state.selectedId];
                     if (current) {
                         state.draftVersion++;
-                        if (
-                            current.cloud_project &&
-                            activeCloudProjects(state).includes(
-                                current.cloud_project,
-                            )
-                        )
-                            turn.rememberProject(current.cloud_project);
+                        if (!isWorkbenchSession(current)) {
+                            const matched = findChatProject(
+                                state,
+                                current.project_id || current.cloud_project,
+                            );
+                            if (matched) {
+                                turn.rememberProject(
+                                    matched.id || matched.cloud_project || "",
+                                );
+                            }
+                        }
                     }
                 }
                 turn.select("");
@@ -2918,6 +3677,8 @@ export function reduceAgent(
                 const session = state.selectedId
                     ? state.sessions[state.selectedId]
                     : undefined;
+                if (isWorkflowAutomatedSession(session))
+                    throw Error("工作台自动编排步骤会话不允许手动切换模型");
                 const kernelType = activeKernelType(state, session);
                 const models = activeKernelModels(state, session);
                 const currentModelId = activeModelId(state, session);
@@ -3067,6 +3828,10 @@ export function reduceAgent(
                 if (isSending(state, state.selectedId))
                     throw Error("消息正在发送");
                 const session = state.sessions[state.selectedId];
+                if (isWorkflowAutomatedSession(session))
+                    throw Error(
+                        "工作台自动编排步骤会话仅可查看，禁止手动发消息",
+                    );
                 if (session?.read_only)
                     throw Error("此会话仅可阅读，请另开会话");
                 if (command.type === "chat.retry" && session?.needs_workspace)
@@ -3119,7 +3884,9 @@ export function reduceAgent(
                     throw Error(
                         `单条消息最多附带 ${MAX_CHAT_ATTACHMENTS} 个附件`,
                     );
-                const selectedProject = draftProject(state);
+                const selectedChatProject = draftProjectRecord(state);
+                const selectedProject =
+                    selectedChatProject?.cloud_project ?? "";
                 if (
                     command.type === "chat.send" &&
                     body.target !== state.selectedId
@@ -3267,12 +4034,7 @@ export function reduceAgent(
                         ...(!session
                             ? {
                                   cloud_project: selectedProject,
-                                  project_id: state.projects.find(
-                                      (item) =>
-                                          !item.removed &&
-                                          item.cloud_project ===
-                                              selectedProject,
-                                  )?.id,
+                                  project_id: selectedChatProject?.id,
                                   ...(kernelType !== "native"
                                       ? { kernel_type: kernelType }
                                       : {}),
@@ -3425,6 +4187,632 @@ export function reduceAgent(
                 }
                 break;
             }
+            case "workflow.projects.load": {
+                const wf = (state.workflow ??= emptyWorkflowState());
+                if (state.connection.status !== "online") {
+                    wf.status = "idle";
+                    wf.needsReload = true;
+                    wf.error = "";
+                    break;
+                }
+                const inFlight = Object.values(state.connection.pending).some(
+                    (request) => request.name === "AgentWorkflowProjectListReq",
+                );
+                wf.status = "loading";
+                wf.needsReload = false;
+                wf.error = "";
+                if (!inFlight) {
+                    turn.request("AgentWorkflowProjectListReq", {});
+                }
+                break;
+            }
+            case "workflow.project.select": {
+                const wf = (state.workflow ??= emptyWorkflowState());
+                const projectId = String(body.project_id ?? "").trim();
+                wf.selectedProjectId = projectId;
+                wf.error = "";
+                if (
+                    projectId &&
+                    state.connection.status === "online" &&
+                    !Object.values(state.connection.pending).some(
+                        (request) =>
+                            request.name === "AgentWorkflowProjectDetailReq" &&
+                            request.target === projectId,
+                    )
+                ) {
+                    wf.loadingProjectId = projectId;
+                    turn.request(
+                        "AgentWorkflowProjectDetailReq",
+                        { project_id: projectId },
+                        projectId,
+                    );
+                }
+                break;
+            }
+            case "workflow.project.detail": {
+                const wf = (state.workflow ??= emptyWorkflowState());
+                const projectId = String(
+                    body.project_id ?? wf.selectedProjectId ?? "",
+                ).trim();
+                if (!projectId) throw Error("缺少工作台项目 ID");
+                if (state.connection.status !== "online") {
+                    wf.needsReload = true;
+                    break;
+                }
+                const inFlight = Object.values(state.connection.pending).some(
+                    (request) =>
+                        request.name === "AgentWorkflowProjectDetailReq" &&
+                        request.target === projectId,
+                );
+                wf.loadingProjectId = projectId;
+                wf.error = "";
+                if (!inFlight) {
+                    turn.request(
+                        "AgentWorkflowProjectDetailReq",
+                        { project_id: projectId },
+                        projectId,
+                    );
+                }
+                break;
+            }
+            case "workflow.project.create": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const name = String(body.name ?? "").trim();
+                if (!name) throw Error("请输入工作台项目名称");
+                const proposalDoc =
+                    typeof body.proposal_doc === "string"
+                        ? body.proposal_doc
+                        : "";
+                const roleBindings = normalizeRoleBindings(body.role_bindings);
+                const confirmBeforeImplement = Boolean(
+                    body.confirm_before_implement,
+                );
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = "";
+                wf.notice = "";
+                turn.request("AgentWorkflowProjectCreateReq", {
+                    name,
+                    proposal_doc: proposalDoc,
+                    ...(roleBindings.length > 0
+                        ? { role_bindings: roleBindings }
+                        : {}),
+                    confirm_before_implement: confirmBeforeImplement,
+                });
+                break;
+            }
+            case "workflow.project.update": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const projectId = String(body.project_id ?? "").trim();
+                if (!projectId) throw Error("缺少工作台项目 ID");
+                const req: Record<string, unknown> = { project_id: projectId };
+                if (typeof body.proposal_doc === "string") {
+                    req.proposal_doc = body.proposal_doc;
+                }
+                if (body.update_role_bindings === true) {
+                    req.update_role_bindings = true;
+                    req.role_bindings = normalizeRoleBindings(
+                        body.role_bindings,
+                    );
+                }
+                if (typeof body.confirm_before_implement === "boolean") {
+                    req.confirm_before_implement =
+                        body.confirm_before_implement;
+                }
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = "";
+                wf.notice = "";
+                const eff = turn.request(
+                    "AgentWorkflowProjectUpdateReq",
+                    req,
+                    projectId,
+                );
+                state.connection.pending[eff].projectId = projectId;
+                break;
+            }
+            case "workflow.project.approveProposal": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const projectId = String(body.project_id ?? "").trim();
+                if (!projectId) throw Error("缺少工作台项目 ID");
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = "";
+                wf.notice = "";
+                const eff = turn.request(
+                    "AgentWorkflowProjectApproveProposalReq",
+                    {
+                        project_id: projectId,
+                        ...(typeof body.proposal_doc === "string"
+                            ? { proposal_doc: body.proposal_doc }
+                            : {}),
+                    },
+                    projectId,
+                );
+                state.connection.pending[eff].projectId = projectId;
+                break;
+            }
+            case "workflow.project.archive": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const projectId = String(body.project_id ?? "").trim();
+                if (!projectId) throw Error("缺少工作台项目 ID");
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = "";
+                wf.notice = "";
+                const eff = turn.request(
+                    "AgentWorkflowProjectArchiveReq",
+                    { project_id: projectId },
+                    projectId,
+                );
+                state.connection.pending[eff].projectId = projectId;
+                break;
+            }
+            case "workflow.project.delete": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const projectId = String(body.project_id ?? "").trim();
+                if (!projectId) throw Error("缺少工作台项目 ID");
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = "";
+                wf.notice = "";
+                const eff = turn.request(
+                    "AgentWorkflowProjectDeleteReq",
+                    { project_id: projectId },
+                    projectId,
+                );
+                state.connection.pending[eff].projectId = projectId;
+                break;
+            }
+            case "workflow.planner.open": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const projectId = String(body.project_id ?? "").trim();
+                if (!projectId) throw Error("缺少工作台项目 ID");
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = "";
+                const eff = turn.request(
+                    "AgentWorkflowPlannerOpenReq",
+                    { project_id: projectId },
+                    projectId,
+                );
+                state.connection.pending[eff].projectId = projectId;
+                break;
+            }
+            case "workflow.milestone.create": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const projectId = String(body.project_id ?? "").trim();
+                const title = String(body.title ?? "").trim();
+                if (!projectId) throw Error("缺少工作台项目 ID");
+                if (!title) throw Error("请输入里程碑标题");
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = "";
+                wf.notice = "";
+                const eff = turn.request(
+                    "AgentWorkflowMilestoneCreateReq",
+                    {
+                        project_id: projectId,
+                        title,
+                        goal: typeof body.goal === "string" ? body.goal : "",
+                        ...(Number.isInteger(Number(body.order)) &&
+                        Number(body.order) >= 0
+                            ? { order: Number(body.order) }
+                            : {}),
+                    },
+                    projectId,
+                );
+                state.connection.pending[eff].projectId = projectId;
+                break;
+            }
+            case "workflow.milestone.update": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const milestoneId = String(body.milestone_id ?? "").trim();
+                if (!milestoneId) throw Error("缺少里程碑 ID");
+                const req: Record<string, unknown> = {
+                    milestone_id: milestoneId,
+                };
+                if (typeof body.title === "string") req.title = body.title;
+                if (typeof body.goal === "string") req.goal = body.goal;
+                if (
+                    body.order !== undefined &&
+                    Number.isInteger(Number(body.order)) &&
+                    Number(body.order) >= 0
+                ) {
+                    req.order = Number(body.order);
+                }
+                if (typeof body.status === "string" && body.status) {
+                    req.status = body.status;
+                }
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = "";
+                wf.notice = "";
+                turn.request(
+                    "AgentWorkflowMilestoneUpdateReq",
+                    req,
+                    milestoneId,
+                );
+                break;
+            }
+            case "workflow.task.create": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const projectId = String(body.project_id ?? "").trim();
+                const title = String(body.title ?? "").trim();
+                if (!projectId) throw Error("缺少工作台项目 ID");
+                if (!title) throw Error("请输入任务标题");
+                const flowMode =
+                    body.flow_mode === "fast_track" ? "fast_track" : "standard";
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = "";
+                wf.notice = "";
+                const eff = turn.request(
+                    "AgentWorkflowTaskCreateReq",
+                    {
+                        project_id: projectId,
+                        milestone_id:
+                            typeof body.milestone_id === "string"
+                                ? body.milestone_id
+                                : "",
+                        title,
+                        description:
+                            typeof body.description === "string"
+                                ? body.description
+                                : "",
+                        acceptance_criteria:
+                            typeof body.acceptance_criteria === "string"
+                                ? body.acceptance_criteria
+                                : "",
+                        flow_mode: flowMode,
+                        ...(body.order !== undefined &&
+                        Number.isInteger(Number(body.order)) &&
+                        Number(body.order) >= 0
+                            ? { order: Number(body.order) }
+                            : {}),
+                    },
+                    projectId,
+                );
+                state.connection.pending[eff].projectId = projectId;
+                break;
+            }
+            case "workflow.task.update": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const taskId = String(body.task_id ?? "").trim();
+                if (!taskId) throw Error("缺少任务 ID");
+                const req: Record<string, unknown> = { task_id: taskId };
+                if (typeof body.title === "string") req.title = body.title;
+                if (typeof body.description === "string")
+                    req.description = body.description;
+                if (typeof body.acceptance_criteria === "string")
+                    req.acceptance_criteria = body.acceptance_criteria;
+                if (typeof body.plan_content === "string")
+                    req.plan_content = body.plan_content;
+                if (typeof body.milestone_id === "string")
+                    req.milestone_id = body.milestone_id;
+                if (
+                    body.flow_mode === "standard" ||
+                    body.flow_mode === "fast_track"
+                ) {
+                    req.flow_mode = body.flow_mode;
+                }
+                if (
+                    body.order !== undefined &&
+                    Number.isInteger(Number(body.order)) &&
+                    Number(body.order) >= 0
+                ) {
+                    req.order = Number(body.order);
+                }
+                if (
+                    body.expected_revision !== undefined &&
+                    Number.isInteger(Number(body.expected_revision)) &&
+                    Number(body.expected_revision) > 0
+                ) {
+                    req.expected_revision = Number(body.expected_revision);
+                }
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = "";
+                wf.notice = "";
+                const eff = turn.request(
+                    "AgentWorkflowTaskUpdateReq",
+                    req,
+                    taskId,
+                );
+                state.connection.pending[eff].projectId =
+                    findWorkflowProjectIdByTaskId(wf, taskId);
+                break;
+            }
+            case "workflow.task.approve": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const taskId = String(body.task_id ?? "").trim();
+                if (!taskId) throw Error("缺少任务 ID");
+                const flowMode =
+                    body.flow_mode === "fast_track"
+                        ? "fast_track"
+                        : body.flow_mode === "standard"
+                          ? "standard"
+                          : "";
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = "";
+                wf.notice = "";
+                const eff = turn.request(
+                    "AgentWorkflowTaskApproveReq",
+                    {
+                        task_id: taskId,
+                        ...(flowMode ? { flow_mode: flowMode } : {}),
+                    },
+                    taskId,
+                );
+                state.connection.pending[eff].projectId =
+                    findWorkflowProjectIdByTaskId(wf, taskId);
+                break;
+            }
+            case "workflow.task.pause":
+            case "workflow.task.resume":
+            case "workflow.task.confirmStart":
+            case "workflow.task.accept":
+            case "workflow.task.retryDestroy": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const taskId = String(body.task_id ?? "").trim();
+                if (!taskId) throw Error("缺少任务 ID");
+                const reqMap: Record<string, string> = {
+                    "workflow.task.pause": "AgentWorkflowTaskPauseReq",
+                    "workflow.task.resume": "AgentWorkflowTaskResumeReq",
+                    "workflow.task.confirmStart":
+                        "AgentWorkflowTaskConfirmStartReq",
+                    "workflow.task.accept": "AgentWorkflowTaskAcceptReq",
+                    "workflow.task.retryDestroy":
+                        "AgentWorkflowTaskRetryDestroyReq",
+                };
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = "";
+                wf.notice = "";
+                const eff = turn.request(
+                    reqMap[command.type],
+                    { task_id: taskId },
+                    taskId,
+                );
+                state.connection.pending[eff].projectId =
+                    findWorkflowProjectIdByTaskId(wf, taskId);
+                break;
+            }
+            case "workflow.task.rejectAcceptance":
+            case "workflow.task.requestChange": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const taskId = String(body.task_id ?? "").trim();
+                const note = String(body.note ?? "").trim();
+                if (!taskId) throw Error("缺少任务 ID");
+                if (!note) throw Error("请填写返工或变更说明");
+                const reqName =
+                    command.type === "workflow.task.rejectAcceptance"
+                        ? "AgentWorkflowTaskRejectAcceptanceReq"
+                        : "AgentWorkflowTaskRequestChangeReq";
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = "";
+                wf.notice = "";
+                const eff = turn.request(
+                    reqName,
+                    { task_id: taskId, note },
+                    taskId,
+                );
+                state.connection.pending[eff].projectId =
+                    findWorkflowProjectIdByTaskId(wf, taskId);
+                break;
+            }
+            case "workflow.task.recoverNeedsHuman": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const taskId = String(body.task_id ?? "").trim();
+                const action = String(body.action ?? "").trim();
+                const note = typeof body.note === "string" ? body.note : "";
+                const expectedTreeId = String(
+                    body.expected_tree_id ?? "",
+                ).trim();
+                if (!taskId) throw Error("缺少任务 ID");
+                if (
+                    action !== "redraft" &&
+                    action !== "rereview" &&
+                    action !== "approve_plan" &&
+                    action !== "continue_implement" &&
+                    action !== "rollback_and_redo" &&
+                    action !== "resume_stage"
+                ) {
+                    throw Error("无效的人工恢复动作");
+                }
+                const isRollback = action === "rollback_and_redo";
+                if (isRollback && !VALID_TREE_ID_RE.test(expectedTreeId)) {
+                    throw Error("撤回重做前请先刷新预览并获取有效的树凭据");
+                }
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = "";
+                wf.notice = "";
+                const eff = turn.request(
+                    "AgentWorkflowTaskRecoverNeedsHumanReq",
+                    {
+                        task_id: taskId,
+                        action,
+                        ...(note ? { note } : {}),
+                        ...(expectedTreeId
+                            ? { expected_tree_id: expectedTreeId }
+                            : {}),
+                    },
+                    taskId,
+                );
+                state.connection.pending[eff].projectId =
+                    findWorkflowProjectIdByTaskId(wf, taskId);
+                state.connection.pending[eff].rollbackAction = isRollback;
+                break;
+            }
+            case "workflow.task.split": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const taskId = String(body.task_id ?? "").trim();
+                if (!taskId) throw Error("缺少任务 ID");
+                const subTasks = normalizeSubTasks(body.sub_tasks);
+                if (subTasks.length < 2 || subTasks.length > 20) {
+                    throw Error("拆分任务必须提供 2 到 20 条子任务");
+                }
+                const workspaceAction = String(
+                    body.workspace_action ?? "",
+                ).trim();
+                const expectedTreeId = String(
+                    body.expected_tree_id ?? "",
+                ).trim();
+                if (
+                    workspaceAction &&
+                    workspaceAction !== "keep" &&
+                    workspaceAction !== "rollback"
+                ) {
+                    throw Error("无效的工作区处理方式");
+                }
+                const isRollback = workspaceAction === "rollback";
+                if (isRollback && !VALID_TREE_ID_RE.test(expectedTreeId)) {
+                    throw Error("回滚前请先刷新预览并获取有效的树凭据");
+                }
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = "";
+                wf.notice = "";
+                const eff = turn.request(
+                    "AgentWorkflowTaskSplitReq",
+                    {
+                        task_id: taskId,
+                        sub_tasks: subTasks,
+                        ...(workspaceAction
+                            ? { workspace_action: workspaceAction }
+                            : {}),
+                        ...(expectedTreeId
+                            ? { expected_tree_id: expectedTreeId }
+                            : {}),
+                        ...(body.expected_revision !== undefined &&
+                        Number.isInteger(Number(body.expected_revision)) &&
+                        Number(body.expected_revision) > 0
+                            ? {
+                                  expected_revision: Number(
+                                      body.expected_revision,
+                                  ),
+                              }
+                            : {}),
+                    },
+                    taskId,
+                );
+                state.connection.pending[eff].projectId =
+                    findWorkflowProjectIdByTaskId(wf, taskId);
+                state.connection.pending[eff].rollbackAction = isRollback;
+                break;
+            }
+            case "workflow.task.drop": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const taskId = String(body.task_id ?? "").trim();
+                if (!taskId) throw Error("缺少任务 ID");
+                const workspaceAction = String(
+                    body.workspace_action ?? "",
+                ).trim();
+                const expectedTreeId = String(
+                    body.expected_tree_id ?? "",
+                ).trim();
+                if (
+                    workspaceAction &&
+                    workspaceAction !== "keep" &&
+                    workspaceAction !== "rollback"
+                ) {
+                    throw Error("无效的工作区处理方式");
+                }
+                const isRollback = workspaceAction === "rollback";
+                if (isRollback && !VALID_TREE_ID_RE.test(expectedTreeId)) {
+                    throw Error("回滚前请先刷新预览并获取有效的树凭据");
+                }
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = "";
+                wf.notice = "";
+                const eff = turn.request(
+                    "AgentWorkflowTaskDropReq",
+                    {
+                        task_id: taskId,
+                        ...(workspaceAction
+                            ? { workspace_action: workspaceAction }
+                            : {}),
+                        ...(expectedTreeId
+                            ? { expected_tree_id: expectedTreeId }
+                            : {}),
+                    },
+                    taskId,
+                );
+                state.connection.pending[eff].projectId =
+                    findWorkflowProjectIdByTaskId(wf, taskId);
+                state.connection.pending[eff].rollbackAction = isRollback;
+                break;
+            }
+            case "workflow.proposal.approve": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const proposalId = String(body.proposal_id ?? "").trim();
+                if (!proposalId) throw Error("缺少提案 ID");
+                const workspaceAction = String(
+                    body.workspace_action ?? "",
+                ).trim();
+                const expectedTreeId = String(
+                    body.expected_tree_id ?? "",
+                ).trim();
+                if (
+                    workspaceAction &&
+                    workspaceAction !== "keep" &&
+                    workspaceAction !== "rollback"
+                ) {
+                    throw Error("无效的工作区处理方式");
+                }
+                const isRollback = workspaceAction === "rollback";
+                if (isRollback && !VALID_TREE_ID_RE.test(expectedTreeId)) {
+                    throw Error("回滚前请先刷新预览并获取有效的树凭据");
+                }
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = "";
+                wf.notice = "";
+                const eff = turn.request(
+                    "AgentWorkflowProposalApproveReq",
+                    {
+                        proposal_id: proposalId,
+                        ...(workspaceAction
+                            ? { workspace_action: workspaceAction }
+                            : {}),
+                        ...(expectedTreeId
+                            ? { expected_tree_id: expectedTreeId }
+                            : {}),
+                    },
+                    proposalId,
+                );
+                state.connection.pending[eff].projectId =
+                    findWorkflowProjectIdByProposalId(wf, proposalId);
+                state.connection.pending[eff].rollbackAction = isRollback;
+                break;
+            }
+            case "workflow.proposal.reject": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const proposalId = String(body.proposal_id ?? "").trim();
+                if (!proposalId) throw Error("缺少提案 ID");
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = "";
+                wf.notice = "";
+                const eff = turn.request(
+                    "AgentWorkflowProposalRejectReq",
+                    { proposal_id: proposalId },
+                    proposalId,
+                );
+                state.connection.pending[eff].projectId =
+                    findWorkflowProjectIdByProposalId(wf, proposalId);
+                break;
+            }
+            case "workflow.notice.dismiss": {
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = "";
+                wf.notice = "";
+                break;
+            }
             case "error.dismiss":
                 state.error = "";
                 state.notice = "";
@@ -3438,6 +4826,11 @@ export function reduceAgent(
             turn.offline(message, false);
         else {
             state.error = message;
+            if (command.type.startsWith("workflow.")) {
+                const wf = (state.workflow ??= emptyWorkflowState());
+                wf.error = message;
+                wf.notice = "";
+            }
             if (command.type === "workspace.rollback") {
                 const nextSeq = (state.lastRollbackError?.seq ?? 0) + 1;
                 state.lastRollbackError = {

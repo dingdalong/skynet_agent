@@ -21,6 +21,7 @@ import type {
 } from "../packages/agent-client/src/types";
 import {
     DEFAULT_MAX_MESSAGE_BYTES,
+    activeChatProjects,
     activeCloudProjects,
     activeKernelCapabilities,
     activeKernelModels,
@@ -28,14 +29,20 @@ import {
     activeModelId,
     activeProjectId,
     activeTasks,
+    activeWorkbenchProjects,
     clampUtf8Bytes,
     draftProject,
+    draftProjectId,
     effectiveSubagentModelId,
     isCancellingTask,
+    isWorkflowProjectOccupied,
     messageBytesWarningThreshold,
     resolveMaxMessageBytes,
     utf8ByteLength,
     waitingSummary,
+    workflowProjectPendingProposals,
+    workflowProjectTasks,
+    workflowTaskRuns,
 } from "../packages/agent-client/src/selectors";
 import type { Json, Transition } from "@skynet/contracts";
 
@@ -5154,5 +5161,496 @@ describe("Multi-kernel sessions and CLI auth state machine", () => {
             fastMode: true,
         });
         expect(client.state.error).toContain("不支持快速模式");
+    });
+
+    it("enforces immutable project_id and scope isolation across same-name chat and workbench projects", () => {
+        const client = new Client();
+        const wbSession: ChatSession = {
+            ...session(1, 2),
+            project_id: "p-wb-same",
+            cloud_project: "游戏开发",
+            session: {
+                ...session(1, 2).session,
+                id: "s-wb-draft",
+                run_id: "r-wb-1",
+                scope: "workbench",
+                workflow_role: "drafter",
+                workflow_project_id: "wf-p1",
+                workflow_task_id: "t-1",
+            },
+        };
+        const plannerSession: ChatSession = {
+            ...session(1, 2),
+            project_id: "p-wb-same",
+            cloud_project: "游戏开发",
+            session: {
+                ...session(1, 2).session,
+                id: "s-wb-planner",
+                run_id: "",
+                scope: "workbench",
+                workflow_role: "planner",
+                workflow_project_id: "wf-p1",
+            },
+        };
+        const chatSession: ChatSession = {
+            ...session(1, 2),
+            project_id: "p-chat-same",
+            cloud_project: "游戏开发",
+            session: {
+                ...session(1, 2).session,
+                id: "s-chat-1",
+                run_id: "",
+                scope: "chat",
+            },
+        };
+        client.command("$user", {
+            url: origin,
+            username: "alice",
+            userId: "1",
+        });
+        client.command("$gateway", { kind: "status", status: "online" });
+        client.resource(
+            "AgentSnapshotRes",
+            {
+                ret: 1,
+                snapshot: {
+                    user_id: "1",
+                    username: "alice",
+                    projects: [
+                        // 工作台项目故意排在前面，验证不会误绑定
+                        {
+                            id: "p-wb-same",
+                            cloud_project: "游戏开发",
+                            display_name: "游戏开发",
+                            scope: "workbench",
+                            removed: false,
+                        },
+                        {
+                            id: "p-chat-same",
+                            cloud_project: "游戏开发",
+                            display_name: "游戏开发",
+                            scope: "chat",
+                            removed: false,
+                        },
+                        {
+                            id: "p-wb-only",
+                            cloud_project: "仅工作台",
+                            display_name: "仅工作台",
+                            scope: "workbench",
+                            removed: false,
+                        },
+                    ],
+                    chat_sessions: [wbSession, plannerSession, chatSession],
+                    models: [{ id: "model1", name: "Model 1" }],
+                    default_model_id: "model1",
+                    permission_model_id: "model1",
+                },
+            },
+            client.pending("AgentSnapshotReq")!,
+        );
+
+        expect(activeChatProjects(client.state).map((p) => p.id)).toEqual([
+            "p-chat-same",
+        ]);
+        expect(activeWorkbenchProjects(client.state).map((p) => p.id)).toEqual([
+            "p-wb-same",
+            "p-wb-only",
+        ]);
+        expect(activeCloudProjects(client.state)).toEqual(["游戏开发"]);
+
+        // 精准定位同名双 scope 的 activeProjectId
+        expect(activeProjectId(client.state, wbSession)).toBe("p-wb-same");
+        expect(activeProjectId(client.state, chatSession)).toBe("p-chat-same");
+
+        // project.select 只能选对话项目，且按不可变 project_id 持久化偏好并发送
+        client.command("project.select", { id: "p-wb-only" });
+        expect(client.state.error).toContain("不可用");
+        client.command("project.select", { id: "游戏开发" });
+        expect(draftProjectId(client.state)).toBe("p-chat-same");
+        expect(draftProject(client.state)).toBe("游戏开发");
+        const sent = client.command("chat.send", { target: "", text: "你好" });
+        const sendWire = sent.effects?.find(
+            (e) => e.kind === "gateway.request",
+        );
+        expect((sendWire?.input as { data: string }).data).toBe(
+            encodeBody(
+                "AgentChatReq",
+                {
+                    session_id: "",
+                    text: "你好",
+                    model_id: "model1",
+                    cloud_project: "游戏开发",
+                    project_id: "p-chat-same",
+                },
+                "agent",
+            ),
+        );
+
+        // 删除工作台项目不影响同名对话项目的偏好，且工作台会话绝不回退匹配到同名对话项目
+        client.command("models.refresh");
+        client.resource(
+            "AgentSnapshotRes",
+            {
+                ret: 1,
+                snapshot: {
+                    user_id: "1",
+                    username: "alice",
+                    projects: [
+                        {
+                            id: "p-wb-same",
+                            cloud_project: "游戏开发",
+                            scope: "workbench",
+                            removed: true,
+                        },
+                        {
+                            id: "p-chat-same",
+                            cloud_project: "游戏开发",
+                            scope: "chat",
+                            removed: false,
+                        },
+                    ],
+                    chat_sessions: [wbSession, plannerSession, chatSession],
+                    models: [{ id: "model1", name: "Model 1" }],
+                    default_model_id: "model1",
+                    permission_model_id: "model1",
+                },
+            },
+            client.pending("AgentSnapshotReq")!,
+        );
+        expect(draftProjectId(client.state)).toBe("p-chat-same");
+        expect(activeProjectId(client.state, wbSession)).toBe("");
+
+        // 对话会话回滚不被同名工作台正在运行的会话误阻断，且工作台会话禁止普通回滚与分叉
+        const validTree = "a".repeat(40);
+        client.command("workspace.rollback", {
+            session_id: "s-chat-1",
+            checkpoint_id: "cp-1",
+            expected_tree_id: validTree,
+        });
+        expect(client.pending("AgentWorkspaceRollbackReq")).toBeTruthy();
+        client.command("workspace.rollback", {
+            session_id: "s-wb-planner",
+            checkpoint_id: "cp-1",
+            expected_tree_id: validTree,
+        });
+        expect(client.state.error).toContain("工作台");
+        client.command("session.fork", {
+            session_id: "s-wb-planner",
+            anchor_message_id: "m1",
+        });
+        expect(client.state.error).toContain("不支持分叉");
+
+        // 自动编排步骤会话禁止手动发消息与切换模型；规划指挥官允许发消息
+        client.command("session.select", { id: "s-wb-draft" });
+        client.command("chat.send", { target: "s-wb-draft", text: "强插" });
+        expect(client.state.error).toContain("自动编排");
+        client.command("model.select", { id: "model1" });
+        expect(client.state.error).toContain("自动编排");
+
+        client.command("session.select", { id: "s-wb-planner" });
+        client.command("chat.send", {
+            target: "s-wb-planner",
+            text: "梳理立项书",
+        });
+        expect(client.state.error).toBe("");
+
+        // 搜索请求携带显式 scope
+        const searchTr = client.command("session.search", {
+            query: "关键词",
+            limit: 10,
+            scope: "workbench",
+        });
+        const searchWire = searchTr.effects?.find(
+            (e) => e.kind === "gateway.request",
+        );
+        expect((searchWire?.input as { data: string }).data).toBe(
+            encodeBody(
+                "AgentSessionSearchReq",
+                { query: "关键词", limit: 10, scope: "workbench" },
+                "agent",
+            ),
+        );
+        expect(client.state.sessionSearch?.scope).toBe("workbench");
+    });
+
+    it("manages workbench lifecycle, revision dedup, rollback guards, stale proposals and reconnect reload", () => {
+        const client = new Client();
+        client.login();
+
+        // 1. 加载项目列表与自动拉取详情
+        client.command("workflow.projects.load");
+        expect(client.state.workflow?.status).toBe("loading");
+        const listReq = client.pending("AgentWorkflowProjectListReq")!;
+        client.resource(
+            "AgentWorkflowProjectListRes",
+            {
+                ret: 1,
+                projects: [
+                    {
+                        id: "wp-1",
+                        status: "proposal",
+                        name: "地牢游戏",
+                        proposal_doc: "# 立项书",
+                        cloud_project_id: "p-wb-1",
+                        role_bindings: [],
+                        confirm_before_implement: true,
+                        planner_session_id: "",
+                        revision: 1,
+                        updated_at: 1000,
+                    },
+                ],
+            },
+            listReq,
+        );
+        expect(client.state.workflow?.status).toBe("ready");
+        expect(client.state.workflow?.selectedProjectId).toBe("wp-1");
+        const detailReq = client.pending("AgentWorkflowProjectDetailReq")!;
+        client.resource(
+            "AgentWorkflowProjectDetailRes",
+            {
+                ret: 1,
+                project: {
+                    id: "wp-1",
+                    status: "proposal",
+                    name: "地牢游戏",
+                    proposal_doc: "# 立项书",
+                    cloud_project_id: "p-wb-1",
+                    role_bindings: [],
+                    confirm_before_implement: true,
+                    planner_session_id: "",
+                    revision: 1,
+                    updated_at: 1000,
+                },
+                milestones: [
+                    {
+                        id: "ms-1",
+                        project_id: "wp-1",
+                        title: "核心战斗",
+                        goal: "跑通回合制",
+                        order: 1,
+                        status: "active",
+                        source_proposal_id: "",
+                        revision: 1,
+                        updated_at: 1000,
+                    },
+                ],
+                tasks: [
+                    {
+                        id: "t-1",
+                        project_id: "wp-1",
+                        milestone_id: "ms-1",
+                        title: "实现地图生成",
+                        description: "",
+                        acceptance_criteria: "",
+                        flow_mode: "standard",
+                        order: 1,
+                        stage: "implement",
+                        round: 1,
+                        status: "paused",
+                        blocked_reason: "",
+                        plan_content: "# 方案",
+                        plan_version: 1,
+                        review_summary: "",
+                        base_checkpoint_id: "wf-t-1-base",
+                        current_run_id: "",
+                        implement_dispatched: false,
+                        step_auto_resume_count: 0,
+                        change_notes: [],
+                        parent_task_id: "",
+                        split_into_task_ids: [],
+                        stage_sessions: [],
+                        cooldown_until: 0,
+                        source_proposal_id: "",
+                        revision: 3,
+                        updated_at: 1200,
+                    },
+                ],
+                proposals: [
+                    {
+                        id: "pr-1",
+                        project_id: "wp-1",
+                        source_session_id: "s-plan",
+                        source_task_id: "t-1",
+                        target_task_revision: 2,
+                        kind: "split_task",
+                        rationale: "太大需要拆成两步",
+                        payload_json: JSON.stringify({
+                            sub_tasks: [{ title: "子1" }, { title: "子2" }],
+                        }),
+                        status: "pending",
+                        revision: 1,
+                        created_at: 1100,
+                        updated_at: 1100,
+                    },
+                ],
+                runs: [],
+            },
+            detailReq,
+        );
+
+        // 已拍基准快照的暂停任务仍视为占用项目
+        expect(isWorkflowProjectOccupied(client.state, "wp-1")).toBe(true);
+        expect(
+            workflowProjectPendingProposals(client.state, "wp-1"),
+        ).toHaveLength(1);
+
+        // 2. 乱序推送去重：低版本 AgentWorkflowTaskUpdatedNtf 被忽略，高版本生效并合并 runs
+        client.resource("AgentWorkflowTaskUpdatedNtf", {
+            project_id: "wp-1",
+            task: {
+                ...workflowProjectTasks(client.state, "wp-1")[0],
+                status: "running",
+                revision: 2,
+            },
+            runs: [
+                {
+                    id: "run-stale",
+                    project_id: "wp-1",
+                    task_id: "t-1",
+                    stage: "draft_plan",
+                    round: 1,
+                    plan_version: 1,
+                    role: "drafter",
+                    kernel_type: "agy",
+                    model_id: "neon",
+                    session_id: "s-d",
+                    agent_run_id: "ar-1",
+                    status: "completed",
+                    verdict: "ok",
+                    summary: "stale",
+                    blocking_issues: [],
+                    result_committed: true,
+                    checkpoint_id: "",
+                    revision: 1,
+                    started_at: 100,
+                    finished_at: 200,
+                },
+            ],
+        });
+        expect(workflowProjectTasks(client.state, "wp-1")[0].status).toBe(
+            "paused",
+        );
+        expect(workflowTaskRuns(client.state, "t-1")).toHaveLength(0);
+
+        client.resource("AgentWorkflowTaskUpdatedNtf", {
+            project_id: "wp-1",
+            task: {
+                ...workflowProjectTasks(client.state, "wp-1")[0],
+                status: "awaiting_acceptance",
+                stage: "awaiting_acceptance",
+                revision: 4,
+            },
+            runs: [
+                {
+                    id: "run-1",
+                    project_id: "wp-1",
+                    task_id: "t-1",
+                    stage: "implement",
+                    round: 1,
+                    plan_version: 1,
+                    role: "developer",
+                    kernel_type: "codex",
+                    model_id: "gpt-6.3",
+                    session_id: "s-dev",
+                    agent_run_id: "ar-2",
+                    status: "completed",
+                    verdict: "ok",
+                    summary: "done",
+                    blocking_issues: [],
+                    result_committed: true,
+                    checkpoint_id: "cp-dev",
+                    revision: 1,
+                    started_at: 300,
+                    finished_at: 400,
+                },
+            ],
+        });
+        expect(workflowProjectTasks(client.state, "wp-1")[0].status).toBe(
+            "awaiting_acceptance",
+        );
+        expect(workflowTaskRuns(client.state, "t-1")).toHaveLength(1);
+
+        // 3. 拆分/作废/提案批准选 rollback 时强校验 40 位十六进制 expected_tree_id，且处理过期提案失败
+        client.command("workflow.task.split", {
+            task_id: "t-1",
+            sub_tasks: [{ title: "子1" }, { title: "子2" }],
+            workspace_action: "rollback",
+            expected_tree_id: "invalid-tree",
+        });
+        expect(client.state.workflow?.error).toContain("树凭据");
+
+        const treeHex = "b".repeat(40);
+        client.command("workflow.proposal.approve", {
+            proposal_id: "pr-1",
+            workspace_action: "rollback",
+            expected_tree_id: treeHex,
+        });
+        const approvePropReq = client.pending(
+            "AgentWorkflowProposalApproveReq",
+        )!;
+        client.resource(
+            "AgentWorkflowProposalApproveRes",
+            {
+                ret: 2,
+                error: {
+                    message: "目标任务已变更（revision 不一致），请重新提案",
+                    retryable: false,
+                },
+            },
+            approvePropReq,
+        );
+        expect(client.state.workflow?.error).toContain("revision 不一致");
+        expect(client.state.workflow?.lastTaskAction?.ok).toBe(false);
+
+        // 合法回滚作废：成功后刷新 filesRefreshSeq
+        const prevFilesSeq = client.state.filesRefreshSeq ?? 0;
+        client.command("workflow.task.drop", {
+            task_id: "t-1",
+            workspace_action: "rollback",
+            expected_tree_id: treeHex,
+        });
+        const dropReq = client.pending("AgentWorkflowTaskDropReq")!;
+        client.resource(
+            "AgentWorkflowTaskDropRes",
+            {
+                ret: 1,
+                task: {
+                    ...workflowProjectTasks(client.state, "wp-1")[0],
+                    status: "dropped",
+                    base_checkpoint_id: "",
+                    revision: 5,
+                },
+            },
+            dropReq,
+        );
+        expect(client.state.filesRefreshSeq).toBe(prevFilesSeq + 1);
+        expect(isWorkflowProjectOccupied(client.state, "wp-1")).toBe(false);
+
+        // 4. 立项审批与归档
+        client.command("workflow.project.approveProposal", {
+            project_id: "wp-1",
+        });
+        client.resource(
+            "AgentWorkflowProjectApproveProposalRes",
+            {
+                ret: 1,
+                project: {
+                    ...client.state.workflow!.projects[0],
+                    status: "active",
+                    revision: 2,
+                },
+            },
+            client.pending("AgentWorkflowProjectApproveProposalReq")!,
+        );
+        expect(client.state.workflow?.projects[0].status).toBe("active");
+
+        // 5. 断线重连后自动保留 selectedProjectId 并重新拉取列表和详情
+        client.command("$gateway", { kind: "status", status: "offline" });
+        expect(client.state.workflow?.selectedProjectId).toBe("wp-1");
+        expect(client.state.workflow?.needsReload).toBe(true);
+        client.command("$gateway", { kind: "status", status: "online" });
+        client.restore();
+        expect(client.pending("AgentWorkflowProjectListReq")).toBeTruthy();
+        expect(client.pending("AgentWorkflowProjectDetailReq")).toBeTruthy();
     });
 });
