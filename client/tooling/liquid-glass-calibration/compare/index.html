@@ -329,6 +329,18 @@
     </head>
     <body>
         <div id="root"></div>
-        <script src="./scenes.bundle.js"></script>
+        <script>
+            (function () {
+                var p = new URLSearchParams(window.location.search);
+                var b = p.get("bundle");
+                var src =
+                    b && /^[a-zA-Z0-9._-]+$/.test(b)
+                        ? "./scenes-" + b + ".bundle.js"
+                        : "./scenes.bundle.js";
+                var s = document.createElement("script");
+                s.src = src;
+                document.body.appendChild(s);
+            })();
+        </script>
     </body>
 </html>

@@ -23,6 +23,10 @@ import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import {
+    applyOpticsVariantToCoreSource,
+    getOpticsVariant,
+} from "./opticsVariants.mjs";
 
 const COMPARE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CALIB_DIR = path.resolve(COMPARE_DIR, "..");
@@ -123,6 +127,12 @@ function parseArgs(argv) {
         profile: "full",
         skipPerf: false,
         nativeStyles: ["regular", "clear"],
+        opticsSweep: [],
+        reuseBaseline: "",
+        sweepEngines: ["wkwebview", "chromium"],
+        withPerf: false,
+        withFullAudit: false,
+        recommendedVariant: "",
     };
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
@@ -139,6 +149,24 @@ function parseArgs(argv) {
             opts.reuseNative = path.resolve(argv[++i]);
         } else if (arg === "--profile" && argv[i + 1]) {
             opts.profile = argv[++i];
+        } else if (arg === "--optics-sweep" && argv[i + 1]) {
+            opts.opticsSweep = argv[++i]
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean);
+        } else if (arg === "--reuse-baseline" && argv[i + 1]) {
+            opts.reuseBaseline = path.resolve(argv[++i]);
+        } else if (arg === "--engines" && argv[i + 1]) {
+            opts.sweepEngines = argv[++i]
+                .split(",")
+                .map((s) => s.trim())
+                .filter((s) => s === "wkwebview" || s === "chromium");
+        } else if (arg === "--recommended" && argv[i + 1]) {
+            opts.recommendedVariant = argv[++i].trim();
+        } else if (arg === "--with-perf") {
+            opts.withPerf = true;
+        } else if (arg === "--with-full-audit") {
+            opts.withFullAudit = true;
         } else if (arg === "--native-styles" && argv[i + 1]) {
             opts.nativeStyles = argv[++i]
                 .split(",")
@@ -369,9 +397,10 @@ async function prepareLiquidUI(webDir, archiveOverride) {
     };
 }
 
-async function bundleScenes(webDir) {
+async function bundleScenes(webDir, options = {}) {
     const require = createRequire(path.join(CLIENT_DIR, "package.json"));
     const esbuild = require("esbuild");
+    const { opticsVariant = null, bundleSlug = null } = options;
 
     const inlineWebpPlugin = {
         name: "inline-webp",
@@ -473,13 +502,45 @@ export function wallpaperBackgroundStyle(wallpaper, dark) {
         "@skynet/ui": path.join(CLIENT_DIR, "packages/ui/src/index.ts"),
     };
 
+    const formalCorePath = path.join(
+        CLIENT_DIR,
+        "packages/ui/src/liquidGlassCore.ts",
+    );
+    let patchInfo = null;
+    const plugins = [inlineWebpPlugin, wallpaperProxyPlugin];
+    if (opticsVariant) {
+        const formalSrc = await fsp.readFile(formalCorePath, "utf8");
+        patchInfo = applyOpticsVariantToCoreSource(formalSrc, opticsVariant);
+        plugins.push({
+            name: "compare-optics-variant-core",
+            setup(build) {
+                build.onLoad(
+                    { filter: /packages\/ui\/src\/liquidGlassCore\.ts$/ },
+                    (args) => {
+                        if (path.resolve(args.path) !== formalCorePath) {
+                            return null;
+                        }
+                        return {
+                            contents: patchInfo.contents,
+                            loader: "ts",
+                            resolveDir: path.dirname(formalCorePath),
+                        };
+                    },
+                );
+            },
+        });
+    }
+
+    const outJsName = bundleSlug
+        ? `scenes-${bundleSlug}.bundle.js`
+        : "scenes.bundle.js";
     await esbuild.build({
         entryPoints: [path.join(COMPARE_DIR, "scenes.tsx")],
-        outfile: path.join(webDir, "scenes.bundle.js"),
+        outfile: path.join(webDir, outJsName),
         bundle: true,
         format: "iife",
         loader: { ".webp": "file", ".css": "css" },
-        plugins: [inlineWebpPlugin, wallpaperProxyPlugin],
+        plugins,
         alias,
     });
 
@@ -489,7 +550,9 @@ export function wallpaperBackgroundStyle(wallpaper, dark) {
     );
 
     return {
-        bundleSha256: sha256File(path.join(webDir, "scenes.bundle.js")),
+        bundleFile: outJsName,
+        bundleSha256: sha256File(path.join(webDir, outJsName)),
+        patchInfo,
     };
 }
 
@@ -1034,10 +1097,158 @@ async function copyAssetsAndBuildCharts(webDir, binDir) {
     execFileSync(chartsBin, [webDir], { stdio: "inherit" });
 }
 
+async function runOpticsSweepMode(opts) {
+    if (!opts.reuseBaseline || !fs.existsSync(opts.reuseBaseline)) {
+        throw new Error(
+            "--optics-sweep requires --reuse-baseline <optics_task1_dir>",
+        );
+    }
+    const outDir =
+        opts.outDir || path.join(ARTIFACT_BASE, `sweep-${makeRunId()}`);
+    const webDir = path.join(outDir, "web");
+    const binDir = path.join(outDir, "bin");
+    const snapDir = path.join(webDir, "snaps");
+    await fsp.mkdir(webDir, { recursive: true });
+    await fsp.mkdir(binDir, { recursive: true });
+    await fsp.mkdir(snapDir, { recursive: true });
+
+    const systemMeta = getSystemMeta();
+    const baseWebDir = path.join(opts.reuseBaseline, "web");
+    // Copy static charts, wallpapers, LiquidUI vendor, and native ground-truth plates from baseline
+    for (const entry of await fsp.readdir(baseWebDir)) {
+        if (
+            entry === "snaps" ||
+            entry === "crops" ||
+            entry === "report.html" ||
+            entry.endsWith(".bundle.js") ||
+            entry.endsWith(".bundle.css")
+        ) {
+            continue;
+        }
+        await fsp.cp(path.join(baseWebDir, entry), path.join(webDir, entry), {
+            recursive: true,
+        });
+    }
+
+    // Build unmodified formal A bundle for preview & shared CSS
+    await bundleScenes(webDir);
+
+    const variantRecords = [];
+    for (const vid of opts.opticsSweep) {
+        const spec = getOpticsVariant(vid);
+        const slug = vid.replace(/[^a-z0-9-]/gi, "_");
+        const built = await bundleScenes(webDir, {
+            opticsVariant: vid,
+            bundleSlug: slug,
+        });
+        variantRecords.push({
+            id: spec.id,
+            bundleSlug: slug,
+            stage: spec.stage,
+            label: spec.label,
+            description: spec.description,
+            factors: spec.factors,
+            sourceSha256: built.patchInfo.sourceSha256,
+            patchedSha256: built.patchInfo.patchedSha256,
+            bundleSha256: built.bundleSha256,
+            appliedPatches: built.patchInfo.appliedPatches,
+            recommended:
+                opts.recommendedVariant !== "" &&
+                opts.recommendedVariant === spec.id,
+        });
+        console.log(
+            `[SWEEP] Built isolated bundle ${built.bundleFile} (${built.patchInfo.appliedPatches.length} exact patches)`,
+        );
+    }
+
+    // Write preview-manifest.json so `--preview` opens straight into Blind Selection across A / B / C / E
+    await fsp.writeFile(
+        path.join(webDir, "preview-manifest.json"),
+        JSON.stringify(
+            {
+                runId: path.basename(outDir),
+                createdAt: new Date().toISOString(),
+                variants: variantRecords.map((v) => ({
+                    id: v.id,
+                    bundleSlug: v.bundleSlug,
+                    label: v.label,
+                    description: v.description,
+                    stage: v.stage,
+                    recommended: v.recommended,
+                })),
+            },
+            null,
+            2,
+        ),
+    );
+
+    const wkBin = path.join(binDir, "wk-compare");
+    if (opts.sweepEngines.includes("wkwebview")) {
+        swiftCompile(path.join(COMPARE_DIR, "wk-compare.swift"), wkBin, [
+            "AppKit",
+            "CoreGraphics",
+            "ImageIO",
+            "UniformTypeIdentifiers",
+            "WebKit",
+        ]);
+    }
+
+    const { server, port } = await startLoopbackServer(webDir);
+    const baseUrl = `http://127.0.0.1:${port}/index.html`;
+    const variantResults = [];
+    const extraFlags = `${opts.withPerf ? "&withPerf=1" : ""}${opts.withFullAudit ? "&withFullAudit=1" : ""}`;
+
+    try {
+        for (const vr of variantRecords) {
+            for (const engine of opts.sweepEngines) {
+                const outJson = path.join(
+                    outDir,
+                    `variant-${engine}-${vr.bundleSlug}.json`,
+                );
+                const url = `${baseUrl}?mode=optics-variant&engine=${engine}&variantId=${encodeURIComponent(vr.id)}&bundle=${encodeURIComponent(vr.bundleSlug)}${extraFlags}`;
+                console.log(
+                    `[SWEEP] Running isolated variant ${vr.id} on ${engine}...`,
+                );
+                if (engine === "wkwebview") {
+                    await runAsyncChild(wkBin, [url, outJson, snapDir]);
+                } else {
+                    await runAsyncChild(process.execPath, [
+                        path.join(COMPARE_DIR, "chromium-compare.mjs"),
+                        url,
+                        outJson,
+                        snapDir,
+                    ]);
+                }
+                variantResults.push(
+                    JSON.parse(await fsp.readFile(outJson, "utf8")),
+                );
+            }
+        }
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
+    }
+
+    const sweepMod = await import(path.join(COMPARE_DIR, "opticsSweep.ts"));
+    await sweepMod.generateOpticsSweepReport({
+        outDir,
+        baselineDir: opts.reuseBaseline,
+        system: systemMeta,
+        variants: variantRecords,
+        variantResults,
+    });
+    console.log(
+        `\n[SWEEP] DONE -> ${outDir} (web/optics-sweep.html & web/index.html?mode=preview)`,
+    );
+}
+
 async function main() {
     const opts = parseArgs(process.argv.slice(2));
     if (opts.preview) {
         await runPreviewMode(opts.previewDir, opts);
+        return;
+    }
+    if (opts.opticsSweep.length > 0) {
+        await runOpticsSweepMode(opts);
         return;
     }
 
