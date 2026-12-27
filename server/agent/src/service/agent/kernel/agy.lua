@@ -312,7 +312,17 @@ function AgyKernel:_drive_acp(ctx)
     local latest_config_options = nil
     local fatal_error = nil
     local stop_reason = nil
+    local seg_seq = 0
+    local active_reply_key = nil
+    local active_reasoning_key = nil
     ctx.prompt_sent = false
+
+    local function close_reasoning()
+        if active_reasoning_key and type(cb.on_reasoning) == "function" then
+            cb.on_reasoning(active_reasoning_key, "", "completed")
+        end
+        active_reasoning_key = nil
+    end
 
     local function send_rpc(method, params)
         next_id = next_id + 1
@@ -463,6 +473,8 @@ function AgyKernel:_drive_acp(ctx)
                     if is_cancelled() then break end
                     if not dispatch_prompt(ctx.session_id) then break end
                 elseif msg.id == rpc_ids.prompt then
+                    close_reasoning()
+                    active_reply_key = nil
                     if json_present(msg.error) then
                         fatal_error = EventMapper.classify_agy_error(msg.error)
                         break
@@ -484,18 +496,30 @@ function AgyKernel:_drive_acp(ctx)
                     local delta = (type(upd.content) == "table" and type(upd.content.text) == "string"
                         and upd.content.text) or (type(upd.delta) == "string" and upd.delta) or ""
                     if delta ~= "" then
+                        close_reasoning()
+                        if not active_reply_key then
+                            seg_seq = seg_seq + 1
+                            active_reply_key = "agy-reply-" .. tostring(seg_seq)
+                        end
                         text_chunks[#text_chunks + 1] = delta
                         if type(cb.on_text) == "function" then
-                            cb.on_text("reply", delta, "streaming")
+                            cb.on_text(active_reply_key, delta, "streaming")
                         end
                     end
                 elseif kind == "agent_thought_chunk" then
                     local delta = (type(upd.content) == "table" and type(upd.content.text) == "string"
                         and upd.content.text) or (type(upd.delta) == "string" and upd.delta) or ""
                     if delta ~= "" and type(cb.on_reasoning) == "function" then
-                        cb.on_reasoning("reasoning", delta, "streaming")
+                        active_reply_key = nil
+                        if not active_reasoning_key then
+                            seg_seq = seg_seq + 1
+                            active_reasoning_key = "agy-thought-" .. tostring(seg_seq)
+                        end
+                        cb.on_reasoning(active_reasoning_key, delta, "streaming")
                     end
                 elseif kind == "tool_call" then
+                    close_reasoning()
+                    active_reply_key = nil
                     local rec, is_term, clean_res = EventMapper.agy_acp_tool(upd, nil)
                     tools_by_id[rec.id] = rec
                     if type(cb.on_tool_start) == "function" then
@@ -505,6 +529,8 @@ function AgyKernel:_drive_acp(ctx)
                         cb.on_tool_complete(rec.id, rec, clean_res)
                     end
                 elseif kind == "tool_call_update" then
+                    close_reasoning()
+                    active_reply_key = nil
                     local prev = upd.toolCallId and tools_by_id[upd.toolCallId] or nil
                     local rec, is_term, clean_res = EventMapper.agy_acp_tool(upd, prev)
                     tools_by_id[rec.id] = rec

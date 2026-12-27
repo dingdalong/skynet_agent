@@ -270,7 +270,7 @@ function EventMapper.codex_tool_start(item)
     local args = {}
     if item.type == "commandExecution" then
         name = "exec_command"
-        args = { command = item.command, cwd = item.cwd }
+        args = { cmd = item.command, cwd = item.cwd }
     elseif item.type == "fileChange" then
         name = "file_change"
         args = { changes = item.changes }
@@ -308,13 +308,25 @@ function EventMapper.codex_tool_complete(item, prev)
     local exit_code = math.tointeger(item.exitCode or item.exit_code)
     local output = item.aggregatedOutput or item.output or base.output or ""
     output = EventMapper.truncate_output(output)
+    if type(item.command) == "string" and item.command ~= "" and item.type == "commandExecution" then
+        base.arguments = EventMapper.encode_arguments({ cmd = item.command, cwd = item.cwd or base.working_directory })
+    end
     local changed_files = nil
     if type(item.changes) == "table" then
         changed_files = {}
+        local normalized_changes = {}
         for _, ch in ipairs(item.changes) do
             if type(ch) == "table" and type(ch.path) == "string" and ch.path ~= "" then
                 changed_files[#changed_files + 1] = ch.path
+                normalized_changes[#normalized_changes + 1] = {
+                    path = ch.path,
+                    kind = ch.kind,
+                    diff = type(ch.diff) == "string" and EventMapper.truncate_output(ch.diff, 16384) or nil,
+                }
             end
+        end
+        if #normalized_changes > 0 then
+            base.arguments = EventMapper.encode_arguments({ changes = normalized_changes })
         end
         if #changed_files == 0 then changed_files = nil end
     end

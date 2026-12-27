@@ -932,7 +932,11 @@ local function append_export_row(stream, row, out)
             end
             out[#out + 1] = "\n"
         end
-    elseif kind == "result" then
+    elseif kind == "result" or kind == "external_tool_result" then
+        if not stream.assistant_opened then
+            stream.assistant_opened = true
+            out[#out + 1] = "## 助手\n\n"
+        end
         local tool = type(d.tool) == "table" and d.tool or nil
         local result = type(d.result) == "table" and d.result or nil
         local name = tool and tostring(tool.name or "") or ""
@@ -948,6 +952,18 @@ local function append_export_row(stream, row, out)
                 truncated = require("agent.tools").truncate_utf8(truncated, EXPORT_TOOL_OUTPUT_MAX_BYTES) .. "\n…（已截断）"
             end
             out[#out + 1] = "\n```text\n" .. truncated:gsub("```", "'''") .. "\n```\n\n"
+        elseif name ~= "" then
+            out[#out + 1] = "\n"
+        end
+    elseif kind == "external_tool_start" then
+        if not stream.assistant_opened then
+            stream.assistant_opened = true
+            out[#out + 1] = "## 助手\n\n"
+        end
+        local tool = type(d.tool) == "table" and d.tool or nil
+        local name = tool and type(tool.name) == "string" and tool.name ~= "" and tool.name or ""
+        if name ~= "" then
+            out[#out + 1] = string.format("- 调用工具：`%s`\n\n", name)
         end
     elseif kind == "compaction" then
         if d.status == "completed" then

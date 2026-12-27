@@ -551,6 +551,57 @@ describe("任务 1.2 会话管理、自动标题、锁外检索与流式导出",
         local md2 = table.concat(chunks2)
         luassert.is_not_nil(md2:find("重发后的有效提问", 1, true))
         luassert.is_nil(md2:find("收到：第一句提问", 1, true))
+
+        -- 外部内核工具事件（external_tool_start / external_tool_result）也必须完整出现在导出 Markdown 中
+        env.db_history[#env.db_history + 1] = {
+            _id = "u-alice/" .. sid .. "/5",
+            user_id = "u-alice",
+            session_id = sid,
+            seq = 5,
+            schema_version = 1,
+            kind = "external_tool_start",
+            created_at = 1700000011000,
+            payload = cjson.encode({
+                run = "r-new",
+                id = "ext-t1",
+                tool = { id = "ext-t1", name = "exec_command", arguments = '{"cmd":"echo ok"}' },
+                time = 1700000011000,
+            }),
+        }
+        env.db_history[#env.db_history + 1] = {
+            _id = "u-alice/" .. sid .. "/6",
+            user_id = "u-alice",
+            session_id = sid,
+            seq = 6,
+            schema_version = 1,
+            kind = "external_tool_result",
+            created_at = 1700000012000,
+            payload = cjson.encode({
+                run = "r-new",
+                id = "ext-t1",
+                tool = { id = "ext-t1", name = "exec_command", status = "completed" },
+                result = { ok = true, status = "completed", output = "ext-tool-output-ok" },
+                time = 1700000012000,
+            }),
+        }
+        local open3 = env.service:handle_http_open(
+            { source = 10 },
+            { username = "alice", user_id = "u-alice" },
+            "stream-export-ext",
+            { method = "GET", path = "/sessions/export", query = "session_id=" .. sid, content_length = 0 }
+        )
+        luassert.are.equal(200, open3.status)
+        local chunks3 = {}
+        while true do
+            local r = env.service:handle_http_read({ source = 10 }, "stream-export-ext")
+            luassert.is_nil(r.error)
+            if r.chunk then chunks3[#chunks3 + 1] = r.chunk end
+            if r.eof then break end
+        end
+        local md3 = table.concat(chunks3)
+        luassert.is_not_nil(md3:find("调用工具：`exec_command`", 1, true))
+        luassert.is_not_nil(md3:find("工具结果（`exec_command`）：completed", 1, true))
+        luassert.is_not_nil(md3:find("ext-tool-output-ok", 1, true))
     end)
 
     it("Database:search_history 走部分索引一次查重发、只按 created_at 排序、作废不占 500 预算且不吞同会话有效命中", function()

@@ -1513,15 +1513,99 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
         };
     }
 
-    if (tool.name === "exec_command" && typeof parsed?.cmd === "string") {
+    if (tool.name === "exec_command" && parsed) {
+        const commandText =
+            typeof parsed.cmd === "string"
+                ? parsed.cmd
+                : typeof parsed.command === "string"
+                  ? parsed.command
+                  : null;
+        if (commandText !== null) {
+            return {
+                ...presentation,
+                target:
+                    truncateLine(commandText) ||
+                    tool.working_directory ||
+                    undefined,
+                detailCode: {
+                    title: "执行命令",
+                    language: "bash",
+                    code: commandText,
+                },
+            };
+        }
+    }
+
+    if (tool.name === "file_change") {
+        const rawChanges = Array.isArray(parsed?.changes)
+            ? (parsed.changes as Array<Record<string, unknown>>)
+            : [];
+        const paths = rawChanges
+            .map((item) =>
+                typeof item?.path === "string" ? item.path.trim() : "",
+            )
+            .filter(Boolean);
+        const files = paths.length > 0 ? paths : (tool.changed_files ?? []);
+        const target =
+            files.length === 1
+                ? files[0]
+                : files.length > 1
+                  ? `${directoryBasename(files[0])} 等 ${files.length} 个文件`
+                  : tool.working_directory || undefined;
+        let additions = 0;
+        let deletions = 0;
+        const diffSections: string[] = [];
+        for (const item of rawChanges) {
+            const diffText =
+                typeof item?.diff === "string" ? item.diff.trimEnd() : "";
+            if (!diffText) continue;
+            const pathLabel =
+                typeof item?.path === "string" && item.path.trim()
+                    ? item.path.trim()
+                    : "";
+            diffSections.push(
+                pathLabel ? `--- ${pathLabel}\n${diffText}` : diffText,
+            );
+            for (const line of diffText.split(/\r?\n/)) {
+                if (line.startsWith("+") && !line.startsWith("+++")) {
+                    additions += 1;
+                } else if (line.startsWith("-") && !line.startsWith("---")) {
+                    deletions += 1;
+                }
+            }
+        }
         return {
             ...presentation,
-            target:
-                truncateLine(parsed.cmd) || tool.working_directory || undefined,
+            node: "修改文件",
+            target,
+            additions: additions > 0 ? additions : undefined,
+            deletions: deletions > 0 ? deletions : undefined,
+            detailCode:
+                diffSections.length > 0
+                    ? {
+                          title: "文件变更",
+                          language: "diff",
+                          code: diffSections.join("\n\n"),
+                      }
+                    : parsed
+                      ? {
+                            title: "文件变更参数",
+                            language: "json",
+                            code: JSON.stringify(parsed, null, 2),
+                        }
+                      : undefined,
+        };
+    }
+
+    if (tool.name === "web_search" && typeof parsed?.query === "string") {
+        return {
+            ...presentation,
+            node: "联网搜索",
+            target: truncateLine(parsed.query, 64),
             detailCode: {
-                title: "执行命令",
-                language: "bash",
-                code: parsed.cmd,
+                title: "联网搜索参数",
+                language: "json",
+                code: JSON.stringify(parsed, null, 2),
             },
         };
     }
@@ -1967,8 +2051,15 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
 
     const fallbackTarget =
         (typeof parsed?.cmd === "string" && truncateLine(parsed.cmd)) ||
+        (typeof parsed?.command === "string" && truncateLine(parsed.command)) ||
         (typeof parsed?.path === "string" && parsed.path) ||
+        (typeof parsed?.file_path === "string" && parsed.file_path) ||
+        (typeof parsed?.filePath === "string" && parsed.filePath) ||
         (typeof parsed?.file === "string" && parsed.file) ||
+        (typeof parsed?.pattern === "string" &&
+            truncateLine(parsed.pattern, 48)) ||
+        (typeof parsed?.query === "string" && truncateLine(parsed.query, 64)) ||
+        (typeof parsed?.url === "string" && truncateLine(parsed.url, 64)) ||
         tool.working_directory ||
         undefined;
 

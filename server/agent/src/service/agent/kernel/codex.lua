@@ -193,6 +193,8 @@ function CodexKernel:drive_protocol(ctx)
     local tools_by_id = {}
     local completed_items = {}
     local text_chunks = {}
+    local reasoning_seen = {}
+    local reasoning_has_summary = {}
     local latest_usage = nil
     local fatal_error = nil
     local turn_status = nil
@@ -250,6 +252,8 @@ function CodexKernel:drive_protocol(ctx)
         }
         if self.model_id ~= "" then params.model = self.model_id end
         if self.reasoning_effort ~= "" then params.effort = self.reasoning_effort end
+        -- OpenAI/Codex 仅支持可选的思考摘要（不吐原始 CoT），请求 "auto" 由服务端按模型能力决定是否返回摘要。
+        params.summary = "auto"
         params.serviceTierForTurn = self.fast_mode and "priority" or "default"
         if require_schema then params.outputSchema = req.output_schema end
         rpc_ids.turn_start = send_rpc("turn/start", params)
@@ -371,10 +375,26 @@ function CodexKernel:drive_protocol(ctx)
                             cb.on_text(tostring(p.itemId or "reply"), delta, "streaming")
                         end
                     end
-                elseif m == "item/reasoning/summaryTextDelta" or m == "item/reasoning/textDelta" then
+                elseif m == "item/reasoning/summaryPartAdded" then
+                    local rid = tostring(p.itemId or "reasoning")
+                    local idx = math.tointeger(p.summaryIndex) or 0
+                    if idx > 0 and reasoning_seen[rid] and type(cb.on_reasoning) == "function" then
+                        cb.on_reasoning(rid, "\n\n", "streaming")
+                    end
+                elseif m == "item/reasoning/summaryTextDelta" then
+                    local rid = tostring(p.itemId or "reasoning")
                     local delta = type(p.delta) == "string" and p.delta or ""
                     if delta ~= "" and type(cb.on_reasoning) == "function" then
-                        cb.on_reasoning(tostring(p.itemId or "reasoning"), delta, "streaming")
+                        reasoning_seen[rid] = true
+                        reasoning_has_summary[rid] = true
+                        cb.on_reasoning(rid, delta, "streaming")
+                    end
+                elseif m == "item/reasoning/textDelta" then
+                    local rid = tostring(p.itemId or "reasoning")
+                    local delta = type(p.delta) == "string" and p.delta or ""
+                    if delta ~= "" and not reasoning_has_summary[rid] and type(cb.on_reasoning) == "function" then
+                        reasoning_seen[rid] = true
+                        cb.on_reasoning(rid, delta, "streaming")
                     end
                 elseif m == "item/started" and type(p.item) == "table" then
                     local record = EventMapper.codex_tool_start(p.item)
@@ -396,7 +416,27 @@ function CodexKernel:drive_protocol(ctx)
                     end
                 elseif m == "item/completed" and type(p.item) == "table" then
                     completed_items[#completed_items + 1] = p.item
-                    if EventMapper.is_codex_tool_item(p.item) then
+                    if p.item.type == "reasoning" and type(cb.on_reasoning) == "function" then
+                        local rid = tostring(p.item.id or "reasoning")
+                        if reasoning_seen[rid] then
+                            cb.on_reasoning(rid, "", "completed")
+                        else
+                            local parts = {}
+                            local src = (type(p.item.summary) == "table" and #p.item.summary > 0) and p.item.summary
+                                or (type(p.item.content) == "table" and p.item.content or nil)
+                            if src then
+                                for _, seg in ipairs(src) do
+                                    if type(seg) == "string" and seg:match("%S") then
+                                        parts[#parts + 1] = seg
+                                    end
+                                end
+                            end
+                            if #parts > 0 then
+                                reasoning_seen[rid] = true
+                                cb.on_reasoning(rid, table.concat(parts, "\n\n"), "completed")
+                            end
+                        end
+                    elseif EventMapper.is_codex_tool_item(p.item) then
                         local prev = p.item.id and tools_by_id[p.item.id] or nil
                         local record, clean_result = EventMapper.codex_tool_complete(p.item, prev)
                         tools_by_id[record.id] = record

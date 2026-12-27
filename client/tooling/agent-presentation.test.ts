@@ -4162,5 +4162,65 @@ describe("agent UI presentation helpers", () => {
         expect(modelHtml).toContain('data-agent-model-fast-badge="true"');
         expect(formatReasoningEffort("ultra")).toBe("超强");
         expect(formatReasoningEffort("persistent")).toBe("持续");
+
+        // Codex exec_command（cmd 与旧历史 command 字段）、file_change 与 web_search 及 Agy 通用参数展示
+        const codexCmd = presentToolCall(
+            makeToolCall({
+                name: "exec_command",
+                arguments: JSON.stringify({
+                    cmd: "echo hello",
+                    cwd: "/workspace",
+                }),
+                working_directory: "/workspace",
+            }),
+        );
+        expect(codexCmd.target).toBe("echo hello");
+        expect(codexCmd.detailCode?.language).toBe("bash");
+
+        const legacyCodexCmd = presentToolCall(
+            makeToolCall({
+                name: "exec_command",
+                arguments: JSON.stringify({ command: "ls -la" }),
+            }),
+        );
+        expect(legacyCodexCmd.target).toBe("ls -la");
+
+        const codexFileChange = presentToolCall(
+            makeToolCall({
+                name: "file_change",
+                arguments: JSON.stringify({
+                    changes: [
+                        {
+                            path: "src/app.ts",
+                            kind: "update",
+                            diff: "@@ -1,1 +1,2 @@\n-old\n+new\n+more\n",
+                        },
+                    ],
+                }),
+                changed_files: ["src/app.ts"],
+            }),
+        );
+        expect(codexFileChange.node).toBe("修改文件");
+        expect(codexFileChange.target).toBe("src/app.ts");
+        expect(codexFileChange.additions).toBe(2);
+        expect(codexFileChange.deletions).toBe(1);
+        expect(codexFileChange.detailCode?.language).toBe("diff");
+
+        const codexSearch = presentToolCall(
+            makeToolCall({
+                name: "web_search",
+                arguments: JSON.stringify({ query: "ACP protocol spec" }),
+            }),
+        );
+        expect(codexSearch.node).toBe("联网搜索");
+        expect(codexSearch.target).toBe("ACP protocol spec");
+
+        const agyFallback = presentToolCall(
+            makeToolCall({
+                name: "read_file_tool",
+                arguments: JSON.stringify({ file_path: "README.md" }),
+            }),
+        );
+        expect(agyFallback.target).toBe("README.md");
     });
 });

@@ -1411,7 +1411,9 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
             h.skynet.fork(function()
                 oa_resume = k_a:run_turn({ text = "继续", mode = "read_only" }, h.Run:new(), {
                     on_tool_start = function(id) seen_tools[#seen_tools + 1] = id end,
-                    on_reasoning = function(_k, d) seen_reasoning[#seen_reasoning + 1] = d end,
+                    on_reasoning = function(_k, d)
+                        if d ~= "" then seen_reasoning[#seen_reasoning + 1] = d end
+                    end,
                 })
             end)
             h.pump()
@@ -1830,5 +1832,143 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
         assert.is_true(o_std.ok)
         assert.are.equal("default", turn_params.serviceTierForTurn)
         assert.are.equal("persistent", turn_params.effort)
+        assert.are.equal("auto", turn_params.summary)
+    end)
+
+    it("Codex 思考摘要分段与空思考零误建块、commandExecution 映射为 cmd，Agy 思考与正文按工具穿插分段", function()
+        -- 1. Codex：summaryPartAdded 分段、completed 折叠、空 reasoning 不建空块、commandExecution 使用 cmd 字段
+        local app_c = h.make_app("u-codex-reasoning-cards", {
+            codex = { authorized = true, auth_mode = "oauth", status = "authorized" },
+        })
+        local codex_reasonings = {}
+        local codex_tools = {}
+        h.set_open_stream(function(_cfg, opts)
+            return h.make_stream_handle(opts, {
+                on_stdin_line = function(handle, line, emit_out)
+                    local msg = cjson.decode(line)
+                    if msg.method == "initialize" then
+                        emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"userAgent":"codex/0.180.0"}}\n')
+                    elseif msg.method == "account/read" then
+                        emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"account":{"type":"chatgpt"}}}\n')
+                    elseif msg.method == "thread/start" then
+                        emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"thread":{"id":"thr-rs"}}}\n')
+                    elseif msg.method == "turn/start" then
+                        emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"turn":{"id":"turn-rs"}}}\n')
+                        -- 多段思考摘要
+                        emit_out(
+                            '{"jsonrpc":"2.0","method":"item/reasoning/summaryPartAdded","params":{"itemId":"rs-1","summaryIndex":0}}\n')
+                        emit_out(
+                            '{"jsonrpc":"2.0","method":"item/reasoning/summaryTextDelta","params":{"itemId":"rs-1","summaryIndex":0,"delta":"第一段摘要"}}\n')
+                        emit_out(
+                            '{"jsonrpc":"2.0","method":"item/reasoning/summaryPartAdded","params":{"itemId":"rs-1","summaryIndex":1}}\n')
+                        emit_out(
+                            '{"jsonrpc":"2.0","method":"item/reasoning/summaryTextDelta","params":{"itemId":"rs-1","summaryIndex":1,"delta":"第二段摘要"}}\n')
+                        emit_out(
+                            '{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"id":"rs-1","type":"reasoning","summary":["第一段摘要","第二段摘要"]}}}\n')
+                        -- 空思考项（无摘要的 GPT 响应不应生成空思考块）
+                        emit_out(
+                            '{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"id":"rs-empty","type":"reasoning","summary":[],"content":[]}}}\n')
+                        -- commandExecution 工具（验证映射为 cmd）
+                        emit_out(
+                            '{"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"cmd-1","type":"commandExecution","command":"echo hi","cwd":"/workspace"}}}\n')
+                        emit_out(
+                            '{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"id":"cmd-1","type":"commandExecution","command":"echo hi","cwd":"/workspace","status":"completed","exitCode":0,"aggregatedOutput":"hi\\n"}}}\n')
+                        emit_out(
+                            '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"turn-rs","status":"completed","error":null,"items":[{"type":"agentMessage","phase":"final_answer","text":"ok"}]}}}\n')
+                        handle:finish(0, true)
+                    end
+                end,
+            })
+        end)
+        local kc = h.CodexKernel:new({
+            app = app_c,
+            binding = h.make_binding("u-codex-reasoning-cards"),
+            model_id = "gpt-6.3-astra",
+            reasoning_effort = "medium",
+        })
+        local oc
+        h.skynet.fork(function()
+            oc = kc:run_turn({ text = "测思考与命令", mode = "read_only" }, h.Run:new(), {
+                on_reasoning = function(id, delta, status)
+                    codex_reasonings[#codex_reasonings + 1] = { id = id, delta = delta, status = status }
+                end,
+                on_tool_start = function(id, rec)
+                    codex_tools[id] = rec
+                end,
+            })
+        end)
+        h.pump()
+        assert.is_true(oc.ok)
+        local combined = ""
+        local saw_rs1_completed = false
+        for _, ev in ipairs(codex_reasonings) do
+            assert.are_not.equal("rs-empty", ev.id, "空 reasoning 项不应创建空思考块")
+            combined = combined .. ev.delta
+            if ev.id == "rs-1" and ev.status == "completed" then saw_rs1_completed = true end
+        end
+        assert.are.equal("第一段摘要\n\n第二段摘要", combined)
+        assert.is_true(saw_rs1_completed)
+        local cmd_args = cjson.decode(codex_tools["cmd-1"].arguments)
+        assert.are.equal("echo hi", cmd_args.cmd)
+
+        -- 2. Agy ACP：thought -> tool -> thought -> reply 穿插时生成独立顺序 key，切出思考时及时收口
+        local app_a = h.make_app("u-agy-seg", {
+            agy = { authorized = true, auth_mode = "oauth", status = "authorized" },
+        })
+        local agy_events = {}
+        h.set_open_stream(function(_cfg, opts)
+            return h.make_stream_handle(opts, {
+                on_stdin_line = function(handle, line, emit_out)
+                    local msg = cjson.decode(line)
+                    if msg.method == "initialize" then
+                        emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"protocolVersion":1}}\n')
+                    elseif msg.method == "session/new" then
+                        emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"sessionId":"s-agy-seg"}}\n')
+                    elseif msg.method == "session/set_config_option" then
+                        emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"configOptions":[]}}\n')
+                    elseif msg.method == "session/prompt" then
+                        emit_out(
+                            '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"text":"思考1"}}}}\n')
+                        emit_out(
+                            '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"read a.txt","status":"completed"}}}\n')
+                        emit_out(
+                            '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"text":"思考2"}}}}\n')
+                        emit_out(
+                            '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"最终回复"}}}}\n')
+                        emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"stopReason":"end_turn"}}\n')
+                        handle:finish(0, true)
+                    end
+                end,
+            })
+        end)
+        local ka = h.AgyKernel:new({
+            app = app_a,
+            binding = h.make_binding("u-agy-seg"),
+            model_id = "gemini-4-neon",
+        })
+        local oa
+        h.skynet.fork(function()
+            oa = ka:run_turn({ text = "分段", mode = "read_only" }, h.Run:new(), {
+                on_reasoning = function(id, delta, status)
+                    agy_events[#agy_events + 1] = "R:" .. id .. ":" .. status .. ":" .. delta
+                end,
+                on_tool_start = function(id)
+                    agy_events[#agy_events + 1] = "T:" .. id
+                end,
+                on_text = function(id, delta)
+                    agy_events[#agy_events + 1] = "M:" .. id .. ":" .. delta
+                end,
+            })
+        end)
+        h.pump()
+        assert.is_true(oa.ok)
+        assert.are.same({
+            "R:agy-thought-1:streaming:思考1",
+            "R:agy-thought-1:completed:",
+            "T:t1",
+            "R:agy-thought-2:streaming:思考2",
+            "R:agy-thought-2:completed:",
+            "M:agy-reply-3:最终回复",
+        }, agy_events)
     end)
 end)
