@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -350,6 +350,7 @@ test("真实 server/start.sh 精确端口渲染：防 18788/28788 串台、支�
                 env: cleanEnv({
                     PATH: `${binDir}:${process.env.PATH}`,
                     DEPLOY_ENV_FILE: envFile,
+                    SKYNET_DEPLOY_LOCK_DIR: path.join(tmpDir, "locks"),
                     SKIP_BUILD: "1",
                     FAKE_EXTERNAL_SECRETS: tc.deployMode === "external-local" ? "1" : "0",
                 }),
@@ -532,4 +533,244 @@ test("非法部署配置（重复键、显式空端口、前导零端口、端�
             fs.rmSync(tmpDir, { recursive: true, force: true });
         }
     }
+});
+
+test("本机项目互斥锁：拒绝同项目重复启动、允许不同项目并行、子进程校验令牌复用且拒绝伪造，setup-ui.sh 拒绝旧 SETUP_UI_PORT", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "skynet-deploy-lock-"));
+    const lockDir = path.join(tmpDir, "locks");
+    try {
+        // 1. setup-ui.sh 明确拒绝已移除的 SETUP_UI_PORT
+        let setupErr = null;
+        try {
+            execFileSync("sh", ["server/setup-ui.sh"], {
+                cwd: REPO_ROOT,
+                env: cleanEnv({ SETUP_UI_PORT: "19999" }),
+                encoding: "utf8",
+                stdio: "pipe",
+            });
+        } catch (e) {
+            setupErr = e;
+        }
+        assert.ok(setupErr);
+        assert.equal(setupErr.status, 2);
+        assert.match(String(setupErr.stderr || ""), /SETUP_UI_PORT 已移除.*WEB_CLIENT_PORT/);
+
+        // 2. 获取项目 A 锁
+        const acqA = execFileSync(
+            "sh",
+            ["server/deploy/deploy-lock.sh", "--acquire", "proj-a", "setup-ui", "proj-a-core", "proj-a-apps", "ctx1", "28788"],
+            {
+                cwd: REPO_ROOT,
+                env: cleanEnv({ SKYNET_DEPLOY_LOCK_DIR: lockDir, SKYNET_DEPLOY_LOCK_OWNER_PID: String(process.pid) }),
+                encoding: "utf8",
+            },
+        );
+        const lockPathA = /LOCK_PATH=(.+)/.exec(acqA)?.[1]?.trim();
+        const lockTokenA = /LOCK_TOKEN=(.+)/.exec(acqA)?.[1]?.trim();
+        assert.ok(lockPathA && lockTokenA);
+
+        // owner.info 不得包含令牌明文，且记录了调用方 PID
+        const ownerInfo = fs.readFileSync(path.join(lockPathA, "owner.info"), "utf8");
+        assert.ok(!ownerInfo.includes(lockTokenA), "owner.info 不得暴露互斥锁令牌");
+        assert.ok(ownerInfo.includes(`PID=${process.pid}`));
+
+        // 3. 同项目再次加锁必须立即失败（不自动抢锁），报错给出核查方法
+        let dupErr = null;
+        try {
+            execFileSync(
+                "sh",
+                ["server/deploy/deploy-lock.sh", "--acquire", "proj-a", "start.sh", "proj-a-core", "proj-a-apps", "ctx1", "28788"],
+                {
+                    cwd: REPO_ROOT,
+                    env: cleanEnv({ SKYNET_DEPLOY_LOCK_DIR: lockDir }),
+                    encoding: "utf8",
+                    stdio: "pipe",
+                },
+            );
+        } catch (e) {
+            dupErr = e;
+        }
+        assert.ok(dupErr, "同项目重复加锁必须失败");
+        assert.match(String(dupErr.stderr || ""), /正在运行.*不会自动抢锁/);
+        assert.ok(!String(dupErr.stderr || "").includes(lockTokenA), "冲突报错不得泄露令牌");
+
+        // 4. 不同项目（proj-b）可并行加锁释放
+        const acqB = execFileSync(
+            "sh",
+            ["server/deploy/deploy-lock.sh", "--acquire", "proj-b", "setup-ui", "proj-b-core", "proj-b-apps", "ctx1", "29788"],
+            {
+                cwd: REPO_ROOT,
+                env: cleanEnv({ SKYNET_DEPLOY_LOCK_DIR: lockDir }),
+                encoding: "utf8",
+            },
+        );
+        const lockPathB = /LOCK_PATH=(.+)/.exec(acqB)?.[1]?.trim();
+        const lockTokenB = /LOCK_TOKEN=(.+)/.exec(acqB)?.[1]?.trim();
+        assert.ok(lockPathB && lockTokenB);
+        execFileSync("sh", ["server/deploy/deploy-lock.sh", "--release", lockPathB, lockTokenB], {
+            cwd: REPO_ROOT,
+            env: cleanEnv({ SKYNET_DEPLOY_LOCK_DIR: lockDir }),
+        });
+        assert.equal(fs.existsSync(lockPathB), false);
+
+        // 5. 伪造令牌或跨项目令牌调用 start.sh 均被拒绝且不触达集群
+        const { binDir, logDir } = createFakeKubectlFixture(tmpDir);
+        const envFile = path.join(tmpDir, "proj-a.env");
+        fs.writeFileSync(envFile, "DEPLOY_MODE=local\nAPP_PROJECT=proj-a\nWEB_CLIENT_PORT=28788\nGATEWAY_PORT=28787\nGITEA_REGISTRY_ENTRY_PORT=28790\n", "utf8");
+        let forgedErr = null;
+        try {
+            execFileSync("sh", ["server/start.sh"], {
+                cwd: REPO_ROOT,
+                env: cleanEnv({
+                    PATH: `${binDir}:${process.env.PATH}`,
+                    DEPLOY_ENV_FILE: envFile,
+                    SKYNET_DEPLOY_LOCK_DIR: lockDir,
+                    SKYNET_DEPLOY_LOCK_TOKEN: "forged-token-000",
+                    SKIP_BUILD: "1",
+                }),
+                encoding: "utf8",
+                stdio: "pipe",
+            });
+        } catch (e) {
+            forgedErr = e;
+        }
+        assert.ok(forgedErr, "伪造锁令牌必须被拒绝");
+        assert.match(String(forgedErr.stderr || ""), /令牌不匹配/);
+        assert.equal(fs.existsSync(path.join(logDir, "apply_count")), false);
+
+        // 6. 合法子进程传入匹配令牌可正常执行 start.sh，且子进程退出后父锁依然保持
+        execFileSync("sh", ["server/start.sh"], {
+            cwd: REPO_ROOT,
+            env: cleanEnv({
+                PATH: `${binDir}:${process.env.PATH}`,
+                DEPLOY_ENV_FILE: envFile,
+                SKYNET_DEPLOY_LOCK_DIR: lockDir,
+                SKYNET_DEPLOY_LOCK_TOKEN: lockTokenA,
+                SKIP_BUILD: "1",
+            }),
+            encoding: "utf8",
+        });
+        assert.equal(fs.existsSync(lockPathA), true, "子进程复用父锁退出时不得释放父锁");
+
+        // 7. 父进程主动释放锁
+        execFileSync("sh", ["server/deploy/deploy-lock.sh", "--release", lockPathA, lockTokenA], {
+            cwd: REPO_ROOT,
+            env: cleanEnv({ SKYNET_DEPLOY_LOCK_DIR: lockDir }),
+        });
+        assert.equal(fs.existsSync(lockPathA), false);
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test("真实 server/start.sh 双阶段父子管道协调：先准备清单再写入、先交接端口再应用 local-entry，管道断连/中止/超时均安全停机", async () => {
+    const runStartWithHandshake = async ({ onSignal, timeoutSec = "15" }) => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "skynet-handshake-"));
+        try {
+            const { binDir, logDir } = createFakeKubectlFixture(tmpDir);
+            const envFile = path.join(tmpDir, ".deploy.env");
+            fs.writeFileSync(
+                envFile,
+                "DEPLOY_MODE=local\nAPP_PROJECT=hs-demo\nGATEWAY_PORT=28787\nWEB_CLIENT_PORT=28788\nGITEA_REGISTRY_ENTRY_PORT=28790\n",
+                "utf8",
+            );
+            const signals = [];
+            const stderrChunks = [];
+            const child = spawn("sh", ["server/start.sh"], {
+                cwd: REPO_ROOT,
+                env: cleanEnv({
+                    PATH: `${binDir}:${process.env.PATH}`,
+                    DEPLOY_ENV_FILE: envFile,
+                    SKYNET_DEPLOY_LOCK_DIR: path.join(tmpDir, "locks"),
+                    SKYNET_WIZARD_HANDSHAKE: "1",
+                    SKYNET_WIZARD_HANDSHAKE_TIMEOUT_SEC: timeoutSec,
+                    SKIP_BUILD: "1",
+                }),
+                stdio: ["ignore", "pipe", "pipe", "pipe", "pipe"],
+            });
+            child.stderr.on("data", (d) => stderrChunks.push(d.toString("utf8")));
+            let sbuf = "";
+            child.stdio[3].on("data", (d) => {
+                sbuf += d.toString("utf8");
+                const lines = sbuf.split("\n");
+                sbuf = lines.pop() ?? "";
+                for (const raw of lines) {
+                    const sig = raw.trim();
+                    if (!sig) continue;
+                    const applyCountNow = fs.existsSync(path.join(logDir, "apply_count"))
+                        ? Number(fs.readFileSync(path.join(logDir, "apply_count"), "utf8").trim())
+                        : 0;
+                    let appliedText = "";
+                    for (let i = 1; i <= applyCountNow; i += 1) {
+                        appliedText += fs.readFileSync(path.join(logDir, `apply_${i}.yaml`), "utf8");
+                    }
+                    signals.push({ sig, applyCountNow, hasLocalEntry: appliedText.includes("name: local-entry") });
+                    onSignal(sig, child, { applyCountNow, appliedText });
+                }
+            });
+            const code = await new Promise((resolve) => child.on("close", resolve));
+            const finalApplyCount = fs.existsSync(path.join(logDir, "apply_count"))
+                ? Number(fs.readFileSync(path.join(logDir, "apply_count"), "utf8").trim())
+                : 0;
+            let finalAppliedText = "";
+            for (let i = 1; i <= finalApplyCount; i += 1) {
+                finalAppliedText += fs.readFileSync(path.join(logDir, `apply_${i}.yaml`), "utf8");
+            }
+            return {
+                code,
+                signals,
+                finalApplyCount,
+                finalHasLocalEntry: finalAppliedText.includes("name: local-entry"),
+                stderr: stderrChunks.join(""),
+            };
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    };
+
+    // 1. 完整两阶段协调成功：READY_FOR_WRITE 前零写入；READY_FOR_HANDOFF 前不含 local-entry；PROCEED_HANDOFF 后才应用 local-entry
+    const okRes = await runStartWithHandshake({
+        onSignal: (sig, child) => {
+            if (sig === "READY_FOR_WRITE") child.stdio[4].write("PROCEED_WRITE\n");
+            if (sig === "READY_FOR_HANDOFF") child.stdio[4].write("PROCEED_HANDOFF\n");
+        },
+    });
+    assert.equal(okRes.code, 0, okRes.stderr);
+    assert.deepEqual(
+        okRes.signals.map((s) => s.sig),
+        ["READY_FOR_WRITE", "READY_FOR_HANDOFF"],
+    );
+    assert.equal(okRes.signals[0].applyCountNow, 0, "READY_FOR_WRITE 信号到达前不得有任何集群 apply 写入");
+    assert.equal(okRes.signals[1].hasLocalEntry, false, "READY_FOR_HANDOFF 信号到达前绝不得提前应用 local-entry");
+    assert.equal(okRes.finalHasLocalEntry, true, "收到 PROCEED_HANDOFF 后应应用 local-entry");
+
+    // 2. 父进程在 READY_FOR_WRITE 时断开管道（EOF）→ 非零中止，零集群写入
+    const eofRes = await runStartWithHandshake({
+        onSignal: (sig, child) => {
+            if (sig === "READY_FOR_WRITE") child.stdio[4].end();
+        },
+    });
+    assert.notEqual(eofRes.code, 0);
+    assert.equal(eofRes.finalApplyCount, 0, "管道断开后绝不得执行集群写入");
+    assert.match(eofRes.stderr, /父进程已断开/);
+
+    // 3. 父进程在 READY_FOR_HANDOFF 时发 ABORT → 非零中止，绝不应用 local-entry
+    const abortRes = await runStartWithHandshake({
+        onSignal: (sig, child) => {
+            if (sig === "READY_FOR_WRITE") child.stdio[4].write("PROCEED_WRITE\n");
+            if (sig === "READY_FOR_HANDOFF") child.stdio[4].write("ABORT\n");
+        },
+    });
+    assert.notEqual(abortRes.code, 0);
+    assert.equal(abortRes.finalHasLocalEntry, false, "交接被中止后绝不得应用 local-entry");
+    assert.match(abortRes.stderr, /中止或信号无效/);
+
+    // 4. 父进程不回复 → 超时非零中止
+    const timeoutRes = await runStartWithHandshake({
+        timeoutSec: "1",
+        onSignal: () => {},
+    });
+    assert.notEqual(timeoutRes.code, 0);
+    assert.equal(timeoutRes.finalApplyCount, 0);
+    assert.match(timeoutRes.stderr, /超时/);
 });

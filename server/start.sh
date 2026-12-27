@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 # 复用共享配置解析器（按纯数据加载 DEPLOY_ENV_FILE、区分来源、规范项目名并统一校验三端口与外网参数）。
 . server/deploy/deploy-env.sh
 skynet_load_deploy_env
+. server/deploy/deploy-lock.sh
 
 deploy_mode="$SKYNET_DEPLOY_MODE"
 project="$SKYNET_PROJECT"
@@ -22,12 +23,88 @@ skip_build="${SKIP_BUILD:-0}"
 agent_push="${AGENT_PUSH_IMAGE:-${push_registry}/${project}-agent:local}"
 agent_ref="${AGENT_REF:-${registry}/${agent_push#${push_registry}/}}"
 overlay_dir="deploy/k8s/overlays/${deploy_mode}"
+wizard_handshake_enabled="${SKYNET_WIZARD_HANDSHAKE:-0}"
+
+skynet_deploy_lock_acquire "$project" "start.sh" "$core_ns" "$apps_ns" "${KUBE_CONTEXT:-}" "$web_port"
+cleanup_start_lock() {
+    _rc=$?
+    trap - EXIT
+    skynet_deploy_lock_release
+    exit "$_rc"
+}
+trap cleanup_start_lock EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# 仅在由安装向导拉起（SKYNET_WIZARD_HANDSHAKE=1）时通过专用父子管道 fd 3 / fd 4 协调阶段；
+# 普通直接运行 ./server/start.sh 不等待任何向导信号。
+wizard_handshake() {
+    [ "$wizard_handshake_enabled" = "1" ] || return 0
+    _signal=$1
+    _expect=$2
+    _timeout_sec="${SKYNET_WIZARD_HANDSHAKE_TIMEOUT_SEC:-${3:-180}}"
+    node -e '
+const fs = require("node:fs");
+const net = require("node:net");
+const [signal, expected, timeoutSecStr] = process.argv.slice(1);
+const timeoutMs = Number(timeoutSecStr) * 1000;
+const timer = setTimeout(() => {
+    process.stderr.write(`等待向导阶段确认超时（信号=${signal}，期望=${expected}，超时=${timeoutSecStr}s）\n`);
+    process.exit(1);
+}, timeoutMs);
+try {
+    fs.writeSync(3, signal + "\n");
+} catch (err) {
+    clearTimeout(timer);
+    process.stderr.write(`向导管道写入失败（信号=${signal}）：${err.message}\n`);
+    process.exit(1);
+}
+const input = new net.Socket({ fd: 4, readable: true, writable: false });
+let buf = "";
+input.on("data", (chunk) => {
+    buf += chunk.toString("utf8");
+    const nl = buf.indexOf("\n");
+    if (nl !== -1) {
+        clearTimeout(timer);
+        const line = buf.slice(0, nl).trim();
+        input.pause();
+        if (line === expected) {
+            process.exit(0);
+        }
+        process.stderr.write(`向导阶段确认中止或信号无效（阶段=${signal}，收到=${line || "空"}，期望=${expected}）\n`);
+        process.exit(1);
+    }
+});
+input.on("end", () => {
+    clearTimeout(timer);
+    const line = buf.trim();
+    if (line === expected) {
+        process.exit(0);
+    }
+    process.stderr.write(`向导父进程已断开，中止后续阶段（阶段=${signal}）\n`);
+    process.exit(1);
+});
+input.on("error", (err) => {
+    clearTimeout(timer);
+    process.stderr.write(`读取向导阶段确认异常（阶段=${signal}）：${err.message}\n`);
+    process.exit(1);
+});
+' "$_signal" "$_expect" "$_timeout_sec"
+}
+
+run_clean_fds() {
+    if [ "$wizard_handshake_enabled" = "1" ]; then
+        "$@" 3>&- 4<&-
+    else
+        "$@"
+    fi
+}
 
 kctl() {
     if [ -n "${KUBE_CONTEXT:-}" ]; then
-        kubectl --context "$KUBE_CONTEXT" "$@"
+        run_clean_fds kubectl --context "$KUBE_CONTEXT" "$@"
     else
-        kubectl "$@"
+        run_clean_fds kubectl "$@"
     fi
 }
 
@@ -56,29 +133,29 @@ MSG
 check_node_pids_limit
 
 if [ "$skip_build" != "1" ]; then
-    make -C server env-images
-    make -C server/platform_sdk ENV_IMAGE_DEP= images
-    make -C server/platform_sdk ENV_IMAGE_DEP= ENV_DEV_DEP= dev-image
-    k8s_tools_image=$(sh server/env/env-images.sh image k8s-tools)
-    sh deploy/docker-build.sh --load --provenance=false -f client/Dockerfile --target app-toolchain \
+    run_clean_fds make -C server env-images
+    run_clean_fds make -C server/platform_sdk ENV_IMAGE_DEP= images
+    run_clean_fds make -C server/platform_sdk ENV_IMAGE_DEP= ENV_DEV_DEP= dev-image
+    k8s_tools_image=$(run_clean_fds sh server/env/env-images.sh image k8s-tools)
+    run_clean_fds sh deploy/docker-build.sh --load --provenance=false -f client/Dockerfile --target app-toolchain \
         -t skynet-client-app-toolchain:local .
-    BUILD_NETWORK=none sh deploy/docker-build.sh --load \
+    BUILD_NETWORK=none run_clean_fds sh deploy/docker-build.sh --load \
         --build-arg "PLATFORM_ENV_K8S_TOOLS_IMAGE=${k8s_tools_image}" \
         -f server/app_center/Dockerfile --target app-center \
         -t "${push_registry}/skynet-platform-app-center:local" .
-    BUILD_NETWORK=none sh deploy/docker-build.sh --load \
+    BUILD_NETWORK=none run_clean_fds sh deploy/docker-build.sh --load \
         --build-arg "PLATFORM_ENV_K8S_TOOLS_IMAGE=${k8s_tools_image}" \
         --build-arg "CLIENT_APP_TOOLCHAIN_IMAGE=skynet-client-app-toolchain:local" \
         -f server/app_builder/Dockerfile --target app-builder \
         -t "${push_registry}/skynet-platform-app-builder:local" .
-    BUILD_NETWORK=none sh deploy/docker-build.sh --load \
+    BUILD_NETWORK=none run_clean_fds sh deploy/docker-build.sh --load \
         --build-arg "PLATFORM_ENV_K8S_TOOLS_IMAGE=${k8s_tools_image}" \
         -f server/sandbox_manager/Dockerfile --target sandbox-manager \
         -t "${push_registry}/skynet-platform-sandbox-manager:local" .
-    BUILD_NETWORK=none sh deploy/docker-build.sh --load \
+    BUILD_NETWORK=none run_clean_fds sh deploy/docker-build.sh --load \
         -f server/gateway/Dockerfile --target gateway \
         -t "${push_registry}/skynet-platform-gateway:local" .
-    sh deploy/docker-build.sh --load -f client/Dockerfile --target web \
+    run_clean_fds sh deploy/docker-build.sh --load -f client/Dockerfile --target web \
         -t "${push_registry}/skynet-platform-web-client:local" .
 
     ws_push="${push_registry}/${project}-agent-workspace:local"
@@ -86,18 +163,18 @@ if [ "$skip_build" != "1" ]; then
     ws_ref="${registry}/${project}-agent-workspace:local"
     br_ref="${registry}/${project}-agent-browser:local"
     sdk_app_push="${push_registry}/skynet-platform-sdk-app:local"
-    docker tag skynet-platform-sdk-app:local "$sdk_app_push"
+    run_clean_fds docker tag skynet-platform-sdk-app:local "$sdk_app_push"
 
-    make -C server/agent \
+    run_clean_fds make -C server/agent \
         AGENT_IMAGE="$agent_push" \
         AGENT_WORKSPACE_IMAGE="$ws_ref" \
         AGENT_BROWSER_IMAGE="$br_ref" \
         build-agent
-    make -C server/agent \
+    run_clean_fds make -C server/agent \
         AGENT_WORKSPACE_IMAGE="$ws_push" \
         CLIENT_APP_TOOLCHAIN_DEP= \
         build-agent-workspace
-    make -C server/agent AGENT_BROWSER_IMAGE="$br_push" build-agent-browser
+    run_clean_fds make -C server/agent AGENT_BROWSER_IMAGE="$br_push" build-agent-browser
 
     for img in \
         "${push_registry}/skynet-platform-sdk-app:local" \
@@ -107,103 +184,15 @@ if [ "$skip_build" != "1" ]; then
         "${push_registry}/skynet-platform-gateway:local" \
         "${push_registry}/skynet-platform-web-client:local" \
         "$ws_push" "$br_push" "$agent_push"; do
-        docker push "$img" >/dev/null
+        run_clean_fds docker push "$img" >/dev/null
     done
 fi
 
 dns_resolver="${DNS_RESOLVER:-$(kctl -n kube-system get svc kube-dns -o jsonpath='{.spec.clusterIP}' 2>/dev/null || echo 10.43.0.10)}"
 
-# 先确保双 Namespace 存在，再按“已存在则不覆盖”初始化随机密钥与基础设施配置 Secret。
-kctl apply -f - <<EOF
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: ${core_ns}
-  labels:
-    skynet.io/project: ${project}
-    skynet.io/plane: core
----
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: ${apps_ns}
-  labels:
-    skynet.io/project: ${project}
-    skynet.io/plane: apps
-    pod-security.kubernetes.io/enforce: baseline
-EOF
-
-if ! kctl -n "$core_ns" get secret skynet-cluster-key >/dev/null 2>&1; then
-    cluster_key=$(openssl rand -hex 32)
-    kctl -n "$core_ns" create secret generic skynet-cluster-key \
-        --from-literal="gateway.key=${cluster_key}" >/dev/null
-fi
-
-if [ "$deploy_mode" = "local" ]; then
-    mongo_sec_exists=$(kctl -n "$core_ns" get secret skynet-mongo-config --ignore-not-found -o name)
-    if [ -z "$mongo_sec_exists" ]; then
-        existing_mongo_pvc=$(kctl -n "$core_ns" get pvc -l skynet.io/component=mongodb --ignore-not-found -o name)
-        if [ -n "$existing_mongo_pvc" ]; then
-            echo "检测到 ${core_ns} 已存在内置 MongoDB 数据卷（${existing_mongo_pvc}）但缺少 skynet-mongo-config Secret；为避免随机生成不匹配的新密码导致连库失败，已中止启动。请恢复原 skynet-mongo-config Secret，或确认清理旧数据卷后再重新初始化。" >&2
-            exit 1
-        fi
-        mongo_pass=$(openssl rand -hex 32)
-        kctl -n "$core_ns" create secret generic skynet-mongo-config \
-            --from-literal="host=mongodb.${core_ns}.svc" \
-            --from-literal="port=27017" \
-            --from-literal="username=root" \
-            --from-literal="authdb=admin" \
-            --from-literal="name=skynet_agent" \
-            --from-literal="password=${mongo_pass}" >/dev/null
-    fi
-    gitea_sec_exists=$(kctl -n "$core_ns" get secret skynet-gitea-admin --ignore-not-found -o name)
-    if [ -z "$gitea_sec_exists" ]; then
-        gitea_pass=$(openssl rand -hex 32)
-        kctl -n "$core_ns" create secret generic skynet-gitea-admin \
-            --from-literal="url=http://gitea.${core_ns}.svc:3000" \
-            --from-literal="org=skynet-apps" \
-            --from-literal="registry_host=gitea.${core_ns}.svc:3000" \
-            --from-literal="insecure=1" \
-            --from-literal="username=skynet-admin" \
-            --from-literal="password=${gitea_pass}" >/dev/null
-    fi
-else
-    if ! kctl -n "$core_ns" get secret skynet-mongo-config >/dev/null 2>&1; then
-        echo "external-local 模式缺少 ${core_ns}/skynet-mongo-config Secret，请先运行 ./server/setup-ui.sh 或手动创建" >&2
-        exit 1
-    fi
-    if ! kctl -n "$core_ns" get secret skynet-gitea-admin >/dev/null 2>&1; then
-        echo "external-local 模式缺少 ${core_ns}/skynet-gitea-admin Secret，请先运行 ./server/setup-ui.sh 或手动创建" >&2
-        exit 1
-    fi
-fi
-
-# 从 local 切换至 external-local 时，有序停掉并删除旧内置 MongoDB/Gitea 工作负载（默认保留旧 PVC 不误删数据）。
-cleanup_builtin_workloads() {
-    for sts in gitea mongodb; do
-        if kctl -n "$core_ns" get "statefulset/${sts}" >/dev/null 2>&1; then
-            kctl -n "$core_ns" scale "statefulset/${sts}" --replicas=0 >/dev/null 2>&1 || true
-            kctl -n "$core_ns" wait --for=delete "pod/${sts}-0" --timeout=60s >/dev/null 2>&1 || true
-        fi
-    done
-    kctl -n "$core_ns" delete --ignore-not-found \
-        statefulset/gitea service/gitea networkpolicy/gitea-ingress \
-        statefulset/mongodb service/mongodb networkpolicy/mongodb-ingress >/dev/null 2>&1 || true
-    leftover_pvcs=$(kctl -n "$core_ns" get pvc -l 'skynet.io/component in (mongodb,gitea)' -o name 2>/dev/null || true)
-    if [ -n "$leftover_pvcs" ]; then
-        echo "提示：已切换至 external-local 并清理旧内置工作负载；保留以下原有 PVC（确认不再需要后可手动删除）：" >&2
-        printf '%s\n' "$leftover_pvcs" >&2
-    fi
-}
-
-if [ "$deploy_mode" = "external-local" ]; then
-    cleanup_builtin_workloads
-fi
-
-# 一次性精确映射 Kustomize 渲染清单：按资源（kind/name）与具体字段上下文单次替换，
-# 绝不对已写入结果执行二次全局数字替换（三默认端口互换或 PUBLIC_ORIGIN 含端口号/项目名均不串台），
-# 渲染结束时核对全部必需字段命中计数，任一缺失立即在写入集群前中止。
-raw_kustomize=$(kubectl kustomize "$overlay_dir")
+# 在任何持久写入集群之前完成 Kustomize 清单离线渲染、精确端口映射与必需字段校验，
+# 确保清单渲染或镜像构建失败时不会提前改动集群 Secret 或部署文件。
+raw_kustomize=$(run_clean_fds kubectl kustomize "$overlay_dir")
 rendered=$(printf '%s\n' "$raw_kustomize" | awk \
     -v registry="$registry" \
     -v core_ns="$core_ns" \
@@ -453,7 +442,141 @@ END {
     }
 }')
 
-printf '%s\n' "$rendered" | kctl apply -f - >/dev/null
+# 阶段信号 1：镜像构建、推送与清单渲染全部就绪，向导在收到此信号后完成最终复核并写入 Secret 与部署文件。
+wizard_handshake "READY_FOR_WRITE" "PROCEED_WRITE" 180
+
+# 先确保双 Namespace 存在，再按“已存在则不覆盖”初始化随机密钥与基础设施配置 Secret。
+kctl apply -f - <<EOF
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ${core_ns}
+  labels:
+    skynet.io/project: ${project}
+    skynet.io/plane: core
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ${apps_ns}
+  labels:
+    skynet.io/project: ${project}
+    skynet.io/plane: apps
+    pod-security.kubernetes.io/enforce: baseline
+EOF
+
+if ! kctl -n "$core_ns" get secret skynet-cluster-key >/dev/null 2>&1; then
+    cluster_key=$(run_clean_fds openssl rand -hex 32)
+    kctl -n "$core_ns" create secret generic skynet-cluster-key \
+        --from-literal="gateway.key=${cluster_key}" >/dev/null
+fi
+
+if [ "$deploy_mode" = "local" ]; then
+    mongo_sec_exists=$(kctl -n "$core_ns" get secret skynet-mongo-config --ignore-not-found -o name)
+    if [ -z "$mongo_sec_exists" ]; then
+        existing_mongo_pvc=$(kctl -n "$core_ns" get pvc -l skynet.io/component=mongodb --ignore-not-found -o name)
+        if [ -n "$existing_mongo_pvc" ]; then
+            echo "检测到 ${core_ns} 已存在内置 MongoDB 数据卷（${existing_mongo_pvc}）但缺少 skynet-mongo-config Secret；为避免随机生成不匹配的新密码导致连库失败，已中止启动。请恢复原 skynet-mongo-config Secret，或确认清理旧数据卷后再重新初始化。" >&2
+            exit 1
+        fi
+        mongo_pass=$(run_clean_fds openssl rand -hex 32)
+        kctl -n "$core_ns" create secret generic skynet-mongo-config \
+            --from-literal="host=mongodb.${core_ns}.svc" \
+            --from-literal="port=27017" \
+            --from-literal="username=root" \
+            --from-literal="authdb=admin" \
+            --from-literal="name=skynet_agent" \
+            --from-literal="password=${mongo_pass}" >/dev/null
+    fi
+    gitea_sec_exists=$(kctl -n "$core_ns" get secret skynet-gitea-admin --ignore-not-found -o name)
+    if [ -z "$gitea_sec_exists" ]; then
+        gitea_pass=$(run_clean_fds openssl rand -hex 32)
+        kctl -n "$core_ns" create secret generic skynet-gitea-admin \
+            --from-literal="url=http://gitea.${core_ns}.svc:3000" \
+            --from-literal="org=skynet-apps" \
+            --from-literal="registry_host=gitea.${core_ns}.svc:3000" \
+            --from-literal="insecure=1" \
+            --from-literal="username=skynet-admin" \
+            --from-literal="password=${gitea_pass}" >/dev/null
+    fi
+else
+    if ! kctl -n "$core_ns" get secret skynet-mongo-config >/dev/null 2>&1; then
+        echo "external-local 模式缺少 ${core_ns}/skynet-mongo-config Secret，请先运行 ./server/setup-ui.sh 或手动创建" >&2
+        exit 1
+    fi
+    if ! kctl -n "$core_ns" get secret skynet-gitea-admin >/dev/null 2>&1; then
+        echo "external-local 模式缺少 ${core_ns}/skynet-gitea-admin Secret，请先运行 ./server/setup-ui.sh 或手动创建" >&2
+        exit 1
+    fi
+fi
+
+# 从 local 切换至 external-local 时，有序停掉并删除旧内置 MongoDB/Gitea 工作负载（默认保留旧 PVC 不误删数据）。
+cleanup_builtin_workloads() {
+    for sts in gitea mongodb; do
+        if kctl -n "$core_ns" get "statefulset/${sts}" >/dev/null 2>&1; then
+            kctl -n "$core_ns" scale "statefulset/${sts}" --replicas=0 >/dev/null 2>&1 || true
+            kctl -n "$core_ns" wait --for=delete "pod/${sts}-0" --timeout=60s >/dev/null 2>&1 || true
+        fi
+    done
+    kctl -n "$core_ns" delete --ignore-not-found \
+        statefulset/gitea service/gitea networkpolicy/gitea-ingress \
+        statefulset/mongodb service/mongodb networkpolicy/mongodb-ingress >/dev/null 2>&1 || true
+    leftover_pvcs=$(kctl -n "$core_ns" get pvc -l 'skynet.io/component in (mongodb,gitea)' -o name 2>/dev/null || true)
+    if [ -n "$leftover_pvcs" ]; then
+        echo "提示：已切换至 external-local 并清理旧内置工作负载；保留以下原有 PVC（确认不再需要后可手动删除）：" >&2
+        printf '%s\n' "$leftover_pvcs" >&2
+    fi
+}
+
+if [ "$deploy_mode" = "external-local" ]; then
+    cleanup_builtin_workloads
+fi
+
+# 向导模式下将 local-entry 拆分到端口交接之后再首次应用，确保交接发生在包含 local-entry 的清单应用之前；
+# 普通直接运行 ./server/start.sh 保持整份清单一次应用。
+if [ "$wizard_handshake_enabled" = "1" ]; then
+    rendered_core=$(printf '%s\n' "$rendered" | awk '
+    function flush_doc(    i) {
+        if (doc_n == 0) return
+        is_entry = (kind == "Deployment" && name == "local-entry") || (kind == "ConfigMap" && name == "local-entry-nginx")
+        if (!is_entry) {
+            if (emitted++) print "---"
+            for (i = 1; i <= doc_n; i++) print doc_lines[i]
+        }
+        doc_n = 0; kind = ""; name = ""; in_meta = 0
+    }
+    /^---$/ { flush_doc(); next }
+    {
+        doc_lines[++doc_n] = $0
+        if ($0 ~ /^kind: /) { kind = substr($0, 7); in_meta = 0 }
+        else if ($0 == "metadata:") { in_meta = 1 }
+        else if (in_meta && $0 ~ /^  name: /) { name = substr($0, 9) }
+        else if (in_meta && $0 ~ /^[^ ]/) { in_meta = 0 }
+    }
+    END { flush_doc() }')
+    rendered_entry=$(printf '%s\n' "$rendered" | awk '
+    function flush_doc(    i) {
+        if (doc_n == 0) return
+        is_entry = (kind == "Deployment" && name == "local-entry") || (kind == "ConfigMap" && name == "local-entry-nginx")
+        if (is_entry) {
+            if (emitted++) print "---"
+            for (i = 1; i <= doc_n; i++) print doc_lines[i]
+        }
+        doc_n = 0; kind = ""; name = ""; in_meta = 0
+    }
+    /^---$/ { flush_doc(); next }
+    {
+        doc_lines[++doc_n] = $0
+        if ($0 ~ /^kind: /) { kind = substr($0, 7); in_meta = 0 }
+        else if ($0 == "metadata:") { in_meta = 1 }
+        else if (in_meta && $0 ~ /^  name: /) { name = substr($0, 9) }
+        else if (in_meta && $0 ~ /^[^ ]/) { in_meta = 0 }
+    }
+    END { flush_doc() }')
+    printf '%s\n' "$rendered_core" | kctl apply -f - >/dev/null
+else
+    printf '%s\n' "$rendered" | kctl apply -f - >/dev/null
+fi
 
 # 外部模式为 app-builder 补充仅指向外部 Gitea CIDR 与端口的附加 Egress NetworkPolicy；内置模式清理该附加策略。
 sync_app_builder_external_egress() {
@@ -618,6 +741,14 @@ fi
 if ! kctl -n "$core_ns" rollout status deployment/web-client --timeout=120s >/dev/null; then
     echo "Web 客户端启动失败；Gateway 已运行，可用 kubectl -n ${core_ns} logs deploy/web-client 排查" >&2
     exit 1
+fi
+
+# 阶段信号 2：所有非入口工作负载就绪，即将首次应用并拉起包含 local-entry 的清单；
+# 向导在此信号后关闭监听套接字（保留进度响应与项目互斥）再回复 PROCEED_HANDOFF。
+wizard_handshake "READY_FOR_HANDOFF" "PROCEED_HANDOFF" 60
+if [ "$wizard_handshake_enabled" = "1" ]; then
+    printf '%s\n' "$rendered_entry" | kctl apply -f - >/dev/null
+    entry_cm_rv=$(kctl -n "$core_ns" get configmap local-entry-nginx -o jsonpath='{.metadata.resourceVersion}' 2>/dev/null || true)
 fi
 if [ -n "$entry_cm_rv" ]; then
     kctl -n "$core_ns" patch deployment/local-entry --type=merge \

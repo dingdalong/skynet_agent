@@ -26,7 +26,9 @@ make install
 
 ### 3. 启动服务端
 
-推荐使用宿主机一次性本地网页向导 `./server/setup-ui.sh`（仅监听 `127.0.0.1`）选择全套内置模式（`local`）或外部依赖模式（`external-local`）并完成引导部署；也可直接运行 `./server/start.sh` 以默认内置模式启动。首次部署时会在 `<project>-core` Namespace 中按“已存在不覆盖”原则自动生成 `skynet-cluster-key`、`skynet-mongo-config` 与 `skynet-gitea-admin` Secret，由 App Center、Gateway、App Builder 与内置 MongoDB/Gitea 统一只读挂载读取，无需手动配置密码环境变量。`Agent` 已通过 `APP_CENTER_PLATFORM_APPS` 声明为平台应用，启动时由 App Center 自动登记并批准上线。
+推荐使用宿主机一次性本地网页向导 `./server/setup-ui.sh`（直接监听本机 Web 入口端口 `127.0.0.1:18788`，如需自定义可用 `WEB_CLIENT_PORT=19088 ./server/setup-ui.sh`）选择全套内置模式（`local`）或外部依赖模式（`external-local`）并完成引导部署；也可直接运行 `./server/start.sh` 以默认内置模式启动。首次部署时会在 `<project>-core` Namespace 中按“已存在不覆盖”原则自动生成 `skynet-cluster-key`、`skynet-mongo-config` 与 `skynet-gitea-admin` Secret，由 App Center、Gateway、App Builder 与内置 MongoDB/Gitea 统一只读挂载读取，无需手动配置密码环境变量。`Agent` 已通过 `APP_CENTER_PLATFORM_APPS` 声明为平台应用，启动时由 App Center 自动登记并批准上线。
+
+- **本机安装与同端口交接**：运行 `./server/setup-ui.sh` 后，在浏览器打开终端输出的精确本机 IPv4 启动链接（`http://127.0.0.1:<端口>/#<启动凭据>`）。部署就绪后向导自动移交端口并跳转至 `http://localhost:<端口>/`；若目标项目的正式入口已在运行，终端会先核对并要求明确确认后才暂停入口进入维护（写入前可点击「取消安装并恢复入口」或按 Ctrl+C 安全恢复）。
 
 ```bash
 ./server/setup-ui.sh   # 推荐：本地网页向导选择内置或外部依赖模式并部署
@@ -43,7 +45,7 @@ make dev
 ```
 
 - **打开方式**：macOS 会自动打开原生应用（默认本机地址 `127.0.0.1:18787`，远程直接填域名或 `https://` 地址）；Web 端统一访问 `http://localhost:18788/`（输入 `http://127.0.0.1:18788/` 会 302 跳转至同端口 `localhost`，无需填写服务器地址）。
-- **注册首个管理员**：运行 `kubectl -n skynet-agent-core logs deploy/gateway` 获取「首次超管注册 key」，在客户端完成注册。
+- **注册首个管理员**：首次安装完成时向导终端会自动打印对应集群上下文与核心命名空间的取 key 命令（默认 `kubectl -n skynet-agent-core logs deploy/gateway`），在日志中查看本次启动的「首次超管注册 key」并在客户端完成注册；已初始化的环境不重复提示。
 - **配置模型并开始使用**：Agent 启动后已自动处于「运行中」，在「Agent 设置 → 模型服务」填写服务地址、API Key 和模型清单。其他用户点击「刷新模型」即可开始对话，或由 Agent 协助开发、测试并提交上架新的独立业务应用。
 
 ### 5. 日常服务管理

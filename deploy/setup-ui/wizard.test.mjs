@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -22,19 +25,131 @@ import {
     testExternalGitea,
     validateSetupInput,
 } from "./wizard-core.mjs";
-import { createK8sAdapter, createWizardServer } from "./server.mjs";
+import {
+    checkIpv6LoopbackConflict,
+    createK8sAdapter,
+    createWizardServer,
+    probeFormalWebOnce,
+    readExpectedHostVersion,
+    runSetupWizardCli,
+    verifyFormalWebReady,
+} from "./server.mjs";
 
-function makeMockStartChild({ code = 0, delayMs = 10, lines = ["mock start ok"] } = {}) {
+function makeMockStartChild({
+    code = 0,
+    delayMs = 5,
+    lines = ["mock start ok"],
+    failBeforeWrite = false,
+    failAfterWrite = false,
+    onPrepare = null,
+    onProceedHandoff = null,
+} = {}) {
     const child = new EventEmitter();
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
-    setTimeout(() => {
+    const signalOutFromChild = new PassThrough();
+    const signalInToChild = new PassThrough();
+    child.stdio = [null, child.stdout, child.stderr, signalOutFromChild, signalInToChild];
+    child.exitCode = null;
+    child.signalCode = null;
+    child.kill = (sig = "SIGTERM") => {
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        child.signalCode = sig;
+        child.stdout.end();
+        child.stderr.end();
+        signalOutFromChild.end();
+        child.emit("close", null, sig);
+    };
+
+    const finish = (rc) => {
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        child.exitCode = rc;
         for (const l of lines) child.stdout.write(`${l}\n`);
         child.stdout.end();
         child.stderr.end();
-        child.emit("close", code);
-    }, delayMs);
+        signalOutFromChild.end();
+        child.emit("close", rc, null);
+    };
+
+    let stage = 0;
+    let buf = "";
+    signalInToChild.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        const parts = buf.split("\n");
+        buf = parts.pop() ?? "";
+        for (const raw of parts) {
+            const cmd = raw.trim();
+            if (!cmd) continue;
+            if (cmd === "ABORT") {
+                finish(1);
+                return;
+            }
+            if (stage === 1 && cmd === "PROCEED_WRITE") {
+                if (failAfterWrite) {
+                    setTimeout(() => finish(1), delayMs);
+                    return;
+                }
+                stage = 2;
+                setTimeout(() => {
+                    if (child.exitCode !== null || child.signalCode !== null) return;
+                    signalOutFromChild.write("READY_FOR_HANDOFF\n");
+                }, delayMs);
+            } else if (stage === 2 && cmd === "PROCEED_HANDOFF") {
+                stage = 3;
+                Promise.resolve(onProceedHandoff ? onProceedHandoff() : null)
+                    .then(() => setTimeout(() => finish(code), delayMs))
+                    .catch(() => setTimeout(() => finish(1), delayMs));
+            }
+        }
+    });
+    signalInToChild.on("end", () => {
+        if (stage < 3) finish(1);
+    });
+
+    Promise.resolve(onPrepare ? onPrepare() : null).then(() => {
+        setTimeout(() => {
+            if (child.exitCode !== null || child.signalCode !== null) return;
+            if (failBeforeWrite) {
+                child.stderr.write("mock docker build failed\n");
+                finish(1);
+                return;
+            }
+            stage = 1;
+            signalOutFromChild.write("READY_FOR_WRITE\n");
+        }, delayMs);
+    });
+
     return child;
+}
+
+async function allocateFreeIpv4Port() {
+    const srv = net.createServer();
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const port = srv.address().port;
+    await new Promise((r) => srv.close(r));
+    return port;
+}
+
+function rawLoopbackRequest({ port, method = "GET", reqPath = "/", headers = {}, body = null }) {
+    return new Promise((resolve, reject) => {
+        const req = http.request(
+            { host: "127.0.0.1", family: 4, port, method, path: reqPath, headers },
+            (res) => {
+                const chunks = [];
+                res.on("data", (c) => chunks.push(c));
+                res.on("end", () =>
+                    resolve({
+                        status: res.statusCode,
+                        headers: res.headers,
+                        body: Buffer.concat(chunks).toString("utf8"),
+                    }),
+                );
+            },
+        );
+        req.on("error", reject);
+        if (body !== null) req.end(body);
+        else req.end();
+    });
 }
 
 test("normalizeIpv4CidrList 自动将单 IP 转为 /32 并拒绝非法网段", () => {
@@ -316,7 +431,7 @@ test("testExternalGitea 与 checkK3sRegistryMirror 校验完整能力", async ()
     assert.ok(mirrorMissing.snippet.includes("127.0.0.1:18790"));
 });
 
-test("Wizard HTTP Server 强校验 127.0.0.1 Host 与一次性 CSRF Token", async () => {
+test("Wizard HTTP Server 强校验精确 127.0.0.1 Host/Origin、GET/POST 启动令牌、拒绝代理转发头且首页不嵌令牌", async () => {
     const fakeAdapter = {
         envFilePath: "/tmp/skynet-setup-test.env",
         resolveProject: async () => ({
@@ -346,34 +461,147 @@ test("Wizard HTTP Server 强校验 127.0.0.1 Host 与一次性 CSRF Token", asyn
             snippet: "mirrors:",
         }),
     };
-    const { server, token } = createWizardServer({ adapter: fakeAdapter });
+    const { server, token } = createWizardServer({
+        adapter: fakeAdapter,
+        probePort: async () => ({ free: true }),
+    });
     await new Promise((r) => server.listen(0, "127.0.0.1", r));
     const port = server.address().port;
     try {
-        const htmlRes = await fetch(`http://127.0.0.1:${port}/`);
+        // 1. 精确 127.0.0.1:<port> 打开首页返回 200，且首页绝不内嵌令牌
+        const htmlRes = await rawLoopbackRequest({
+            port,
+            reqPath: "/",
+            headers: { Host: `127.0.0.1:${port}` },
+        });
         assert.equal(htmlRes.status, 200);
-        const html = await htmlRes.text();
-        assert.ok(html.includes(token));
+        assert.equal(htmlRes.headers["cache-control"], "no-store");
+        assert.equal(htmlRes.headers["referrer-policy"], "no-referrer");
+        assert.ok(!htmlRes.body.includes(token), "首页 HTML 绝不得内嵌启动令牌");
 
-        // 缺少 CSRF Token 的 POST 必须被 403 拒绝
-        const noCsrf = await fetch(`http://127.0.0.1:${port}/api/check-apply`, {
+        // 2. 使用 localhost:<port> 或伪造端口访问首页返回 403 启动指引（不含令牌）
+        const localhostRoot = await rawLoopbackRequest({
+            port,
+            reqPath: "/",
+            headers: { Host: `localhost:${port}` },
+        });
+        assert.equal(localhostRoot.status, 403);
+        assert.ok(!localhostRoot.body.includes(token));
+
+        // 3. 携带任意代理转发头访问首页或 API 一律 403（反代误指向向导无法读状态或提交）
+        for (const proxyHeader of [
+            { "X-Forwarded-For": "203.0.113.1" },
+            { "X-Forwarded-Proto": "https" },
+            { "X-Forwarded-Host": "skynet.example.com" },
+            { Forwarded: "for=203.0.113.1;proto=https" },
+            { "CF-Connecting-IP": "203.0.113.1" },
+        ]) {
+            const pRoot = await rawLoopbackRequest({
+                port,
+                reqPath: "/",
+                headers: { Host: `127.0.0.1:${port}`, ...proxyHeader },
+            });
+            assert.equal(pRoot.status, 403);
+            const pApi = await rawLoopbackRequest({
+                port,
+                reqPath: "/api/status",
+                headers: { Host: `127.0.0.1:${port}`, "X-Setup-Token": token, ...proxyHeader },
+            });
+            assert.equal(pApi.status, 403);
+        }
+
+        // 4. GET /api/status 缺失令牌、错误令牌或 Host 为 localhost 均返回 403
+        const noTokStatus = await rawLoopbackRequest({
+            port,
+            reqPath: "/api/status",
+            headers: { Host: `127.0.0.1:${port}` },
+        });
+        assert.equal(noTokStatus.status, 403);
+
+        const wrongTokStatus = await rawLoopbackRequest({
+            port,
+            reqPath: "/api/status",
+            headers: { Host: `127.0.0.1:${port}`, "X-Setup-Token": "0".repeat(token.length) },
+        });
+        assert.equal(wrongTokStatus.status, 403);
+
+        const localhostApi = await rawLoopbackRequest({
+            port,
+            reqPath: "/api/status",
+            headers: { Host: `localhost:${port}`, "X-Setup-Token": token },
+        });
+        assert.equal(localhostApi.status, 403);
+
+        // 5. POST 缺失令牌、非精确 Origin 或 cross-site 均 403
+        const noCsrf = await rawLoopbackRequest({
+            port,
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            reqPath: "/api/check-apply",
+            headers: { Host: `127.0.0.1:${port}`, "Content-Type": "application/json" },
             body: JSON.stringify({ deployMode: "local" }),
         });
         assert.equal(noCsrf.status, 403);
 
-        // 携带正确 CSRF Token 的 POST 放行
-        const okCheck = await fetch(`http://127.0.0.1:${port}/api/check-apply`, {
+        const badOrigin = await rawLoopbackRequest({
+            port,
             method: "POST",
+            reqPath: "/api/check-apply",
             headers: {
-                "Content-Type": "application/json",
+                Host: `127.0.0.1:${port}`,
+                Origin: `http://localhost:${port}`,
                 "X-Setup-Token": token,
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ deployMode: "local" }),
+        });
+        assert.equal(badOrigin.status, 403);
+
+        const crossSite = await rawLoopbackRequest({
+            port,
+            method: "POST",
+            reqPath: "/api/check-apply",
+            headers: {
+                Host: `127.0.0.1:${port}`,
+                "Sec-Fetch-Site": "cross-site",
+                "X-Setup-Token": token,
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ deployMode: "local" }),
+        });
+        assert.equal(crossSite.status, 403);
+
+        // 6. 已移除旧接口 /api/test-local-pull 与 /api/shutdown 返回 404
+        for (const removed of ["/api/test-local-pull", "/api/shutdown"]) {
+            const rmRes = await rawLoopbackRequest({
+                port,
+                method: "POST",
+                reqPath: removed,
+                headers: {
+                    Host: `127.0.0.1:${port}`,
+                    Origin: `http://127.0.0.1:${port}`,
+                    "X-Setup-Token": token,
+                    "Content-Type": "application/json",
+                },
+                body: "{}",
+            });
+            assert.equal(rmRes.status, 404, `${removed} 必须已移除`);
+        }
+
+        // 7. 精确 127.0.0.1:<port> + 正确令牌 + 正确 Origin 放行
+        const okCheck = await rawLoopbackRequest({
+            port,
+            method: "POST",
+            reqPath: "/api/check-apply",
+            headers: {
+                Host: `127.0.0.1:${port}`,
+                Origin: `http://127.0.0.1:${port}`,
+                "X-Setup-Token": token,
+                "Content-Type": "application/json",
             },
             body: JSON.stringify({ deployMode: "local" }),
         });
         assert.equal(okCheck.status, 200);
-        const body = await okCheck.json();
+        const body = JSON.parse(okCheck.body);
         assert.equal(body.guard.allowed, true);
     } finally {
         await new Promise((r) => server.close(r));
@@ -522,93 +750,103 @@ test("模式切换 local → external-local → local 备份并完整恢复内�
         spawnStartScript: () => makeMockStartChild({ code: 0 }),
     };
 
-    const { server, token } = createWizardServer({
-        adapter: fakeAdapter,
-        testGitea: async () => ({ ok: true, message: "ok" }),
-    });
-    await new Promise((r) => server.listen(0, "127.0.0.1", r));
-    const port = server.address().port;
-    const postJson = async (p, payload) => {
-        const res = await fetch(`http://127.0.0.1:${port}${p}`, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                "X-Setup-Token": token,
-            },
-            body: JSON.stringify(payload),
+    const runOneSwitch = async (payload) => {
+        const { server, token } = createWizardServer({
+            adapter: fakeAdapter,
+            testGitea: async () => ({ ok: true, message: "ok" }),
+            probePort: async () => ({ free: true }),
+            waitPortFree: async () => ({ free: true }),
+            verifyFormalWeb: async () => ({
+                ok: true,
+                hostVersion: { version: "0.21.3", build: "test" },
+                authStatus: "setup_required",
+                ipv6: { conflict: false, checked: true },
+            }),
         });
-        return { status: res.status, data: await res.json() };
-    };
-    const postApply = async (payload) => {
-        if (payload.deployMode === "external-local") {
-            assert.equal((await postJson("/api/test-mongo", { mongo: payload.mongo })).data.ok, true);
-            assert.equal((await postJson("/api/test-gitea", { gitea: payload.gitea })).data.ok, true);
+        await new Promise((r) => server.listen(0, "127.0.0.1", r));
+        const port = server.address().port;
+        const postJson = async (p, data) => {
+            const res = await fetch(`http://127.0.0.1:${port}${p}`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-Setup-Token": token,
+                },
+                body: JSON.stringify(data),
+            });
+            return { status: res.status, data: await res.json() };
+        };
+        try {
+            if (payload.deployMode === "external-local") {
+                assert.equal((await postJson("/api/test-mongo", { mongo: payload.mongo })).data.ok, true);
+                assert.equal((await postJson("/api/test-gitea", { gitea: payload.gitea })).data.ok, true);
+            }
+            const preview = await postJson("/api/check-apply", payload);
+            assert.equal(preview.status, 200);
+            const res = await fetch(`http://127.0.0.1:${port}/api/apply`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-Setup-Token": token,
+                },
+                body: JSON.stringify({ ...payload, reviewToken: preview.data.reviewToken }),
+            });
+            assert.equal(res.status, 200);
+            const lines = (await res.text()).trim().split("\n").map((l) => JSON.parse(l));
+            assert.equal(lines.at(-1)?.ok, true);
+        } finally {
+            try {
+                await new Promise((r) => server.close(r));
+            } catch {}
         }
-        const preview = await postJson("/api/check-apply", payload);
-        assert.equal(preview.status, 200);
-        const res = await fetch(`http://127.0.0.1:${port}/api/apply`, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                "X-Setup-Token": token,
-            },
-            body: JSON.stringify({ ...payload, reviewToken: preview.data.reviewToken }),
-        });
-        assert.equal(res.status, 200);
-        const lines = (await res.text()).trim().split("\n").map((l) => JSON.parse(l));
-        assert.equal(lines.at(-1)?.ok, true);
     };
-    try {
-        // 1. local → external-local：自动备份原内置随机密码并写入外部 Secret
-        await postApply({
-            deployMode: "external-local",
-            mongo: {
-                host: "10.0.0.10",
-                port: 27017,
-                authdb: "admin",
-                name: "skynet_agent",
-                username: "extroot",
-                password: "ext-mongo-password",
-                egressCidrs: "10.0.0.10",
-            },
-            gitea: {
-                url: "https://git.corp.example:3000",
-                org: "skynet-apps",
-                registryHost: "git.corp.example:3000",
-                username: "extadmin",
-                password: "ext-gitea-password",
-                egressCidrs: "10.0.0.20",
-            },
-        });
-        assert.equal(secrets["skynet-mongo-config"].host, "10.0.0.10");
-        assert.equal(
-            secrets["skynet-mongo-config-builtin-backup"].password,
-            "builtin-mongo-random-pass",
-        );
-        assert.equal(
-            secrets["skynet-gitea-admin-builtin-backup"].password,
-            "builtin-gitea-random-pass",
-        );
+    // 1. local → external-local：自动备份原内置随机密码并写入外部 Secret
+    await runOneSwitch({
+        deployMode: "external-local",
+        mongo: {
+            host: "10.0.0.10",
+            port: 27017,
+            authdb: "admin",
+            name: "skynet_agent",
+            username: "extroot",
+            password: "ext-mongo-password",
+            egressCidrs: "10.0.0.10",
+        },
+        gitea: {
+            url: "https://git.corp.example:3000",
+            org: "skynet-apps",
+            registryHost: "git.corp.example:3000",
+            username: "extadmin",
+            password: "ext-gitea-password",
+            egressCidrs: "10.0.0.20",
+        },
+    });
+    assert.equal(secrets["skynet-mongo-config"].host, "10.0.0.10");
+    assert.equal(
+        secrets["skynet-mongo-config-builtin-backup"].password,
+        "builtin-mongo-random-pass",
+    );
+    assert.equal(
+        secrets["skynet-gitea-admin-builtin-backup"].password,
+        "builtin-gitea-random-pass",
+    );
 
-        // 2. external-local → local：从备份精确恢复原内置密码与地址，匹配原内置 PVC
-        await postApply({ deployMode: "local" });
-        assert.equal(secrets["skynet-mongo-config"].host, "mongodb.skynet-test-core.svc");
-        assert.equal(secrets["skynet-mongo-config"].password, "builtin-mongo-random-pass");
-        assert.equal(secrets["skynet-gitea-admin"].url, "http://gitea.skynet-test-core.svc:3000");
-        assert.equal(secrets["skynet-gitea-admin"].password, "builtin-gitea-random-pass");
+    // 2. external-local → local：从备份精确恢复原内置密码与地址，匹配原内置 PVC
+    await runOneSwitch({ deployMode: "local" });
+    assert.equal(secrets["skynet-mongo-config"].host, "mongodb.skynet-test-core.svc");
+    assert.equal(secrets["skynet-mongo-config"].password, "builtin-mongo-random-pass");
+    assert.equal(secrets["skynet-gitea-admin"].url, "http://gitea.skynet-test-core.svc:3000");
+    assert.equal(secrets["skynet-gitea-admin"].password, "builtin-gitea-random-pass");
 
-        // 3. 无内置备份的纯外部环境切 local：删除旧外部 Secret，避免 start.sh 跳过重建仍连外部库
-        delete secrets["skynet-mongo-config-builtin-backup"];
-        delete secrets["skynet-gitea-admin-builtin-backup"];
-        secrets["skynet-mongo-config"] = { host: "10.0.0.99", password: "ext" };
-        secrets["skynet-gitea-admin"] = { url: "https://ext.example", password: "ext" };
-        curDeployMode = "external-local";
-        await postApply({ deployMode: "local" });
-        assert.equal(secrets["skynet-mongo-config"], undefined);
-        assert.equal(secrets["skynet-gitea-admin"], undefined);
-    } finally {
-        await new Promise((r) => server.close(r));
-    }
+    // 3. 无内置备份的纯外部环境切 local：删除旧外部 Secret，避免 start.sh 跳过重建仍连外部库
+    delete secrets["skynet-mongo-config-builtin-backup"];
+    delete secrets["skynet-gitea-admin-builtin-backup"];
+    secrets["skynet-mongo-config"] = { host: "10.0.0.99", password: "ext" };
+    secrets["skynet-gitea-admin"] = { url: "https://ext.example", password: "ext" };
+    curDeployMode = "external-local";
+    await runOneSwitch({ deployMode: "local" });
+    assert.equal(secrets["skynet-mongo-config"], undefined);
+    assert.equal(secrets["skynet-gitea-admin"], undefined);
 });
 
 test("首次本地安装中途失败遗留 .deploy.env 时重跑可按首次安装放行，kubectl 读取异常或已有 PVC 仍 fail-closed", async () => {
@@ -1079,22 +1317,16 @@ test("任务4：数据库业务应用计数精简、预览纯计算不增 Pod、
         writeDeployEnv: () => "/tmp/skynet-task4-test.env",
         spawnStartScript: () => {
             spawnCalls += 1;
-            const child = new EventEmitter();
-            child.stdout = new PassThrough();
-            child.stderr = new PassThrough();
-            const finish = () => {
-                child.stdout.write("start ok\n");
-                child.stdout.end();
-                child.stderr.end();
-                child.emit("close", 0);
-            };
-            if (releaseStartScript) {
-                releaseStartScript.resolveStarted();
-                releaseStartScript.finish = finish;
-            } else {
-                setTimeout(finish, 10);
-            }
-            return child;
+            return makeMockStartChild({
+                code: 0,
+                onPrepare: () => {
+                    if (!releaseStartScript) return null;
+                    return new Promise((r) => {
+                        releaseStartScript.resolveStarted();
+                        releaseStartScript.finish = r;
+                    });
+                },
+            });
         },
     };
 
@@ -1104,6 +1336,14 @@ test("任务4：数据库业务应用计数精简、预览纯计算不增 Pod、
             giteaProbeCalls += 1;
             return { ok: true, message: "gitea ok" };
         },
+        probePort: async () => ({ free: true }),
+        waitPortFree: async () => ({ free: true }),
+        verifyFormalWeb: async () => ({
+            ok: true,
+            hostVersion: { version: "0.21.3", build: "test" },
+            authStatus: "setup_required",
+            ipv6: { conflict: false, checked: true },
+        }),
     });
     await new Promise((r) => server.listen(0, "127.0.0.1", r));
     const port = server.address().port;
@@ -1112,7 +1352,7 @@ test("任务4：数据库业务应用计数精简、预览纯计算不增 Pod、
             method,
             headers: {
                 "Content-Type": "application/json",
-                ...(method === "POST" ? { "X-Setup-Token": token } : {}),
+                "X-Setup-Token": token,
             },
             ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
         });
@@ -1206,18 +1446,39 @@ test("任务4：数据库业务应用计数精简、预览纯计算不增 Pod、
         assert.equal(fileDrift.data.code, "DEPLOY_FILE_CHANGED");
         liveFileHash = "hash-v1";
 
-        // 集群现状（例如突然变为已初始化）在确认后漂移 → 409 PREVIEW_STALE
+        // 集群现状（例如突然变为已初始化）在确认后漂移 → 写入前 READY_FOR_WRITE 阶段复核中止且不写持久配置
         const prev3 = await reqJson("POST", "/api/check-apply", { deployMode: "local" });
         liveInitialized = true;
         const stateDrift = await reqJson("POST", "/api/apply", {
             deployMode: "local",
             reviewToken: prev3.data.reviewToken,
         });
-        assert.equal(stateDrift.status, 409);
-        assert.equal(stateDrift.data.code, "PREVIEW_STALE");
+        assert.equal(stateDrift.status, 200);
+        assert.equal(stateDrift.events.at(-1)?.ok, false);
+        assert.equal(stateDrift.events.at(-1)?.code, "PREVIEW_STALE");
+        assert.equal(stateDrift.events.at(-1)?.wrotePersistent, false);
         liveInitialized = false;
         await reqJson("GET", "/api/status?refresh=1");
         const pidsAfterRefresh = pidsCalls;
+
+        // 外部切回内置：已初始化且有内置备份 + PVC 时，自动预览纯计算放行差异确认，不新增 Pod（需在交接停监听前验证）
+        liveInitialized = true;
+        liveDeployMode = "external-local";
+        await reqJson("GET", "/api/status?refresh=1");
+        const beforeBackupPreviewInspect = inspectCalls;
+        const beforeBackupPreviewProbe = mongoProbeCalls;
+        const backupPreview = await reqJson("POST", "/api/check-apply", {
+            deployMode: "local",
+        });
+        assert.equal(backupPreview.status, 200);
+        assert.equal(backupPreview.data.requiresManualMigrationConfirm, true);
+        assert.equal(backupPreview.data.guard.code, "MIGRATION_CONFIRM_REQUIRED");
+        assert.equal(inspectCalls, beforeBackupPreviewInspect, "外部切内置预览不增 inspect");
+        assert.equal(mongoProbeCalls, beforeBackupPreviewProbe, "外部切内置预览不增探测 Pod");
+        liveInitialized = false;
+        liveDeployMode = "local";
+        await reqJson("GET", "/api/status?refresh=1");
+        const pidsBeforeFinalApply = pidsCalls;
 
         // 外部探测进行中时提交 → 同步拦截 409 PROBE_IN_PROGRESS
         let startedProbe;
@@ -1239,6 +1500,7 @@ test("任务4：数据库业务应用计数精简、预览纯计算不增 Pod、
         assert.equal((await inFlightProbe).data.ok, true);
 
         // 并发双击提交：即使传了 dryRunStart: true，也必须同步互斥只启动一次真实 spawnStartScript，且不重复调 checkNodePidsLimit
+        const spawnBeforeFinal = spawnCalls;
         const prev4 = await reqJson("POST", "/api/check-apply", {
             deployMode: "local",
             runLocalPullSelfTest: true,
@@ -1271,29 +1533,966 @@ test("任务4：数据库业务应用计数精简、预览纯计算不增 Pod、
         assert.equal(doneEv.type, "done");
         assert.equal(doneEv.ok, true);
         assert.equal(doneEv.pullSelfTest.ok, true);
-        assert.equal(spawnCalls, 1, "移除 dryRunStart 后必须走真实启动路径且并发提交仅执行一次");
-        assert.equal(pidsCalls, pidsAfterRefresh, "正式提交不重复执行 checkNodePidsLimit（复用 start.sh 检查）");
+        assert.equal(spawnCalls - spawnBeforeFinal, 1, "移除 dryRunStart 后必须走真实启动路径且并发提交仅执行一次");
+        assert.equal(pidsCalls, pidsBeforeFinalApply, "正式提交不重复执行 checkNodePidsLimit（复用 start.sh 检查）");
         assert.equal(doneEv.cleanupWarnings.length, 2, "应归集 inspect 与拉镜自检两处脱敏清理告警");
         assert.ok(
             doneEv.cleanupWarnings.every((w) => !w.error.includes("secret123")),
             "清理告警不得泄露敏感凭据",
         );
-
-        // 外部切回内置：已初始化且有内置备份 + PVC 时，自动预览纯计算放行差异确认，不新增 Pod
-        liveInitialized = true;
-        liveDeployMode = "external-local";
-        await reqJson("GET", "/api/status?refresh=1");
-        const beforeBackupPreviewInspect = inspectCalls;
-        const beforeBackupPreviewProbe = mongoProbeCalls;
-        const backupPreview = await reqJson("POST", "/api/check-apply", {
-            deployMode: "local",
-        });
-        assert.equal(backupPreview.status, 200);
-        assert.equal(backupPreview.data.requiresManualMigrationConfirm, true);
-        assert.equal(backupPreview.data.guard.code, "MIGRATION_CONFIRM_REQUIRED");
-        assert.equal(inspectCalls, beforeBackupPreviewInspect, "外部切内置预览不增 inspect");
-        assert.equal(mongoProbeCalls, beforeBackupPreviewProbe, "外部切内置预览不增探测 Pod");
     } finally {
-        await new Promise((r) => server.close(r));
+        try {
+            await new Promise((r) => server.close(r));
+        } catch {}
+    }
+});
+
+test("任务5：真实同端口 IPv4 交接（向导释放监听、子进程绑定同端口、流式进度不中断、首次/已初始化终端引导与退出后管理口消失）", async () => {
+    const expectedVersion = readExpectedHostVersion();
+    assert.ok(expectedVersion, "应能读取 client/apps/host/package.json 版本号");
+
+    for (const authStatus of ["setup_required", "open"]) {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "skynet-handoff-e2e-"));
+        const lockDir = path.join(tmpDir, "locks");
+        const envFile = path.join(tmpDir, ".deploy.env");
+        const webPort = await allocateFreeIpv4Port();
+        const gwPort = await allocateFreeIpv4Port();
+        const giteaPort = await allocateFreeIpv4Port();
+        let formalServer = null;
+        const receivedHeaders = [];
+        let exitedCode = null;
+        let outText = "";
+        let errText = "";
+        let exitResolve;
+        const exitPromise = new Promise((r) => {
+            exitResolve = r;
+        });
+
+        try {
+            let localEntryReady = false;
+            const realEnvAdapter = createK8sAdapter({
+                deployEnvFile: envFile,
+                env: {
+                    APP_PROJECT: "handoff-demo",
+                    KUBE_CONTEXT: "ctx-handoff",
+                    WEB_CLIENT_PORT: String(webPort),
+                    GATEWAY_PORT: String(gwPort),
+                    GITEA_REGISTRY_ENTRY_PORT: String(giteaPort),
+                },
+            });
+            const adapter = {
+                ...realEnvAdapter,
+                checkNodePidsLimit: async () => ({
+                    ok: true,
+                    nodes: [{ name: "n1", podPidsLimit: 2048, ok: true }],
+                }),
+                ensureCoreNamespace: async () => {},
+                readSecret: async () => null,
+                applySecret: async () => {},
+                deleteSecret: async () => {},
+                hasBuiltinMongoPvc: async () => false,
+                inspectLocalEntry: async () =>
+                    localEntryReady
+                        ? {
+                              exists: true,
+                              uid: "uid-new-entry",
+                              projectLabel: "handoff-demo",
+                              replicas: 1,
+                              readyReplicas: 1,
+                              webPort,
+                              gatewayPort: gwPort,
+                              giteaPort,
+                          }
+                        : {
+                              exists: false,
+                              uid: "",
+                              projectLabel: "",
+                              replicas: 0,
+                              readyReplicas: 0,
+                              webPort: null,
+                              gatewayPort: null,
+                              giteaPort: null,
+                          },
+                scaleLocalEntry: async () => {},
+                inspectExisting: async () => ({
+                    hasAnyConfig: false,
+                    k8sReadFailed: false,
+                    deployMode: "local",
+                    gatewayPort: gwPort,
+                    webClientPort: webPort,
+                    giteaRegistryEntryPort: giteaPort,
+                    initialized: authStatus === "open",
+                    inspectFailed: false,
+                    hasBusinessApps: false,
+                    businessAppCount: 0,
+                    cleanupWarnings: [],
+                    mongo: null,
+                    gitea: null,
+                }),
+                readK3sMirrorConfig: async () => ({
+                    configured: true,
+                    registryHost: "gitea.handoff-demo-core.svc:3000",
+                    entryPort: giteaPort,
+                    snippet: "",
+                }),
+                spawnStartScript: () => {
+                    // 使用真实子进程模拟 start.sh 双阶段握手，并在 PROCEED_HANDOFF 后绑定同一个 127.0.0.1:<webPort>
+                    const childScript = `
+const fs = require("node:fs");
+const net = require("node:net");
+const sock = new net.Socket({ fd: 4, readable: true, writable: false });
+let buf = "";
+let stage = 1;
+fs.writeSync(3, "READY_FOR_WRITE\\n");
+sock.on("data", (c) => {
+    buf += c.toString("utf8");
+    const lines = buf.split("\\n");
+    buf = lines.pop();
+    for (const raw of lines) {
+        const line = raw.trim();
+        if (stage === 1 && line === "PROCEED_WRITE") {
+            stage = 2;
+            process.stdout.write("core applied\\n");
+            fs.writeSync(3, "READY_FOR_HANDOFF\\n");
+        } else if (stage === 2 && line === "PROCEED_HANDOFF") {
+            process.stdout.write("handoff accepted\\n");
+            process.exit(0);
+        } else if (line === "ABORT") {
+            process.exit(1);
+        }
+    }
+});
+`;
+                    const child = spawn(process.execPath, ["-e", childScript], {
+                        stdio: ["ignore", "pipe", "pipe", "pipe", "pipe"],
+                    });
+                    // 当子进程收到 PROCEED_HANDOFF 退出后，立即在同一个 127.0.0.1:<webPort> 拉起真实模拟正式 Web 服务
+                    child.on("close", (code) => {
+                        if (code !== 0) return;
+                        localEntryReady = true;
+                        formalServer = http.createServer((req, res) => {
+                            receivedHeaders.push({ url: req.url, headers: { ...req.headers } });
+                            if (req.url === "/") {
+                                res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+                                res.end("<!doctype html><html><body>Formal Web Ready</body></html>");
+                                return;
+                            }
+                            if (req.url === "/host-version.json") {
+                                res.writeHead(200, { "Content-Type": "application/json" });
+                                res.end(JSON.stringify({ version: expectedVersion, build: "test-build-1" }));
+                                return;
+                            }
+                            if (req.method === "POST" && req.url === "/auth/status") {
+                                res.writeHead(200, { "Content-Type": "application/json" });
+                                res.end(JSON.stringify({ ok: true, status: authStatus }));
+                                return;
+                            }
+                            res.writeHead(404);
+                            res.end("not found");
+                        });
+                        formalServer.listen(webPort, "127.0.0.1");
+                    });
+                    return child;
+                },
+            };
+
+            const cli = await runSetupWizardCli({
+                adapter,
+                lockDir,
+                env: {
+                    APP_PROJECT: "handoff-demo",
+                    KUBE_CONTEXT: "ctx-handoff",
+                    WEB_CLIENT_PORT: String(webPort),
+                    GATEWAY_PORT: String(gwPort),
+                    GITEA_REGISTRY_ENTRY_PORT: String(giteaPort),
+                },
+                stdout: { write: (s) => { outText += s; } },
+                stderr: { write: (s) => { errText += s; } },
+                exit: (code) => {
+                    exitedCode = code;
+                    exitResolve(code);
+                },
+            });
+            assert.equal(cli.actualPort, webPort);
+            const expectedLink = `http://127.0.0.1:${webPort}/#${cli.wizard.token}`;
+            assert.ok(outText.includes(expectedLink), "终端必须打印精确 127.0.0.1 片段启动链接");
+            assert.ok(!outText.includes(`http://localhost:${webPort}/#`), "绝不得打印带令牌的 localhost 链接");
+
+            // 1. 完成首屏加载 + 自动预览
+            const st = await rawLoopbackRequest({
+                port: webPort,
+                reqPath: "/api/status",
+                headers: { Host: `127.0.0.1:${webPort}`, "X-Setup-Token": cli.wizard.token },
+            });
+            assert.equal(st.status, 200);
+            const prev = await rawLoopbackRequest({
+                port: webPort,
+                method: "POST",
+                reqPath: "/api/check-apply",
+                headers: {
+                    Host: `127.0.0.1:${webPort}`,
+                    Origin: `http://127.0.0.1:${webPort}`,
+                    "X-Setup-Token": cli.wizard.token,
+                    "Content-Type": "application/json",
+                },
+                body: JSON.stringify({
+                    deployMode: "local",
+                    webClientPort: webPort,
+                    gatewayPort: gwPort,
+                    giteaRegistryEntryPort: giteaPort,
+                    skipBuild: true,
+                }),
+            });
+            assert.equal(prev.status, 200);
+            const prevData = JSON.parse(prev.body);
+
+            // 2. 发起 /api/apply，验证构建准备期仍监听、同端口交接期间原流式响应持续收到所有阶段事件直到 done
+            const applyRes = await rawLoopbackRequest({
+                port: webPort,
+                method: "POST",
+                reqPath: "/api/apply",
+                headers: {
+                    Host: `127.0.0.1:${webPort}`,
+                    Origin: `http://127.0.0.1:${webPort}`,
+                    "X-Setup-Token": cli.wizard.token,
+                    "Content-Type": "application/json",
+                },
+                body: JSON.stringify({
+                    deployMode: "local",
+                    webClientPort: webPort,
+                    gatewayPort: gwPort,
+                    giteaRegistryEntryPort: giteaPort,
+                    skipBuild: true,
+                    reviewToken: prevData.reviewToken,
+                }),
+            });
+            assert.equal(applyRes.status, 200);
+            const events = applyRes.body
+                .trim()
+                .split("\n")
+                .map((l) => JSON.parse(l));
+            const phases = events.filter((e) => e.type === "phase").map((e) => `${e.phase}:${e.status}`);
+            assert.ok(phases.includes("prepare:done"));
+            assert.ok(phases.includes("write:done"));
+            assert.ok(phases.includes("deploy:done"));
+            assert.ok(phases.includes("handoff:done"));
+            assert.ok(phases.includes("verify:done"));
+
+            const done = events.at(-1);
+            assert.equal(done.type, "done");
+            assert.equal(done.ok, true);
+            assert.equal(done.webReady, true);
+            assert.equal(done.autoRedirect, true);
+            assert.equal(done.webUrl, `http://localhost:${webPort}/`);
+            assert.equal(done.authStatus, authStatus);
+            assert.equal(done.firstRun, authStatus === "setup_required");
+
+            // 核实向正式服务发出的所有探针请求绝未携带向导令牌、Cookie 或 Authorization
+            assert.ok(receivedHeaders.length >= 3);
+            for (const rec of receivedHeaders) {
+                assert.equal(rec.headers["x-setup-token"], undefined, "不得向正式服务发送安装凭据");
+                assert.equal(rec.headers.cookie, undefined);
+                assert.equal(rec.headers.authorization, undefined);
+                assert.equal(rec.headers.host, `localhost:${webPort}`);
+            }
+
+            await exitPromise;
+            assert.equal(exitedCode, 0);
+            assert.equal(fs.existsSync(cli.lockInfo.lockPath), false, "向导退出后应释放项目锁");
+
+            // 核实首次注册引导：仅 setup_required 时终端打印正确 context + coreNs 的 logs deploy/gateway 命令
+            const expectedGuideCmd = "kubectl --context ctx-handoff -n handoff-demo-core logs deploy/gateway";
+            if (authStatus === "setup_required") {
+                assert.ok(outText.includes(expectedGuideCmd), `setup_required 必须输出取 key 命令，实际:\n${outText}`);
+            } else {
+                assert.ok(!outText.includes(expectedGuideCmd), `已初始化(open)不得重复输出首次注册指引`);
+            }
+
+            // 交接并退出后，同端口已由正式服务接管，向导管理接口不可用
+            const afterStatus = await rawLoopbackRequest({
+                port: webPort,
+                reqPath: "/api/status",
+                headers: { Host: `127.0.0.1:${webPort}`, "X-Setup-Token": cli.wizard.token },
+            });
+            assert.equal(afterStatus.status, 404, "交接完成后向导管理接口必须不可用");
+            assert.equal(errText, "");
+        } finally {
+            if (formalServer) await new Promise((r) => formalServer.close(r));
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    }
+});
+
+test("任务5：正式就绪验证严格拦截 302/500/非法 authStatus/过期 Web 镜像，并检测 IPv6 [::1] 冲突", async () => {
+    const expectedVersion = readExpectedHostVersion();
+    let mode = "redirect";
+    const srv = http.createServer((req, res) => {
+        if (mode === "redirect" && req.url === "/") {
+            res.writeHead(302, { Location: "http://evil.example/" });
+            res.end();
+            return;
+        }
+        if (req.url === "/") {
+            res.writeHead(200, { "Content-Type": "text/html" });
+            res.end("<html>ok</html>");
+            return;
+        }
+        if (req.url === "/host-version.json") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            if (mode === "stale") {
+                res.end(JSON.stringify({ version: "0.0.1-stale", build: "old" }));
+            } else {
+                res.end(JSON.stringify({ version: expectedVersion, build: "cur-build" }));
+            }
+            return;
+        }
+        if (req.url === "/auth/status") {
+            if (mode === "auth500") {
+                res.writeHead(500, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ error: "boom" }));
+            } else if (mode === "authBadStatus") {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ ok: true, status: "mystery" }));
+            } else {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ ok: true, status: "open" }));
+            }
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const port = srv.address().port;
+    let ipv6ConflictSrv = null;
+    try {
+        // 1. 首页 302 拒绝
+        const r1 = await probeFormalWebOnce({ port, expectedHostVersion: expectedVersion });
+        assert.equal(r1.ok, false);
+        assert.equal(r1.step, "root");
+
+        // 2. 过期镜像版本立即失败（不误判成功）
+        mode = "stale";
+        const r2 = await verifyFormalWebReady({
+            port,
+            expectedHostVersion: expectedVersion,
+            timeoutMs: 3000,
+            pollMs: 50,
+        });
+        assert.equal(r2.ok, false);
+        assert.equal(r2.staleVersion, true);
+        assert.match(r2.error, /版本过期/);
+
+        // 3. /auth/status 500 拒绝
+        mode = "auth500";
+        const r3 = await probeFormalWebOnce({ port, expectedHostVersion: expectedVersion });
+        assert.equal(r3.ok, false);
+        assert.equal(r3.step, "auth_status");
+
+        // 4. /auth/status 未知状态拒绝
+        mode = "authBadStatus";
+        const r4 = await probeFormalWebOnce({ port, expectedHostVersion: expectedVersion });
+        assert.equal(r4.ok, false);
+        assert.equal(r4.step, "auth_status");
+
+        // 5. 全部合法通过，且无 IPv6 监听时无冲突
+        mode = "ok";
+        const r5 = await verifyFormalWebReady({
+            port,
+            expectedHostVersion: expectedVersion,
+            timeoutMs: 2000,
+            pollMs: 50,
+        });
+        assert.equal(r5.ok, true);
+        assert.equal(r5.authStatus, "open");
+        assert.equal(r5.ipv6.conflict, false);
+
+        // 6. 在 [::1]:<port> 上起一个无关服务，验证 IPv6 冲突检测准确告警
+        ipv6ConflictSrv = http.createServer((_req, res) => {
+            res.writeHead(200, { "Content-Type": "text/plain" });
+            res.end("other ipv6 app");
+        });
+        let ipv6Bound = false;
+        try {
+            await new Promise((resolve, reject) => {
+                ipv6ConflictSrv.once("error", reject);
+                ipv6ConflictSrv.listen({ host: "::1", port, ipv6Only: true }, () => {
+                    ipv6Bound = true;
+                    resolve();
+                });
+            });
+        } catch {
+            // 某些无 IPv6 环回的环境跳过绑定断言
+        }
+        if (ipv6Bound) {
+            const c6 = await checkIpv6LoopbackConflict({
+                port,
+                expectedHostVersion: r5.hostVersion,
+            });
+            assert.equal(c6.conflict, true);
+            assert.match(c6.error, /\[::1\]/);
+        }
+    } finally {
+        await new Promise((r) => srv.close(r));
+        if (ipv6ConflictSrv) {
+            try {
+                await new Promise((r) => ipv6ConflictSrv.close(r));
+            } catch {}
+        }
+    }
+});
+
+test("任务5：维护确认（非交互拒绝/取消/同意暂停）、写入前取消与 Ctrl+C 恢复、UID 变化拒恢复、构建失败可重试与写入后失败不误恢复、端口抢占", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "skynet-maint-"));
+    const lockDir = path.join(tmpDir, "locks");
+    const envFile = path.join(tmpDir, ".deploy.env");
+
+    const buildTestAdapter = (state, webPort, gwPort, giteaPort) => {
+        const base = createK8sAdapter({
+            deployEnvFile: envFile,
+            env: {
+                APP_PROJECT: "maint-proj",
+                WEB_CLIENT_PORT: String(webPort),
+                GATEWAY_PORT: String(gwPort),
+                GITEA_REGISTRY_ENTRY_PORT: String(giteaPort),
+            },
+        });
+        return {
+            ...base,
+            checkNodePidsLimit: async () => ({
+                ok: true,
+                nodes: [{ name: "n1", podPidsLimit: 2048, ok: true }],
+            }),
+            ensureCoreNamespace: async () => {},
+            readSecret: async () => null,
+            applySecret: async () => {
+                state.secretsWritten += 1;
+            },
+            deleteSecret: async () => {},
+            hasBuiltinMongoPvc: async () => false,
+            inspectLocalEntry: async () => ({ ...state.localEntry }),
+            scaleLocalEntry: async (_ns, replicas) => {
+                state.scaleCalls.push(replicas);
+                state.localEntry.replicas = replicas;
+                state.localEntry.readyReplicas = replicas;
+            },
+            inspectExisting: async () => ({
+                hasAnyConfig: true,
+                k8sReadFailed: false,
+                deployMode: "local",
+                gatewayPort: gwPort,
+                webClientPort: webPort,
+                giteaRegistryEntryPort: giteaPort,
+                initialized: false,
+                inspectFailed: false,
+                hasBusinessApps: false,
+                businessAppCount: 0,
+                cleanupWarnings: [],
+                mongo: null,
+                gitea: null,
+            }),
+            readK3sMirrorConfig: async () => ({ configured: true }),
+            writeDeployEnv: (t) => {
+                state.envWritten += 1;
+                return base.writeDeployEnv(t);
+            },
+            spawnStartScript: () => state.spawnFn(),
+        };
+    };
+
+    try {
+        const webPort = await allocateFreeIpv4Port();
+        const gwPort = await allocateFreeIpv4Port();
+        const giteaPort = await allocateFreeIpv4Port();
+
+        // 1. 已有 local-entry 运行在另一端口（18788 != webPort）也必须触发维护确认；非交互终端直接拒绝且不暂停服务
+        const st1 = {
+            localEntry: {
+                exists: true,
+                uid: "uid-entry-1",
+                projectLabel: "maint-proj",
+                replicas: 1,
+                readyReplicas: 1,
+                webPort: 18788,
+                gatewayPort: 18787,
+                giteaPort: 18790,
+            },
+            scaleCalls: [],
+            secretsWritten: 0,
+            envWritten: 0,
+            spawnFn: () => makeMockStartChild(),
+        };
+        let exitCode1 = null;
+        let err1 = "";
+        await runSetupWizardCli({
+            adapter: buildTestAdapter(st1, webPort, gwPort, giteaPort),
+            lockDir,
+            env: { APP_PROJECT: "maint-proj", WEB_CLIENT_PORT: String(webPort), GATEWAY_PORT: String(gwPort), GITEA_REGISTRY_ENTRY_PORT: String(giteaPort) },
+            stdin: { isTTY: false },
+            stdout: { write: () => {} },
+            stderr: { write: (s) => { err1 += s; } },
+            exit: (c) => { exitCode1 = c; },
+            probePort: async () => ({ free: true }),
+        });
+        assert.equal(exitCode1, 1);
+        assert.deepEqual(st1.scaleCalls, [], "非交互拒绝维护前绝不得暂停 local-entry");
+        assert.match(err1, /非交互终端/);
+
+        // 2. 交互选择取消（n）→ 保持现状退出 0，不暂停服务
+        let exitCode2 = null;
+        await runSetupWizardCli({
+            adapter: buildTestAdapter(st1, webPort, gwPort, giteaPort),
+            lockDir,
+            env: { APP_PROJECT: "maint-proj", WEB_CLIENT_PORT: String(webPort), GATEWAY_PORT: String(gwPort), GITEA_REGISTRY_ENTRY_PORT: String(giteaPort) },
+            confirmMaintenance: async () => ({ confirmed: false, nonInteractive: false }),
+            stdout: { write: () => {} },
+            stderr: { write: () => {} },
+            exit: (c) => { exitCode2 = c; },
+            probePort: async () => ({ free: true }),
+        });
+        assert.equal(exitCode2, 0);
+        assert.deepEqual(st1.scaleCalls, []);
+
+        // 3. 同意维护 → 暂停 local-entry → 重复启动同项目被互斥锁拦截 → 点击取消按钮恢复原副本数
+        let exitCode3 = null;
+        let exit3Resolve;
+        const exit3Promise = new Promise((r) => { exit3Resolve = r; });
+        const sigTarget3 = new EventEmitter();
+        const cli3 = await runSetupWizardCli({
+            adapter: buildTestAdapter(st1, webPort, gwPort, giteaPort),
+            lockDir,
+            env: { APP_PROJECT: "maint-proj", WEB_CLIENT_PORT: String(webPort), GATEWAY_PORT: String(gwPort), GITEA_REGISTRY_ENTRY_PORT: String(giteaPort) },
+            confirmMaintenance: async () => ({ confirmed: true, nonInteractive: false }),
+            stdout: { write: () => {} },
+            stderr: { write: () => {} },
+            exit: (c) => { exitCode3 = c; exit3Resolve(c); },
+            signalTarget: sigTarget3,
+            probePort: async () => ({ free: true }),
+            waitPortFree: async () => ({ free: true }),
+        });
+        assert.deepEqual(st1.scaleCalls, [0], "确认进入维护后应缩容 local-entry 至 0");
+
+        // 同项目重复启动被互斥锁拒绝且不改动集群
+        let dupExit = null;
+        let dupErr = "";
+        await runSetupWizardCli({
+            adapter: buildTestAdapter(st1, webPort, gwPort, giteaPort),
+            lockDir,
+            env: { APP_PROJECT: "maint-proj", WEB_CLIENT_PORT: String(webPort), GATEWAY_PORT: String(gwPort), GITEA_REGISTRY_ENTRY_PORT: String(giteaPort) },
+            confirmMaintenance: async () => ({ confirmed: true, nonInteractive: false }),
+            stdout: { write: () => {} },
+            stderr: { write: (s) => { dupErr += s; } },
+            exit: (c) => { dupExit = c; },
+            probePort: async () => ({ free: true }),
+        });
+        assert.equal(dupExit, 1);
+        assert.match(dupErr, /不会自动抢锁/);
+
+        // 模拟单纯打开后关闭页面（socket 断开）不退出维护
+        const sockCheck = await rawLoopbackRequest({
+            port: webPort,
+            reqPath: "/",
+            headers: { Host: `127.0.0.1:${webPort}`, Connection: "close" },
+        });
+        assert.equal(sockCheck.status, 200);
+        assert.equal(exitCode3, null, "单纯关闭页面不得退出向导或恢复入口");
+
+        // 点击取消安装并恢复入口
+        const cancelRes = await rawLoopbackRequest({
+            port: webPort,
+            method: "POST",
+            reqPath: "/api/cancel",
+            headers: {
+                Host: `127.0.0.1:${webPort}`,
+                Origin: `http://127.0.0.1:${webPort}`,
+                "X-Setup-Token": cli3.wizard.token,
+                "Content-Type": "application/json",
+            },
+            body: "{}",
+        });
+        assert.equal(cancelRes.status, 200);
+        const cancelData = JSON.parse(cancelRes.body);
+        assert.equal(cancelData.ok, true);
+        assert.equal(cancelData.restored, true);
+        await exit3Promise;
+        assert.equal(exitCode3, 0);
+        assert.deepEqual(st1.scaleCalls, [0, 1], "取消安装后必须恢复原副本数 1");
+        assert.equal(fs.existsSync(cli3.lockInfo.lockPath), false);
+
+        // 4. UID 变化时 Ctrl+C 必须拒绝自动恢复并打印人工恢复指引
+        const st4 = {
+            localEntry: {
+                exists: true,
+                uid: "uid-orig",
+                projectLabel: "maint-proj",
+                replicas: 1,
+                readyReplicas: 1,
+                webPort,
+                gatewayPort: gwPort,
+                giteaPort,
+            },
+            scaleCalls: [],
+            secretsWritten: 0,
+            envWritten: 0,
+            spawnFn: () => makeMockStartChild(),
+        };
+        let exitCode4 = null;
+        let exit4Resolve;
+        const exit4Promise = new Promise((r) => { exit4Resolve = r; });
+        let err4 = "";
+        const sigTarget4 = new EventEmitter();
+        await runSetupWizardCli({
+            adapter: buildTestAdapter(st4, webPort, gwPort, giteaPort),
+            lockDir,
+            env: { APP_PROJECT: "maint-proj", WEB_CLIENT_PORT: String(webPort), GATEWAY_PORT: String(gwPort), GITEA_REGISTRY_ENTRY_PORT: String(giteaPort) },
+            confirmMaintenance: async () => ({ confirmed: true, nonInteractive: false }),
+            stdout: { write: () => {} },
+            stderr: { write: (s) => { err4 += s; } },
+            exit: (c) => { exitCode4 = c; exit4Resolve(c); },
+            signalTarget: sigTarget4,
+            probePort: async () => ({ free: true }),
+            waitPortFree: async () => ({ free: true }),
+        });
+        st4.localEntry.uid = "uid-replaced-by-someone-else";
+        sigTarget4.emit("SIGINT");
+        await exit4Promise;
+        assert.equal(exitCode4, 0);
+        assert.deepEqual(st4.scaleCalls, [0], "原 local-entry UID 变化时绝不得盲目自动恢复");
+        assert.match(err4, /身份已变化.*停止自动恢复/);
+
+        // 5. 构建失败（READY_FOR_WRITE 之前）：不写部署文件、向导仍存活可重试；
+        //    写入后失败（deploy 阶段退出非零）：明确报告阶段、不假装回滚、禁止 /api/cancel；
+        //    端口抢占（handoff 阶段 waitPortFree 返回占用）：明确报告 handoff 失败并退出。
+        const st5 = {
+            localEntry: {
+                exists: true,
+                uid: "uid-5",
+                projectLabel: "maint-proj",
+                replicas: 1,
+                readyReplicas: 1,
+                webPort,
+                gatewayPort: gwPort,
+                giteaPort,
+            },
+            scaleCalls: [],
+            secretsWritten: 0,
+            envWritten: 0,
+            spawnFn: () => makeMockStartChild({ failBeforeWrite: true }),
+        };
+        let exitCode5 = null;
+        let exit5Resolve;
+        const exit5Promise = new Promise((r) => { exit5Resolve = r; });
+        const sigTarget5 = new EventEmitter();
+        let err5 = "";
+        const cli5 = await runSetupWizardCli({
+            adapter: buildTestAdapter(st5, webPort, gwPort, giteaPort),
+            lockDir,
+            env: { APP_PROJECT: "maint-proj", WEB_CLIENT_PORT: String(webPort), GATEWAY_PORT: String(gwPort), GITEA_REGISTRY_ENTRY_PORT: String(giteaPort) },
+            confirmMaintenance: async () => ({ confirmed: true, nonInteractive: false }),
+            stdout: { write: () => {} },
+            stderr: { write: (s) => { err5 += s; } },
+            exit: (c) => { exitCode5 = c; exit5Resolve(c); },
+            signalTarget: sigTarget5,
+            probePort: async () => ({ free: true }),
+            waitPortFree: async () => ({ free: true }),
+        });
+        const prev5a = JSON.parse(
+            (
+                await rawLoopbackRequest({
+                    port: webPort,
+                    method: "POST",
+                    reqPath: "/api/check-apply",
+                    headers: {
+                        Host: `127.0.0.1:${webPort}`,
+                        Origin: `http://127.0.0.1:${webPort}`,
+                        "X-Setup-Token": cli5.wizard.token,
+                        "Content-Type": "application/json",
+                    },
+                    body: JSON.stringify({ deployMode: "local", webClientPort: webPort, gatewayPort: gwPort, giteaRegistryEntryPort: giteaPort }),
+                })
+            ).body,
+        );
+        const failBuildRes = await rawLoopbackRequest({
+            port: webPort,
+            method: "POST",
+            reqPath: "/api/apply",
+            headers: {
+                Host: `127.0.0.1:${webPort}`,
+                Origin: `http://127.0.0.1:${webPort}`,
+                "X-Setup-Token": cli5.wizard.token,
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ deployMode: "local", webClientPort: webPort, gatewayPort: gwPort, giteaRegistryEntryPort: giteaPort, reviewToken: prev5a.reviewToken }),
+        });
+        const failBuildDone = failBuildRes.body.trim().split("\n").map((l) => JSON.parse(l)).at(-1);
+        assert.equal(failBuildDone.ok, false);
+        assert.equal(failBuildDone.phase, "prepare");
+        assert.equal(failBuildDone.wrotePersistent, false);
+        assert.equal(st5.envWritten, 0, "构建失败时绝不得写入 .deploy.env");
+        assert.equal(exitCode5, null, "写入前构建失败时向导必须保持运行以支持重试或取消");
+
+        // 重试并模拟写入后在 deploy 阶段失败
+        st5.spawnFn = () => makeMockStartChild({ failAfterWrite: true });
+        const prev5b = JSON.parse(
+            (
+                await rawLoopbackRequest({
+                    port: webPort,
+                    method: "POST",
+                    reqPath: "/api/check-apply",
+                    headers: {
+                        Host: `127.0.0.1:${webPort}`,
+                        Origin: `http://127.0.0.1:${webPort}`,
+                        "X-Setup-Token": cli5.wizard.token,
+                        "Content-Type": "application/json",
+                    },
+                    body: JSON.stringify({ deployMode: "local", webClientPort: webPort, gatewayPort: gwPort, giteaRegistryEntryPort: giteaPort }),
+                })
+            ).body,
+        );
+        const failDeployRes = await rawLoopbackRequest({
+            port: webPort,
+            method: "POST",
+            reqPath: "/api/apply",
+            headers: {
+                Host: `127.0.0.1:${webPort}`,
+                Origin: `http://127.0.0.1:${webPort}`,
+                "X-Setup-Token": cli5.wizard.token,
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ deployMode: "local", webClientPort: webPort, gatewayPort: gwPort, giteaRegistryEntryPort: giteaPort, reviewToken: prev5b.reviewToken }),
+        });
+        const failDeployDone = failDeployRes.body.trim().split("\n").map((l) => JSON.parse(l)).at(-1);
+        assert.equal(failDeployDone.ok, false);
+        assert.equal(failDeployDone.phase, "deploy");
+        assert.equal(failDeployDone.wrotePersistent, true);
+        assert.equal(st5.envWritten, 1);
+
+        // 写入后禁止 /api/cancel 自动恢复旧入口
+        const cancelAfterWrite = await rawLoopbackRequest({
+            port: webPort,
+            method: "POST",
+            reqPath: "/api/cancel",
+            headers: {
+                Host: `127.0.0.1:${webPort}`,
+                Origin: `http://127.0.0.1:${webPort}`,
+                "X-Setup-Token": cli5.wizard.token,
+                "Content-Type": "application/json",
+            },
+            body: "{}",
+        });
+        assert.equal(cancelAfterWrite.status, 409);
+
+        // 写入后按 Ctrl+C 也绝不自动恢复旧入口，并退出 1
+        sigTarget5.emit("SIGINT");
+        await exit5Promise;
+        assert.equal(exitCode5, 1);
+        assert.deepEqual(st5.scaleCalls, [0], "已开始持久写入后绝不得自动恢复旧 local-entry");
+        assert.match(err5, /未自动恢复旧入口/);
+
+        // 6. 端口抢占：handoff 阶段 waitPortFree 返回占用 → 明确报错在 handoff 阶段并退出 1
+        let hijackExit = null;
+        const hijackDonePromise = new Promise((r) => {
+            hijackExit = r;
+        });
+        const st6 = {
+            localEntry: { exists: false, uid: "", projectLabel: "", replicas: 0, readyReplicas: 0 },
+            scaleCalls: [],
+            secretsWritten: 0,
+            envWritten: 0,
+            spawnFn: () => makeMockStartChild({ code: 0 }),
+        };
+        const { server: srv6, token: tok6 } = createWizardServer({
+            adapter: buildTestAdapter(st6, webPort, gwPort, giteaPort),
+            probePort: async () => ({ free: true }),
+            waitPortFree: async () => ({ free: false, code: "EADDRINUSE", error: "port stolen" }),
+            onWizardExit: (code) => hijackExit(code),
+        });
+        await new Promise((r) => srv6.listen(0, "127.0.0.1", r));
+        const p6 = srv6.address().port;
+        const prev6 = JSON.parse(
+            (
+                await rawLoopbackRequest({
+                    port: p6,
+                    method: "POST",
+                    reqPath: "/api/check-apply",
+                    headers: {
+                        Host: `127.0.0.1:${p6}`,
+                        Origin: `http://127.0.0.1:${p6}`,
+                        "X-Setup-Token": tok6,
+                        "Content-Type": "application/json",
+                    },
+                    body: JSON.stringify({ deployMode: "local", webClientPort: webPort, gatewayPort: gwPort, giteaRegistryEntryPort: giteaPort }),
+                })
+            ).body,
+        );
+        const hijackRes = await rawLoopbackRequest({
+            port: p6,
+            method: "POST",
+            reqPath: "/api/apply",
+            headers: {
+                Host: `127.0.0.1:${p6}`,
+                Origin: `http://127.0.0.1:${p6}`,
+                "X-Setup-Token": tok6,
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ deployMode: "local", webClientPort: webPort, gatewayPort: gwPort, giteaRegistryEntryPort: giteaPort, reviewToken: prev6.reviewToken }),
+        });
+        const hijackDone = hijackRes.body.trim().split("\n").map((l) => JSON.parse(l)).at(-1);
+        assert.equal(hijackDone.ok, false);
+        assert.equal(hijackDone.phase, "handoff");
+        assert.match(hijackDone.error, /抢占|未释放/);
+        assert.equal(await hijackDonePromise, 1);
+
+        // 7. 构建准备期间（READY_FOR_WRITE 之前）向导仍在监听，且写入前目标上下文漂移中止不落盘、绑定端口失败自动恢复原入口、外部密码不泄露
+        const busySrv = net.createServer();
+        await new Promise((r) => busySrv.listen(0, "127.0.0.1", r));
+        const busyPort = busySrv.address().port;
+        try {
+            const stBindFail = {
+                localEntry: {
+                    exists: true,
+                    uid: "uid-bind-fail",
+                    projectLabel: "maint-proj",
+                    replicas: 2,
+                    readyReplicas: 2,
+                    webPort: busyPort,
+                    gatewayPort: gwPort,
+                    giteaPort,
+                },
+                scaleCalls: [],
+                secretsWritten: 0,
+                envWritten: 0,
+                spawnFn: () => makeMockStartChild(),
+            };
+            let bindExit = null;
+            await runSetupWizardCli({
+                adapter: buildTestAdapter(stBindFail, busyPort, gwPort, giteaPort),
+                lockDir,
+                env: { APP_PROJECT: "maint-proj", WEB_CLIENT_PORT: String(busyPort), GATEWAY_PORT: String(gwPort), GITEA_REGISTRY_ENTRY_PORT: String(giteaPort) },
+                confirmMaintenance: async () => ({ confirmed: true, nonInteractive: false }),
+                stdout: { write: () => {} },
+                stderr: { write: () => {} },
+                exit: (c) => { bindExit = c; },
+                probePort: async () => ({ free: true }),
+                waitPortFree: async () => ({ free: true }),
+            });
+            assert.equal(bindExit, 1, "绑定端口失败必须非零退出");
+            assert.deepEqual(stBindFail.scaleCalls, [0, 2], "绑定端口失败后必须按原副本数 2 恢复原 local-entry");
+        } finally {
+            await new Promise((r) => busySrv.close(r));
+        }
+
+        // 构建期监听 + 准备阶段上下文漂移拦截（不写盘）
+        const buildPort = await allocateFreeIpv4Port();
+        let liveCtx = "ctx-a";
+        let releasePrep;
+        const prepStarted = new Promise((r) => {
+            releasePrep = { resolveStarted: r, finish: null };
+        });
+        let envWriteCount = 0;
+        const driftAdapter = {
+            ...buildTestAdapter(
+                {
+                    localEntry: { exists: false, uid: "", projectLabel: "", replicas: 0, readyReplicas: 0 },
+                    scaleCalls: [],
+                    secretsWritten: 0,
+                    envWritten: 0,
+                    spawnFn: () => {},
+                },
+                buildPort,
+                gwPort,
+                giteaPort,
+            ),
+            resolveProject: async () => ({
+                project: "maint-proj",
+                coreNs: "maint-proj-core",
+                appsNs: "maint-proj-apps",
+                kubeContext: liveCtx,
+                effective: {
+                    values: {
+                        DEPLOY_MODE: "local",
+                        GATEWAY_PORT: String(gwPort),
+                        WEB_CLIENT_PORT: String(buildPort),
+                        GITEA_REGISTRY_ENTRY_PORT: String(giteaPort),
+                        PUBLIC_ORIGIN: "",
+                        REAL_IP_HEADER: "X-Forwarded-For",
+                        LOCAL_ENTRY_CIDR: "10.42.0.1/32",
+                    },
+                    sources: {},
+                    lockedEnv: {},
+                    ignoreDeployEnv: false,
+                    fileHash: "h1",
+                },
+            }),
+            writeDeployEnv: () => {
+                envWriteCount += 1;
+                return envFile;
+            },
+            spawnStartScript: () =>
+                makeMockStartChild({
+                    onPrepare: () =>
+                        new Promise((r) => {
+                            releasePrep.resolveStarted();
+                            releasePrep.finish = r;
+                        }),
+                }),
+        };
+        const { server: srv7, token: tok7 } = createWizardServer({
+            adapter: driftAdapter,
+            probePort: async () => ({ free: true }),
+            waitPortFree: async () => ({ free: true }),
+        });
+        await new Promise((r) => srv7.listen(buildPort, "127.0.0.1", r));
+        try {
+            const prev7 = JSON.parse(
+                (
+                    await rawLoopbackRequest({
+                        port: buildPort,
+                        method: "POST",
+                        reqPath: "/api/check-apply",
+                        headers: {
+                            Host: `127.0.0.1:${buildPort}`,
+                            Origin: `http://127.0.0.1:${buildPort}`,
+                            "X-Setup-Token": tok7,
+                            "Content-Type": "application/json",
+                        },
+                        body: JSON.stringify({ deployMode: "local", webClientPort: buildPort, gatewayPort: gwPort, giteaRegistryEntryPort: giteaPort }),
+                    })
+                ).body,
+            );
+            const applyPromise = rawLoopbackRequest({
+                port: buildPort,
+                method: "POST",
+                reqPath: "/api/apply",
+                headers: {
+                    Host: `127.0.0.1:${buildPort}`,
+                    Origin: `http://127.0.0.1:${buildPort}`,
+                    "X-Setup-Token": tok7,
+                    "Content-Type": "application/json",
+                },
+                body: JSON.stringify({ deployMode: "local", webClientPort: buildPort, gatewayPort: gwPort, giteaRegistryEntryPort: giteaPort, reviewToken: prev7.reviewToken }),
+            });
+            await prepStarted;
+            // 构建期间向导仍保留监听（GET / 返回 200）
+            const duringBuildRoot = await rawLoopbackRequest({
+                port: buildPort,
+                reqPath: "/",
+                headers: { Host: `127.0.0.1:${buildPort}` },
+            });
+            assert.equal(duringBuildRoot.status, 200, "构建准备期间向导必须保持监听");
+            // 构建期间切换上下文 → READY_FOR_WRITE 复核拦截且零落盘
+            liveCtx = "ctx-b-drifted";
+            releasePrep.finish();
+            const driftDone = (await applyPromise).body.trim().split("\n").map((l) => JSON.parse(l)).at(-1);
+            assert.equal(driftDone.ok, false);
+            assert.equal(driftDone.code, "TARGET_IDENTITY_CHANGED");
+            assert.equal(driftDone.mustRestartWizard, true);
+            assert.equal(driftDone.wrotePersistent, false);
+            assert.equal(envWriteCount, 0);
+        } finally {
+            await new Promise((r) => srv7.close(r));
+        }
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });

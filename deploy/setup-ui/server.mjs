@@ -2,7 +2,9 @@ import crypto from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import path from "node:path";
+import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
     buildMongoProbeScript,
@@ -31,7 +33,16 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../..");
 const INDEX_HTML_PATH = path.join(__dirname, "index.html");
+const HOST_PACKAGE_JSON_PATH = path.join(REPO_ROOT, "client/apps/host/package.json");
 const MAX_BODY_BYTES = 128 * 1024;
+const PROXY_FORWARDING_HEADERS = [
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    "forwarded",
+    "cf-connecting-ip",
+];
+const VALID_AUTH_STATUSES = new Set(["setup_required", "open", "closed"]);
 
 function execFileAsync(cmd, args, opts = {}) {
     return new Promise((resolve, reject) => {
@@ -82,6 +93,500 @@ function decodeSecretData(secretObj) {
         }
     }
     return out;
+}
+
+export function readExpectedHostVersion() {
+    try {
+        const raw = JSON.parse(fs.readFileSync(HOST_PACKAGE_JSON_PATH, "utf8"));
+        return typeof raw.version === "string" ? raw.version.trim() : "";
+    } catch {
+        return "";
+    }
+}
+
+export function formatCanonicalLocalhostUrl(port) {
+    const p = Number(port);
+    return p === 80 ? "http://localhost/" : `http://localhost:${p}/`;
+}
+
+export function formatManualRestoreCommand({ coreNs, kubeContext = "", replicas = 1 }) {
+    const ctxPart = kubeContext ? `--context ${kubeContext} ` : "";
+    return `kubectl ${ctxPart}-n ${coreNs} scale deploy/local-entry --replicas=${replicas}`;
+}
+
+export function formatFirstRunGuide({ coreNs, kubeContext = "" }) {
+    const ctxPart = kubeContext ? `--context ${kubeContext} ` : "";
+    const logsCmd = `kubectl ${ctxPart}-n ${coreNs} logs deploy/gateway`;
+    return [
+        "首次使用提示：系统尚未注册超级管理员。",
+        "请在正式网页完成首个超级管理员注册，并在终端执行以下命令查看本次启动输出的「首次超管注册 key」：",
+        `  ${logsCmd}`,
+        "（说明：请仅使用本次启动日志中的注册 key；安装向导不会自动读取或传递该凭据。）",
+    ].join("\n");
+}
+
+export async function acquireHostDeployLock({
+    project,
+    coreNs,
+    appsNs,
+    kubeContext = "",
+    webPort = "",
+    owner = "setup-ui",
+    lockDir = undefined,
+    env = process.env,
+}) {
+    const childEnv = {
+        ...env,
+        SKYNET_DEPLOY_LOCK_OWNER_PID: String(process.pid),
+    };
+    delete childEnv.SKYNET_DEPLOY_LOCK_TOKEN;
+    if (lockDir !== undefined) {
+        childEnv.SKYNET_DEPLOY_LOCK_DIR = lockDir;
+    }
+    const { stdout } = await execFileAsync(
+        "sh",
+        [
+            "server/deploy/deploy-lock.sh",
+            "--acquire",
+            String(project || ""),
+            String(owner || "setup-ui"),
+            String(coreNs || ""),
+            String(appsNs || ""),
+            String(kubeContext || ""),
+            String(webPort || ""),
+        ],
+        { env: childEnv, timeoutMs: 15_000 },
+    );
+    let lockPath = "";
+    let token = "";
+    for (const line of stdout.split(/\r?\n/)) {
+        if (line.startsWith("LOCK_PATH=")) lockPath = line.slice("LOCK_PATH=".length).trim();
+        else if (line.startsWith("LOCK_TOKEN=")) token = line.slice("LOCK_TOKEN=".length).trim();
+    }
+    if (!lockPath || !token) {
+        throw new Error("获取本机项目互斥锁返回格式异常");
+    }
+    return {
+        lockPath,
+        lockDir: path.dirname(lockPath),
+        token,
+    };
+}
+
+export async function releaseHostDeployLock(lockInfo, env = process.env) {
+    if (!lockInfo?.lockPath || !lockInfo?.token) return;
+    try {
+        await execFileAsync(
+            "sh",
+            ["server/deploy/deploy-lock.sh", "--release", lockInfo.lockPath, lockInfo.token],
+            { env, timeoutMs: 10_000 },
+        );
+    } catch {
+        // 清理阶段不覆盖主退出结果
+    }
+}
+
+export function probeIpv4PortFree(port) {
+    const numericPort = Number(port);
+    return new Promise((resolve) => {
+        const tester = net.createServer();
+        let settled = false;
+        const done = (result) => {
+            if (settled) return;
+            settled = true;
+            resolve(result);
+        };
+        tester.once("error", (err) => {
+            done({
+                free: false,
+                code: err?.code || "ERR",
+                error: err instanceof Error ? err.message : String(err),
+            });
+        });
+        tester.listen({ host: "127.0.0.1", port: numericPort, exclusive: true }, () => {
+            tester.close(() => done({ free: true }));
+        });
+    });
+}
+
+export async function waitIpv4PortFree(port, timeoutMs = 15_000, pollMs = 120, probeFn = probeIpv4PortFree) {
+    const deadline = Date.now() + timeoutMs;
+    let last = { free: false, code: "TIMEOUT", error: "等待端口释放超时" };
+    while (Date.now() <= deadline) {
+        last = await probeFn(port);
+        if (last.free) return last;
+        await new Promise((r) => setTimeout(r, pollMs));
+    }
+    return last;
+}
+
+export async function inspectHostPortConflicts({
+    webPort,
+    gatewayPort,
+    giteaPort,
+    lockedEnv = {},
+    localEntry = null,
+    ownListeningPort = null,
+    probePort = probeIpv4PortFree,
+}) {
+    const ownEntryPorts = new Set();
+    if (localEntry?.exists && Number(localEntry.replicas || 0) > 0) {
+        for (const p of [localEntry.webPort, localEntry.gatewayPort, localEntry.giteaPort]) {
+            if (Number.isInteger(Number(p)) && Number(p) > 0) ownEntryPorts.add(Number(p));
+        }
+    }
+    const items = [
+        { key: "WEB_CLIENT_PORT", field: "webClientPort", label: "Web 入口端口", port: Number(webPort) },
+        { key: "GATEWAY_PORT", field: "gatewayPort", label: "Gateway 端口", port: Number(gatewayPort) },
+        {
+            key: "GITEA_REGISTRY_ENTRY_PORT",
+            field: "giteaRegistryEntryPort",
+            label: "镜像入口端口",
+            port: Number(giteaPort),
+        },
+    ];
+    let webConflict = null;
+    const lockedConflicts = [];
+    const editableConflicts = [];
+    const allConflicts = [];
+
+    for (const item of items) {
+        if (!Number.isInteger(item.port) || item.port < 1 || item.port > 65535) continue;
+        if (ownListeningPort && item.port === Number(ownListeningPort)) continue;
+        if (ownEntryPorts.has(item.port)) continue;
+        const probe = await probePort(item.port);
+        if (probe.free) continue;
+        const conflict = {
+            ...item,
+            code: probe.code || "EADDRINUSE",
+            error: `${item.label}（127.0.0.1:${item.port}）已被宿主机其他进程占用`,
+        };
+        allConflicts.push(conflict);
+        if (item.key === "WEB_CLIENT_PORT") {
+            webConflict = conflict;
+        } else if (lockedEnv[item.key]) {
+            lockedConflicts.push(conflict);
+        } else {
+            editableConflicts.push(conflict);
+        }
+    }
+
+    return {
+        webConflict,
+        lockedConflicts,
+        editableConflicts,
+        allConflicts,
+    };
+}
+
+function httpRequestLoopback({ host, family, port, method, reqPath, headers = {}, body = null, timeoutMs = 4_000 }) {
+    return new Promise((resolve, reject) => {
+        const req = http.request(
+            {
+                host,
+                family,
+                port: Number(port),
+                method,
+                path: reqPath,
+                headers,
+                timeout: timeoutMs,
+            },
+            (res) => {
+                const chunks = [];
+                let total = 0;
+                res.on("data", (chunk) => {
+                    total += chunk.length;
+                    if (total <= 256 * 1024) chunks.push(chunk);
+                });
+                res.on("end", () => {
+                    resolve({
+                        status: res.statusCode || 0,
+                        headers: res.headers || {},
+                        body: Buffer.concat(chunks).toString("utf8"),
+                    });
+                });
+                res.on("error", reject);
+            },
+        );
+        req.on("timeout", () => {
+            const err = new Error(`请求 ${host}:${port}${reqPath} 超时`);
+            err.code = "ETIMEDOUT";
+            req.destroy(err);
+        });
+        req.on("error", reject);
+        if (body !== null && body !== undefined) {
+            req.end(body);
+        } else {
+            req.end();
+        }
+    });
+}
+
+export async function probeFormalWebOnce({
+    port,
+    expectedHostVersion = readExpectedHostVersion(),
+    timeoutMs = 4_000,
+}) {
+    const p = Number(port);
+    const canonicalHost = p === 80 ? "localhost" : `localhost:${p}`;
+    const canonicalOrigin = p === 80 ? "http://localhost" : `http://localhost:${p}`;
+
+    // 1. 验证正式首页（严格走 IPv4 127.0.0.1 并指定规范 localhost Host，绝不携带向导凭据或 Cookie）
+    let rootRes;
+    try {
+        rootRes = await httpRequestLoopback({
+            host: "127.0.0.1",
+            family: 4,
+            port: p,
+            method: "GET",
+            reqPath: "/",
+            headers: {
+                Host: canonicalHost,
+                Accept: "text/html,*/*;q=0.8",
+                Connection: "close",
+            },
+            timeoutMs,
+        });
+    } catch (err) {
+        return {
+            ok: false,
+            step: "root",
+            error: `访问正式首页失败：${sanitizeDiagnosticText(err instanceof Error ? err.message : String(err))}`,
+        };
+    }
+    const rootCt = String(rootRes.headers["content-type"] || "");
+    if (rootRes.status !== 200 || !/text\/html/i.test(rootCt) || !rootRes.body.trim()) {
+        return {
+            ok: false,
+            step: "root",
+            status: rootRes.status,
+            error: `正式首页返回异常（HTTP ${rootRes.status}，Content-Type=${rootCt || "空"}）`,
+        };
+    }
+
+    // 2. 验证 /host-version.json 的版本与构建信息，拦截过期 Web 镜像
+    let verRes;
+    try {
+        verRes = await httpRequestLoopback({
+            host: "127.0.0.1",
+            family: 4,
+            port: p,
+            method: "GET",
+            reqPath: "/host-version.json",
+            headers: {
+                Host: canonicalHost,
+                Accept: "application/json",
+                Connection: "close",
+            },
+            timeoutMs,
+        });
+    } catch (err) {
+        return {
+            ok: false,
+            step: "host_version",
+            error: `访问 /host-version.json 失败：${sanitizeDiagnosticText(err instanceof Error ? err.message : String(err))}`,
+        };
+    }
+    if (verRes.status !== 200) {
+        return {
+            ok: false,
+            step: "host_version",
+            status: verRes.status,
+            error: `/host-version.json 返回 HTTP ${verRes.status}`,
+        };
+    }
+    let hostVersion;
+    try {
+        hostVersion = JSON.parse(verRes.body);
+    } catch {
+        return {
+            ok: false,
+            step: "host_version",
+            error: "/host-version.json 不是合法 JSON",
+        };
+    }
+    if (
+        !hostVersion ||
+        typeof hostVersion.version !== "string" ||
+        !hostVersion.version.trim() ||
+        typeof hostVersion.build !== "string" ||
+        !hostVersion.build.trim()
+    ) {
+        return {
+            ok: false,
+            step: "host_version",
+            error: "/host-version.json 缺少有效的 version 或 build 字段",
+        };
+    }
+    if (expectedHostVersion && hostVersion.version.trim() !== expectedHostVersion) {
+        return {
+            ok: false,
+            step: "host_version",
+            staleVersion: true,
+            expectedHostVersion,
+            hostVersion: {
+                version: hostVersion.version.trim(),
+                build: hostVersion.build.trim(),
+            },
+            error: `检测到正式网页镜像版本过期（当前运行 ${hostVersion.version.trim()}，期望 ${expectedHostVersion}）；请取消「跳过镜像构建」重新构建部署后核查`,
+        };
+    }
+
+    // 3. 按真实协议调用 POST /auth/status，仅接受 setup_required / open / closed
+    let authRes;
+    try {
+        authRes = await httpRequestLoopback({
+            host: "127.0.0.1",
+            family: 4,
+            port: p,
+            method: "POST",
+            reqPath: "/auth/status",
+            headers: {
+                Host: canonicalHost,
+                Origin: canonicalOrigin,
+                "X-Skynet-Auth": "1",
+                "Content-Type": "application/json",
+                "Content-Length": "2",
+                Connection: "close",
+            },
+            body: "{}",
+            timeoutMs,
+        });
+    } catch (err) {
+        return {
+            ok: false,
+            step: "auth_status",
+            error: `调用正式认证状态接口失败：${sanitizeDiagnosticText(err instanceof Error ? err.message : String(err))}`,
+        };
+    }
+    if (authRes.status !== 200) {
+        return {
+            ok: false,
+            step: "auth_status",
+            status: authRes.status,
+            error: `正式认证状态接口 POST /auth/status 返回 HTTP ${authRes.status}`,
+        };
+    }
+    let authJson;
+    try {
+        authJson = JSON.parse(authRes.body);
+    } catch {
+        return {
+            ok: false,
+            step: "auth_status",
+            error: "正式认证状态接口返回非 JSON 内容",
+        };
+    }
+    if (!authJson || authJson.ok !== true || !VALID_AUTH_STATUSES.has(authJson.status)) {
+        return {
+            ok: false,
+            step: "auth_status",
+            error: `正式认证状态异常（ok=${String(authJson?.ok)}，status=${String(authJson?.status || "未知")}）`,
+        };
+    }
+
+    return {
+        ok: true,
+        hostVersion: {
+            version: hostVersion.version.trim(),
+            build: hostVersion.build.trim(),
+        },
+        authStatus: authJson.status,
+    };
+}
+
+export async function checkIpv6LoopbackConflict({
+    port,
+    expectedHostVersion = null,
+    timeoutMs = 1_500,
+}) {
+    const p = Number(port);
+    const canonicalHost = p === 80 ? "localhost" : `localhost:${p}`;
+    try {
+        const res = await httpRequestLoopback({
+            host: "::1",
+            family: 6,
+            port: p,
+            method: "GET",
+            reqPath: "/host-version.json",
+            headers: {
+                Host: canonicalHost,
+                Accept: "application/json",
+                Connection: "close",
+            },
+            timeoutMs,
+        });
+        if (res.status === 200 && expectedHostVersion?.version && expectedHostVersion?.build) {
+            try {
+                const json = JSON.parse(res.body);
+                if (
+                    json?.version === expectedHostVersion.version &&
+                    json?.build === expectedHostVersion.build
+                ) {
+                    return { conflict: false, checked: true, dualStackSameService: true };
+                }
+            } catch {
+                // 非同服务 JSON，视为冲突
+            }
+        }
+        return {
+            conflict: true,
+            checked: true,
+            status: res.status,
+            error: `检测到 IPv6 回环 [::1]:${p} 上存在其他监听进程（HTTP ${res.status}），浏览器访问 http://localhost:${p}/ 时可能被劫持到错误服务；请排查并停止占用 [::1]:${p} 的进程后再访问。`,
+        };
+    } catch (err) {
+        const code = err?.code || "";
+        if (
+            code === "ECONNREFUSED" ||
+            code === "EHOSTUNREACH" ||
+            code === "ENETUNREACH" ||
+            code === "EADDRNOTAVAIL" ||
+            code === "EAFNOSUPPORT"
+        ) {
+            return { conflict: false, checked: true };
+        }
+        return {
+            conflict: true,
+            checked: true,
+            code,
+            error: `检测 IPv6 回环 [::1]:${p} 时发现异常响应（${code || sanitizeDiagnosticText(err.message)}），浏览器访问 localhost:${p} 可能受影响，请核查本机 [::1]:${p} 监听进程。`,
+        };
+    }
+}
+
+export async function verifyFormalWebReady({
+    port,
+    expectedHostVersion = readExpectedHostVersion(),
+    probeOnce = probeFormalWebOnce,
+    checkIpv6 = checkIpv6LoopbackConflict,
+    timeoutMs = 45_000,
+    pollMs = 500,
+}) {
+    const deadline = Date.now() + timeoutMs;
+    let last = { ok: false, step: "root", error: "等待正式网页就绪超时" };
+    while (true) {
+        last = await probeOnce({ port, expectedHostVersion });
+        if (last.ok) {
+            const ipv6 = await checkIpv6({
+                port,
+                expectedHostVersion: last.hostVersion,
+            });
+            return {
+                ok: true,
+                hostVersion: last.hostVersion,
+                authStatus: last.authStatus,
+                ipv6,
+            };
+        }
+        if (last.staleVersion) {
+            return last;
+        }
+        if (Date.now() >= deadline) {
+            return last;
+        }
+        await new Promise((r) => setTimeout(r, pollMs));
+    }
 }
 
 export function createK8sAdapter(options = {}) {
@@ -236,6 +741,79 @@ export function createK8sAdapter(options = {}) {
 
     const deleteSecret = async (ns, name) => {
         await kctl(["-n", ns, "delete", "secret", name, "--ignore-not-found"]);
+    };
+
+    const inspectLocalEntry = async (coreNs) => {
+        const { stdout } = await kctl([
+            "-n",
+            coreNs,
+            "get",
+            "deploy/local-entry",
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ]);
+        const trimmed = stdout.trim();
+        if (!trimmed) {
+            return {
+                exists: false,
+                uid: "",
+                projectLabel: "",
+                replicas: 0,
+                readyReplicas: 0,
+                webPort: null,
+                gatewayPort: null,
+                giteaPort: null,
+            };
+        }
+        const obj = JSON.parse(trimmed);
+        const envList = obj?.spec?.template?.spec?.containers?.[0]?.env ?? [];
+        const envPort = (name) => {
+            const found = envList.find((e) => e.name === name)?.value;
+            const m = /:(\d+)$/.exec(String(found ?? ""));
+            return m ? Number(m[1]) : null;
+        };
+        return {
+            exists: true,
+            uid: String(obj?.metadata?.uid ?? ""),
+            projectLabel: String(obj?.metadata?.labels?.["skynet.io/project"] ?? ""),
+            replicas: Number(obj?.spec?.replicas ?? 0),
+            readyReplicas: Number(obj?.status?.readyReplicas ?? 0),
+            webPort: envPort("LOCAL_WEB_LISTEN"),
+            gatewayPort: envPort("LOCAL_GATEWAY_LISTEN"),
+            giteaPort: envPort("LOCAL_GITEA_REGISTRY_LISTEN"),
+        };
+    };
+
+    const scaleLocalEntry = async (coreNs, replicas) => {
+        await kctl([
+            "-n",
+            coreNs,
+            "scale",
+            "deploy/local-entry",
+            `--replicas=${replicas}`,
+        ]);
+        if (replicas === 0) {
+            await kctl([
+                "-n",
+                coreNs,
+                "wait",
+                "--for=delete",
+                "pod",
+                "-l",
+                "skynet.io/component=local-entry",
+                "--timeout=45s",
+            ]).catch(() => {});
+        } else {
+            await kctl([
+                "-n",
+                coreNs,
+                "rollout",
+                "status",
+                "deploy/local-entry",
+                "--timeout=60s",
+            ]);
+        }
     };
 
     const hasBuiltinMongoPvc = async (ns) => {
@@ -418,7 +996,6 @@ export function createK8sAdapter(options = {}) {
         let certsHostsToml = readFileSafe(
             `/var/lib/rancher/k3s/agent/etc/containerd/certs.d/${registryHost}/hosts.toml`,
         );
-        // macOS OrbStack 本机 k3s VM 兜底只读检测
         const kubeContext = getKubeContext();
         if (!registriesYaml && !certsHostsToml && process.platform === "darwin" && kubeContext) {
             try {
@@ -474,11 +1051,8 @@ export function createK8sAdapter(options = {}) {
                 err instanceof Error ? err.message : String(err),
             );
         }
-        // 仅依据集群真实存在的 Secret/PVC（或读取失败时的保守假设）判断是否存在既有部署；
-        // 若集群确认无 Secret 且无内置 MongoDB 数据卷，即使上次首次安装中途失败遗留了 .deploy.env，仍按首次安装放行。
         const hasAnyConfig = Boolean(k8sReadFailed || mongoSec || giteaSec || hasMongoPvc);
 
-        // 现状判定仅依据集群真实 Secret 与已有文件，不让环境变量指定的目标模式或端口冒充现状。
         const deployMode =
             mongoSec && mongoSec.host !== `mongodb.${coreNs}.svc`
                 ? "external-local"
@@ -610,7 +1184,6 @@ export function createK8sAdapter(options = {}) {
             };
         }
 
-        // 在内置 Gitea 中推送一次性微小探测镜像并经 k3s + skynet-apps-gitea-pull 真实带鉴权拉起 Pod，测完立即清理。
         const probeTag = `probe-${crypto.randomBytes(4).toString("hex")}`;
         const probeRepo = "setup-pull-probe";
         const giteaSec = await readSecret(coreNs, "skynet-gitea-admin");
@@ -636,7 +1209,6 @@ export function createK8sAdapter(options = {}) {
                 throw new Error("未找到运行中的 app-center Pod");
             }
 
-            // 用 app-center 内置 crane 推送一个极小空层测试镜像到内置 Gitea，验证完整带鉴权拉取链路。
             const pushScript = `
 set -eu
 AUTH_DIR=$(mktemp -d)
@@ -742,7 +1314,6 @@ DOCKER_CONFIG="$AUTH_DIR" crane append --insecure --oci-empty-base --new_tag "${
                 });
             });
             if (pushed && giteaSec?.url && giteaSec?.username && giteaSec?.password) {
-                // 清理一次性探测 OCI 包，避免残留垃圾包。
                 const cleanScript = `
 set -eu
 AUTH_DIR=$(mktemp -d)
@@ -814,7 +1385,16 @@ DOCKER_CONFIG="$AUTH_DIR" crane delete --insecure "${probeImage}" >/dev/null
         return envFilePath;
     };
 
-    const spawnStartScript = ({ project, coreNs, appsNs, skipBuild, target, effective }) => {
+    const spawnStartScript = ({
+        project,
+        coreNs,
+        appsNs,
+        skipBuild,
+        target,
+        effective,
+        handshake = true,
+        lockInfo = null,
+    }) => {
         const eff = effective || resolveEffectiveConfig();
         const childEnv = {
             ...baseEnv,
@@ -829,9 +1409,18 @@ DOCKER_CONFIG="$AUTH_DIR" crane delete --insecure "${probeImage}" >/dev/null
             REAL_IP_HEADER: eff.values.REAL_IP_HEADER,
             REGISTRY: eff.values.REGISTRY,
             LOCAL_REGISTRY_PUSH: eff.values.LOCAL_REGISTRY_PUSH,
+            SKYNET_WIZARD_HANDSHAKE: handshake ? "1" : "0",
         };
         if (eff.values.KUBE_CONTEXT) {
             childEnv.KUBE_CONTEXT = eff.values.KUBE_CONTEXT;
+        }
+        if (lockInfo?.token) {
+            childEnv.SKYNET_DEPLOY_LOCK_TOKEN = lockInfo.token;
+            if (lockInfo.lockDir) {
+                childEnv.SKYNET_DEPLOY_LOCK_DIR = lockInfo.lockDir;
+            } else if (lockInfo.lockPath) {
+                childEnv.SKYNET_DEPLOY_LOCK_DIR = path.dirname(lockInfo.lockPath);
+            }
         }
         if (target) {
             childEnv.DEPLOY_MODE = target.deployMode;
@@ -849,6 +1438,9 @@ DOCKER_CONFIG="$AUTH_DIR" crane delete --insecure "${probeImage}" >/dev/null
         return spawn("sh", ["server/start.sh"], {
             cwd: REPO_ROOT,
             env: childEnv,
+            stdio: handshake
+                ? ["ignore", "pipe", "pipe", "pipe", "pipe"]
+                : ["ignore", "pipe", "pipe"],
         });
     };
 
@@ -861,6 +1453,8 @@ DOCKER_CONFIG="$AUTH_DIR" crane delete --insecure "${probeImage}" >/dev/null
         readSecret,
         applySecret,
         deleteSecret,
+        inspectLocalEntry,
+        scaleLocalEntry,
         hasBuiltinMongoPvc,
         probeMongo,
         syncGiteaCredsToMongo,
@@ -901,18 +1495,80 @@ function readJsonBody(req) {
     });
 }
 
-function sendJson(res, status, data) {
+function sendJson(res, status, data, extraHeaders = {}) {
     const body = JSON.stringify(data);
     res.writeHead(status, {
         "Content-Type": "application/json; charset=utf-8",
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
+        ...extraHeaders,
     });
     res.end(body);
 }
 
-function isLoopbackHost(hostHeader) {
-    return /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(String(hostHeader ?? "").trim());
+function sendGuidanceHtml(res, status, title, message) {
+    const esc = (s) =>
+        String(s ?? "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;");
+    const html = `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${esc(title)}</title>
+  <style>
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #f5f7fb; color: #101828; }
+    .box { max-width: 600px; margin: 56px auto; padding: 24px; background: #fff; border: 1px solid #dce3ee; border-radius: 12px; }
+    h1 { font-size: 18px; margin: 0 0 10px; }
+    p { font-size: 14px; color: #475467; line-height: 1.6; margin: 8px 0; }
+    code { background: #f2f4f7; padding: 2px 6px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <main class="box">
+    <h1>${esc(title)}</h1>
+    <p>${esc(message)}</p>
+    <p>请在启动向导的终端复制完整的 <code>http://127.0.0.1:&lt;端口&gt;/#&lt;启动凭据&gt;</code> 链接并在本机浏览器打开。安装向导不支持通过 <code>localhost</code>、外网域名或反向代理访问。</p>
+  </main>
+</body>
+</html>`;
+    res.writeHead(status, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+        "X-Frame-Options": "DENY",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+        Connection: "close",
+    });
+    res.end(html);
+}
+
+function hasProxyForwardingHeaders(req) {
+    for (const h of PROXY_FORWARDING_HEADERS) {
+        if (req.headers[h] !== undefined && String(req.headers[h]).trim() !== "") {
+            return true;
+        }
+    }
+    return false;
+}
+
+function isExactWizardHost(hostHeader, boundPort) {
+    const h = String(hostHeader ?? "").trim().toLowerCase();
+    const p = Number(boundPort);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) return false;
+    if (p === 80) return h === "127.0.0.1" || h === "127.0.0.1:80";
+    return h === `127.0.0.1:${p}`;
+}
+
+function isExactWizardOrigin(originHeader, boundPort) {
+    const o = String(originHeader ?? "").trim().toLowerCase();
+    const p = Number(boundPort);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) return false;
+    if (p === 80) return o === "http://127.0.0.1" || o === "http://127.0.0.1:80";
+    return o === `http://127.0.0.1:${p}`;
 }
 
 function verifyToken(expected, provided) {
@@ -921,12 +1577,59 @@ function verifyToken(expected, provided) {
     return a.length === b.length && a.length > 0 && crypto.timingSafeEqual(a, b);
 }
 
+async function terminateChildProcess(child, timeoutMs = 5_000) {
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    try {
+        if (child.stdio?.[4] && !child.stdio[4].destroyed) {
+            child.stdio[4].end("ABORT\n");
+        }
+    } catch {}
+    try {
+        child.kill("SIGTERM");
+    } catch {}
+    await new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            resolve();
+        };
+        const timer = setTimeout(() => {
+            try {
+                child.kill("SIGKILL");
+            } catch {}
+            finish();
+        }, timeoutMs);
+        child.once("close", finish);
+        child.once("exit", finish);
+    });
+}
+
 export function createWizardServer(options = {}) {
     const token = options.token || crypto.randomBytes(32).toString("hex");
     const adapter = options.adapter || createK8sAdapter(options);
     const giteaTester = options.testGitea || testExternalGitea;
-    const onShutdown = options.onShutdown || (() => {});
+    const probePort = options.probePort || probeIpv4PortFree;
+    const waitPortFree = options.waitPortFree || waitIpv4PortFree;
+    const verifyFormalWeb = options.verifyFormalWeb || verifyFormalWebReady;
+    const expectedHostVersion =
+        options.expectedHostVersion !== undefined
+            ? options.expectedHostVersion
+            : readExpectedHostVersion();
+    const lockInfo = options.lockInfo || null;
+    const maintenance = options.maintenance || { active: false };
+    const onCancel = options.onCancel || (async () => ({ restored: false }));
+    const onDeployComplete = options.onDeployComplete || (() => {});
+    const onWizardExit = options.onWizardExit || (() => {});
+    const onTerminalLog = options.onTerminalLog || (() => {});
+
     let applying = false;
+    let persistentWriteStarted = false;
+    let handedOff = false;
+    let cancelled = false;
+    let currentPhase = "idle";
+    let activeChild = null;
     let activeProbes = 0;
     const activeProbePromises = new Set();
     let cachedStatus = null;
@@ -959,6 +1662,25 @@ export function createWizardServer(options = {}) {
     const waitActiveProbes = async () => {
         while (activeProbePromises.size > 0) {
             await Promise.allSettled([...activeProbePromises]);
+        }
+    };
+
+    const getBoundPort = () => {
+        const addr = server.address();
+        if (addr && typeof addr === "object" && addr.port) {
+            return Number(addr.port);
+        }
+        return Number(options.port || 0);
+    };
+
+    const stopListeningImmediate = () => {
+        try {
+            server.close();
+        } catch {}
+        if (typeof server.closeIdleConnections === "function") {
+            try {
+                server.closeIdleConnections();
+            } catch {}
         }
     };
 
@@ -1034,7 +1756,7 @@ export function createWizardServer(options = {}) {
     });
 
     const buildStatusPayload = (entry) => {
-        const { info, eff, pids, existing, mirror, targetIdentity } = entry;
+        const { info, eff, pids, existing, mirror, targetIdentity, portConflicts } = entry;
         return {
             project: info.project,
             coreNamespace: info.coreNs,
@@ -1058,8 +1780,21 @@ export function createWizardServer(options = {}) {
             pids,
             existing: sanitizeExistingForClient(existing),
             mirror,
+            portConflicts: portConflicts || {
+                webConflict: null,
+                lockedConflicts: [],
+                editableConflicts: [],
+                allConflicts: [],
+            },
+            maintenance: {
+                active: Boolean(maintenance.active),
+                originalWebPort: maintenance.originalWebPort || null,
+                originalReplicas: maintenance.originalReplicas || 0,
+                manualRestoreCmd: maintenance.manualRestoreCmd || "",
+            },
             cleanupWarnings: sanitizeCleanupWarnings(existing.cleanupWarnings),
             applying,
+            persistentWriteStarted,
         };
     };
 
@@ -1068,7 +1803,10 @@ export function createWizardServer(options = {}) {
         if (inFlightStatus) return inFlightStatus;
         const promise = trackProbe(async () => {
             const info = await adapter.resolveProject();
-            const pids = await adapter.checkNodePidsLimit();
+            const pids =
+                !forceRefresh && options.preflightPids
+                    ? options.preflightPids
+                    : await adapter.checkNodePidsLimit();
             const existing = await adapter.inspectExisting(info);
             const eff = info.effective || buildEffectiveFallback(existing);
             const deployEnvFileRel = path.relative(REPO_ROOT, adapter.envFilePath);
@@ -1085,6 +1823,15 @@ export function createWizardServer(options = {}) {
                 registryHost,
                 Number(eff.values.GITEA_REGISTRY_ENTRY_PORT || existing.giteaRegistryEntryPort || 18790),
             );
+            const portConflicts = await inspectHostPortConflicts({
+                webPort: Number(eff.values.WEB_CLIENT_PORT || 18788),
+                gatewayPort: Number(eff.values.GATEWAY_PORT || 18787),
+                giteaPort: Number(eff.values.GITEA_REGISTRY_ENTRY_PORT || 18790),
+                lockedEnv: eff.lockedEnv || {},
+                localEntry: maintenance.active ? null : options.initialLocalEntry || null,
+                ownListeningPort: getBoundPort() || Number(eff.values.WEB_CLIENT_PORT || 18788),
+                probePort,
+            });
             const entry = {
                 info,
                 eff,
@@ -1093,6 +1840,7 @@ export function createWizardServer(options = {}) {
                 existing,
                 mirror,
                 targetIdentity,
+                portConflicts,
                 fetchedAt: Date.now(),
             };
             cachedStatus = entry;
@@ -1159,19 +1907,194 @@ export function createWizardServer(options = {}) {
         return liveProbe;
     };
 
+    const writePersistentConfig = async ({ liveInfo, existing, target, mongoProbe, emit, pushWarnings }) => {
+        await adapter.ensureCoreNamespace(liveInfo.project, liveInfo.coreNs);
+        const builtinMongoHost = `mongodb.${liveInfo.coreNs}.svc`;
+        const builtinGiteaUrl = `http://gitea.${liveInfo.coreNs}.svc:3000`;
+        if (target.deployMode === "external-local") {
+            const curMongo = await adapter.readSecret(liveInfo.coreNs, "skynet-mongo-config");
+            if (curMongo && curMongo.host === builtinMongoHost) {
+                await adapter.applySecret(
+                    liveInfo.coreNs,
+                    "skynet-mongo-config-builtin-backup",
+                    liveInfo.project,
+                    {
+                        ...curMongo,
+                        was_initialized: existing.initialized ? "1" : "0",
+                    },
+                );
+                emit({
+                    type: "log",
+                    line: "已备份原内置 MongoDB Secret（skynet-mongo-config-builtin-backup）",
+                });
+            }
+            const curGitea = await adapter.readSecret(liveInfo.coreNs, "skynet-gitea-admin");
+            if (curGitea && curGitea.url === builtinGiteaUrl) {
+                await adapter.applySecret(
+                    liveInfo.coreNs,
+                    "skynet-gitea-admin-builtin-backup",
+                    liveInfo.project,
+                    curGitea,
+                );
+                emit({
+                    type: "log",
+                    line: "已备份原内置 Gitea Secret（skynet-gitea-admin-builtin-backup）",
+                });
+            }
+            await adapter.applySecret(
+                liveInfo.coreNs,
+                "skynet-mongo-config",
+                liveInfo.project,
+                {
+                    host: target.mongo.host,
+                    port: String(target.mongo.port),
+                    username: target.mongo.username,
+                    password: target.mongo.password,
+                    authdb: target.mongo.authdb,
+                    name: target.mongo.name,
+                    egress_cidrs: target.mongo.egressCidrs.join(","),
+                },
+            );
+            const giteaSecretData = {
+                url: target.gitea.url,
+                org: target.gitea.org,
+                registry_host: target.gitea.registryHost,
+                insecure: target.gitea.insecure ? "1" : "0",
+                egress_cidrs: target.gitea.egressCidrs.join(","),
+            };
+            if (target.gitea.username) giteaSecretData.username = target.gitea.username;
+            if (target.gitea.password) giteaSecretData.password = target.gitea.password;
+            if (target.gitea.token) giteaSecretData.token = target.gitea.token;
+            await adapter.applySecret(
+                liveInfo.coreNs,
+                "skynet-gitea-admin",
+                liveInfo.project,
+                giteaSecretData,
+            );
+            emit({
+                type: "log",
+                line: "已更新 K8s Secret：skynet-mongo-config 与 skynet-gitea-admin",
+            });
+            if (mongoProbe?.hasBootstrap) {
+                emit({
+                    type: "log",
+                    line: "正在将新外部 Gitea 管理员凭据同步写入 platform_settings…",
+                });
+                const syncRes = await adapter.syncGiteaCredsToMongo({
+                    project: liveInfo.project,
+                    coreNs: liveInfo.coreNs,
+                    mongo: target.mongo,
+                    gitea: target.gitea,
+                });
+                pushWarnings(syncRes?.cleanupWarnings);
+                emit({
+                    type: "log",
+                    line: "已同步 platform_settings 外部 Gitea 凭据",
+                });
+            }
+        } else {
+            const mongoBackup = await adapter.readSecret(
+                liveInfo.coreNs,
+                "skynet-mongo-config-builtin-backup",
+            );
+            const curMongo = await adapter.readSecret(liveInfo.coreNs, "skynet-mongo-config");
+            if (mongoBackup) {
+                const restoredMongo = { ...mongoBackup };
+                delete restoredMongo.was_initialized;
+                await adapter.applySecret(
+                    liveInfo.coreNs,
+                    "skynet-mongo-config",
+                    liveInfo.project,
+                    restoredMongo,
+                );
+                emit({
+                    type: "log",
+                    line: "已从备份恢复内置 MongoDB Secret（skynet-mongo-config）",
+                });
+            } else if (curMongo && curMongo.host !== builtinMongoHost) {
+                await adapter.deleteSecret(liveInfo.coreNs, "skynet-mongo-config");
+                emit({
+                    type: "log",
+                    line: "已清理旧外部 MongoDB Secret，将由 start.sh 生成内置配置",
+                });
+            }
+            const giteaBackup = await adapter.readSecret(
+                liveInfo.coreNs,
+                "skynet-gitea-admin-builtin-backup",
+            );
+            const curGitea = await adapter.readSecret(liveInfo.coreNs, "skynet-gitea-admin");
+            if (giteaBackup) {
+                await adapter.applySecret(
+                    liveInfo.coreNs,
+                    "skynet-gitea-admin",
+                    liveInfo.project,
+                    giteaBackup,
+                );
+                emit({
+                    type: "log",
+                    line: "已从备份恢复内置 Gitea Secret（skynet-gitea-admin）",
+                });
+            } else if (curGitea && curGitea.url !== builtinGiteaUrl) {
+                await adapter.deleteSecret(liveInfo.coreNs, "skynet-gitea-admin");
+                emit({
+                    type: "log",
+                    line: "已清理旧外部 Gitea Secret，将由 start.sh 生成内置配置",
+                });
+            }
+        }
+        const writtenPath = adapter.writeDeployEnv(target);
+        emit({
+            type: "log",
+            line: `已写入部署配置：${path.relative(REPO_ROOT, writtenPath)}`,
+        });
+    };
+
     const server = http.createServer(async (req, res) => {
         try {
-            if (!isLoopbackHost(req.headers.host)) {
-                sendJson(res, 403, { error: "仅允许本机回环地址访问安装向导" });
+            if (handedOff || cancelled) {
+                sendJson(
+                    res,
+                    503,
+                    { error: "安装向导已结束或正在交接端口，管理接口不可用" },
+                    { Connection: "close" },
+                );
                 return;
             }
-            const parsedUrl = new URL(req.url || "/", `http://${req.headers.host}`);
-            const pathname = parsedUrl.pathname;
 
-            if (req.method === "GET" && pathname === "/") {
-                const html = fs
-                    .readFileSync(INDEX_HTML_PATH, "utf8")
-                    .replace("__SKYNET_SETUP_TOKEN__", token);
+            const boundPort = getBoundPort();
+            const rawPath = (req.url || "/").split("?")[0];
+
+            // 拒绝任何携带代理转发头的请求（防止反代误指向向导）
+            if (hasProxyForwardingHeaders(req)) {
+                if ((req.method === "GET" || req.method === "HEAD") && rawPath === "/") {
+                    sendGuidanceHtml(
+                        res,
+                        403,
+                        "禁止通过反向代理访问安装向导",
+                        "检测到代理转发头。安装向导仅限本机直连访问，请回到运行向导的宿主机终端获取精确的 127.0.0.1 启动链接。",
+                    );
+                } else {
+                    sendJson(
+                        res,
+                        403,
+                        { error: "拒绝经反向代理或转发头访问安装向导" },
+                        { Connection: "close" },
+                    );
+                }
+                return;
+            }
+
+            if ((req.method === "GET" || req.method === "HEAD") && rawPath === "/") {
+                if (!isExactWizardHost(req.headers.host, boundPort)) {
+                    sendGuidanceHtml(
+                        res,
+                        403,
+                        "请使用本机 IPv4 启动链接打开安装向导",
+                        "当前访问地址的主机名或端口与安装向导不一致。向导阶段请直接使用终端打印的精确 127.0.0.1 启动链接。",
+                    );
+                    return;
+                }
+                const html = fs.readFileSync(INDEX_HTML_PATH, "utf8");
                 res.writeHead(200, {
                     "Content-Type": "text/html; charset=utf-8",
                     "Cache-Control": "no-store",
@@ -1181,26 +2104,46 @@ export function createWizardServer(options = {}) {
                     "Content-Security-Policy":
                         "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'",
                 });
-                res.end(html);
+                if (req.method === "HEAD") {
+                    res.end();
+                } else {
+                    res.end(html);
+                }
                 return;
             }
 
-            if (req.method === "POST") {
+            if (!isExactWizardHost(req.headers.host, boundPort)) {
+                sendJson(
+                    res,
+                    403,
+                    { error: "仅允许使用精确本机 127.0.0.1 端口访问安装向导接口" },
+                    { Connection: "close" },
+                );
+                return;
+            }
+
+            const parsedUrl = new URL(req.url || "/", `http://${req.headers.host}`);
+            const pathname = parsedUrl.pathname;
+
+            // 所有 /api/* 接口（含 GET /api/status 与所有 POST）均严格校验 Origin、Sec-Fetch-Site 与启动令牌
+            if (pathname.startsWith("/api/")) {
+                const secFetchSite = String(req.headers["sec-fetch-site"] ?? "").trim().toLowerCase();
+                if (secFetchSite === "cross-site") {
+                    sendJson(res, 403, { error: "拒绝跨站请求" }, { Connection: "close" });
+                    return;
+                }
                 const origin = req.headers.origin;
-                if (origin) {
-                    try {
-                        const origUrl = new URL(origin);
-                        if (!isLoopbackHost(origUrl.host)) {
-                            sendJson(res, 403, { error: "拒绝跨源请求" });
-                            return;
-                        }
-                    } catch {
-                        sendJson(res, 403, { error: "无效的 Origin 头" });
-                        return;
-                    }
+                if (origin !== undefined && !isExactWizardOrigin(origin, boundPort)) {
+                    sendJson(res, 403, { error: "拒绝非同源 Origin 请求" }, { Connection: "close" });
+                    return;
                 }
                 if (!verifyToken(token, req.headers["x-setup-token"])) {
-                    sendJson(res, 403, { error: "CSRF 令牌无效或缺失" });
+                    sendJson(
+                        res,
+                        403,
+                        { error: "启动凭据无效或缺失，请从终端重新复制完整启动链接" },
+                        { Connection: "close" },
+                    );
                     return;
                 }
             }
@@ -1320,7 +2263,6 @@ export function createWizardServer(options = {}) {
                     sendJson(res, 409, { error: "已有部署任务正在运行，请等待完成" });
                     return;
                 }
-                // 自动预览严格复用首屏缓存状态，纯计算、绝不新增探测 Pod。
                 const statusEntry = await loadLiveStatus(false);
                 const { info, eff, existing, mirror, targetIdentity, fileHash } = statusEntry;
                 const target = validateSetupInput(body, {
@@ -1330,11 +2272,29 @@ export function createWizardServer(options = {}) {
                 const runLocalPullSelfTest =
                     target.deployMode === "local" && Boolean(body.runLocalPullSelfTest);
 
+                const portConflicts = await inspectHostPortConflicts({
+                    webPort: target.webClientPort,
+                    gatewayPort: target.gatewayPort,
+                    giteaPort: target.giteaRegistryEntryPort,
+                    lockedEnv: eff.lockedEnv || {},
+                    localEntry: maintenance.active ? null : options.initialLocalEntry || null,
+                    ownListeningPort: boundPort || target.webClientPort,
+                    probePort,
+                });
+
                 let previewMongoProbe = null;
                 let missingStep = null;
                 const previewWarnings = [...sanitizeCleanupWarnings(existing.cleanupWarnings)];
 
-                if (target.deployMode === "external-local") {
+                if (portConflicts.allConflicts.length > 0) {
+                    const first = portConflicts.allConflicts[0];
+                    missingStep = {
+                        step: "choose",
+                        code: "PORT_CONFLICT",
+                        field: first.field,
+                        error: `${first.error}，请返回修改为空闲端口后再继续`,
+                    };
+                } else if (target.deployMode === "external-local") {
                     const mongoFp = computeMongoTargetFingerprint(target.mongo);
                     const giteaFp = computeGiteaTargetFingerprint(target.gitea);
                     const cachedMongo = verifiedMongoProbes.get(mongoFp);
@@ -1360,7 +2320,6 @@ export function createWizardServer(options = {}) {
                     (existing.initialized || existing.inspectFailed) &&
                     existing.deployMode !== "local"
                 ) {
-                    // 外部切回内置预览纯计算：复用首屏已读到的内置备份与 PVC 判定，绝不新增探测 Pod。
                     if (existing.builtinBackupInitialized && existing.hasBuiltinMongoPvc) {
                         previewMongoProbe = {
                             ok: true,
@@ -1372,14 +2331,13 @@ export function createWizardServer(options = {}) {
                     }
                 }
 
-                // 预览中按未勾选迁移确认计算 guard，以获取稳定的 needsConfirmation 与差异清单；
-                // 返回给前端的 guard 则结合本次 body.confirmManualMigration 给出 allowed 状态。
                 const baseGuard = missingStep
                     ? {
                           allowed: false,
                           needsConfirmation: false,
                           code: missingStep.code,
                           step: missingStep.step,
+                          field: missingStep.field,
                           diff: evaluateRerunGuard({
                               existing,
                               target,
@@ -1437,7 +2395,7 @@ export function createWizardServer(options = {}) {
                     reviewToken,
                     target: sanitizeTargetForClient(target),
                     targetIdentity,
-                    webUrl: `http://localhost:${target.webClientPort}/`,
+                    webUrl: formatCanonicalLocalhostUrl(target.webClientPort),
                     firstRunNotice: !existing.initialized && !existing.inspectFailed,
                     ignoreDeployEnv: Boolean(eff.ignoreDeployEnv),
                     effectiveConfig: buildStatusPayload(statusEntry).effectiveConfig,
@@ -1445,14 +2403,66 @@ export function createWizardServer(options = {}) {
                     guard,
                     requiresManualMigrationConfirm: Boolean(baseGuard.needsConfirmation),
                     portDiff,
+                    portConflicts,
                     cleanupWarnings: sanitizeCleanupWarnings(previewWarnings),
                 });
                 return;
             }
 
+            if (req.method === "POST" && pathname === "/api/cancel") {
+                if (persistentWriteStarted || handedOff) {
+                    sendJson(res, 409, {
+                        ok: false,
+                        code: "CANNOT_CANCEL_AFTER_WRITE",
+                        error: "已进入正式写入或端口交接阶段，无法取消并自动恢复旧入口；请等待完成或查看终端排障指引",
+                    });
+                    return;
+                }
+                cancelled = true;
+                if (activeChild) {
+                    await terminateChildProcess(activeChild);
+                    activeChild = null;
+                }
+                await waitActiveProbes();
+                stopListeningImmediate();
+                if (boundPort > 0) {
+                    await waitPortFree(boundPort, 5_000, 80, probePort);
+                }
+                let restoreResult = { restored: false, message: "" };
+                try {
+                    restoreResult = (await onCancel()) || { restored: false };
+                } catch (err) {
+                    restoreResult = {
+                        restored: false,
+                        error: sanitizeDiagnosticText(
+                            err instanceof Error ? err.message : String(err),
+                        ),
+                    };
+                }
+                const message = maintenance.active
+                    ? restoreResult.restored
+                        ? "已取消安装并恢复原有正式入口服务，您可以关闭此页面或重新打开正式网页。"
+                        : `已取消安装，但恢复原入口未自动完成：${restoreResult.error || restoreResult.message || "请按终端提示核查并手动恢复"}`
+                    : "已取消安装并关闭向导，您可以关闭此浏览器标签页。";
+                res.once("finish", () => {
+                    setImmediate(() => onWizardExit(0));
+                });
+                sendJson(
+                    res,
+                    200,
+                    {
+                        ok: true,
+                        restored: Boolean(restoreResult.restored),
+                        restoreError: restoreResult.error || "",
+                        message,
+                    },
+                    { Connection: "close" },
+                );
+                return;
+            }
+
             if (req.method === "POST" && pathname === "/api/apply") {
                 const body = await readJsonBody(req);
-                // 在读取有界请求体后、任何异步提交操作前同步检查并占位，彻底杜绝并发重复提交与探测重叠。
                 if (applying) {
                     sendJson(res, 409, {
                         error: "已有部署任务正在运行，请等待完成",
@@ -1470,6 +2480,7 @@ export function createWizardServer(options = {}) {
                 applying = true;
 
                 let streamStarted = false;
+                let scheduleExitCode = null;
                 const allCleanupWarnings = [];
                 const pushWarnings = (list) => {
                     for (const w of sanitizeCleanupWarnings(list)) {
@@ -1553,99 +2564,27 @@ export function createWizardServer(options = {}) {
                         return;
                     }
 
-                    // 正式提交按服务端真实状态复核旧库、目标权限、迁移条件与镜像仓身份（节点 podPidsLimit 复用 start.sh 检查，不重复跑一遍）。
-                    const existing = await adapter.inspectExisting(liveInfo);
-                    pushWarnings(existing.cleanupWarnings);
-                    if (cachedStatus) {
-                        cachedStatus = { ...cachedStatus, info: liveInfo, eff: liveEff, fileHash: liveFileHash, existing };
-                    }
-
-                    let mongoProbe = null;
-                    let giteaProbe = null;
-                    if (target.deployMode === "external-local") {
-                        mongoProbe = await adapter.probeMongo({
-                            project: liveInfo.project,
-                            coreNs: liveInfo.coreNs,
-                            mongo: target.mongo,
-                            mode: "full",
-                        });
-                        pushWarnings(mongoProbe.cleanupWarnings);
-                        if (!mongoProbe.ok) {
-                            sendJson(res, 400, {
-                                error: `外部 MongoDB 提交复核失败：${sanitizeDiagnosticText(mongoProbe.error)}`,
-                                code: "MONGO_PROBE_FAILED",
-                                cleanupWarnings: getCleanWarnings(),
-                            });
-                            return;
-                        }
-                        giteaProbe = await giteaTester(target.gitea);
-                        if (!giteaProbe.ok) {
-                            sendJson(res, 400, {
-                                error: `外部 Gitea 提交复核失败：${sanitizeDiagnosticText(giteaProbe.message)}`,
-                                code: "GITEA_PROBE_FAILED",
-                                cleanupWarnings: getCleanWarnings(),
-                            });
-                            return;
-                        }
-                    } else if (
-                        (existing.initialized || existing.inspectFailed) &&
-                        existing.deployMode !== "local"
-                    ) {
-                        mongoProbe = await resolveBuiltinSwitchProbeLive(liveInfo, existing);
-                        if (mongoProbe?.cleanupWarnings) {
-                            pushWarnings(mongoProbe.cleanupWarnings);
-                        }
-                    }
-
-                    const liveBaseGuard = evaluateRerunGuard({
-                        existing,
-                        target,
-                        coreNs: liveInfo.coreNs,
-                        mongoProbe,
-                        confirmManualMigration: false,
+                    const prePortConflicts = await inspectHostPortConflicts({
+                        webPort: target.webClientPort,
+                        gatewayPort: target.gatewayPort,
+                        giteaPort: target.giteaRegistryEntryPort,
+                        lockedEnv: liveEff.lockedEnv || {},
+                        localEntry: maintenance.active ? null : options.initialLocalEntry || null,
+                        ownListeningPort: boundPort || target.webClientPort,
+                        probePort,
                     });
-                    const livePortDiff = computePortDiff(existing, target);
-                    const liveStateDigest = computeReviewedStateDigest({
-                        existing,
-                        guard: liveBaseGuard,
-                        portDiff: livePortDiff,
-                    });
-
-                    const guard = evaluateRerunGuard({
-                        existing,
-                        target,
-                        coreNs: liveInfo.coreNs,
-                        mongoProbe,
-                        confirmManualMigration: Boolean(body.confirmManualMigration),
-                    });
-                    if (!guard.allowed) {
-                        reviewedSnapshots.delete(reviewToken);
+                    if (prePortConflicts.allConflicts.length > 0) {
+                        const first = prePortConflicts.allConflicts[0];
                         sendJson(res, 409, {
-                            error: guard.error,
-                            code: guard.code,
-                            needsConfirmation: Boolean(guard.needsConfirmation),
-                            diff: guard.diff,
-                            portDiff: livePortDiff,
+                            error: `${first.error}，请修改为空闲端口后重试`,
+                            code: "PORT_CONFLICT",
+                            field: first.field,
                             mustRefreshPreview: true,
-                            cleanupWarnings: getCleanWarnings(),
-                        });
-                        return;
-                    }
-                    if (liveStateDigest !== reviewed.stateDigest) {
-                        reviewedSnapshots.delete(reviewToken);
-                        sendJson(res, 409, {
-                            error: "集群现状或待确认差异在确认页之后发生变化，请刷新确认页重新核对后再安装",
-                            code: "PREVIEW_STALE",
-                            diff: liveBaseGuard.diff,
-                            portDiff: livePortDiff,
-                            needsConfirmation: Boolean(liveBaseGuard.needsConfirmation),
-                            mustRefreshPreview: true,
-                            cleanupWarnings: getCleanWarnings(),
                         });
                         return;
                     }
 
-                    // 消耗本次 reviewToken，进入正式流式部署阶段。
+                    // 消耗 reviewToken，开启 NDJSON 流（Connection: close），在唯一一次 start.sh 中协调两阶段管道交接。
                     reviewedSnapshots.delete(reviewToken);
                     streamStarted = true;
                     res.writeHead(200, {
@@ -1658,186 +2597,291 @@ export function createWizardServer(options = {}) {
                         if (!res.writableEnded) {
                             res.write(`${JSON.stringify(event)}\n`);
                         }
+                        if (event.type === "phase" && event.message) {
+                            onTerminalLog(`[${event.phase}:${event.status}] ${event.message}`);
+                        }
                     };
 
-                    let currentPhase = "write";
+                    currentPhase = "prepare";
+                    let livePortDiff = reviewed.portDiff || [];
+                    let sawWriteHandshake = false;
+                    let sawHandoffHandshake = false;
+                    let preWriteRejection = null;
+
                     try {
                         emit({
                             type: "phase",
-                            phase: "write",
-                            status: "running",
-                            message: `复核通过，正在写入配置与凭据（模式=${target.deployMode}，项目=${liveInfo.project}）…`,
-                        });
-                        emit({
-                            type: "log",
-                            line: `开始写入配置（模式=${target.deployMode}，项目=${liveInfo.project}）…`,
-                        });
-                        await adapter.ensureCoreNamespace(liveInfo.project, liveInfo.coreNs);
-                        const builtinMongoHost = `mongodb.${liveInfo.coreNs}.svc`;
-                        const builtinGiteaUrl = `http://gitea.${liveInfo.coreNs}.svc:3000`;
-                        if (target.deployMode === "external-local") {
-                            const curMongo = await adapter.readSecret(liveInfo.coreNs, "skynet-mongo-config");
-                            if (curMongo && curMongo.host === builtinMongoHost) {
-                                await adapter.applySecret(
-                                    liveInfo.coreNs,
-                                    "skynet-mongo-config-builtin-backup",
-                                    liveInfo.project,
-                                    {
-                                        ...curMongo,
-                                        was_initialized: existing.initialized ? "1" : "0",
-                                    },
-                                );
-                                emit({
-                                    type: "log",
-                                    line: "已备份原内置 MongoDB Secret（skynet-mongo-config-builtin-backup）",
-                                });
-                            }
-                            const curGitea = await adapter.readSecret(liveInfo.coreNs, "skynet-gitea-admin");
-                            if (curGitea && curGitea.url === builtinGiteaUrl) {
-                                await adapter.applySecret(
-                                    liveInfo.coreNs,
-                                    "skynet-gitea-admin-builtin-backup",
-                                    liveInfo.project,
-                                    curGitea,
-                                );
-                                emit({
-                                    type: "log",
-                                    line: "已备份原内置 Gitea Secret（skynet-gitea-admin-builtin-backup）",
-                                });
-                            }
-                            await adapter.applySecret(
-                                liveInfo.coreNs,
-                                "skynet-mongo-config",
-                                liveInfo.project,
-                                {
-                                    host: target.mongo.host,
-                                    port: String(target.mongo.port),
-                                    username: target.mongo.username,
-                                    password: target.mongo.password,
-                                    authdb: target.mongo.authdb,
-                                    name: target.mongo.name,
-                                    egress_cidrs: target.mongo.egressCidrs.join(","),
-                                },
-                            );
-                            const giteaSecretData = {
-                                url: target.gitea.url,
-                                org: target.gitea.org,
-                                registry_host: target.gitea.registryHost,
-                                insecure: target.gitea.insecure ? "1" : "0",
-                                egress_cidrs: target.gitea.egressCidrs.join(","),
-                            };
-                            if (target.gitea.username) giteaSecretData.username = target.gitea.username;
-                            if (target.gitea.password) giteaSecretData.password = target.gitea.password;
-                            if (target.gitea.token) giteaSecretData.token = target.gitea.token;
-                            await adapter.applySecret(
-                                liveInfo.coreNs,
-                                "skynet-gitea-admin",
-                                liveInfo.project,
-                                giteaSecretData,
-                            );
-                            emit({
-                                type: "log",
-                                line: "已更新 K8s Secret：skynet-mongo-config 与 skynet-gitea-admin",
-                            });
-                            if (mongoProbe?.hasBootstrap) {
-                                emit({
-                                    type: "log",
-                                    line: "正在将新外部 Gitea 管理员凭据同步写入 platform_settings…",
-                                });
-                                const syncRes = await adapter.syncGiteaCredsToMongo({
-                                    project: liveInfo.project,
-                                    coreNs: liveInfo.coreNs,
-                                    mongo: target.mongo,
-                                    gitea: target.gitea,
-                                });
-                                pushWarnings(syncRes?.cleanupWarnings);
-                                emit({
-                                    type: "log",
-                                    line: "已同步 platform_settings 外部 Gitea 凭据",
-                                });
-                            }
-                        } else {
-                            const mongoBackup = await adapter.readSecret(
-                                liveInfo.coreNs,
-                                "skynet-mongo-config-builtin-backup",
-                            );
-                            const curMongo = await adapter.readSecret(liveInfo.coreNs, "skynet-mongo-config");
-                            if (mongoBackup) {
-                                const restoredMongo = { ...mongoBackup };
-                                delete restoredMongo.was_initialized;
-                                await adapter.applySecret(
-                                    liveInfo.coreNs,
-                                    "skynet-mongo-config",
-                                    liveInfo.project,
-                                    restoredMongo,
-                                );
-                                emit({
-                                    type: "log",
-                                    line: "已从备份恢复内置 MongoDB Secret（skynet-mongo-config）",
-                                });
-                            } else if (curMongo && curMongo.host !== builtinMongoHost) {
-                                await adapter.deleteSecret(liveInfo.coreNs, "skynet-mongo-config");
-                                emit({
-                                    type: "log",
-                                    line: "已清理旧外部 MongoDB Secret，将由 start.sh 生成内置配置",
-                                });
-                            }
-                            const giteaBackup = await adapter.readSecret(
-                                liveInfo.coreNs,
-                                "skynet-gitea-admin-builtin-backup",
-                            );
-                            const curGitea = await adapter.readSecret(liveInfo.coreNs, "skynet-gitea-admin");
-                            if (giteaBackup) {
-                                await adapter.applySecret(
-                                    liveInfo.coreNs,
-                                    "skynet-gitea-admin",
-                                    liveInfo.project,
-                                    giteaBackup,
-                                );
-                                emit({
-                                    type: "log",
-                                    line: "已从备份恢复内置 Gitea Secret（skynet-gitea-admin）",
-                                });
-                            } else if (curGitea && curGitea.url !== builtinGiteaUrl) {
-                                await adapter.deleteSecret(liveInfo.coreNs, "skynet-gitea-admin");
-                                emit({
-                                    type: "log",
-                                    line: "已清理旧外部 Gitea Secret，将由 start.sh 生成内置配置",
-                                });
-                            }
-                        }
-
-                        const writtenPath = adapter.writeDeployEnv(target);
-                        emit({
-                            type: "log",
-                            line: `已写入部署配置：${path.relative(REPO_ROOT, writtenPath)}`,
-                        });
-                        emit({
-                            type: "phase",
-                            phase: "write",
-                            status: "done",
-                            message: "配置与凭据写入完成",
-                        });
-
-                        currentPhase = "deploy";
-                        emit({
-                            type: "phase",
-                            phase: "deploy",
+                            phase: "prepare",
                             status: "running",
                             message: skipBuild
-                                ? "正在应用集群清单并启动服务（已跳过镜像构建）…"
-                                : "正在准备镜像、应用清单并启动服务…",
+                                ? "正在渲染并校验 K8s 清单（已跳过镜像构建）…"
+                                : "正在构建镜像并准备 K8s 清单（此阶段尚未修改持久化配置）…",
                         });
-                        emit({ type: "log", line: "正在执行 ./server/start.sh 部署与就绪检查…" });
-                        await new Promise((resolve, reject) => {
-                            const child = adapter.spawnStartScript({
-                                project: liveInfo.project,
-                                coreNs: liveInfo.coreNs,
-                                appsNs: liveInfo.appsNs,
-                                skipBuild,
-                                target,
-                                effective: liveEff,
+                        emit({
+                            type: "log",
+                            line: `开始执行部署准备（项目=${liveInfo.project}，模式=${target.deployMode}，SKIP_BUILD=${skipBuild ? "1" : "0"}）…`,
+                        });
+
+                        const child = adapter.spawnStartScript({
+                            project: liveInfo.project,
+                            coreNs: liveInfo.coreNs,
+                            appsNs: liveInfo.appsNs,
+                            skipBuild,
+                            target,
+                            effective: liveEff,
+                            handshake: true,
+                            lockInfo,
+                        });
+                        activeChild = child;
+
+                        const signalIn = child.stdio?.[3];
+                        const signalOut = child.stdio?.[4];
+                        if (!signalIn || !signalOut) {
+                            await terminateChildProcess(child);
+                            throw new Error("启动脚本缺少父子协调管道（fd 3 / fd 4）");
+                        }
+                        signalIn.on("error", () => {});
+                        signalOut.on("error", () => {});
+                        const sendChildSignal = (line) => {
+                            try {
+                                if (!signalOut.destroyed && !signalOut.writableEnded) {
+                                    signalOut.write(`${line}\n`);
+                                }
+                            } catch {}
+                        };
+
+                        const performFinalReverifyAndWrite = async () => {
+                            currentPhase = "write";
+                            emit({
+                                type: "phase",
+                                phase: "prepare",
+                                status: "done",
+                                message: "镜像与清单准备完成",
                             });
+                            emit({
+                                type: "phase",
+                                phase: "write",
+                                status: "running",
+                                message: "正在执行写入前最终复核（目标身份、旧库与外部服务）…",
+                            });
+
+                            const reInfo = await adapter.resolveProject();
+                            const reEff = reInfo.effective || buildEffectiveFallback(null);
+                            const reFileHash = reEff.fileHash ?? "none";
+                            const reDeployEnvRel = path.relative(REPO_ROOT, adapter.envFilePath);
+                            const reTargetIdentity = computeTargetIdentity({
+                                project: reInfo.project,
+                                coreNs: reInfo.coreNs,
+                                appsNs: reInfo.appsNs,
+                                kubeContext: reInfo.kubeContext || "",
+                                deployEnvFile: reDeployEnvRel,
+                                lockedEnv: reEff.lockedEnv || {},
+                            });
+                            if (reTargetIdentity.idHash !== reviewed.targetIdentity.idHash) {
+                                preWriteRejection = {
+                                    code: "TARGET_IDENTITY_CHANGED",
+                                    mustRestartWizard: true,
+                                    error: "目标项目、集群上下文、命名空间或环境变量锁定项已变化，已中止写入；请重启安装向导",
+                                };
+                                sendChildSignal("ABORT");
+                                return;
+                            }
+                            if (reFileHash !== reviewed.fileHash) {
+                                cachedStatus = null;
+                                preWriteRejection = {
+                                    code: "DEPLOY_FILE_CHANGED",
+                                    mustRefreshPreview: true,
+                                    error: "部署配置文件在准备阶段发生外部变更，已中止写入；请刷新确认页重新核对",
+                                };
+                                sendChildSignal("ABORT");
+                                return;
+                            }
+                            const rePorts = await inspectHostPortConflicts({
+                                webPort: target.webClientPort,
+                                gatewayPort: target.gatewayPort,
+                                giteaPort: target.giteaRegistryEntryPort,
+                                lockedEnv: reEff.lockedEnv || {},
+                                localEntry: maintenance.active ? null : options.initialLocalEntry || null,
+                                ownListeningPort: boundPort || target.webClientPort,
+                                probePort,
+                            });
+                            if (rePorts.allConflicts.length > 0) {
+                                const first = rePorts.allConflicts[0];
+                                preWriteRejection = {
+                                    code: "PORT_CONFLICT",
+                                    field: first.field,
+                                    mustRefreshPreview: true,
+                                    error: `${first.error}，已中止写入；请修改为空闲端口后重试`,
+                                };
+                                sendChildSignal("ABORT");
+                                return;
+                            }
+
+                            const existing = await adapter.inspectExisting(reInfo);
+                            pushWarnings(existing.cleanupWarnings);
+                            if (cachedStatus) {
+                                cachedStatus = {
+                                    ...cachedStatus,
+                                    info: reInfo,
+                                    eff: reEff,
+                                    fileHash: reFileHash,
+                                    existing,
+                                };
+                            }
+
+                            let mongoProbe = null;
+                            if (target.deployMode === "external-local") {
+                                mongoProbe = await adapter.probeMongo({
+                                    project: reInfo.project,
+                                    coreNs: reInfo.coreNs,
+                                    mongo: target.mongo,
+                                    mode: "full",
+                                });
+                                pushWarnings(mongoProbe.cleanupWarnings);
+                                if (!mongoProbe.ok) {
+                                    preWriteRejection = {
+                                        code: "MONGO_PROBE_FAILED",
+                                        error: `外部 MongoDB 写入前复核失败：${sanitizeDiagnosticText(mongoProbe.error)}`,
+                                    };
+                                    sendChildSignal("ABORT");
+                                    return;
+                                }
+                                const giteaProbe = await giteaTester(target.gitea);
+                                if (!giteaProbe.ok) {
+                                    preWriteRejection = {
+                                        code: "GITEA_PROBE_FAILED",
+                                        error: `外部 Gitea 写入前复核失败：${sanitizeDiagnosticText(giteaProbe.message)}`,
+                                    };
+                                    sendChildSignal("ABORT");
+                                    return;
+                                }
+                            } else if (
+                                (existing.initialized || existing.inspectFailed) &&
+                                existing.deployMode !== "local"
+                            ) {
+                                mongoProbe = await resolveBuiltinSwitchProbeLive(reInfo, existing);
+                                if (mongoProbe?.cleanupWarnings) {
+                                    pushWarnings(mongoProbe.cleanupWarnings);
+                                }
+                            }
+
+                            const liveBaseGuard = evaluateRerunGuard({
+                                existing,
+                                target,
+                                coreNs: reInfo.coreNs,
+                                mongoProbe,
+                                confirmManualMigration: false,
+                            });
+                            livePortDiff = computePortDiff(existing, target);
+                            const liveStateDigest = computeReviewedStateDigest({
+                                existing,
+                                guard: liveBaseGuard,
+                                portDiff: livePortDiff,
+                            });
+                            const guard = evaluateRerunGuard({
+                                existing,
+                                target,
+                                coreNs: reInfo.coreNs,
+                                mongoProbe,
+                                confirmManualMigration: Boolean(body.confirmManualMigration),
+                            });
+                            if (!guard.allowed) {
+                                preWriteRejection = {
+                                    code: guard.code,
+                                    error: guard.error,
+                                    needsConfirmation: Boolean(guard.needsConfirmation),
+                                    diff: guard.diff,
+                                    portDiff: livePortDiff,
+                                    mustRefreshPreview: true,
+                                };
+                                sendChildSignal("ABORT");
+                                return;
+                            }
+                            if (liveStateDigest !== reviewed.stateDigest) {
+                                preWriteRejection = {
+                                    code: "PREVIEW_STALE",
+                                    error: "集群现状或待确认差异在准备阶段发生变化，已中止写入；请刷新确认页重新核对",
+                                    needsConfirmation: Boolean(liveBaseGuard.needsConfirmation),
+                                    diff: liveBaseGuard.diff,
+                                    portDiff: livePortDiff,
+                                    mustRefreshPreview: true,
+                                };
+                                sendChildSignal("ABORT");
+                                return;
+                            }
+
+                            // 复核全部通过，正式开始持久写入（此后不可自动恢复旧入口，不可假装回滚）
+                            persistentWriteStarted = true;
+                            emit({
+                                type: "phase",
+                                phase: "write",
+                                status: "running",
+                                message: "复核通过，正在写入 Secret 与部署配置…",
+                            });
+                            await writePersistentConfig({
+                                liveInfo: reInfo,
+                                existing,
+                                target,
+                                mongoProbe,
+                                emit,
+                                pushWarnings,
+                            });
+                            emit({
+                                type: "phase",
+                                phase: "write",
+                                status: "done",
+                                message: "配置与凭据写入完成",
+                            });
+                            currentPhase = "deploy";
+                            emit({
+                                type: "phase",
+                                phase: "deploy",
+                                status: "running",
+                                message: "正在应用核心清单并等待集群服务就绪…",
+                            });
+                            sendChildSignal("PROCEED_WRITE");
+                        };
+
+                        const performPortHandoff = async () => {
+                            emit({
+                                type: "phase",
+                                phase: "deploy",
+                                status: "done",
+                                message: "核心服务已就绪",
+                            });
+                            currentPhase = "handoff";
+                            emit({
+                                type: "phase",
+                                phase: "handoff",
+                                status: "running",
+                                message: `正在释放向导监听端口 127.0.0.1:${boundPort || target.webClientPort} 并移交正式入口…`,
+                            });
+                            handedOff = true;
+                            stopListeningImmediate();
+                            const portToRelease = boundPort || target.webClientPort;
+                            const releaseRes = await waitPortFree(portToRelease, 10_000, 100, probePort);
+                            if (!releaseRes.free) {
+                                sendChildSignal("ABORT");
+                                throw new Error(
+                                    `停止向导监听后端口 127.0.0.1:${portToRelease} 仍未释放（可能被其他进程抢占）：${releaseRes.error || releaseRes.code}`,
+                                );
+                            }
+                            emit({
+                                type: "log",
+                                line: `已释放向导监听端口 127.0.0.1:${portToRelease}，通知启动脚本拉起正式入口 local-entry…`,
+                            });
+                            sendChildSignal("PROCEED_HANDOFF");
+                        };
+
+                        await new Promise((resolve, reject) => {
+                            let settled = false;
+                            let signalChain = Promise.resolve();
+                            const failOnce = (err) => {
+                                if (settled) return;
+                                settled = true;
+                                reject(err);
+                            };
+
                             const pump = (stream) => {
                                 if (!stream) return;
                                 let buf = "";
@@ -1846,37 +2890,123 @@ export function createWizardServer(options = {}) {
                                     const lines = buf.split(/\r?\n/);
                                     buf = lines.pop() ?? "";
                                     for (const line of lines) {
-                                        emit({ type: "log", line });
+                                        emit({ type: "log", line: sanitizeDiagnosticText(line) });
                                     }
                                 });
                                 stream.on("end", () => {
-                                    if (buf) emit({ type: "log", line: buf });
+                                    if (buf) emit({ type: "log", line: sanitizeDiagnosticText(buf) });
                                 });
                             };
                             pump(child.stdout);
                             pump(child.stderr);
-                            child.on("error", reject);
-                            child.on("close", (code) => {
-                                if (code === 0) resolve();
-                                else reject(new Error(`./server/start.sh 退出码 ${code}`));
+
+                            let sigBuf = "";
+                            signalIn.on("data", (chunk) => {
+                                sigBuf += chunk.toString("utf8");
+                                const lines = sigBuf.split(/\r?\n/);
+                                sigBuf = lines.pop() ?? "";
+                                for (const rawLine of lines) {
+                                    const sig = rawLine.trim();
+                                    if (!sig) continue;
+                                    signalChain = signalChain.then(async () => {
+                                        if (sig === "READY_FOR_WRITE") {
+                                            if (sawWriteHandshake) {
+                                                sendChildSignal("ABORT");
+                                                throw new Error("收到重复的 READY_FOR_WRITE 阶段信号");
+                                            }
+                                            sawWriteHandshake = true;
+                                            await performFinalReverifyAndWrite();
+                                        } else if (sig === "READY_FOR_HANDOFF") {
+                                            if (!sawWriteHandshake || !persistentWriteStarted || sawHandoffHandshake) {
+                                                sendChildSignal("ABORT");
+                                                throw new Error("收到非预期的 READY_FOR_HANDOFF 阶段信号");
+                                            }
+                                            sawHandoffHandshake = true;
+                                            await performPortHandoff();
+                                        } else {
+                                            sendChildSignal("ABORT");
+                                            throw new Error(`收到未知阶段信号：${sig}`);
+                                        }
+                                    }).catch((err) => {
+                                        terminateChildProcess(child).finally(() => failOnce(err));
+                                    });
+                                }
+                            });
+
+                            child.on("error", (err) => failOnce(err));
+                            child.on("close", (code, sig) => {
+                                signalChain.finally(() => {
+                                    if (settled) return;
+                                    settled = true;
+                                    if (preWriteRejection) {
+                                        const e = new Error(preWriteRejection.error);
+                                        e.preWriteRejection = preWriteRejection;
+                                        reject(e);
+                                    } else if (code === 0) {
+                                        resolve();
+                                    } else {
+                                        reject(
+                                            new Error(
+                                                sig
+                                                    ? `./server/start.sh 被信号 ${sig} 中止`
+                                                    : `./server/start.sh 退出码 ${code}`,
+                                            ),
+                                        );
+                                    }
+                                });
                             });
                         });
+
+                        activeChild = null;
+                        if (!sawWriteHandshake || !sawHandoffHandshake) {
+                            throw new Error("启动脚本未完成规定的两阶段协调信号即退出，无法确认部署状态");
+                        }
+
                         emit({
                             type: "phase",
-                            phase: "deploy",
+                            phase: "handoff",
                             status: "done",
-                            message: "集群服务部署完成",
+                            message: "正式入口已启动并接管端口",
                         });
 
+                        // 阶段 5：正式入口与网页就绪验证 + 可选诊断（在原进程与原 NDJSON 响应内完成）
                         currentPhase = "verify";
                         emit({
                             type: "phase",
                             phase: "verify",
                             status: "running",
-                            message: runLocalPullSelfTest
-                                ? "正在核查镜像转发并执行可选内置拉镜自检…"
-                                : "正在完成部署后核查…",
+                            message: "正在验证正式入口、首页、版本信息与认证状态…",
                         });
+
+                        let entryCheckError = "";
+                        if (typeof adapter.inspectLocalEntry === "function") {
+                            try {
+                                const curEntry = await adapter.inspectLocalEntry(liveInfo.coreNs);
+                                if (!curEntry.exists || Number(curEntry.readyReplicas || 0) < 1) {
+                                    entryCheckError = `目标项目 ${liveInfo.project} 的 local-entry 尚未就绪（readyReplicas=${curEntry.readyReplicas || 0}）`;
+                                } else if (
+                                    curEntry.projectLabel &&
+                                    curEntry.projectLabel !== liveInfo.project
+                                ) {
+                                    entryCheckError = `local-entry 归属项目不匹配（期望 ${liveInfo.project}，实际 ${curEntry.projectLabel}）`;
+                                } else if (
+                                    curEntry.webPort &&
+                                    Number(curEntry.webPort) !== Number(target.webClientPort)
+                                ) {
+                                    entryCheckError = `local-entry 监听端口不匹配（期望 ${target.webClientPort}，实际 ${curEntry.webPort}）`;
+                                }
+                            } catch (err) {
+                                entryCheckError = `读取目标 local-entry 状态失败：${sanitizeDiagnosticText(err instanceof Error ? err.message : String(err))}`;
+                            }
+                        }
+
+                        const formalCheck = entryCheckError
+                            ? { ok: false, step: "local_entry", error: entryCheckError }
+                            : await verifyFormalWeb({
+                                  port: target.webClientPort,
+                                  expectedHostVersion,
+                              });
+
                         const mirror =
                             target.deployMode === "local"
                                 ? await adapter.readK3sMirrorConfig(
@@ -1884,8 +3014,17 @@ export function createWizardServer(options = {}) {
                                       target.giteaRegistryEntryPort,
                                   )
                                 : null;
+
                         let pullSelfTest = null;
-                        if (runLocalPullSelfTest && typeof adapter.runLocalPullSelfTest === "function") {
+                        if (
+                            formalCheck.ok &&
+                            runLocalPullSelfTest &&
+                            typeof adapter.runLocalPullSelfTest === "function"
+                        ) {
+                            emit({
+                                type: "log",
+                                line: "正在执行可选内置 Gitea 带鉴权拉镜自检…",
+                            });
                             pullSelfTest = await adapter.runLocalPullSelfTest({
                                 project: liveInfo.project,
                                 coreNs: liveInfo.coreNs,
@@ -1894,35 +3033,136 @@ export function createWizardServer(options = {}) {
                             });
                             pushWarnings(pullSelfTest?.cleanupWarnings);
                         }
+
+                        const cleanWarnings = getCleanWarnings();
+                        const actionableWarnings = [];
+                        if (mirror && !mirror.configured) {
+                            actionableWarnings.push({
+                                kind: "mirror",
+                                title: "未检测到 k3s 内置镜像转发配置",
+                                impact: "平台网页可正常打开，但后续构建并部署子应用时节点将无法拉取内置 Gitea 镜像。",
+                                remediation: "请按下方配置更新节点 /etc/rancher/k3s/registries.yaml 并重启 k3s。",
+                                snippet: mirror.snippet,
+                            });
+                        }
+                        if (pullSelfTest && !pullSelfTest.ok) {
+                            actionableWarnings.push({
+                                kind: "pull_self_test",
+                                title: "可选内置拉镜自检未通过",
+                                impact: "平台主界面可用，但子应用容器拉取内置 Gitea 私有镜像可能失败。",
+                                remediation: pullSelfTest.message || "请核查 k3s registries.yaml 与 app-center 日志。",
+                            });
+                        }
+                        if (cleanWarnings.length > 0) {
+                            actionableWarnings.push({
+                                kind: "cleanup",
+                                title: `存在 ${cleanWarnings.length} 项临时探测资源清理告警`,
+                                impact: "不影响平台正常运行，但集群或目标数据库中可能残留临时测试资源。",
+                                remediation: "请按下方列出的资源标识核查并手动删除。",
+                            });
+                        }
+                        if (formalCheck.ok && formalCheck.ipv6?.conflict) {
+                            actionableWarnings.push({
+                                kind: "ipv6_conflict",
+                                title: `本机 IPv6 回环 [::1]:${target.webClientPort} 存在其他监听进程`,
+                                impact: "浏览器访问 http://localhost 时可能优先连到 IPv6 的其他服务，导致无法进入本平台。",
+                                remediation: formalCheck.ipv6.error,
+                            });
+                        }
+
+                        const webUrl = formatCanonicalLocalhostUrl(target.webClientPort);
+                        const webReady = Boolean(formalCheck.ok);
+                        const autoRedirect = webReady && actionableWarnings.length === 0;
+                        const firstRun = webReady && formalCheck.authStatus === "setup_required";
+
                         emit({
                             type: "phase",
                             phase: "verify",
-                            status: "done",
-                            message: "核查完成",
+                            status: webReady ? "done" : "error",
+                            message: webReady
+                                ? "正式网页与认证状态验证通过"
+                                : `正式网页就绪验证未通过：${formalCheck.error || "请排查集群状态"}`,
                         });
+
                         cachedStatus = null;
-                        emit({
+                        const finalSummary = {
                             type: "done",
-                            ok: true,
-                            phase: "done",
-                            message: "部署与就绪检查全部完成",
-                            webUrl: `http://localhost:${target.webClientPort}/`,
+                            ok: webReady,
+                            webReady,
+                            autoRedirect,
+                            phase: webReady ? "done" : "verify",
+                            wrotePersistent: true,
+                            handedOff: true,
+                            project: liveInfo.project,
+                            coreNamespace: liveInfo.coreNs,
+                            kubeContext: liveInfo.kubeContext || "",
+                            webUrl,
+                            webPort: target.webClientPort,
+                            authStatus: formalCheck.authStatus || "",
+                            firstRun,
+                            hostVersion: formalCheck.hostVersion || null,
+                            staleVersion: Boolean(formalCheck.staleVersion),
+                            ipv6Conflict: formalCheck.ipv6 || { conflict: false, checked: false },
+                            portDiff: livePortDiff,
                             mirror,
                             pullSelfTest,
-                            cleanupWarnings: getCleanWarnings(),
+                            cleanupWarnings: cleanWarnings,
+                            actionableWarnings,
+                            message: webReady
+                                ? autoRedirect
+                                    ? "安装与就绪检查全部完成，正在进入正式页面…"
+                                    : "正式网页已就绪，但存在需处理的告警，请查看后再决定是否继续进入。"
+                                : undefined,
+                            error: webReady
+                                ? undefined
+                                : formalCheck.error || "正式网页迟迟未就绪，请核查 local-entry、web-client 与 gateway 日志",
+                        };
+
+                        onDeployComplete(finalSummary);
+                        emit(finalSummary);
+                        scheduleExitCode = webReady ? 0 : 1;
+                        res.once("finish", () => {
+                            setImmediate(() => onWizardExit(scheduleExitCode));
                         });
                         res.end();
                     } catch (err) {
+                        activeChild = null;
                         cachedStatus = null;
+                        const rej = err?.preWriteRejection;
+                        const errorMsg = sanitizeDiagnosticText(
+                            rej?.error || (err instanceof Error ? err.message : String(err)),
+                        );
                         emit({
+                            type: "phase",
+                            phase: currentPhase,
+                            status: "error",
+                            message: `阶段 ${currentPhase} 未通过`,
+                        });
+                        const failSummary = {
                             type: "done",
                             ok: false,
+                            webReady: false,
+                            autoRedirect: false,
                             phase: currentPhase,
-                            error: sanitizeDiagnosticText(
-                                err instanceof Error ? err.message : String(err),
-                            ),
+                            code: rej?.code || "",
+                            wrotePersistent: persistentWriteStarted,
+                            handedOff,
+                            buildMayHaveArtifacts: !skipBuild && !persistentWriteStarted,
+                            mustRefreshPreview: Boolean(rej?.mustRefreshPreview),
+                            mustRestartWizard: Boolean(rej?.mustRestartWizard),
+                            needsConfirmation: Boolean(rej?.needsConfirmation),
+                            diff: rej?.diff || [],
+                            portDiff: rej?.portDiff || livePortDiff,
+                            error: errorMsg,
                             cleanupWarnings: getCleanWarnings(),
-                        });
+                        };
+                        onDeployComplete(failSummary);
+                        emit(failSummary);
+                        if (handedOff) {
+                            res.once("finish", () => {
+                                setImmediate(() => onWizardExit(1));
+                            });
+                        }
                         res.end();
                     }
                 } catch (err) {
@@ -1943,32 +3183,6 @@ export function createWizardServer(options = {}) {
                 return;
             }
 
-            if (req.method === "POST" && pathname === "/api/test-local-pull") {
-                const body = await readJsonBody(req);
-                const info = await adapter.resolveProject();
-                const entryPort = Number(body.giteaRegistryEntryPort || 18790);
-                const result = await adapter.runLocalPullSelfTest({
-                    project: info.project,
-                    coreNs: info.coreNs,
-                    appsNs: info.appsNs,
-                    entryPort,
-                });
-                sendJson(res, 200, {
-                    ...result,
-                    cleanupWarnings: sanitizeCleanupWarnings(result?.cleanupWarnings),
-                });
-                return;
-            }
-
-            if (req.method === "POST" && pathname === "/api/shutdown") {
-                await waitActiveProbes();
-                sendJson(res, 200, { ok: true, message: "安装向导即将关闭" });
-                setTimeout(() => {
-                    server.close(() => onShutdown());
-                }, 150);
-                return;
-            }
-
             sendJson(res, 404, { error: "未找到接口" });
         } catch (err) {
             if (!res.headersSent) {
@@ -1984,7 +3198,436 @@ export function createWizardServer(options = {}) {
         }
     });
 
-    return { server, token, waitActiveProbes };
+    const abortForSignal = async () => {
+        const snapshot = {
+            persistentWriteStarted,
+            handedOff,
+            currentPhase,
+            applying,
+        };
+        if (!persistentWriteStarted) {
+            cancelled = true;
+        }
+        if (activeChild) {
+            await terminateChildProcess(activeChild);
+            activeChild = null;
+        }
+        await waitActiveProbes();
+        stopListeningImmediate();
+        const p = getBoundPort();
+        if (p > 0) {
+            await waitPortFree(p, 5_000, 80, probePort);
+        }
+        return snapshot;
+    };
+
+    const getState = () => ({
+        applying,
+        persistentWriteStarted,
+        handedOff,
+        cancelled,
+        currentPhase,
+    });
+
+    return { server, token, waitActiveProbes, abortForSignal, getState };
+}
+
+async function promptInteractiveConfirm(question, stdin, stdout) {
+    if (!stdin.isTTY) {
+        return { confirmed: false, nonInteractive: true };
+    }
+    const rl = readline.createInterface({ input: stdin, output: stdout });
+    try {
+        const answer = await new Promise((resolve) => {
+            rl.question(question, (ans) => resolve(ans));
+            rl.once("close", () => resolve(""));
+        });
+        const norm = String(answer ?? "").trim().toLowerCase();
+        return { confirmed: norm === "y" || norm === "yes", nonInteractive: false };
+    } finally {
+        rl.close();
+    }
+}
+
+export async function runSetupWizardCli(options = {}) {
+    const env = options.env ?? process.env;
+    const stdin = options.stdin ?? process.stdin;
+    const stdout = options.stdout ?? process.stdout;
+    const stderr = options.stderr ?? process.stderr;
+    const writeOut = (msg) => stdout.write(`${msg}\n`);
+    const writeErr = (msg) => stderr.write(`${msg}\n`);
+    const exitFn = options.exit ?? ((code) => process.exit(code));
+    const acquireLock = options.acquireLock ?? acquireHostDeployLock;
+    const releaseLock = options.releaseLock ?? releaseHostDeployLock;
+    const probePort = options.probePort ?? probeIpv4PortFree;
+    const waitPortFree = options.waitPortFree ?? waitIpv4PortFree;
+    const verifyFormalWeb = options.verifyFormalWeb ?? verifyFormalWebReady;
+    const confirmFn =
+        options.confirmMaintenance ??
+        ((prompt) => promptInteractiveConfirm(prompt, stdin, stdout));
+
+    if (env.SETUP_UI_PORT && String(env.SETUP_UI_PORT).trim() !== "") {
+        writeErr(
+            "SETUP_UI_PORT 已移除；安装向导直接监听 Web 入口端口（默认 18788），如需自定义请使用 WEB_CLIENT_PORT=<端口> ./server/setup-ui.sh",
+        );
+        exitFn(2);
+        return { exitCode: 2 };
+    }
+
+    const adapter = options.adapter || createK8sAdapter({ ...options, env });
+
+    let info;
+    try {
+        info = await adapter.resolveProject();
+    } catch (err) {
+        writeErr(`部署配置校验失败：${err instanceof Error ? err.message : String(err)}`);
+        exitFn(1);
+        return { exitCode: 1 };
+    }
+
+    const eff = info.effective;
+    if (eff.ignoreDeployEnv) {
+        writeErr(
+            "已设置 IGNORE_DEPLOY_ENV=1，安装向导不会覆盖已有部署文件；请改用独立的 DEPLOY_ENV_FILE 路径或取消 IGNORE_DEPLOY_ENV 后重新启动。",
+        );
+        exitFn(1);
+        return { exitCode: 1 };
+    }
+
+    const webPort = Number(eff.values.WEB_CLIENT_PORT);
+    const gatewayPort = Number(eff.values.GATEWAY_PORT);
+    const giteaPort = Number(eff.values.GITEA_REGISTRY_ENTRY_PORT);
+
+    // 1. 取得同项目本机原子互斥锁（先于任何维护操作或端口监听）
+    let lockInfo = null;
+    try {
+        lockInfo = await acquireLock({
+            project: info.project,
+            coreNs: info.coreNs,
+            appsNs: info.appsNs,
+            kubeContext: info.kubeContext || "",
+            webPort,
+            owner: "setup-ui",
+            lockDir: options.lockDir,
+            env,
+        });
+    } catch (err) {
+        writeErr(err instanceof Error ? err.message : String(err));
+        exitFn(1);
+        return { exitCode: 1 };
+    }
+
+    let lockReleased = false;
+    const safeReleaseLock = async () => {
+        if (lockReleased || !lockInfo) return;
+        lockReleased = true;
+        await releaseLock(lockInfo, env);
+    };
+
+    try {
+        // 2. 终端预检（纯只读：节点限制、集群可读性、项目归属、入口状态、端口占用）
+        const pids = await adapter.checkNodePidsLimit();
+        if (!pids.ok) {
+            writeErr(
+                `终端预检未通过：集群节点未启用 kubelet podPidsLimit（${pids.error || JSON.stringify(pids.nodes)}）。请在节点 /etc/rancher/k3s/config.yaml 添加 pod-max-pids=2048 并重启 k3s 后重试。`,
+            );
+            await safeReleaseLock();
+            exitFn(1);
+            return { exitCode: 1 };
+        }
+
+        let localEntry;
+        try {
+            localEntry = await adapter.inspectLocalEntry(info.coreNs);
+            // 同时验证 Secret / PVC 读取可达，集群读取失败绝不按空集群放行
+            await adapter.readSecret(info.coreNs, "skynet-mongo-config");
+            await adapter.hasBuiltinMongoPvc(info.coreNs);
+        } catch (err) {
+            writeErr(
+                `读取集群目标（context=${info.kubeContext || "默认"}，core=${info.coreNs}）失败，已中止启动（不按空集群处理）：${sanitizeDiagnosticText(err instanceof Error ? err.message : String(err))}`,
+            );
+            await safeReleaseLock();
+            exitFn(1);
+            return { exitCode: 1 };
+        }
+
+        if (localEntry.exists && localEntry.projectLabel && localEntry.projectLabel !== info.project) {
+            writeErr(
+                `目标命名空间 ${info.coreNs} 中的 local-entry 归属项目为 ${localEntry.projectLabel}，与当前目标项目 ${info.project} 不一致，已停止操作。`,
+            );
+            await safeReleaseLock();
+            exitFn(1);
+            return { exitCode: 1 };
+        }
+
+        const conflicts = await inspectHostPortConflicts({
+            webPort,
+            gatewayPort,
+            giteaPort,
+            lockedEnv: eff.lockedEnv || {},
+            localEntry,
+            probePort,
+        });
+        if (conflicts.webConflict) {
+            writeErr(
+                `预检失败：${conflicts.webConflict.error}。请先停止占用端口 ${webPort} 的进程，或使用 WEB_CLIENT_PORT=<空闲端口> ./server/setup-ui.sh 重新启动。`,
+            );
+            await safeReleaseLock();
+            exitFn(1);
+            return { exitCode: 1 };
+        }
+        if (conflicts.lockedConflicts.length > 0) {
+            for (const c of conflicts.lockedConflicts) {
+                writeErr(`预检失败：${c.error}（且 ${c.key} 已由环境变量固定，无法在向导中修改）。`);
+            }
+            await safeReleaseLock();
+            exitFn(1);
+            return { exitCode: 1 };
+        }
+
+        // 3. 维护确认：若目标项目 local-entry 正在运行（哪怕在另一个端口），必须经终端明确确认后才暂停
+        const maintenance = {
+            active: false,
+            originalUid: "",
+            originalProjectLabel: "",
+            originalReplicas: 0,
+            originalWebPort: localEntry.webPort || null,
+            originalGatewayPort: localEntry.gatewayPort || null,
+            originalGiteaPort: localEntry.giteaPort || null,
+            manualRestoreCmd: "",
+        };
+
+        const restoreLocalEntrySafely = async () => {
+            if (!maintenance.active) return { restored: false };
+            let cur;
+            try {
+                cur = await adapter.inspectLocalEntry(info.coreNs);
+            } catch (err) {
+                const msg = `读取原 local-entry 状态失败，已停止自动恢复：${sanitizeDiagnosticText(err instanceof Error ? err.message : String(err))}`;
+                writeErr(msg);
+                writeErr(`请人工核查后手动恢复：${maintenance.manualRestoreCmd}`);
+                return { restored: false, error: msg };
+            }
+            if (
+                !cur.exists ||
+                cur.uid !== maintenance.originalUid ||
+                (cur.projectLabel && cur.projectLabel !== info.project)
+            ) {
+                const msg = `原 local-entry 身份已变化（原 UID=${maintenance.originalUid}，当前 UID=${cur.uid || "不存在"}，项目=${cur.projectLabel || "未知"}），已停止自动恢复`;
+                writeErr(msg);
+                writeErr(`请核对当前集群状态后决定是否执行：${maintenance.manualRestoreCmd}`);
+                return { restored: false, reason: "IDENTITY_MISMATCH", error: msg };
+            }
+            try {
+                await adapter.scaleLocalEntry(info.coreNs, maintenance.originalReplicas);
+                writeOut(
+                    `已按原副本数（${maintenance.originalReplicas}）恢复项目 ${info.project} 的正式入口 local-entry。`,
+                );
+                maintenance.active = false;
+                return { restored: true };
+            } catch (err) {
+                const msg = `自动恢复 local-entry 失败：${sanitizeDiagnosticText(err instanceof Error ? err.message : String(err))}`;
+                writeErr(msg);
+                writeErr(`请手动执行恢复命令：${maintenance.manualRestoreCmd}`);
+                return { restored: false, error: msg };
+            }
+        };
+
+        if (localEntry.exists && Number(localEntry.replicas || 0) > 0) {
+            const origWebPort = localEntry.webPort || webPort;
+            const manualRestoreCmd = formatManualRestoreCommand({
+                coreNs: info.coreNs,
+                kubeContext: info.kubeContext || "",
+                replicas: localEntry.replicas,
+            });
+            writeOut("");
+            writeOut("检测到当前项目的正式入口正在运行，进入安装向导将先暂停该项目入口：");
+            writeOut(`  目标项目：${info.project}（core=${info.coreNs}，apps=${info.appsNs}${info.kubeContext ? `，context=${info.kubeContext}` : ""}）`);
+            writeOut(`  原正式地址：${formatCanonicalLocalhostUrl(origWebPort)}`);
+            writeOut(`  目标正式地址：${formatCanonicalLocalhostUrl(webPort)}`);
+            writeOut("  暂停范围：本机网页入口、外网反代回源、原生 Gateway 直连与本机镜像转发将暂停，直到本次填写与部署结束（数据库及其他核心服务保持运行）。");
+            writeOut(`  如遇异常中断，可手动恢复入口：${manualRestoreCmd}`);
+
+            const decision = await confirmFn("确认暂停现有入口并进入安装向导？[y/N] ");
+            if (decision.nonInteractive) {
+                writeErr("当前为非交互终端，不能自动同意进入维护模式；现有服务保持运行，已退出。");
+                await safeReleaseLock();
+                exitFn(1);
+                return { exitCode: 1 };
+            }
+            if (!decision.confirmed) {
+                writeOut("已取消进入维护，现有服务保持运行。");
+                await safeReleaseLock();
+                exitFn(0);
+                return { exitCode: 0 };
+            }
+
+            maintenance.active = true;
+            maintenance.originalUid = localEntry.uid;
+            maintenance.originalProjectLabel = localEntry.projectLabel || info.project;
+            maintenance.originalReplicas = localEntry.replicas;
+            maintenance.manualRestoreCmd = manualRestoreCmd;
+
+            writeOut("正在暂停 local-entry 并等待原端口释放…");
+            await adapter.scaleLocalEntry(info.coreNs, 0);
+            const freeRes = await waitPortFree(webPort, 20_000, 150, probePort);
+            if (!freeRes.free) {
+                writeErr(`暂停 local-entry 后目标端口 127.0.0.1:${webPort} 仍未释放（${freeRes.error || freeRes.code}），正在尝试恢复原入口…`);
+                await restoreLocalEntrySafely();
+                await safeReleaseLock();
+                exitFn(1);
+                return { exitCode: 1 };
+            }
+        }
+
+        // 4. 启动向导 HTTP 服务，直接绑定 127.0.0.1:<webPort>
+        let shuttingDown = false;
+        let cleanupSignalsFn = () => {};
+        const finishAndExit = async (code) => {
+            if (shuttingDown) return;
+            shuttingDown = true;
+            cleanupSignalsFn();
+            await safeReleaseLock();
+            exitFn(code);
+        };
+
+        const wizard = createWizardServer({
+            adapter,
+            token: options.token,
+            testGitea: options.testGitea,
+            port: webPort,
+            preflightPids: pids,
+            initialLocalEntry: localEntry,
+            maintenance,
+            lockInfo,
+            expectedHostVersion: options.expectedHostVersion,
+            probePort,
+            waitPortFree,
+            verifyFormalWeb,
+            onTerminalLog: (line) => writeOut(line),
+            onCancel: async () => restoreLocalEntrySafely(),
+            onDeployComplete: (summary) => {
+                writeOut("");
+                if (summary.ok && summary.webReady) {
+                    writeOut(`部署与正式网页验证通过：${summary.webUrl}`);
+                    if (Array.isArray(summary.portDiff) && summary.portDiff.some((d) => d.key === "WEB_CLIENT_PORT")) {
+                        writeOut(
+                            `提示：正式 Web 端口已变更，请同步更新外网反向代理上游、SSH 端口转发与浏览器书签（新地址：${summary.webUrl}）。`,
+                        );
+                    }
+                    if (summary.firstRun && summary.authStatus === "setup_required") {
+                        writeOut("");
+                        writeOut(
+                            formatFirstRunGuide({
+                                coreNs: summary.coreNamespace || info.coreNs,
+                                kubeContext: summary.kubeContext || info.kubeContext || "",
+                            }),
+                        );
+                    }
+                    if (Array.isArray(summary.actionableWarnings) && summary.actionableWarnings.length > 0) {
+                        writeOut("");
+                        writeOut("存在以下需处理的告警（页面已暂停自动跳转，请按指引处理）：");
+                        for (const w of summary.actionableWarnings) {
+                            writeOut(`  - ${w.title}：${w.remediation}`);
+                        }
+                    }
+                } else {
+                    writeErr(
+                        `部署未完成（阶段=${summary.phase || "未知"}，已开始持久写入=${summary.wrotePersistent ? "是" : "否"}）：${summary.error || "未知错误"}`,
+                    );
+                    if (summary.wrotePersistent) {
+                        writeErr(
+                            "注意：已开始持久化写入，系统不会假装回滚也不会自动恢复旧入口；请先核实当前集群 Secret、部署文件与 Pod 日志后再决定下一步。",
+                        );
+                    }
+                }
+            },
+            onWizardExit: (code) => {
+                void finishAndExit(code);
+            },
+        });
+
+        try {
+            await new Promise((resolve, reject) => {
+                wizard.server.once("error", reject);
+                wizard.server.listen(webPort, "127.0.0.1", () => {
+                    wizard.server.off("error", reject);
+                    resolve();
+                });
+            });
+        } catch (err) {
+            writeErr(
+                `绑定安装向导端口 127.0.0.1:${webPort} 失败：${err instanceof Error ? err.message : String(err)}`,
+            );
+            if (maintenance.active) {
+                await restoreLocalEntrySafely();
+            }
+            await safeReleaseLock();
+            exitFn(1);
+            return { exitCode: 1 };
+        }
+
+        const addr = wizard.server.address();
+        const actualPort = typeof addr === "object" && addr ? addr.port : webPort;
+        writeOut("");
+        writeOut(`Skynet Agent 本地安装向导已启动（仅监听 127.0.0.1，项目=${info.project}）：`);
+        writeOut(`  http://127.0.0.1:${actualPort}/#${wizard.token}`);
+        writeOut("提示：");
+        writeOut("  - 请在浏览器打开上方精确 127.0.0.1 链接（请勿改写为 localhost 或分享给他人）。");
+        writeOut("  - 单纯关闭网页不会退出维护；如需取消，请点击页面「取消安装」或在终端按 Ctrl+C。");
+        if (conflicts.editableConflicts.length > 0) {
+            for (const c of conflicts.editableConflicts) {
+                writeOut(`  - 告警：${c.error}，请在向导首屏「高级设置」中修改为空闲端口。`);
+            }
+        }
+
+        const handleSignal = async (sig) => {
+            if (shuttingDown) return;
+            shuttingDown = true;
+            writeOut("");
+            writeOut(`收到中断信号 ${sig}，正在等待进行中的探测/子进程停止…`);
+            const snap = await wizard.abortForSignal();
+            if (!snap.persistentWriteStarted) {
+                if (maintenance.active) {
+                    await restoreLocalEntrySafely();
+                } else {
+                    writeOut("尚未写入正式配置，已停止向导并保持现状。");
+                }
+                await safeReleaseLock();
+                exitFn(0);
+            } else {
+                writeErr(
+                    `中断时部署已进入持久写入之后阶段（阶段=${snap.currentPhase}）；为避免混用新旧凭据，未自动恢复旧入口。请先核查集群与部署配置文件状态后再重新运行。`,
+                );
+                await safeReleaseLock();
+                exitFn(1);
+            }
+        };
+
+        const signalTarget = options.signalTarget ?? process;
+        const onSigInt = () => void handleSignal("SIGINT");
+        const onSigTerm = () => void handleSignal("SIGTERM");
+        cleanupSignalsFn = () => {
+            signalTarget.off("SIGINT", onSigInt);
+            signalTarget.off("SIGTERM", onSigTerm);
+        };
+        signalTarget.once("SIGINT", onSigInt);
+        signalTarget.once("SIGTERM", onSigTerm);
+
+        return {
+            wizard,
+            actualPort,
+            lockInfo,
+            maintenance,
+            handleSignal,
+            cleanupSignals: cleanupSignalsFn,
+        };
+    } catch (err) {
+        writeErr(`安装向导启动异常：${sanitizeDiagnosticText(err instanceof Error ? err.message : String(err))}`);
+        await safeReleaseLock();
+        exitFn(1);
+        return { exitCode: 1 };
+    }
 }
 
 const isMain =
@@ -1992,21 +3635,5 @@ const isMain =
     path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isMain) {
-    const port = Number(process.env.SETUP_UI_PORT || 18799);
-    const { server } = createWizardServer({
-        onShutdown: () => process.exit(0),
-    });
-    server.listen(port, "127.0.0.1", () => {
-        const addr = server.address();
-        const actualPort = typeof addr === "object" && addr ? addr.port : port;
-        console.log(`Skynet Agent 本地安装向导已启动（仅监听 127.0.0.1）：`);
-        console.log(`  http://127.0.0.1:${actualPort}/`);
-        console.log("部署完成后点击页面「完成并退出」或按 Ctrl+C 关闭向导。");
-    });
-    process.on("SIGINT", () => {
-        server.close(() => process.exit(0));
-    });
-    process.on("SIGTERM", () => {
-        server.close(() => process.exit(0));
-    });
+    void runSetupWizardCli();
 }
