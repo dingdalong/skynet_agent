@@ -44,6 +44,7 @@ import type { Send } from "../Composer";
 import { ProjectChanges } from "../ProjectChanges";
 import { formatFileMtime } from "../format";
 import {
+    isImplementEntered,
     legalRecoveryOptions,
     workflowBlockedReasonLabel,
     workflowRoleMeta,
@@ -133,10 +134,10 @@ export function TaskDetailDrawer({
     const canRequestChange =
         !isTerminal &&
         !isArchived &&
-        (task.stage === "implement" ||
+        (task.status === "running" ||
+            task.status === "cooling_down" ||
             task.status === "pending_start" ||
-            task.status === "paused" ||
-            task.status === "needs_human");
+            (task.status === "paused" && isImplementEntered(task)));
 
     const handleRecover = (
         action: WorkflowRecoverAction,

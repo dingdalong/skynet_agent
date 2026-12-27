@@ -261,7 +261,23 @@ local function validate_review_result(raw)
     }
 end
 
----4 项严格核对：仅当 `run._id == task.current_run_id`、阶段与 `plan_version` 一致、业务完成且 `result_committed == true` 时返回该 run。
+---统一核对最新任务是否仍与本次执行的 run_id / stage / round / plan_version 严格绑定（正常推进与重启恢复共用）。
+---@param task table?
+---@param run_id string
+---@param expected_stage string
+---@param expected_round integer
+---@param expected_plan_version integer
+---@return boolean
+function Pipeline.matches_run_context(task, run_id, expected_stage, expected_round, expected_plan_version)
+    if type(task) ~= "table" then return false end
+    if task.current_run_id ~= run_id then return false end
+    if task.stage ~= expected_stage then return false end
+    if (task.round or 1) ~= (expected_round or 1) then return false end
+    if (task.plan_version or 1) ~= (expected_plan_version or 1) then return false end
+    return true
+end
+
+---4 项严格核对：仅当 `run._id == task.current_run_id`、阶段/轮次/方案版本一致、业务完成且 `result_committed == true` 时返回该 run。
 ---@param user_id string
 ---@param task table
 ---@return table?
@@ -271,10 +287,9 @@ function Pipeline.find_committed_current_run(user_id, task)
     end
     local run = WStore.get_run(user_id, task.current_run_id)
     if not run then return nil end
-    if run._id ~= task.current_run_id then return nil end
-    if run.stage ~= task.stage then return nil end
-    if (run.round or 1) ~= (task.round or 1) then return nil end
-    if (run.plan_version or 1) ~= (task.plan_version or 1) then return nil end
+    if not Pipeline.matches_run_context(task, run._id, run.stage, run.round or 1, run.plan_version or 1) then
+        return nil
+    end
     if run.status ~= "completed" then return nil end
     if run.result_committed ~= true then return nil end
     if (run.stage == "review_loop" and run.role == "reviewer") or run.stage == "final_review" then
@@ -286,28 +301,37 @@ function Pipeline.find_committed_current_run(user_id, task)
 end
 
 ---统一 `implement` 二次确认门禁：`standard` 终审通过、`fast_track` 出队与人工拍板共用同一入口。
+---每次决策前强制回读最新项目状态与门禁配置，并校验任务 CAS 返回值。
 ---@param wf agent.Workflow
----@param proj table
+---@param _proj table?
 ---@param task table
----@return string next_status
-function Pipeline.enter_implement_or_pending_start(wf, proj, task)
+---@return string? next_status
+function Pipeline.enter_implement_or_pending_start(wf, _proj, task)
     local user_id = wf.app.identity.user_id
-    if proj.confirm_before_implement == true then
-        WStore.update_task_cas(user_id, task._id, task.revision, {
+    local latest_proj = WStore.get_project(user_id, task.project_id)
+    if not latest_proj or latest_proj.status ~= "active" or type(latest_proj.pending_op) == "table" then
+        return nil
+    end
+    if latest_proj.confirm_before_implement == true then
+        local ok_cas = WStore.update_task_cas(user_id, task._id, task.revision, {
             stage = "pending_start",
             status = "pending_start",
             blocked_reason = "",
+            current_run_id = "",
             step_auto_resume_count = 0,
         })
+        if not ok_cas then return nil end
         wf:publish_task(task._id)
         return "pending_start"
     end
-    WStore.update_task_cas(user_id, task._id, task.revision, {
+    local ok_cas = WStore.update_task_cas(user_id, task._id, task.revision, {
         stage = "implement",
         status = "running",
         blocked_reason = "",
+        current_run_id = "",
         step_auto_resume_count = 0,
     })
+    if not ok_cas then return nil end
     wf:publish_task(task._id)
     return "running"
 end
@@ -328,31 +352,34 @@ local function advance_from_committed_run(wf, proj, task, run)
         if type(plan) ~= "string" or plan == "" then
             return false
         end
-        WStore.update_task_cas(user_id, task._id, task.revision, {
+        local ok_cas = WStore.update_task_cas(user_id, task._id, task.revision, {
             plan_content = plan,
             stage = "review_loop",
             round = task.round or 1,
             step_auto_resume_count = 0,
             blocked_reason = "",
         })
+        if not ok_cas then return false end
         wf:publish_task(task._id)
         return true
     elseif stage == "review_loop" then
         if run.role == "reviewer" then
             if run.verdict == "approve" then
-                WStore.update_task_cas(user_id, task._id, task.revision, {
+                local ok_cas = WStore.update_task_cas(user_id, task._id, task.revision, {
                     stage = "self_review",
                     step_auto_resume_count = 0,
                     blocked_reason = "",
                 })
+                if not ok_cas then return false end
                 wf:publish_task(task._id)
                 return true
             elseif run.verdict == "reject" or (task.round or 1) >= max_rounds then
-                WStore.update_task_cas(user_id, task._id, task.revision, {
+                local ok_cas = WStore.update_task_cas(user_id, task._id, task.revision, {
                     status = "needs_human",
                     blocked_reason = run.verdict == "reject" and "review_rejected" or "review_max_rounds",
                     step_auto_resume_count = 0,
                 })
+                if not ok_cas then return false end
                 wf:publish_task(task._id)
                 return false
             end
@@ -368,19 +395,21 @@ local function advance_from_committed_run(wf, proj, task, run)
             if type(run.output_text) == "string" and run.output_text ~= "" then
                 fields.plan_content = run.output_text
             end
-            WStore.update_task_cas(user_id, task._id, task.revision, fields)
+            local ok_cas = WStore.update_task_cas(user_id, task._id, task.revision, fields)
+            if not ok_cas then return false end
             wf:publish_task(task._id)
             return true
         end
     elseif stage == "self_review" then
         local summary = (type(run.summary) == "string" and run.summary ~= "")
             and run.summary or (task.review_summary or "")
-        WStore.update_task_cas(user_id, task._id, task.revision, {
+        local ok_cas = WStore.update_task_cas(user_id, task._id, task.revision, {
             review_summary = summary,
             stage = "final_review",
             step_auto_resume_count = 0,
             blocked_reason = "",
         })
+        if not ok_cas then return false end
         wf:publish_task(task._id)
         return true
     elseif stage == "final_review" then
@@ -388,20 +417,22 @@ local function advance_from_committed_run(wf, proj, task, run)
             local next_status = Pipeline.enter_implement_or_pending_start(wf, proj, task)
             return next_status == "running"
         end
-        WStore.update_task_cas(user_id, task._id, task.revision, {
+        local ok_cas = WStore.update_task_cas(user_id, task._id, task.revision, {
             status = "needs_human",
             blocked_reason = "final_review_rejected",
             step_auto_resume_count = 0,
         })
+        if not ok_cas then return false end
         wf:publish_task(task._id)
         return false
     elseif stage == "implement" then
-        WStore.update_task_cas(user_id, task._id, task.revision, {
+        local ok_cas = WStore.update_task_cas(user_id, task._id, task.revision, {
             stage = "awaiting_acceptance",
             status = "awaiting_acceptance",
             blocked_reason = "",
             step_auto_resume_count = 0,
         })
+        if not ok_cas then return false end
         wf:publish_task(task._id)
         return false
     end
@@ -446,12 +477,14 @@ local function handle_readonly_failure(wf, task, run_id, kernel_type, outcome)
             finished_at = now,
         })
         local fresh = WStore.get_task(user_id, task._id)
-        if fresh and fresh.status == "running" then
-            WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
-                status = "needs_human",
-                blocked_reason = "remote_stop_unconfirmed",
-            })
-            wf:publish_task(fresh._id)
+        if fresh and fresh.status == "running"
+            and Pipeline.matches_run_context(fresh, run_id, task.stage, task.round or 1, task.plan_version or 1) then
+            if WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
+                    status = "needs_human",
+                    blocked_reason = "remote_stop_unconfirmed",
+                }) then
+                wf:publish_task(fresh._id)
+            end
         end
         return false
     end
@@ -474,11 +507,16 @@ local function handle_readonly_failure(wf, task, run_id, kernel_type, outcome)
             finished_at = now,
         })
         local fresh = WStore.get_task(user_id, task._id)
-        if not fresh or fresh.status ~= "running" then return false end
-        WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
-            status = "cooling_down",
-            cooldown_until = until_ms,
-        })
+        if not fresh or fresh.status ~= "running"
+            or not Pipeline.matches_run_context(fresh, run_id, task.stage, task.round or 1, task.plan_version or 1) then
+            return false
+        end
+        if not WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
+                status = "cooling_down",
+                cooldown_until = until_ms,
+            }) then
+            return false
+        end
         wf:publish_task(fresh._id)
         local ready = wf.cooldown:wait_cooldown(kernel_type, until_ms, task._id)
         if not ready or wf.draining or wf.app.closed or wf.cancel_reasons[task._id] ~= nil then
@@ -501,12 +539,14 @@ local function handle_readonly_failure(wf, task, run_id, kernel_type, outcome)
             finished_at = now,
         })
         local fresh = WStore.get_task(user_id, task._id)
-        if fresh and fresh.status == "running" then
-            WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
-                status = "needs_human",
-                blocked_reason = "cli_auth_expired",
-            })
-            wf:publish_task(fresh._id)
+        if fresh and fresh.status == "running"
+            and Pipeline.matches_run_context(fresh, run_id, task.stage, task.round or 1, task.plan_version or 1) then
+            if WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
+                    status = "needs_human",
+                    blocked_reason = "cli_auth_expired",
+                }) then
+                wf:publish_task(fresh._id)
+            end
         end
         return false
     end
@@ -518,21 +558,27 @@ local function handle_readonly_failure(wf, task, run_id, kernel_type, outcome)
         finished_at = now,
     })
     local fresh = WStore.get_task(user_id, task._id)
-    if not fresh or fresh.status ~= "running" then return false end
+    if not fresh or fresh.status ~= "running"
+        or not Pipeline.matches_run_context(fresh, run_id, task.stage, task.round or 1, task.plan_version or 1) then
+        return false
+    end
     local next_count = (fresh.step_auto_resume_count or 0) + 1
     if next_count <= max_resume then
-        WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
-            step_auto_resume_count = next_count,
-        })
+        if not WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
+                step_auto_resume_count = next_count,
+            }) then
+            return false
+        end
         wf:publish_task(fresh._id)
         return true
     end
-    WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
-        status = "needs_human",
-        blocked_reason = "step_failed_max_retries",
-        step_auto_resume_count = next_count,
-    })
-    wf:publish_task(fresh._id)
+    if WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
+            status = "needs_human",
+            blocked_reason = "step_failed_max_retries",
+            step_auto_resume_count = next_count,
+        }) then
+        wf:publish_task(fresh._id)
+    end
     return false
 end
 
@@ -725,6 +771,8 @@ local function execute_implement_stage(wf, proj, task)
 
     -- 4. 原子预写 `workflow_runs` + `implement_dispatched = true` + `current_run_id` + `active_exec(starting)`！
     local run_id = WStore.make_run_id()
+    local expected_round = task.round or 1
+    local expected_plan_version = task.plan_version or 1
     local exec_id = "wexec-" .. WStore.make_op_id()
     local lease_key = "workflow:" .. proj._id .. ":" .. task._id
     local template_name
@@ -876,12 +924,14 @@ local function execute_implement_stage(wf, proj, task)
                 finished_at = now,
             })
             local fresh = WStore.get_task(user_id, task._id)
-            if fresh and fresh.status == "running" then
-                WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
-                    status = "needs_human",
-                    blocked_reason = "cli_auth_expired",
-                })
-                wf:publish_task(fresh._id)
+            if fresh and fresh.status == "running"
+                and Pipeline.matches_run_context(fresh, run_id, "implement", expected_round, expected_plan_version) then
+                if WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
+                        status = "needs_human",
+                        blocked_reason = "cli_auth_expired",
+                    }) then
+                    wf:publish_task(fresh._id)
+                end
             end
             return false
         end
@@ -891,12 +941,14 @@ local function execute_implement_stage(wf, proj, task)
             finished_at = now,
         })
         local fresh = WStore.get_task(user_id, task._id)
-        if fresh and fresh.status == "running" then
-            WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
-                status = "needs_human",
-                blocked_reason = err_kind,
-            })
-            wf:publish_task(fresh._id)
+        if fresh and fresh.status == "running"
+            and Pipeline.matches_run_context(fresh, run_id, "implement", expected_round, expected_plan_version) then
+            if WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
+                    status = "needs_human",
+                    blocked_reason = err_kind,
+                }) then
+                wf:publish_task(fresh._id)
+            end
         end
         return false
     end
@@ -951,14 +1003,16 @@ local function execute_implement_stage(wf, proj, task)
             finished_at = now,
         })
         local fresh = WStore.get_task(user_id, task._id)
-        if fresh and fresh.status == "running" then
-            WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
-                stage = "awaiting_acceptance",
-                status = "awaiting_acceptance",
-                blocked_reason = "",
-                step_auto_resume_count = 0,
-            })
-            wf:publish_task(fresh._id)
+        if fresh and fresh.status == "running"
+            and Pipeline.matches_run_context(fresh, run_id, "implement", expected_round, expected_plan_version) then
+            if WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
+                    stage = "awaiting_acceptance",
+                    status = "awaiting_acceptance",
+                    blocked_reason = "",
+                    step_auto_resume_count = 0,
+                }) then
+                wf:publish_task(fresh._id)
+            end
         end
         return false
     end
@@ -993,12 +1047,14 @@ local function execute_implement_stage(wf, proj, task)
         blocked_reason = "cli_auth_expired"
     end
     local fresh = WStore.get_task(user_id, task._id)
-    if fresh and fresh.status == "running" then
-        WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
-            status = "needs_human",
-            blocked_reason = blocked_reason,
-        })
-        wf:publish_task(fresh._id)
+    if fresh and fresh.status == "running"
+        and Pipeline.matches_run_context(fresh, run_id, "implement", expected_round, expected_plan_version) then
+        if WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
+                status = "needs_human",
+                blocked_reason = blocked_reason,
+            }) then
+            wf:publish_task(fresh._id)
+        end
     end
     return false
 end
@@ -1069,6 +1125,9 @@ function Pipeline.run_task_loop(wf, task_id)
             end
 
             -- 3. 分阶段固定编排执行
+            local expected_stage = task.stage
+            local expected_round = task.round or 1
+            local expected_plan_version = task.plan_version or 1
             if task.stage == "draft_plan" then
                 local prompt = format_task_context(proj, task,
                     "请只读分析 /workspace 现有代码结构与约束，给出完整、可落地、含验收步骤的实施方案 Markdown（切勿尝试修改任何文件）。")
@@ -1088,14 +1147,20 @@ function Pipeline.run_task_loop(wf, task_id)
                         finished_at = WStore.now_ms(),
                     })
                     local fresh = WStore.get_task(user_id, task._id)
-                    if not fresh or fresh.status ~= "running" then break end
-                    WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
-                        plan_content = outcome.text,
-                        stage = "review_loop",
-                        round = fresh.round or 1,
-                        step_auto_resume_count = 0,
-                        blocked_reason = "",
-                    })
+                    if not fresh or fresh.status ~= "running"
+                        or not Pipeline.matches_run_context(
+                            fresh, run_id, expected_stage, expected_round, expected_plan_version) then
+                        break
+                    end
+                    if not WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
+                            plan_content = outcome.text,
+                            stage = "review_loop",
+                            round = fresh.round or 1,
+                            step_auto_resume_count = 0,
+                            blocked_reason = "",
+                        }) then
+                        break
+                    end
                     wf:publish_task(fresh._id)
                 else
                     if not handle_readonly_failure(wf, task, run_id, binding.kernel_type, outcome) then
@@ -1128,22 +1193,29 @@ function Pipeline.run_task_loop(wf, task_id)
                             finished_at = WStore.now_ms(),
                         })
                         local fresh = WStore.get_task(user_id, task._id)
-                        if not fresh or fresh.status ~= "running" then break end
+                        if not fresh or fresh.status ~= "running"
+                            or not Pipeline.matches_run_context(
+                                fresh, run_id, expected_stage, expected_round, expected_plan_version) then
+                            break
+                        end
                         if sr.verdict == "approve" then
-                            WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
-                                stage = "self_review",
-                                step_auto_resume_count = 0,
-                                blocked_reason = "",
-                            })
+                            if not WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
+                                    stage = "self_review",
+                                    step_auto_resume_count = 0,
+                                    blocked_reason = "",
+                                }) then
+                                break
+                            end
                             wf:publish_task(fresh._id)
                             goto continue_loop
                         elseif sr.verdict == "reject" or (fresh.round or 1) >= max_rounds then
-                            WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
-                                status = "needs_human",
-                                blocked_reason = sr.verdict == "reject" and "review_rejected" or "review_max_rounds",
-                                step_auto_resume_count = 0,
-                            })
-                            wf:publish_task(fresh._id)
+                            if WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
+                                    status = "needs_human",
+                                    blocked_reason = sr.verdict == "reject" and "review_rejected" or "review_max_rounds",
+                                    step_auto_resume_count = 0,
+                                }) then
+                                wf:publish_task(fresh._id)
+                            end
                             break
                         else
                             need_revise_from = {
@@ -1165,7 +1237,9 @@ function Pipeline.run_task_loop(wf, task_id)
                     end
                 end
 
-                -- 互审要求修订：由 drafter 只读修订方案并推进轮次
+                -- 互审要求修订：由 drafter 只读修订方案并推进轮次（先回读最新项目配置）
+                proj = WStore.get_project(user_id, task.project_id)
+                if not proj or proj.status ~= "active" or type(proj.pending_op) == "table" then break end
                 local issues_lines = {}
                 for i, issue in ipairs(need_revise_from.blocking_issues or {}) do
                     issues_lines[#issues_lines + 1] = string.format("%d. %s", i, tostring(issue))
@@ -1192,13 +1266,19 @@ function Pipeline.run_task_loop(wf, task_id)
                         finished_at = WStore.now_ms(),
                     })
                     local fresh = WStore.get_task(user_id, task._id)
-                    if not fresh or fresh.status ~= "running" then break end
-                    WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
-                        plan_content = rev_outcome.text,
-                        round = (fresh.round or 1) + 1,
-                        step_auto_resume_count = 0,
-                        blocked_reason = "",
-                    })
+                    if not fresh or fresh.status ~= "running"
+                        or not Pipeline.matches_run_context(
+                            fresh, rev_run_id, expected_stage, expected_round, expected_plan_version) then
+                        break
+                    end
+                    if not WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
+                            plan_content = rev_outcome.text,
+                            round = (fresh.round or 1) + 1,
+                            step_auto_resume_count = 0,
+                            blocked_reason = "",
+                        }) then
+                        break
+                    end
                     wf:publish_task(fresh._id)
                 else
                     if not handle_readonly_failure(wf, task, rev_run_id, rev_binding.kernel_type, rev_outcome) then
@@ -1224,13 +1304,19 @@ function Pipeline.run_task_loop(wf, task_id)
                         finished_at = WStore.now_ms(),
                     })
                     local fresh = WStore.get_task(user_id, task._id)
-                    if not fresh or fresh.status ~= "running" then break end
-                    WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
-                        review_summary = outcome.text,
-                        stage = "final_review",
-                        step_auto_resume_count = 0,
-                        blocked_reason = "",
-                    })
+                    if not fresh or fresh.status ~= "running"
+                        or not Pipeline.matches_run_context(
+                            fresh, run_id, expected_stage, expected_round, expected_plan_version) then
+                        break
+                    end
+                    if not WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
+                            review_summary = outcome.text,
+                            stage = "final_review",
+                            step_auto_resume_count = 0,
+                            blocked_reason = "",
+                        }) then
+                        break
+                    end
                     wf:publish_task(fresh._id)
                 else
                     if not handle_readonly_failure(wf, task, run_id, binding.kernel_type, outcome) then
@@ -1260,18 +1346,23 @@ function Pipeline.run_task_loop(wf, task_id)
                         finished_at = WStore.now_ms(),
                     })
                     local fresh = WStore.get_task(user_id, task._id)
-                    if not fresh or fresh.status ~= "running" then break end
+                    if not fresh or fresh.status ~= "running"
+                        or not Pipeline.matches_run_context(
+                            fresh, run_id, expected_stage, expected_round, expected_plan_version) then
+                        break
+                    end
                     if sr.verdict == "approve" then
                         local next_status = Pipeline.enter_implement_or_pending_start(wf, proj, fresh)
                         if next_status ~= "running" then break end
                     else
                         -- 终审不通过严禁进入 implement！
-                        WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
-                            status = "needs_human",
-                            blocked_reason = "final_review_rejected",
-                            step_auto_resume_count = 0,
-                        })
-                        wf:publish_task(fresh._id)
+                        if WStore.update_task_cas(user_id, fresh._id, fresh.revision, {
+                                status = "needs_human",
+                                blocked_reason = "final_review_rejected",
+                                step_auto_resume_count = 0,
+                            }) then
+                            wf:publish_task(fresh._id)
+                        end
                         break
                     end
                 else

@@ -74,6 +74,7 @@ local PLAN_BLOCKED_REASONS = {
     final_review_rejected = true,
     step_failed_max_retries = true,
     plan_updated = true,
+    change_requested = true,
     checkpoint_failed = true,
     provider_unavailable = true,
     stage_session_failed = true,
@@ -114,6 +115,37 @@ local function has_base_checkpoint(task)
     return type(task) == "table"
         and type(task.base_checkpoint_id) == "string"
         and task.base_checkpoint_id ~= ""
+end
+
+local function is_implement_entered(task)
+    return type(task) == "table" and (
+        task.stage == "implement"
+        or task.stage == "awaiting_acceptance"
+        or task.implement_dispatched == true
+        or has_base_checkpoint(task)
+    )
+end
+
+---校验任务当前是否允许编辑（供手动编辑与 `update_task` 提案审批统一复用）。
+---@param task table
+---@return boolean ok
+---@return integer? err_code
+---@return string? err_msg
+---@return boolean? retryable
+local function check_task_editable(task)
+    if task.status == "done" or task.status == "split" or task.status == "dropped" then
+        return false, error_code.invalid_param, "已终结任务不可编辑", false
+    end
+    if task.status == "running" or task.status == "cooling_down" then
+        return false, error_code.server_busy, "任务正在执行中，请先暂停或提交在途变更后再编辑", true
+    end
+    if has_active_exec(task) then
+        return false, error_code.server_busy, "任务独占沙盒尚未确认销毁，请先核查并销毁旧沙盒后再编辑", true
+    end
+    if type(task.pending_op) == "table" then
+        return false, error_code.server_busy, "任务存在未完成的结构变更操作，请先完成原操作重试", true
+    end
+    return true
 end
 
 ---判定单条任务是否占用项目串行施工槽。
@@ -557,6 +589,32 @@ end
 -- 统一拉单入口与排空控制
 --------------------------------------------------------------------------------
 
+---统一施工槽与项目可用性校验（供恢复、人工恢复、确认开工、打回返工等全部重入执行入口复用）。
+---@param proj table?
+---@param exclude_task_id string
+---@return boolean ok
+---@return integer? err_code
+---@return string? err_msg
+---@return boolean? retryable
+function Workflow:_ensure_project_slot_available(proj, exclude_task_id)
+    if not proj then
+        return false, error_code.fail, "所属工作台项目不存在", false
+    end
+    if proj.status ~= "active" then
+        return false, error_code.invalid_param, "请先批准项目立项并保持项目处于推进中", false
+    end
+    if type(proj.pending_op) == "table" then
+        return false, error_code.server_busy, "项目存在未完成的结构变更，请稍后再试", true
+    end
+    local tasks = WStore.list_tasks(self.app.identity.user_id, proj._id)
+    for _, peer in ipairs(tasks) do
+        if peer._id ~= exclude_task_id and (Workflow.is_task_occupied(peer) or has_active_exec(peer)) then
+            return false, error_code.server_busy, "同项目已有其他任务正在占用施工槽，请先等待其完成", true
+        end
+    end
+    return true
+end
+
 ---唯一拉单入口：在开机恢复、批准入队、验收完成、作废、拆分、未开工暂停 6 处统一调用。
 ---@param project_id string
 function Workflow:try_dispatch_next(project_id)
@@ -906,6 +964,11 @@ function Workflow:execute_proposal_pending_op(proposal)
         end
         local expected_rev = math.tointeger(op.target_task_revision) or math.tointeger(proposal.target_task_revision)
         if task.source_proposal_id ~= proposal._id then
+            local editable, _, edit_err = check_task_editable(task)
+            if not editable then
+                WStore.clear_proposal_pending_op(user_id, proposal._id, op.op_id)
+                return false, edit_err
+            end
             if expected_rev and task.revision ~= expected_rev then
                 WStore.clear_proposal_pending_op(user_id, proposal._id, op.op_id)
                 return false, "目标任务已发生变更，该修改提案已过期"
@@ -913,22 +976,31 @@ function Workflow:execute_proposal_pending_op(proposal)
             local next_fields = {
                 source_proposal_id = proposal._id,
             }
+            local substantive = false
             if type(payload.title) == "string" and payload.title ~= "" then
                 next_fields.title = payload.title
+                if payload.title ~= task.title then substantive = true end
             end
             if type(payload.description) == "string" then
                 next_fields.description = payload.description
+                if payload.description ~= task.description then substantive = true end
             end
             if type(payload.acceptance_criteria) == "string" then
                 next_fields.acceptance_criteria = payload.acceptance_criteria
+                if payload.acceptance_criteria ~= task.acceptance_criteria then substantive = true end
+            end
+            if type(payload.plan_content) == "string" then
+                next_fields.plan_content = payload.plan_content
+                if payload.plan_content ~= task.plan_content then substantive = true end
             end
             if VALID_FLOW_MODES[payload.flow_mode] then
                 next_fields.flow_mode = payload.flow_mode
             end
-            if payload.title ~= nil or payload.description ~= nil or payload.acceptance_criteria ~= nil then
+            if substantive then
                 next_fields.plan_version = (task.plan_version or 1) + 1
+                next_fields.current_run_id = ""
                 if task.stage == "review_loop" or task.stage == "self_review" or task.stage == "final_review" then
-                    next_fields.stage = "draft_plan"
+                    next_fields.stage = type(payload.plan_content) == "string" and "review_loop" or "draft_plan"
                     next_fields.round = 1
                 elseif task.stage == "implement" or task.stage == "awaiting_acceptance"
                     or task.stage == "pending_start" or has_base_checkpoint(task) then
@@ -1331,11 +1403,9 @@ function Workflow:update_task(args)
     local user_id = self.app.identity.user_id
     local task = WStore.get_task(user_id, args and args.task_id)
     if not task then return failure(error_code.fail, "目标任务不存在") end
-    if task.status == "done" or task.status == "split" or task.status == "dropped" then
-        return failure(error_code.invalid_param, "已终结任务不可编辑")
-    end
-    if task.status == "running" or task.status == "cooling_down" then
-        return failure(error_code.server_busy, "任务正在执行中，请先暂停或提交在途变更后再编辑", true)
+    local editable, edit_code, edit_err, edit_retryable = check_task_editable(task)
+    if not editable then
+        return failure(edit_code, edit_err, edit_retryable)
     end
     if args.expected_revision ~= nil and task.revision ~= math.tointeger(args.expected_revision) then
         return failure(error_code.invalid_param, "任务版本已过期，请刷新后重试")
@@ -1468,41 +1538,49 @@ function Workflow:resume_task(args)
     if task.status ~= "paused" then
         return failure(error_code.invalid_param, "仅已暂停的任务可以恢复")
     end
+    if type(task.pending_op) == "table" then
+        return failure(error_code.server_busy, "任务存在未完成的结构变更操作，请先完成原操作重试", true)
+    end
     if has_active_exec(task) then
         return failure(error_code.server_busy, "任务存在未确认销毁的旧沙盒，请先核实销毁", true)
     end
-    local tasks = WStore.list_tasks(user_id, task.project_id)
-    for _, peer in ipairs(tasks) do
-        if peer._id ~= task._id and (Workflow.is_task_occupied(peer) or has_active_exec(peer)) then
-            return failure(error_code.server_busy, "同项目已有其他任务正在占用施工槽，请先等待其完成", true)
-        end
+    local proj = WStore.get_project(user_id, task.project_id)
+    local slot_ok, slot_code, slot_err, slot_retry = self:_ensure_project_slot_available(proj, task._id)
+    if not slot_ok then
+        return failure(slot_code, slot_err, slot_retry)
     end
 
     if task.stage == "pending_approval" then
-        WStore.update_task_cas(user_id, task._id, task.revision, { status = "queued", blocked_reason = "" })
+        local ok_cas = WStore.update_task_cas(user_id, task._id, task.revision,
+            { status = "queued", blocked_reason = "" })
+        if not ok_cas then return failure(error_code.fail, "任务状态已变更，请刷新后重试") end
         self:publish_task(task._id)
         self:try_dispatch_next(task.project_id)
     elseif task.stage == "pending_start" then
-        WStore.update_task_cas(user_id, task._id, task.revision, { status = "pending_start", blocked_reason = "" })
+        local ok_cas = WStore.update_task_cas(user_id, task._id, task.revision,
+            { status = "pending_start", blocked_reason = "" })
+        if not ok_cas then return failure(error_code.fail, "任务状态已变更，请刷新后重试") end
         self:publish_task(task._id)
     elseif task.stage == "implement" then
         -- 老板显式恢复已暂停的编码任务：重置 implement_dispatched=false 与 current_run_id（保留原 base_checkpoint_id）重新开新 run_id！
-        WStore.update_task_cas(user_id, task._id, task.revision, {
+        local ok_cas = WStore.update_task_cas(user_id, task._id, task.revision, {
             status = "running",
             blocked_reason = "",
             implement_dispatched = false,
             current_run_id = "",
             step_auto_resume_count = 0,
         })
+        if not ok_cas then return failure(error_code.fail, "任务状态已变更，请刷新后重试") end
         self:publish_task(task._id)
         Pipeline.run_task_loop(self, task._id)
     else
-        WStore.update_task_cas(user_id, task._id, task.revision, {
+        local ok_cas = WStore.update_task_cas(user_id, task._id, task.revision, {
             status = "running",
             blocked_reason = "",
             current_run_id = "",
             step_auto_resume_count = 0,
         })
+        if not ok_cas then return failure(error_code.fail, "任务状态已变更，请刷新后重试") end
         self:publish_task(task._id)
         Pipeline.run_task_loop(self, task._id)
     end
@@ -1518,8 +1596,16 @@ function Workflow:confirm_start_implement(args)
     if task.status ~= "pending_start" then
         return failure(error_code.invalid_param, "当前任务不在待开工确认状态")
     end
+    if type(task.pending_op) == "table" then
+        return failure(error_code.server_busy, "任务存在未完成的结构变更操作，请先完成原操作重试", true)
+    end
     if has_active_exec(task) then
         return failure(error_code.server_busy, "任务存在未确认销毁的旧沙盒，请先核实销毁", true)
+    end
+    local proj = WStore.get_project(user_id, task.project_id)
+    local slot_ok, slot_code, slot_err, slot_retry = self:_ensure_project_slot_available(proj, task._id)
+    if not slot_ok then
+        return failure(slot_code, slot_err, slot_retry)
     end
     local ok_cas = WStore.update_task_cas(user_id, task._id, task.revision, {
         stage = "implement",
@@ -1577,8 +1663,16 @@ function Workflow:reject_acceptance(args)
     if task.status ~= "awaiting_acceptance" then
         return failure(error_code.invalid_param, "仅待验收任务可以打回返工")
     end
+    if type(task.pending_op) == "table" then
+        return failure(error_code.server_busy, "任务存在未完成的结构变更操作，请先完成原操作重试", true)
+    end
     if has_active_exec(task) then
         return failure(error_code.server_busy, "任务独占沙盒尚未确认销毁，请先核实销毁", true)
+    end
+    local proj = WStore.get_project(user_id, task.project_id)
+    local slot_ok, slot_code, slot_err, slot_retry = self:_ensure_project_slot_available(proj, task._id)
+    if not slot_ok then
+        return failure(slot_code, slot_err, slot_retry)
     end
     local note = type(args.note) == "string" and (args.note:match("^%s*(.-)%s*$") or "") or ""
     if note == "" then
@@ -1604,13 +1698,16 @@ function Workflow:reject_acceptance(args)
     return { ret = error_code.succ, task = fresh, proto_task = Workflow.to_proto_task(fresh) }
 end
 
----在途需求变更：追加 `change_notes`；若正在执行则先优雅取消并确认独占可写沙盒销毁，再转 `needs_human(change_requested)`，绝不自动重跑！
+---在途需求变更：追加 `change_notes`；未开工任务仅记录意见并保持原状态，绝不借 `change_requested` 绕过审批、门禁或项目串行施工槽。
 function Workflow:request_task_change(args)
     local user_id = self.app.identity.user_id
     local task = WStore.get_task(user_id, args and args.task_id)
     if not task then return failure(error_code.fail, "目标任务不存在") end
     if task.status == "done" or task.status == "split" or task.status == "dropped" then
         return failure(error_code.invalid_param, "已终结任务不可提交在途变更")
+    end
+    if type(task.pending_op) == "table" then
+        return failure(error_code.server_busy, "任务存在未完成的结构变更操作，请先完成原操作重试", true)
     end
     local note = type(args.note) == "string" and (args.note:match("^%s*(.-)%s*$") or "") or ""
     if note == "" then
@@ -1634,6 +1731,37 @@ function Workflow:request_task_change(args)
 
     local notes = type(task.change_notes) == "table" and table.deep_copy(task.change_notes) or {}
     notes[#notes + 1] = { note = note, created_at = WStore.now_ms(), source = "change_request" }
+
+    -- 若任务存在未确认销毁的旧沙盒，仅追加变更意见，绝不掩盖原阻断状态。
+    if has_active_exec(task) then
+        local ok_cas = WStore.update_task_cas(user_id, task._id, task.revision, { change_notes = notes })
+        if not ok_cas then return failure(error_code.fail, "任务状态已变更，请刷新后重试") end
+        local fresh = WStore.get_task(user_id, task._id)
+        self:publish_task(task._id)
+        return { ret = error_code.succ, task = fresh, proto_task = Workflow.to_proto_task(fresh) }
+    end
+
+    -- 未开工（草稿/待审批/排队中/未开工暂停）或快车道待开工确认：保留原状态，不转 needs_human，绝不赋予直接编码资格！
+    local keep_original_status = task.status == "draft"
+        or task.status == "pending_approval"
+        or task.status == "queued"
+        or (task.status == "paused" and not is_implement_entered(task))
+        or (task.status == "pending_start" and task.flow_mode == "fast_track")
+    if keep_original_status then
+        local fields = { change_notes = notes }
+        if task.stage == "review_loop" or task.stage == "self_review" or task.stage == "final_review" then
+            fields.plan_version = (task.plan_version or 1) + 1
+            fields.stage = "draft_plan"
+            fields.round = 1
+            fields.current_run_id = ""
+        end
+        local ok_cas = WStore.update_task_cas(user_id, task._id, task.revision, fields)
+        if not ok_cas then return failure(error_code.fail, "任务状态已变更，请刷新后重试") end
+        local fresh = WStore.get_task(user_id, task._id)
+        self:publish_task(task._id)
+        return { ret = error_code.succ, task = fresh, proto_task = Workflow.to_proto_task(fresh) }
+    end
+
     local ok_cas = WStore.update_task_cas(user_id, task._id, task.revision, {
         status = "needs_human",
         blocked_reason = "change_requested",
@@ -1705,7 +1833,7 @@ function Workflow:_clear_matching_codex_exec(exec_id)
     end
 end
 
----`needs_human` 人工恢复入口：严格按 `blocked_reason` 校验合法去向，凡进入 `implement` 均须老板显式确认且保护原 `wf-*-base`。
+---`needs_human` 人工恢复入口：严格按 `blocked_reason` 校验合法去向，复用项目施工槽校验，凡进入 `implement` 均须已进入编码或经统一开工门禁。
 function Workflow:recover_needs_human(args)
     local user_id = self.app.identity.user_id
     local task = WStore.get_task(user_id, args and args.task_id)
@@ -1713,11 +1841,20 @@ function Workflow:recover_needs_human(args)
     if task.status ~= "needs_human" then
         return failure(error_code.invalid_param, "当前任务不在人工介入状态")
     end
+    if type(task.pending_op) == "table" then
+        return failure(error_code.server_busy, "任务存在未完成的结构变更操作，请先完成原操作重试", true)
+    end
     if has_active_exec(task) then
         return failure(error_code.server_busy, "任务存在未确认销毁的独占沙盒，请先执行「重新检查并销毁旧沙盒」", true)
     end
+    if task.stage == "pending_approval" then
+        return failure(error_code.invalid_param, "未批准入队的任务无法通过人工恢复直接启动")
+    end
     local proj = WStore.get_project(user_id, task.project_id)
-    if not proj then return failure(error_code.fail, "所属工作台项目不存在") end
+    local slot_ok, slot_code, slot_err, slot_retry = self:_ensure_project_slot_available(proj, task._id)
+    if not slot_ok then
+        return failure(slot_code, slot_err, slot_retry)
+    end
 
     local action = type(args.action) == "string" and args.action or ""
     local reason = task.blocked_reason or ""
@@ -1739,11 +1876,14 @@ function Workflow:recover_needs_human(args)
                 return failure(error_code.invalid_param, "对应外部内核仍未完成授权，请先重新登录")
             end
         end
-        if task.stage == "implement" then
+        if is_implement_entered(task) then
             if action ~= "continue_implement" and action ~= "rollback_and_redo" then
                 return failure(error_code.invalid_param, "编码阶段凭据过期恢复必须显式选择继续编码或回滚重做")
             end
         elseif action == "resume_stage" then
+            if task.stage == "pending_start" then
+                return failure(error_code.invalid_param, "待开工阶段请通过方案或开工确认入口继续")
+            end
             local ok_cas = WStore.update_task_cas(user_id, task._id, task.revision, {
                 status = "running",
                 blocked_reason = "",
@@ -1806,16 +1946,24 @@ function Workflow:recover_needs_human(args)
             return failure(error_code.invalid_param, "缺少方案正文，无法拍板通过")
         end
         if note ~= "" then
-            WStore.update_task_cas(user_id, task._id, task.revision, { change_notes = notes })
+            local ok_note = WStore.update_task_cas(user_id, task._id, task.revision, { change_notes = notes })
+            if not ok_note then return failure(error_code.fail, "任务状态已变更，请刷新后重试") end
             task = WStore.get_task(user_id, task._id)
+            if not task then return failure(error_code.fail, "目标任务不存在") end
         end
         local next_status = Pipeline.enter_implement_or_pending_start(self, proj, task)
+        if not next_status then
+            return failure(error_code.fail, "任务或项目状态已并发变更，请刷新后重试")
+        end
         if next_status == "running" then
             Pipeline.run_task_loop(self, task._id)
         end
     elseif action == "continue_implement" then
         if not IMPLEMENT_BLOCKED_REASONS[reason] and reason ~= "cli_auth_expired" then
             return failure(error_code.invalid_param, "当前阻塞原因不支持直接继续编码")
+        end
+        if not is_implement_entered(task) then
+            return failure(error_code.invalid_param, "任务尚未进入编码阶段，禁止直接继续编码，请通过方案审稿或开工确认路径推进")
         end
         -- 保留原 base_checkpoint_id，重置 implement_dispatched=false 与 current_run_id 以开启本次显式确认的新编码 run！
         local ok_cas = WStore.update_task_cas(user_id, task._id, task.revision, {
@@ -2157,6 +2305,10 @@ function Workflow:approve_proposal(args)
         local task = WStore.get_task(user_id, target_id)
         if not task then
             return failure(error_code.fail, "目标任务不存在")
+        end
+        local editable, edit_code, edit_err, edit_retryable = check_task_editable(task)
+        if not editable then
+            return failure(edit_code, edit_err, edit_retryable)
         end
         if prop.target_task_revision ~= nil and task.revision ~= math.tointeger(prop.target_task_revision) then
             return failure(error_code.invalid_param, "目标任务已发生变更，该提案已过期，请拒绝后重新生成")

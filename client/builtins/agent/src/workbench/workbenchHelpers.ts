@@ -178,29 +178,30 @@ export interface RecoveryOption {
     readonly needsRollbackConfirm?: boolean;
 }
 
+export function isImplementEntered(task: WorkflowTask): boolean {
+    return (
+        task.stage === "implement" ||
+        task.stage === "awaiting_acceptance" ||
+        Boolean(task.implement_dispatched) ||
+        Boolean(task.base_checkpoint_id)
+    );
+}
+
 const PLAN_BLOCKED_REASONS = new Set([
     "review_max_rounds",
+    "review_rejected",
     "final_review_rejected",
     "plan_failed",
-]);
-
-const IMPLEMENT_BLOCKED_REASONS = new Set([
-    "implement_interrupted",
-    "implement_failed",
-    "change_requested",
-    "unconfirmed_exit",
+    "step_failed_max_retries",
 ]);
 
 export function legalRecoveryOptions(task: WorkflowTask): RecoveryOption[] {
     if (task.status !== "needs_human") return [];
+    if (task.stage === "pending_approval") return [];
     const hasUnconfirmedExec = Boolean(task.active_exec?.exec_id);
     if (hasUnconfirmedExec) return [];
     const reason = task.blocked_reason || "";
-    const inImplement =
-        task.stage === "implement" ||
-        task.implement_dispatched ||
-        Boolean(task.base_checkpoint_id) ||
-        IMPLEMENT_BLOCKED_REASONS.has(reason);
+    const inImplement = isImplementEntered(task);
     if (reason === "cli_auth_expired" || reason === "cli_locked_unconfirmed") {
         if (inImplement) {
             return [
