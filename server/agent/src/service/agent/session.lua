@@ -1897,10 +1897,33 @@ function AgentSession:_run_request(run, text, attachments)
             run:mark_terminated("not_started")
             ok, result, err = true, nil, Run.error("checkpoint_failed", cp_err or "建立代码保护快照失败，已阻止外部内核修改文件")
         else
+            -- 收集尚未送达外部 CLI 的尾部环境事件（如工作区代码回滚提醒），在本轮提示词前透传，
+            -- 仅在本轮成功追加 response 后自然消费（跨重启同样从 saved_context 尾部无损恢复，零新增状态）。
+            local env_notes = {}
+            local ctx_list = type(self.saved_context) == "table" and self.saved_context or nil
+            if ctx_list then
+                for i = #ctx_list, 1, -1 do
+                    local item = ctx_list[i]
+                    if type(item) == "table" and item.role == "developer" and item.source == "environment"
+                        and type(item.content) == "string" and item.content ~= "" then
+                        env_notes[#env_notes + 1] = item.content
+                    else
+                        break
+                    end
+                end
+            end
+            local external_text = text
+            if #env_notes > 0 then
+                for i = 1, math.floor(#env_notes / 2) do
+                    env_notes[i], env_notes[#env_notes - i + 1] = env_notes[#env_notes - i + 1], env_notes[i]
+                end
+                external_text = "[系统环境提醒]\n" .. table.concat(env_notes, "\n") .. "\n\n" .. text
+            end
+
             local outcome
             ok, outcome = xpcall(function()
                 return self.kernel:run_turn({
-                    text = text,
+                    text = external_text,
                     attachments = attachments,
                     mode = "workspace_write",
                 }, run, {

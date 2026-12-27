@@ -870,4 +870,86 @@ describe("任务 1.5：外部内核会话适配、并发外部工具四边界回
         assert.matches("排队插话自动续发失败", snap_after.recovery_notice)
         assert.matches("项目存储空间不足", snap_after.recovery_notice)
     end)
+
+    it("外部内核代码回滚后在下一轮自动透传环境提醒（支持跨重启且成功后自动消费，不污染用户展示文本）", function()
+        local app = h.make_app("u-ext-rb-note")
+        h.Store.save_cli_auth_kernel(app, "codex", {
+            authorized = true,
+            auth_mode = "oauth",
+            status = "authorized",
+            models = { { id = "gpt-6.3-astra", name = "GPT-6.3-Astra" } },
+            default_model_id = "gpt-6.3-astra",
+        })
+        h.Store.restore(app)
+        assert.is_true(h.Projects.create_cloud(app, "demo"))
+
+        local seen_prompts = {}
+        local should_fail_next = false
+        h.set_turn_handler(function(_k, req, run, cb)
+            seen_prompts[#seen_prompts + 1] = req.text
+            if should_fail_next then
+                should_fail_next = false
+                run:mark_terminated("confirmed_exited")
+                return {
+                    ok = false,
+                    error = h.Run.error("cli_transient", "模拟临时失败"),
+                    dispatched_to_remote = true,
+                    termination_state = "confirmed_exited",
+                }
+            end
+            cb.on_text("reply", "ok", "streaming")
+            run:mark_terminated("confirmed_exited")
+            return {
+                ok = true,
+                text = "ok",
+                dispatched_to_remote = true,
+                termination_state = "confirmed_exited",
+            }
+        end)
+
+        -- 1. 正常第 1 轮
+        local r1 = app:chat({ kernel_type = "codex", cloud_project = "demo", text = "首轮开发" })
+        assert.are.equal(error_code.succ, r1.ret)
+        h.pump()
+        local sid = r1.chat_session.session.id
+        assert.are.equal("首轮开发", seen_prompts[1])
+
+        -- 2. 记录一次工作区代码回滚事件并模拟 Agent 重启恢复
+        local sess = app.sessions[sid]
+        sess:record("rollback", {
+            checkpoint_id = "cp-1700000000000-abcdef12",
+            backup_checkpoint_id = "cp-1700000001000-12345678",
+            restored_count = 2,
+            deleted_count = 1,
+            time = 4000,
+        })
+        local app2 = h.make_app("u-ext-rb-note")
+        h.Store.reload(app2, app2.sessions[sid])
+
+        -- 3. 重启后第 2 轮故意失败 -> 收到带提醒的 prompt，但因未成功消费，下一轮仍会补发
+        should_fail_next = true
+        local r2 = app2:chat({ session_id = sid, text = "先检查一下" })
+        assert.are.equal(error_code.succ, r2.ret)
+        h.pump()
+        assert.matches("%[系统环境提醒%]", seen_prompts[2])
+        assert.matches("cp%-1700000000000%-abcdef12", seen_prompts[2])
+        assert.matches("先检查一下$", seen_prompts[2])
+        -- UI 中用户气泡原文不受污染
+        local user_msg_2 = app2.sessions[sid].messages[3]
+        assert.are.equal("先检查一下", user_msg_2.content)
+
+        -- 4. 第 3 轮成功 -> 再次收到回滚提醒并消费
+        local r3 = app2:chat({ session_id = sid, text = "继续修复" })
+        assert.are.equal(error_code.succ, r3.ret)
+        h.pump()
+        assert.matches("%[系统环境提醒%]", seen_prompts[3])
+        assert.matches("cp%-1700000000000%-abcdef12", seen_prompts[3])
+        assert.matches("继续修复$", seen_prompts[3])
+
+        -- 5. 第 4 轮正常发消息 -> 提醒已消费，不再重复注入
+        local r4 = app2:chat({ session_id = sid, text = "最后确认" })
+        assert.are.equal(error_code.succ, r4.ret)
+        h.pump()
+        assert.are.equal("最后确认", seen_prompts[4])
+    end)
 end)
