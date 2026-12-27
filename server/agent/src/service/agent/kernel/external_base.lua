@@ -102,14 +102,14 @@ end
 
 ---@param _run agent.Run
 ---@param text string
----@return boolean, string?
+---@return boolean, string?, string?
 function ExternalBase:steer(_run, text)
     if not self:capabilities().supports_steer then
-        return false, "当前内核不支持运行中原生插话"
+        return false, "当前内核不支持运行中原生插话", "unsupported"
     end
     local ctx = self.active_ctx
     if not ctx or ctx.protocol_done or not ctx.handle or ctx.handle.done then
-        return false, "当前没有正在进行的外部内核轮次"
+        return false, "当前没有正在进行的外部内核轮次", "not_ready"
     end
     return self:send_protocol_steer(ctx, text)
 end
@@ -319,15 +319,15 @@ function ExternalBase:run_turn(req, run, cb)
         suppress_raw_stderr_log = true,
         two_step_barrier = true,
         on_instance_meta = function(meta)
-            -- 必须先按 exec_id 条件持久化 Pod 坐标成功，才允许发送执行载荷！
+            -- 必须先按 exec_id 条件持久化 Pod 坐标成功（且上层回调显式返回 true），才允许发送执行载荷！
             local ok_mark = slot:mark_running(meta)
-            if not ok_mark then
+            if ok_mark ~= true then
                 return false, "持久化 Codex Pod 坐标失败"
             end
             if type(cb.on_instance_meta) == "function" then
                 local ok_cb, cb_res, cb_err = pcall(cb.on_instance_meta, meta)
-                if not ok_cb or cb_res == false then
-                    return false, cb_err or "上层持久化 Pod 坐标失败"
+                if not ok_cb or cb_res ~= true then
+                    return false, cb_err or (not ok_cb and cb_res) or "上层持久化 Pod 坐标未明确确认"
                 end
             end
             instance_meta = meta

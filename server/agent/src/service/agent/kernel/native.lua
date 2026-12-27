@@ -157,8 +157,8 @@ function NativeKernel:run_turn(req, run, cb)
         end
         if type(cb.on_instance_meta) == "function" then
             local ok_cb, cb_res, cb_err = pcall(cb.on_instance_meta, meta)
-            if not ok_cb or cb_res == false then
-                local msg = tostring(cb_err or (not ok_cb and cb_res) or "持久化沙盒坐标失败")
+            if not ok_cb or cb_res ~= true then
+                local msg = tostring(cb_err or (not ok_cb and cb_res) or "持久化沙盒坐标未明确确认")
                 meta_persist_err = Run.error("meta_persist_failed", msg)
                 return false, msg
             end

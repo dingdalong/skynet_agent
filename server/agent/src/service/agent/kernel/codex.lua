@@ -1,10 +1,12 @@
 local class = require("class")
+local skynet = require("skynet")
 local json = require("cjson")
 local ExternalBase = require("agent.kernel.external_base")
 local EventMapper = require("agent.kernel.event_mapper")
 local Run = require("agent.run")
 
 local CODEX_BIN = "/usr/local/bin/codex"
+local STEER_ACK_TIMEOUT_TICKS = 500
 
 ---@class agent.kernel.CodexKernel: agent.kernel.ExternalBase
 local CodexKernel = setmetatable(class(), { __index = ExternalBase })
@@ -113,15 +115,27 @@ end
 
 ---@param ctx table
 ---@param text string
----@return boolean, string?
+---@return boolean, string?, "accepted"|"rejected"|"not_ready"|"unconfirmed"
 function CodexKernel:send_protocol_steer(ctx, text)
-    if not ctx.handle or ctx.handle.done or not ctx.thread_id or not ctx.turn_id then
-        return false, "Codex 轮次尚未就绪，暂无法原生插话"
+    if not ctx.handle or ctx.handle.done or ctx.protocol_done
+        or ctx.cancel_requested or (ctx.run and ctx.run.cancelled)
+        or not ctx.thread_id or not ctx.turn_id
+        or type(ctx.pending_steers) ~= "table" then
+        return false, "Codex 轮次尚未就绪，暂无法原生插话", "not_ready"
     end
     ctx.next_req_id = (ctx.next_req_id or 10) + 1
+    local req_id = ctx.next_req_id
+    local entry = {
+        id = req_id,
+        co = coroutine.running(),
+        done = false,
+        status = nil,
+        message = nil,
+    }
+    ctx.pending_steers[req_id] = entry
     local ok = ctx.handle:write_stdin(json.encode({
         jsonrpc = "2.0",
-        id = ctx.next_req_id,
+        id = req_id,
         method = "turn/steer",
         params = {
             threadId = ctx.thread_id,
@@ -130,9 +144,25 @@ function CodexKernel:send_protocol_steer(ctx, text)
         },
     }) .. "\n")
     if not ok then
-        return false, "向 Codex 发送插话失败"
+        ctx.pending_steers[req_id] = nil
+        return false, "向 Codex 发送插话失败", "not_ready"
     end
-    return true
+    skynet.timeout(STEER_ACK_TIMEOUT_TICKS, function()
+        if not entry.done then
+            entry.done = true
+            entry.status = "unconfirmed"
+            entry.message = "插话请求已发出但等待模型确认超时，为避免重复执行未自动重发"
+            ctx.pending_steers[req_id] = nil
+            skynet.wakeup(entry.co)
+        end
+    end)
+    while not entry.done do
+        skynet.wait(entry.co)
+    end
+    if entry.status == "accepted" then
+        return true, nil, "accepted"
+    end
+    return false, entry.message or "Codex 未确认接收插话", entry.status or "unconfirmed"
 end
 
 ---@param err any
@@ -151,6 +181,7 @@ function CodexKernel:drive_protocol(ctx)
     local is_ephemeral = req.is_orchestrated == true
 
     ctx.next_req_id = 10
+    ctx.pending_steers = {}
     local rpc_ids = {
         initialize = 1,
         account_read = nil,
@@ -206,6 +237,7 @@ function CodexKernel:drive_protocol(ctx)
                 cb.on_external_session(thread_id, { kernel = "codex" })
             end
         end
+        if is_cancelled() then return false end
         local params = {
             threadId = thread_id,
             input = build_codex_input(req),
@@ -306,6 +338,20 @@ function CodexKernel:drive_protocol(ctx)
                             self:send_protocol_cancel(ctx)
                         end
                     end
+                elseif ctx.pending_steers[msg.id] then
+                    local steer_entry = ctx.pending_steers[msg.id]
+                    ctx.pending_steers[msg.id] = nil
+                    if not steer_entry.done then
+                        steer_entry.done = true
+                        if json_present(msg.error) then
+                            steer_entry.status = "rejected"
+                            steer_entry.message = (type(msg.error) == "table" and type(msg.error.message) == "string"
+                                and msg.error.message ~= "") and msg.error.message or "当前轮次已拒绝插话"
+                        else
+                            steer_entry.status = "accepted"
+                        end
+                        skynet.wakeup(steer_entry.co)
+                    end
                 end
             elseif type(msg.method) == "string" then
                 local m = msg.method
@@ -390,6 +436,17 @@ function CodexKernel:drive_protocol(ctx)
                     break
                 end
             end
+        end
+    end
+
+    -- 协议循环结束：尚未收到明确响应的在途 `turn/steer` 统一标记 `unconfirmed` 并唤醒等待者，严禁自动重发。
+    for req_id, steer_entry in pairs(ctx.pending_steers) do
+        ctx.pending_steers[req_id] = nil
+        if not steer_entry.done then
+            steer_entry.done = true
+            steer_entry.status = "unconfirmed"
+            steer_entry.message = "轮次已结束且未收到插话确认，为避免重复执行未自动重发"
+            skynet.wakeup(steer_entry.co)
         end
     end
 

@@ -148,7 +148,7 @@ function AgyKernel:send_protocol_cancel(ctx)
         end
         return
     end
-    if ctx.handle and not ctx.handle.done and ctx.session_id then
+    if ctx.handle and not ctx.handle.done and ctx.session_id and ctx.prompt_sent then
         ctx.cancel_sent = true
         ctx.handle:write_stdin(json.encode({
             jsonrpc = "2.0",
@@ -281,7 +281,7 @@ function AgyKernel:_drive_acp(ctx)
     local latest_usage = nil
     local fatal_error = nil
     local stop_reason = nil
-    local prompt_sent = false
+    ctx.prompt_sent = false
 
     local function send_rpc(method, params)
         next_id = next_id + 1
@@ -308,6 +308,19 @@ function AgyKernel:_drive_acp(ctx)
         return true
     end
 
+    local function dispatch_prompt(session_id)
+        if is_cancelled() then return false end
+        ctx.prompt_sent = true
+        rpc_ids.prompt = send_rpc("session/prompt", {
+            sessionId = session_id,
+            prompt = build_acp_prompt_blocks(req),
+        })
+        if is_cancelled() then
+            self:send_protocol_cancel(ctx)
+        end
+        return true
+    end
+
     local function send_prompt(session_id)
         if is_cancelled() then return false end
         ctx.session_id = session_id
@@ -317,24 +330,16 @@ function AgyKernel:_drive_acp(ctx)
                 cb.on_external_session(session_id, { kernel = "agy" })
             end
         end
+        if is_cancelled() then return false end
         if self.model_id ~= "" then
-            if is_cancelled() then return false end
             rpc_ids.set_model = send_rpc("session/set_config_option", {
                 sessionId = session_id,
                 configId = "model",
                 value = self.model_id,
             })
+            return true
         end
-        if is_cancelled() then return false end
-        prompt_sent = true
-        rpc_ids.prompt = send_rpc("session/prompt", {
-            sessionId = session_id,
-            prompt = build_acp_prompt_blocks(req),
-        })
-        if is_cancelled() then
-            self:send_protocol_cancel(ctx)
-        end
-        return true
+        return dispatch_prompt(session_id)
     end
 
     while true do
@@ -395,6 +400,8 @@ function AgyKernel:_drive_acp(ctx)
                         fatal_error = EventMapper.classify_agy_error(msg.error)
                         break
                     end
+                    if is_cancelled() then break end
+                    if not dispatch_prompt(ctx.session_id) then break end
                 elseif msg.id == rpc_ids.prompt then
                     if json_present(msg.error) then
                         fatal_error = EventMapper.classify_agy_error(msg.error)
@@ -410,7 +417,7 @@ function AgyKernel:_drive_acp(ctx)
                     end
                     break
                 end
-            elseif msg.method == "session/update" and type(msg.params) == "table" and prompt_sent then
+            elseif msg.method == "session/update" and type(msg.params) == "table" and ctx.prompt_sent then
                 local upd = type(msg.params.update) == "table" and msg.params.update or msg.params
                 local kind = upd.sessionUpdate or upd.type
                 if kind == "agent_message_chunk" then

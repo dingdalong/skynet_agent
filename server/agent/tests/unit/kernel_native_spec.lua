@@ -495,6 +495,39 @@ describe("Task 1.2 统一 Kernel 契约、NativeKernel 与 Run 四态优雅取�
             assert.are.equal(1, #writes_case1)
             assert.are.equal(0, #release_confirm_calls)
 
+            -- 场景 1b：cb.on_instance_meta 返回 nil, err（未显式返回 true）-> 同样严拦，零发 KIND_STDIN
+            local writes_case1b = nil
+            on_write = function(s)
+                writes_case1b = s.writes
+                if #s.writes == 1 then
+                    push(s.sid, pack_frame(KIND_META, cjson.encode({
+                        lease_hash = "lh-p01",
+                        pod_name = "sb-p01-nil",
+                        pod_uid = "uid-p01-nil",
+                    })))
+                end
+            end
+            local _, k1b = make_agent_and_kernel()
+            local o1b
+            skynet_mock.fork(function()
+                o1b = k1b:run_turn({
+                    text = "implement",
+                    mode = "workspace_write",
+                    is_orchestrated = true,
+                    exclusive_lease_key = "workflow:p1:t1",
+                    require_destroy_on_exit = true,
+                }, make_run(), {
+                    on_instance_meta = function() return nil, "db timeout" end,
+                })
+            end)
+            pump()
+            assert.is_false(o1b.ok)
+            assert.is_false(o1b.dispatched_to_remote)
+            assert.are.equal("not_started", o1b.termination_state)
+            assert.are.equal("meta_persist_failed", o1b.error_kind)
+            assert.are.equal(1, #writes_case1b)
+            assert.are.equal(0, #release_confirm_calls)
+
             -- 场景 2：持久化成功后按两步发 KIND_STDIN，但 release_and_confirm 返回 unconfirmed -> 绝不默认 confirmed_exited
             local writes_case2 = nil
             on_write = function(s, data)

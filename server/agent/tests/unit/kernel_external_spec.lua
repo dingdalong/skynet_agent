@@ -440,10 +440,10 @@ local function create_harness(tmp_root)
             return self.done and self.exec_terminated_ok and self.exit_code == 0 and not self.timed_out
         end
 
-        -- 先执行两步屏障回调 on_instance_meta；失败则绝不返回 handle（模拟未发载荷）
+        -- 先执行两步屏障回调 on_instance_meta；仅显式返回 true 允许派发，否则绝不返回 handle（模拟未发载荷）
         if opts.on_instance_meta then
             local ok_m, res_m, err_m = pcall(opts.on_instance_meta, handle.instance_meta)
-            if not ok_m or res_m == false then
+            if not ok_m or res_m ~= true then
                 return nil, {
                     error_kind = "meta_persist_failed",
                     dispatched_to_remote = false,
@@ -784,6 +784,11 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
                         }) .. "\n")
                     elseif msg.method == "turn/steer" then
                         saw_steer = msg.params
+                        emit_out(cjson.encode({
+                            jsonrpc = "2.0",
+                            id = msg.id,
+                            result = {},
+                        }) .. "\n")
                     elseif msg.method == "turn/interrupt" then
                         saw_interrupt = true
                         emit_out(cjson.encode({
@@ -809,10 +814,15 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
         assert.are.equal(1, #notices)
         assert.is_truthy(active_emit)
 
-        -- 原生中途插话
-        local ok_steer = kernel:steer(run, "顺便加上单测")
-        assert.is_true(ok_steer)
+        -- 原生中途插话（须等 turn/steer RPC 明确成功响应）
+        local ok_steer, steer_err, steer_state
+        h.skynet.fork(function()
+            ok_steer, steer_err, steer_state = kernel:steer(run, "顺便加上单测")
+        end)
         h.pump()
+        assert.is_true(ok_steer)
+        assert.is_nil(steer_err)
+        assert.are.equal("accepted", steer_state)
         assert.is_truthy(saw_steer)
         assert.are.equal("fresh-thread-2", saw_steer.threadId)
         assert.are.equal("turn-live-2", saw_steer.expectedTurnId)
@@ -1449,5 +1459,202 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
                 assert.are.equal("cli_failed", ob.error_kind)
                 assert.is_truthy(raw_new_line:find('"mcpServers":[]', 1, true))
             end
+        end)
+
+    it("二轮复审回归：Codex 保存外部会话 ID 期间取消不发 turn/start；Agy 等待模型配置确认；Codex 插话区分 accepted/rejected/unconfirmed；回调返回 nil 拦下派发",
+        function()
+            -- 1. P0-1：Codex 在 cb.on_external_session 让出期间被取消 -> 绝不发 turn/start
+            local app_p0 = h.make_app("u-r2-p0", {
+                codex = { authorized = true, auth_mode = "oauth", status = "authorized" },
+            })
+            local k_p0 = h.CodexKernel:new({
+                app = app_p0,
+                binding = h.make_binding("u-r2-p0"),
+                model_id = "gpt-5.4",
+            })
+            local sent_methods_p0 = {}
+            h.set_open_stream(function(_cfg, opts)
+                return h.make_stream_handle(opts, {
+                    on_stdin_line = function(_handle, line, emit_out)
+                        local msg = cjson.decode(line)
+                        sent_methods_p0[#sent_methods_p0 + 1] = msg.method
+                        if msg.method == "initialize" then
+                            emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"userAgent":"codex/0.180.0"}}\n')
+                        elseif msg.method == "account/read" then
+                            emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"account":{"type":"chatgpt"}}}\n')
+                        elseif msg.method == "thread/start" then
+                            emit_out('{"jsonrpc":"2.0","id":' ..
+                                msg.id .. ',"result":{"thread":{"id":"thr-cancel-cb"}}}\n')
+                        end
+                    end,
+                })
+            end)
+            local run_p0 = h.Run:new()
+            local out_p0
+            local resume_save_cb = nil
+            h.skynet.fork(function()
+                out_p0 = k_p0:run_turn({ text = "别发 turn/start", mode = "workspace_write" }, run_p0, {
+                    on_external_session = function()
+                        local co = coroutine.running()
+                        resume_save_cb = function() h.skynet.wakeup(co) end
+                        h.skynet.wait(co)
+                    end,
+                })
+            end)
+            h.pump()
+            assert.is_truthy(resume_save_cb)
+            -- 模拟在保存外部会话 ID 期间用户点击取消
+            run_p0:cancel()
+            resume_save_cb()
+            h.pump()
+            assert.is_false(out_p0.ok)
+            assert.are.equal("cancelled", out_p0.error_kind)
+            assert.are.same({ "initialize", "initialized", "account/read", "thread/start" }, sent_methods_p0)
+
+            -- 2. P1-3：Agy 模型切换失败或等待切换响应期间被取消 -> 均绝不发 session/prompt
+            local app_m = h.make_app("u-r2-agy-model", {
+                agy = { authorized = true, auth_mode = "oauth", status = "authorized" },
+            })
+            local k_m1 = h.AgyKernel:new({
+                app = app_m,
+                binding = h.make_binding("u-r2-agy-model"),
+                model_id = "bad-model-id",
+            })
+            local agy_methods_err = {}
+            h.set_open_stream(function(_cfg, opts)
+                return h.make_stream_handle(opts, {
+                    on_stdin_line = function(_handle, line, emit_out)
+                        local msg = cjson.decode(line)
+                        agy_methods_err[#agy_methods_err + 1] = msg.method
+                        if msg.method == "initialize" then
+                            emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"protocolVersion":1}}\n')
+                        elseif msg.method == "session/new" then
+                            emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"sessionId":"agy-m1"}}\n')
+                        elseif msg.method == "session/set_config_option" then
+                            emit_out('{"jsonrpc":"2.0","id":' ..
+                                msg.id .. ',"error":{"code":-32602,"message":"unknown model"}}\n')
+                        end
+                    end,
+                })
+            end)
+            local om1
+            h.skynet.fork(function()
+                om1 = k_m1:run_turn({ text = "你好", mode = "read_only" }, h.Run:new(), {})
+            end)
+            h.pump()
+            assert.is_false(om1.ok)
+            assert.are.equal("cli_failed", om1.error_kind)
+            assert.are.same({ "initialize", "session/new", "session/set_config_option" }, agy_methods_err)
+
+            -- 2b. Agy 等待 set_config_option 响应期间取消 -> 收到响应后立刻退出，不发 session/prompt
+            local k_m2 = h.AgyKernel:new({
+                app = app_m,
+                binding = h.make_binding("u-r2-agy-model"),
+                model_id = "gemini-2.5-pro",
+            })
+            local agy_methods_cancel = {}
+            local pending_model_emit, pending_model_id = nil, nil
+            h.set_open_stream(function(_cfg, opts)
+                return h.make_stream_handle(opts, {
+                    on_stdin_line = function(_handle, line, emit_out)
+                        local msg = cjson.decode(line)
+                        agy_methods_cancel[#agy_methods_cancel + 1] = msg.method
+                        if msg.method == "initialize" then
+                            emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"protocolVersion":1}}\n')
+                        elseif msg.method == "session/new" then
+                            emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"sessionId":"agy-m2"}}\n')
+                        elseif msg.method == "session/set_config_option" then
+                            pending_model_emit = emit_out
+                            pending_model_id = msg.id
+                        end
+                    end,
+                })
+            end)
+            local run_m2 = h.Run:new()
+            local om2
+            h.skynet.fork(function()
+                om2 = k_m2:run_turn({ text = "别发 prompt", mode = "read_only" }, run_m2, {})
+            end)
+            h.pump()
+            assert.is_truthy(pending_model_emit)
+            run_m2:cancel()
+            pending_model_emit('{"jsonrpc":"2.0","id":' .. pending_model_id .. ',"result":{}}\n')
+            h.pump()
+            assert.is_false(om2.ok)
+            assert.are.equal("cancelled", om2.error_kind)
+            assert.are.same({ "initialize", "session/new", "session/set_config_option" }, agy_methods_cancel)
+
+            -- 3. P1-4：Codex turn/steer 明确拒绝返 rejected；响应丢失且轮次结束返 unconfirmed
+            local k_st = h.CodexKernel:new({
+                app = app_p0,
+                binding = h.make_binding("u-r2-p0"),
+                model_id = "gpt-5.4",
+            })
+            local steer_call_count = 0
+            local live_emit = nil
+            h.set_open_stream(function(_cfg, opts)
+                return h.make_stream_handle(opts, {
+                    on_stdin_line = function(_handle, line, emit_out)
+                        live_emit = emit_out
+                        local msg = cjson.decode(line)
+                        if msg.method == "initialize" then
+                            emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"userAgent":"codex/0.180.0"}}\n')
+                        elseif msg.method == "account/read" then
+                            emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"account":{"type":"chatgpt"}}}\n')
+                        elseif msg.method == "thread/start" then
+                            emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"thread":{"id":"thr-st"}}}\n')
+                        elseif msg.method == "turn/start" then
+                            emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"turn":{"id":"turn-st"}}}\n')
+                        elseif msg.method == "turn/steer" then
+                            steer_call_count = steer_call_count + 1
+                            if steer_call_count == 1 then
+                                emit_out('{"jsonrpc":"2.0","id":' ..
+                                    msg.id .. ',"error":{"code":-32000,"message":"turn no longer active"}}\n')
+                            end
+                        end
+                    end,
+                })
+            end)
+            local run_st = h.Run:new()
+            local out_st
+            h.skynet.fork(function()
+                out_st = k_st:run_turn({ text = "干活", mode = "workspace_write" }, run_st, {})
+            end)
+            h.pump()
+
+            local ok_r1, err_r1, state_r1
+            h.skynet.fork(function()
+                ok_r1, err_r1, state_r1 = k_st:steer(run_st, "插话被拒")
+            end)
+            h.pump()
+            assert.is_false(ok_r1)
+            assert.are.equal("rejected", state_r1)
+            assert.matches("turn no longer active", err_r1)
+
+            local ok_r2, _err_r2, state_r2
+            h.skynet.fork(function()
+                ok_r2, _err_r2, state_r2 = k_st:steer(run_st, "响应丢失插话")
+            end)
+            h.pump()
+            assert.is_nil(state_r2) -- 正在等待 RPC 响应
+            live_emit(
+                '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"turn-st","status":"completed","error":null,"items":[{"type":"agentMessage","phase":"final_answer","text":"done"}]}}}\n')
+            h.pump()
+            assert.is_true(out_st.ok)
+            assert.is_false(ok_r2)
+            assert.are.equal("unconfirmed", state_r2)
+
+            -- 4. 契约收紧：外部内核上层 on_instance_meta 返回 nil, err -> 严格拦下派发并返 not_started
+            local o_nil
+            h.skynet.fork(function()
+                o_nil = k_st:run_turn({ text = "nil meta", mode = "workspace_write" }, h.Run:new(), {
+                    on_instance_meta = function() return nil, "db timeout" end,
+                })
+            end)
+            h.pump()
+            assert.is_false(o_nil.ok)
+            assert.is_false(o_nil.dispatched_to_remote)
+            assert.are.equal("not_started", o_nil.termination_state)
+            assert.are.equal("meta_persist_failed", o_nil.error_kind)
         end)
 end)

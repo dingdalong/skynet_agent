@@ -440,6 +440,34 @@ describe("agent.tools.runtime 两步屏障、退出确认、精确销毁与日�
         assert.are.equal("meta_persist_failed", start_err.code)
         assert.are.equal(0, runtime.active_slots)
 
+        -- 1b. 契约收紧：on_instance_meta 返回 nil, err（未显式返回 true）同样必须拦截，绝不发 KIND_STDIN
+        local nil_writes = nil
+        env.set_on_write(function(s)
+            nil_writes = s.writes
+            if #s.writes == 1 then
+                env.push(s.sid, pack_frame(KIND_META, cjson.encode({
+                    lease_hash = "lh-native",
+                    pod_name = "sb-native-nil",
+                    pod_uid = "uid-native-nil",
+                })))
+            end
+        end)
+        runtime.on_instance_meta = function()
+            return nil, "db timeout"
+        end
+        local ok_nil, err_nil
+        local co_nil = coroutine.create(function()
+            ok_nil, err_nil = pcall(function()
+                runtime:start({ kind = "shell", cmd = "touch never.txt" }, 5000, { cancelled = false }, { output = "" })
+            end)
+        end)
+        assert(coroutine.resume(co_nil))
+        env.pump()
+        assert.is_false(ok_nil)
+        assert.are.equal(1, #nil_writes)
+        assert.are.equal("meta_persist_failed", err_nil.code)
+        assert.are.equal(0, runtime.active_slots)
+
         -- 2. 接受持久化 -> 先收 KIND_META 并回调，再写第 2 帧 KIND_STDIN，且 EOF 无 KIND_EXIT 时 exit_frame_received == false
         local order = {}
         local exit_proc = nil

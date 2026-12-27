@@ -356,16 +356,16 @@ local function perform_two_step_handshake(sid, handshake, opts)
         }
     end
 
-    -- 必须先由调用方确认持久化 Pod 坐标，失败则直接关连、绝不发送执行载荷。
+    -- 必须先由调用方显式返回 true 确认持久化 Pod 坐标，任何 nil/false/异常一律直接关连、绝不发送执行载荷。
     if type(opts.on_instance_meta) == "function" then
         local ok_cb, cb_res, cb_err = pcall(opts.on_instance_meta, instance_meta)
-        if not ok_cb or cb_res == false then
+        if not ok_cb or cb_res ~= true then
             return nil, {
                 error_kind = "meta_persist_failed",
                 instance_meta = instance_meta,
                 dispatched_to_remote = false,
                 termination_state = "not_started",
-                message = tostring(cb_err or (not ok_cb and cb_res) or "持久化沙盒坐标失败"),
+                message = tostring(cb_err or (not ok_cb and cb_res) or "持久化沙盒坐标未明确确认"),
             }
         end
     end

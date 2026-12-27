@@ -1335,17 +1335,38 @@ function AgentSession:send_message(args)
             created_at = now_ms(),
             position = 0,
         }
-        -- Codex 原生中途插话优先直发 `turn/steer`；若尚未就绪或 Agy 不支持则复用 `pending_steers` 排队续发。
+        -- Codex 原生中途插话需收到 `turn/steer` RPC 明确确认后才提交历史：
+        -- • accepted -> 提交插话历史并返回成功；
+        -- • not_ready / rejected -> 复用 pending_steers 排队续发（若原轮已收尾/结束则不入失效队列）；
+        -- • unconfirmed（响应丢失/超时）-> 绝不提交历史，也绝不自动重发可能已生效的指令。
         if self.kernel_type ~= KernelRegistry.DEFAULT and self.kernel
             and self.kernel:capabilities().supports_steer then
-            local ok_steer = self.kernel:steer(self.run, text)
+            local target_run = self.run
+            local ok_steer, steer_err, steer_state = self.kernel:steer(target_run, text)
             if ok_steer then
-                steer_entry.position = self.run:next_position()
-                local ok_commit, commit_err = pcall(self.commit_steer, self, self.run, steer_entry)
-                if not ok_commit then
-                    log.failure("agent.session", "commit_external_steer session=" .. self.id, commit_err)
+                if self.run == target_run then
+                    steer_entry.position = target_run:next_position()
+                    local ok_commit, commit_err = pcall(self.commit_steer, self, target_run, steer_entry)
+                    if not ok_commit then
+                        log.failure("agent.session", "commit_external_steer session=" .. self.id, commit_err)
+                    end
                 end
                 return { ret = error_code.succ, chat_session = self:snapshot() }
+            end
+            if steer_state ~= "not_ready" and steer_state ~= "rejected" then
+                return failure(
+                    error_code.call_fail,
+                    steer_err or "插话请求已发出但未收到模型确认，为避免重复执行未自动重发，请等待本轮结束后核对",
+                    false
+                )
+            end
+            if self.run ~= target_run or target_run.cancelled or target_run.finalizing then
+                if not self.run then
+                    local prepared, prep_err = self:_prepare_turn(args)
+                    if not prepared then return prep_err end
+                    return self:_persist_and_start_turn(prepared)
+                end
+                return failure(error_code.server_busy, "当前任务正在收尾，请稍候重新发送", true)
             end
         end
         local ok, err = self.run:enqueue_steer(steer_entry)

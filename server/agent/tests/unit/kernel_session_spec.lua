@@ -597,25 +597,58 @@ describe("任务 1.5：外部内核会话适配、并发外部工具四边界回
         h.Store.restore(app)
         assert.is_true(h.Projects.create_cloud(app, "demo"))
 
-        -- 1. Codex 原生插话
+        -- 1. Codex 原生插话：区分 accepted（提交历史）、rejected（不提交历史，回退 pending_steers 续发）与 unconfirmed（报错且不提交不重发）
+        local codex_prompts = {}
         local resume_codex = nil
-        h.set_turn_handler(function(_k, _req, run, cb)
-            local co = coroutine.running()
-            resume_codex = function() h.skynet.wakeup(co) end
-            h.skynet.wait(co)
-            cb.on_text("reply", "收到插话并完成", "streaming")
+        h.set_turn_handler(function(_k, req, run, cb)
+            codex_prompts[#codex_prompts + 1] = req.text
+            if #codex_prompts == 1 then
+                local co = coroutine.running()
+                resume_codex = function() h.skynet.wakeup(co) end
+                h.skynet.wait(co)
+            end
+            cb.on_text("reply", "done:" .. req.text, "streaming")
             run:mark_terminated("confirmed_exited")
-            return { ok = true, text = "收到插话并完成", dispatched_to_remote = true, termination_state = "confirmed_exited" }
+            return {
+                ok = true,
+                text = "done:" .. req.text,
+                dispatched_to_remote = true,
+                termination_state =
+                "confirmed_exited"
+            }
         end)
         local rc = app:chat({ kernel_type = "codex", cloud_project = "demo", text = "开始" })
         assert.are.equal(error_code.succ, rc.ret)
         h.pump()
         local c_sid = rc.chat_session.session.id
-        local st_res = app:chat({ session_id = c_sid, text = "顺便补注释" })
-        assert.are.equal(error_code.succ, st_res.ret)
-        assert.are.same({ "顺便补注释" }, app.sessions[c_sid].kernel.steers_received)
+        local c_sess = app.sessions[c_sid]
+
+        -- 1a. accepted -> 立即提交插话历史且不入 pending_steers
+        h.set_steer_handler(function() return true, nil, "accepted" end)
+        local st_ok = app:chat({ session_id = c_sid, text = "顺便补注释" })
+        assert.are.equal(error_code.succ, st_ok.ret)
+        assert.are.equal(0, #c_sess.run.pending_steers)
+        assert.are.equal(1, #(c_sess.run.assistant.steers or {}))
+        assert.are.equal("顺便补注释", c_sess.run.assistant.steers[1].text)
+
+        -- 1b. unconfirmed -> 报错且既不提交历史，也不入 pending_steers（防重复执行）
+        h.set_steer_handler(function() return false, "等待插话确认超时", "unconfirmed" end)
+        local st_unc = app:chat({ session_id = c_sid, text = "不确定插话" })
+        assert.are.equal(error_code.call_fail, st_unc.ret)
+        assert.are.equal(0, #c_sess.run.pending_steers)
+        assert.are.equal(1, #(c_sess.run.assistant.steers or {}))
+
+        -- 1c. rejected -> 不提交当前轮历史，回退 pending_steers 在本轮结束后自动续发
+        h.set_steer_handler(function() return false, "turn no longer active", "rejected" end)
+        local st_rej = app:chat({ session_id = c_sid, text = "被拒后排队续发" })
+        assert.are.equal(error_code.succ, st_rej.ret)
+        assert.are.equal(1, #c_sess.run.pending_steers)
+        assert.are.equal(1, #(c_sess.run.assistant.steers or {}))
+
         resume_codex()
         h.pump()
+        assert.are.same({ "开始", "被拒后排队续发" }, codex_prompts)
+        h.set_steer_handler(nil)
 
         -- 2. Agy 排队 pending_steers 并在轮末自动续发下一轮
         local agy_prompts = {}
