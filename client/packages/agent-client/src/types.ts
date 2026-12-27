@@ -1,4 +1,5 @@
-export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
+export type ReasoningEffort =
+    "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent";
 export type KernelType = "native" | "agy" | "codex";
 export type ExternalKernelType = "agy" | "codex";
 
@@ -43,6 +44,7 @@ export interface CliAuthModelInfo {
     reasoning_efforts?: ReasoningEffort[];
     image_input?: boolean;
     context_window?: number;
+    fast_mode_supported?: boolean;
 }
 
 export interface CliAuthKernelStatus {
@@ -89,6 +91,7 @@ export interface CliAuthState {
 export interface DraftKernelModelPreference {
     modelId: string;
     reasoningEffort: string;
+    fastMode?: boolean;
 }
 
 export interface ErrorInfo {
@@ -307,6 +310,7 @@ export interface ChatSession {
     project_id?: string;
     kernel_type?: KernelType | string;
     kernel_capabilities?: KernelCapabilities;
+    fast_mode?: boolean;
 }
 export interface ModelOption {
     id: string;
@@ -318,6 +322,7 @@ export interface ModelOption {
     provider_id?: string;
     provider_name?: string;
     model_id?: string;
+    fast_mode_supported?: boolean;
 }
 export interface ApiModeOption {
     id: string;
@@ -408,6 +413,7 @@ export interface PendingRequest {
     draftVersion: number;
     text: string;
     reasoningEffort?: string;
+    fastMode?: boolean;
     before?: number;
     cursor?: string;
     page?: number;

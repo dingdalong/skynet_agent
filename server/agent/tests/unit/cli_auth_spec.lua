@@ -1376,4 +1376,142 @@ describe("agent.database clear_field_if 与 agent.cli_auth 授权及 Codex 锁�
         assert.are.equal("completed", last_ntf.payload.flow_state)
         assert.is_true(last_ntf.payload.status.authorized)
     end)
+
+    it("模型探测归并 Agy 基础模型与思考深度，并完整保留 Codex 七档深度、隐藏过滤、默认模型与快速模式", function()
+        -- 1. Agy：23 行原始模型表按基础模型归并，精准保留各模型真实档位（Orchestrator 零档位）
+        local app_a = env.make_app("u-parse-agy-models")
+        local step_a = 0
+        env.set_open_stream(function(_cfg, opts)
+            step_a = step_a + 1
+            if step_a == 1 then
+                return env.make_fake_handle({ done = true, cli_exit_code = 0 }), nil
+            elseif step_a == 2 then
+                local h = env.make_fake_handle({ done = false })
+                env.skynet.fork(function()
+                    opts.on_stdout(table.concat({
+                        "gemini-4-neon-high\tGemini Neon (High)",
+                        "gemini-4-neon-xhigh\tGemini Neon (XHigh)",
+                        "gemini-4-neon-medium\tGemini Neon (Medium)",
+                        "gemini-4-neon-low\tGemini Neon (Low)",
+                        "gemini-4-carbon-medium\tGemini Carbon (Medium)",
+                        "gemini-4-carbon-high\tGemini Carbon (High)",
+                        "gemini-4-carbon-low\tGemini Carbon (Low)",
+                        "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+                        "claude-opus-5-5-low\tClaude Opus 5.5 (Low)",
+                        "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+                    }, "\n") .. "\n")
+                    h:finish(0, true)
+                end)
+                return h, nil
+            else
+                return env.make_fake_handle({ done = true, cli_exit_code = 0 }), nil
+            end
+        end)
+        local ra
+        env.skynet.fork(function()
+            ra = env.CliAuth.refresh(app_a, { kernel_type = "agy" })
+        end)
+        env.pump()
+        assert.are.equal(error_code.succ, ra.ret)
+        assert.are.equal(4, #ra.status.models)
+        assert.are.equal("gemini-4-neon", ra.status.models[1].id)
+        assert.are.equal("Gemini Neon", ra.status.models[1].name)
+        assert.are.same({ "low", "medium", "high", "xhigh" }, ra.status.models[1].reasoning_efforts)
+        assert.are.equal("gemini-4-carbon", ra.status.models[2].id)
+        assert.are.same({ "low", "medium", "high" }, ra.status.models[2].reasoning_efforts)
+        assert.are.equal("gemini-pro-orchestrator-neon", ra.status.models[3].id)
+        assert.are.same({}, ra.status.models[3].reasoning_efforts)
+        assert.are.equal("claude-opus-5-5", ra.status.models[4].id)
+        assert.are.same({ "low", "high" }, ra.status.models[4].reasoning_efforts)
+
+        -- 2. Codex：跳过 hidden、选 isDefault、保留 low..persistent 七档并识别 serviceTiers 快速模式
+        local app_c = env.make_app("u-parse-codex-models")
+        env.set_open_stream(function(_cfg, opts)
+            if opts.on_instance_meta then
+                assert.is_true(opts.on_instance_meta({
+                    lease_hash = "lh-cm",
+                    pod_name = "sb-cm-1",
+                    pod_uid = "uid-cm-1",
+                }))
+            end
+            local h = env.make_fake_handle({
+                done = false,
+                on_write_stdin = function(_self, data)
+                    for line in data:gmatch("[^\r\n]+") do
+                        local ok_d, msg = pcall(cjson.decode, line)
+                        if ok_d and type(msg) == "table" then
+                            if msg.id == 2 then
+                                opts.on_stdout('{"id":2,"result":{"account":{"type":"chatgpt"}}}\n')
+                            elseif msg.id == 3 then
+                                opts.on_stdout(cjson.encode({
+                                    id = 3,
+                                    result = {
+                                        data = {
+                                            {
+                                                id = "hidden-legacy",
+                                                displayName = "Hidden Legacy",
+                                                hidden = true,
+                                                isDefault = false,
+                                                supportedReasoningEfforts = { { reasoningEffort = "low" } },
+                                            },
+                                            {
+                                                id = "gpt-6.2-sol",
+                                                displayName = "GPT-6.2-Sol",
+                                                hidden = false,
+                                                isDefault = false,
+                                                supportedReasoningEfforts = {
+                                                    { reasoningEffort = "low" },
+                                                    { reasoningEffort = "medium" },
+                                                },
+                                                serviceTiers = {},
+                                            },
+                                            {
+                                                id = "gpt-6.3-astra",
+                                                displayName = "GPT-6.3-Astra",
+                                                hidden = false,
+                                                isDefault = true,
+                                                supportedReasoningEfforts = {
+                                                    { reasoningEffort = "low" },
+                                                    { reasoningEffort = "medium" },
+                                                    { reasoningEffort = "high" },
+                                                    { reasoningEffort = "xhigh" },
+                                                    { reasoningEffort = "max" },
+                                                    { reasoningEffort = "ultra" },
+                                                    { reasoningEffort = "persistent" },
+                                                },
+                                                serviceTiers = {
+                                                    { id = "priority", name = "Fast", description = "2x speed" },
+                                                },
+                                            },
+                                        },
+                                    },
+                                }) .. "\n")
+                            elseif msg.id == 4 then
+                                opts.on_stdout('{"id":4,"result":{"rateLimits":{"planType":"plus"}}}\n')
+                            end
+                        end
+                    end
+                end,
+                on_close_stdin = function(self) self:finish(0, true) end,
+            })
+            env.skynet.fork(function()
+                opts.on_stdout('{"id":1,"result":{"userAgent":"codex/0.180.0"}}\n')
+            end)
+            return h, nil
+        end)
+        local rc
+        env.skynet.fork(function()
+            rc = env.CliAuth.refresh(app_c, { kernel_type = "codex" })
+        end)
+        env.pump()
+        assert.are.equal(error_code.succ, rc.ret)
+        assert.are.equal(2, #rc.status.models)
+        assert.are.equal("gpt-6.3-astra", rc.status.default_model_id)
+        assert.is_false(rc.status.models[1].fast_mode_supported)
+        assert.is_true(rc.status.models[2].fast_mode_supported)
+        assert.are.same(
+            { "low", "medium", "high", "xhigh", "max", "ultra", "persistent" },
+            rc.status.models[2].reasoning_efforts
+        )
+    end)
 end)

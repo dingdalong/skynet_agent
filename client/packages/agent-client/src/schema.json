@@ -14,6 +14,7 @@
                       "type": "string"
                     },
                     "cloud_project": { "id": 7, "type": "string" },
+                    "fast_mode": { "id": 12, "type": "bool" },
                     "kernel_type": { "id": 11, "type": "string" },
                     "model_id": { "id": 5, "type": "string" },
                     "project_id": { "id": 8, "type": "string" },
@@ -413,6 +414,7 @@
                 },
                 "AgentSessionModelSetReq": {
                   "fields": {
+                    "fast_mode": { "id": 4, "type": "bool" },
                     "model_id": { "id": 2, "type": "string" },
                     "reasoning_effort": { "id": 3, "type": "string" },
                     "session_id": { "id": 1, "type": "string" }
@@ -779,6 +781,7 @@
                     "context_compaction_tokens": { "id": 11, "type": "uint32" },
                     "context_tokens": { "id": 10, "type": "uint32" },
                     "context_window": { "id": 12, "type": "uint32" },
+                    "fast_mode": { "id": 17, "type": "bool" },
                     "kernel_capabilities": {
                       "id": 16,
                       "type": "KernelCapabilities"
@@ -829,6 +832,7 @@
                 "CliAuthModelInfo": {
                   "fields": {
                     "context_window": { "id": 5, "type": "uint32" },
+                    "fast_mode_supported": { "id": 6, "type": "bool" },
                     "id": { "id": 1, "type": "string" },
                     "image_input": { "id": 4, "type": "bool" },
                     "name": { "id": 2, "type": "string" },
@@ -919,6 +923,7 @@
                 "ModelOption": {
                   "fields": {
                     "context_window": { "id": 5, "type": "uint32" },
+                    "fast_mode_supported": { "id": 11, "type": "bool" },
                     "id": { "id": 1, "type": "string" },
                     "image_input": { "id": 4, "type": "bool" },
                     "model_id": { "id": 9, "type": "string" },

@@ -108,6 +108,7 @@ local function build_snapshot_kernels(self)
                 provider_name = display,
                 model_id = m.id,
                 web_search = false,
+                fast_mode_supported = m.fast_mode_supported == true,
             }
         end
         kernels[#kernels + 1] = {
@@ -128,13 +129,19 @@ local function build_snapshot_kernels(self)
     return kernels
 end
 
-local function resolve_external_model_and_effort(self, kernel_type, requested_model_id, requested_effort)
+local function resolve_external_model_and_effort(
+    self,
+    kernel_type,
+    requested_model_id,
+    requested_effort,
+    requested_fast_mode
+)
     local view = CliAuth.view_kernel(self, kernel_type)
     if view.status == "locked_unconfirmed" then
-        return nil, nil, error_code.fail, view.message
+        return nil, nil, false, error_code.fail, view.message
     end
     if not view.authorized then
-        return nil, nil, error_code.fail, "请先在设置中完成该外部内核授权"
+        return nil, nil, false, error_code.fail, "请先在设置中完成该外部内核授权"
     end
     local model_id = (type(requested_model_id) == "string" and requested_model_id ~= "")
         and requested_model_id or CliAuth.default_model_id(self, kernel_type)
@@ -142,28 +149,37 @@ local function resolve_external_model_and_effort(self, kernel_type, requested_mo
     if type(view.models) == "table" and #view.models > 0 then
         model_entry = CliAuth.find_model(self, kernel_type, model_id)
         if not model_entry then
-            return nil, nil, error_code.invalid_param, "模型不在可选清单中"
+            return nil, nil, false, error_code.invalid_param, "模型不在可选清单中"
         end
     end
     local effort = type(requested_effort) == "string" and requested_effort or ""
     if effort ~= "" then
-        local valid = Provider.is_valid_reasoning_effort(effort) or effort == "xhigh"
-        if not valid then
-            return nil, nil, error_code.invalid_param, "无效的思考深度"
+        if not CliAuth.is_valid_external_effort(effort) then
+            return nil, nil, false, error_code.invalid_param, "无效的思考深度"
         end
-        if model_entry and type(model_entry.reasoning_efforts) == "table" and #model_entry.reasoning_efforts > 0 then
-            local supported = false
-            for _, item in ipairs(model_entry.reasoning_efforts) do
-                if item == effort then
-                    supported = true; break
+        if model_entry and type(model_entry.reasoning_efforts) == "table" then
+            if #model_entry.reasoning_efforts == 0 then
+                effort = ""
+            else
+                local supported = false
+                for _, item in ipairs(model_entry.reasoning_efforts) do
+                    if item == effort then
+                        supported = true; break
+                    end
+                end
+                if not supported then
+                    return nil, nil, false, error_code.invalid_param, "当前模型不支持该思考深度"
                 end
             end
-            if not supported then
-                return nil, nil, error_code.invalid_param, "当前模型不支持该思考深度"
-            end
         end
+    elseif model_entry then
+        effort = CliAuth.resolve_external_effort(model_entry, "")
     end
-    return model_id, effort, nil, nil
+    local fast_mode = requested_fast_mode == true
+    if fast_mode and model_entry and model_entry.fast_mode_supported ~= true then
+        return nil, nil, false, error_code.invalid_param, "当前模型不支持快速模式"
+    end
+    return model_id, effort, fast_mode, nil, nil
 end
 
 function App:snapshot(cursor)
@@ -278,7 +294,7 @@ function App:chat(args)
     if not AgentSession.valid_text(args.text, has_attachments) then
         return failure(error_code.invalid_param, "消息格式无效或内容过长")
     end
-    local model_id, resolved_effort
+    local model_id, resolved_effort, resolved_fast_mode = nil, "", false
     if kernel_type == KernelRegistry.DEFAULT then
         if not self.model_provider then return failure(error_code.fail, "Agent 管理员尚未配置模型服务") end
         model_id = args.model_id
@@ -300,8 +316,8 @@ function App:chat(args)
             or Provider.resolve_reasoning_effort(self.model_provider, model_id, self.default_reasoning_effort)
     else
         local ext_code, ext_msg
-        model_id, resolved_effort, ext_code, ext_msg = resolve_external_model_and_effort(
-            self, kernel_type, args.model_id, args.reasoning_effort
+        model_id, resolved_effort, resolved_fast_mode, ext_code, ext_msg = resolve_external_model_and_effort(
+            self, kernel_type, args.model_id, args.reasoning_effort, args.fast_mode
         )
         if ext_code then
             return failure(ext_code, ext_msg)
@@ -313,7 +329,17 @@ function App:chat(args)
     end
     local found = pcall(require("agent.projects").cloud, self, project, args.project_id)
     if not found then return failure(error_code.invalid_param, "云端项目不可用，请重新选择") end
-    local ok, session = pcall(AgentSession.new, AgentSession, self, model_id, nil, project, resolved_effort, kernel_type)
+    local ok, session = pcall(
+        AgentSession.new,
+        AgentSession,
+        self,
+        model_id,
+        nil,
+        project,
+        resolved_effort,
+        kernel_type,
+        resolved_fast_mode
+    )
     if not ok then
         log.failure("agent.app", "chat 创建 Agent 失败", session)
         return failure(error_code.call_fail, "创建 Agent 失败", true)
@@ -360,7 +386,7 @@ end
 function App:set_session_model(args)
     local session = self.sessions[args.session_id]
     if not session then return failure(error_code.fail, "会话不存在或已经失效") end
-    return session:set_model(args.model_id, args.reasoning_effort)
+    return session:set_model(args.model_id, args.reasoning_effort, args.fast_mode)
 end
 
 ---@param args table

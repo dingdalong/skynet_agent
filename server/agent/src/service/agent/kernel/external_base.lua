@@ -40,6 +40,7 @@ function ExternalBase:ctor(opts)
     self.binding = opts.binding
     self.model_id = type(opts.model_id) == "string" and opts.model_id or ""
     self.reasoning_effort = type(opts.reasoning_effort) == "string" and opts.reasoning_effort or ""
+    self.fast_mode = opts.fast_mode == true
     self.external_session_id = type(opts.external_session_id) == "string" and opts.external_session_id ~= ""
         and opts.external_session_id or nil
     self.active_ctx = nil
@@ -57,12 +58,16 @@ end
 
 ---@param model_id string
 ---@param effort string?
-function ExternalBase:set_model(model_id, effort)
+---@param fast_mode boolean?
+function ExternalBase:set_model(model_id, effort, fast_mode)
     if type(model_id) == "string" and model_id ~= "" then
         self.model_id = model_id
     end
     if type(effort) == "string" then
         self.reasoning_effort = effort
+    end
+    if fast_mode ~= nil then
+        self.fast_mode = fast_mode == true
     end
 end
 

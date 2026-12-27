@@ -83,6 +83,7 @@ local function clone_models(models)
                 reasoning_efforts = efforts,
                 image_input = item.image_input == true,
                 context_window = math.max(0, math.tointeger(item.context_window) or 0),
+                fast_mode_supported = item.fast_mode_supported == true,
             }
         end
     end
@@ -1123,7 +1124,66 @@ local function run_auth_command(app, kernel_type, slot, opts)
     }
 end
 
----解析 `agy models` 输出（支持 JSON 与文本列表两种形态）。
+local AGY_EFFORT_ORDER = { "low", "medium", "high", "xhigh" }
+local AGY_EFFORT_RANK = { low = 1, medium = 2, high = 3, xhigh = 4 }
+local EXTERNAL_EFFORT_ORDER = {
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
+}
+local EXTERNAL_EFFORT_RANK = {}
+for idx, eff in ipairs(EXTERNAL_EFFORT_ORDER) do
+    EXTERNAL_EFFORT_RANK[eff] = idx
+end
+
+---@param effort any
+---@return boolean
+function CliAuth.is_valid_external_effort(effort)
+    return type(effort) == "string" and #effort > 0 and #effort <= 32 and effort:match("^[a-z0-9_%-]+$") ~= nil
+end
+
+---为外部内核模型解析最终生效的思考深度：
+---• 显式指定了合法且被支持的档位则原样返回；
+---• 切换模型导致原档位不被支持时，按档位距离自动对齐到最接近的受支持档位；
+---• 目标模型无思考深度档位时返回空串。
+---@param model_entry table?
+---@param preferred string?
+---@return string
+function CliAuth.resolve_external_effort(model_entry, preferred)
+    local supported = type(model_entry) == "table" and type(model_entry.reasoning_efforts) == "table"
+        and model_entry.reasoning_efforts or nil
+    if not supported or #supported == 0 then
+        return ""
+    end
+    local pref = type(preferred) == "string" and preferred or ""
+    if pref ~= "" then
+        for _, item in ipairs(supported) do
+            if item == pref then return pref end
+        end
+    end
+    local target_rank = EXTERNAL_EFFORT_RANK[pref] or EXTERNAL_EFFORT_RANK.medium
+    local best = supported[1]
+    local best_dist = math.abs((EXTERNAL_EFFORT_RANK[best] or target_rank) - target_rank)
+    for i = 2, #supported do
+        local cand = supported[i]
+        local dist = math.abs((EXTERNAL_EFFORT_RANK[cand] or target_rank) - target_rank)
+        if dist < best_dist then
+            best = cand
+            best_dist = dist
+        end
+    end
+    return best
+end
+
+local function strip_agy_effort_display(name)
+    if type(name) ~= "string" then return "" end
+    local stripped = name:gsub("%s*%([Xx][Hh]igh%)%s*$", "")
+        :gsub("%s*%([Mm]edium%)%s*$", "")
+        :gsub("%s*%([Hh]igh%)%s*$", "")
+        :gsub("%s*%([Ll]ow%)%s*$", "")
+    return stripped:match("^%s*(.-)%s*$") or ""
+end
+
+---解析 `agy models` 输出（支持 JSON 与文本列表两种形态），按基础模型归并 `(Low/Medium/High/XHigh)` 变体，
+---精确还原每个模型实际支持的 `thought_level` 档位（与 `agy acp` 的 `configOptions` 一一对应）。
 local function parse_agy_models(stdout)
     local out = {}
     if type(stdout) ~= "string" or stdout == "" then return out end
@@ -1135,42 +1195,75 @@ local function parse_agy_models(stdout)
                 out[#out + 1] = {
                     id = item.id,
                     name = type(item.name) == "string" and item.name ~= "" and item.name or item.id,
-                    reasoning_efforts = type(item.reasoning_efforts) == "table" and item.reasoning_efforts
-                        or { "low", "medium", "high" },
+                    reasoning_efforts = type(item.reasoning_efforts) == "table" and item.reasoning_efforts or {},
                     image_input = item.image_input ~= false,
                     context_window = math.max(0, math.tointeger(item.context_window) or 0),
+                    fast_mode_supported = item.fast_mode_supported == true,
                 }
             elseif type(item) == "string" and item ~= "" then
                 out[#out + 1] = {
                     id = item,
                     name = item,
-                    reasoning_efforts = { "low", "medium", "high" },
+                    reasoning_efforts = {},
                     image_input = true,
                     context_window = 0,
+                    fast_mode_supported = false,
                 }
             end
         end
         return out
     end
-    local seen = {}
+    local by_base = {}
+    local order = {}
     for line in strip_ansi(stdout):gmatch("[^\r\n]+") do
         local trimmed = line:match("^%s*(.-)%s*$") or ""
         if trimmed ~= "" and not trimmed:match("^[-=]+$") and not trimmed:lower():match("^model")
             and not trimmed:lower():match("^available") then
-            local id, rest = trimmed:match("^([A-Za-z0-9._/%-]+)%s*(.*)$")
-            if id and id:find("[%a]") and not seen[id] then
-                seen[id] = true
-                local name = rest and rest:match("^%s*(.-)%s*$") or ""
-                if name == "" or name:sub(1, 1) == "(" then name = id end
-                out[#out + 1] = {
-                    id = id,
-                    name = name,
-                    reasoning_efforts = { "low", "medium", "high" },
-                    image_input = true,
-                    context_window = 0,
-                }
+            local raw_id, rest = trimmed:match("^([A-Za-z0-9._/%-]+)%s*(.*)$")
+            if raw_id and raw_id:find("[%a]") then
+                local raw_name = rest and rest:match("^%s*(.-)%s*$") or ""
+                if raw_name == "" or raw_name:sub(1, 1) == "(" then raw_name = raw_id end
+                local base_id, suffix = raw_id:match("^(.-)%-([a-z]+)$")
+                if not base_id or base_id == "" or not AGY_EFFORT_RANK[suffix] then
+                    base_id = raw_id
+                    suffix = nil
+                end
+                local entry = by_base[base_id]
+                if not entry then
+                    local display_name = suffix and strip_agy_effort_display(raw_name) or raw_name
+                    if display_name == "" then display_name = base_id end
+                    entry = {
+                        id = base_id,
+                        name = display_name,
+                        effort_set = {},
+                        image_input = true,
+                        context_window = 0,
+                        fast_mode_supported = false,
+                    }
+                    by_base[base_id] = entry
+                    order[#order + 1] = entry
+                end
+                if suffix then
+                    entry.effort_set[suffix] = true
+                end
             end
         end
+    end
+    for _, entry in ipairs(order) do
+        local efforts = {}
+        for _, eff in ipairs(AGY_EFFORT_ORDER) do
+            if entry.effort_set[eff] then
+                efforts[#efforts + 1] = eff
+            end
+        end
+        out[#out + 1] = {
+            id = entry.id,
+            name = entry.name,
+            reasoning_efforts = efforts,
+            image_input = entry.image_input,
+            context_window = entry.context_window,
+            fast_mode_supported = false,
+        }
     end
     return out
 end
@@ -1195,21 +1288,28 @@ end
 
 local function parse_codex_models(result)
     local out = {}
-    if type(result) ~= "table" then return out end
+    local default_id = ""
+    if type(result) ~= "table" then return out, default_id end
     local list = type(result.data) == "table" and result.data
         or (type(result.models) == "table" and result.models or {})
     for _, item in ipairs(list) do
-        if type(item) == "table" then
+        if type(item) == "table" and item.hidden ~= true then
             local id = item.id or item.model
             if type(id) == "string" and id ~= "" then
                 local efforts = {}
+                local seen_eff = {}
                 local raw_eff = item.supportedReasoningEfforts or item.reasoningEfforts
                 if type(raw_eff) == "table" then
                     for _, e in ipairs(raw_eff) do
+                        local val = nil
                         if type(e) == "string" and e ~= "" then
-                            efforts[#efforts + 1] = e
-                        elseif type(e) == "table" and type(e.reasoningEffort) == "string" then
-                            efforts[#efforts + 1] = e.reasoningEffort
+                            val = e
+                        elseif type(e) == "table" and type(e.reasoningEffort) == "string" and e.reasoningEffort ~= "" then
+                            val = e.reasoningEffort
+                        end
+                        if val and not seen_eff[val] then
+                            seen_eff[val] = true
+                            efforts[#efforts + 1] = val
                         end
                     end
                 end
@@ -1224,6 +1324,23 @@ local function parse_codex_models(result)
                 elseif item.imageInput == true or item.image_input == true then
                     image_input = true
                 end
+                local fast_supported = false
+                if type(item.serviceTiers) == "table" then
+                    for _, tier in ipairs(item.serviceTiers) do
+                        if type(tier) == "table" and (tier.id == "priority" or tier.id == "fast") then
+                            fast_supported = true
+                            break
+                        end
+                    end
+                end
+                if not fast_supported and type(item.additionalSpeedTiers) == "table" then
+                    for _, tier in ipairs(item.additionalSpeedTiers) do
+                        if tier == "fast" or tier == "priority" then
+                            fast_supported = true
+                            break
+                        end
+                    end
+                end
                 out[#out + 1] = {
                     id = id,
                     name = (type(item.displayName) == "string" and item.displayName ~= "" and item.displayName)
@@ -1232,11 +1349,18 @@ local function parse_codex_models(result)
                     reasoning_efforts = efforts,
                     image_input = image_input,
                     context_window = math.max(0, math.tointeger(item.contextWindow or item.context_window) or 0),
+                    fast_mode_supported = fast_supported,
                 }
+                if item.isDefault == true and default_id == "" then
+                    default_id = id
+                end
             end
         end
     end
-    return out
+    if default_id == "" and out[1] then
+        default_id = out[1].id
+    end
+    return out, default_id
 end
 
 local function parse_codex_quota(result)
@@ -1400,8 +1524,8 @@ local function probe_codex_in_slot(app, slot)
     local acct_type = type(acct.type) == "string" and acct.type or ""
     local auth_mode = acct_type == "apiKey" and "api_key" or "oauth"
     local account_label = auth_mode == "api_key" and "OpenAI API Key" or "ChatGPT"
-    local models = parse_codex_models(models_res)
-    local default_model = models[1] and models[1].id or ""
+    local models, parsed_default = parse_codex_models(models_res)
+    local default_model = (parsed_default ~= "" and parsed_default) or (models[1] and models[1].id) or ""
     local quota_summary = parse_codex_quota(quota_res)
     return {
         authorized = true,

@@ -21,6 +21,7 @@ message CliAuthModelInfo {
   repeated string reasoning_efforts = 3;
   bool image_input = 4;
   uint32 context_window = 5;
+  bool fast_mode_supported = 6;
 }
 
 message CliAuthKernelStatus {

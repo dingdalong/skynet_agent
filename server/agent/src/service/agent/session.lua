@@ -290,7 +290,8 @@ end
 ---@param cloud_project string?
 ---@param reasoning_effort string?
 ---@param kernel_type string?
-function AgentSession:ctor(owner, model_id, existing_id, cloud_project, reasoning_effort, kernel_type)
+---@param fast_mode boolean?
+function AgentSession:ctor(owner, model_id, existing_id, cloud_project, reasoning_effort, kernel_type, fast_mode)
     self.owner = owner
     self.id = existing_id or make_id("session")
     self.sequence = 0
@@ -318,6 +319,7 @@ function AgentSession:ctor(owner, model_id, existing_id, cloud_project, reasonin
     self.revision = 0
     self.messages = {}
     self.kernel_type = KernelRegistry.normalize(kernel_type)
+    self.fast_mode = fast_mode == true
     self.kernel = nil
     self.kernel_state = nil
     self.external_session_id = nil
@@ -454,6 +456,7 @@ function AgentSession:open_agent()
             binding = project,
             model_id = model_id,
             reasoning_effort = self.reasoning_effort or "",
+            fast_mode = self.fast_mode == true,
             external_session_id = self.external_session_id,
         })
         return
@@ -635,6 +638,7 @@ function AgentSession:_build_snapshot(start, messages)
             "",
         subagent_model_id = self.kernel_type == KernelRegistry.DEFAULT and self:subagent_model_id(self.model_id) or "",
         reasoning_effort = self:effective_reasoning_effort(),
+        fast_mode = self.fast_mode == true,
         context_tokens = context_tokens,
         context_compaction_tokens = context_compaction_tokens,
         context_window = context_window,
@@ -877,8 +881,9 @@ end
 
 ---@param model_id string?
 ---@param reasoning_effort string?
+---@param fast_mode boolean?
 ---@return table
-function AgentSession:set_model(model_id, reasoning_effort)
+function AgentSession:set_model(model_id, reasoning_effort, fast_mode)
     if self.read_only or self.storage_failed then return failure(error_code.fail, "会话仅可阅读") end
     if self.kernel_type ~= KernelRegistry.DEFAULT then
         local ext_view = CliAuth.view_kernel(self.owner, self.kernel_type)
@@ -898,7 +903,7 @@ function AgentSession:set_model(model_id, reasoning_effort)
         end
         local requested_effort = type(reasoning_effort) == "string" and reasoning_effort or ""
         if requested_effort ~= "" then
-            if not (Provider.is_valid_reasoning_effort(requested_effort) or requested_effort == "xhigh") then
+            if not CliAuth.is_valid_external_effort(requested_effort) then
                 return failure(error_code.invalid_param, "无效的思考深度")
             end
             if ext_model and type(ext_model.reasoning_efforts) == "table" and #ext_model.reasoning_efforts > 0 then
@@ -908,19 +913,37 @@ function AgentSession:set_model(model_id, reasoning_effort)
                         supported = true; break
                     end
                 end
-                if not supported then
+                if not supported and target_model_id == self.model_id then
                     return failure(error_code.invalid_param, "当前模型不支持该思考深度")
                 end
             end
         end
-        local target_effort = requested_effort ~= "" and requested_effort or (self.reasoning_effort or "")
+        local target_effort
+        if ext_model then
+            target_effort = CliAuth.resolve_external_effort(
+                ext_model,
+                requested_effort ~= "" and requested_effort or (self.reasoning_effort or "")
+            )
+        else
+            target_effort = requested_effort ~= "" and requested_effort or (self.reasoning_effort or "")
+        end
+        local requested_fast = fast_mode == true
+        if requested_fast and ext_model and ext_model.fast_mode_supported ~= true then
+            return failure(error_code.invalid_param, "当前模型不支持快速模式")
+        end
+        local target_fast_mode = requested_fast and (not ext_model or ext_model.fast_mode_supported == true)
         local model_changed = target_model_id ~= self.model_id
-        self:record("model", { model_id = target_model_id, reasoning_effort = target_effort })
+        self:record("model", {
+            model_id = target_model_id,
+            reasoning_effort = target_effort,
+            fast_mode = target_fast_mode,
+        })
         if self.kernel and type(self.kernel.set_model) == "function" then
-            self.kernel:set_model(target_model_id, target_effort)
+            self.kernel:set_model(target_model_id, target_effort, target_fast_mode)
         end
         self.model_id = target_model_id
         self.reasoning_effort = target_effort
+        self.fast_mode = target_fast_mode
         if model_changed then
             self.context_tokens = 0
         end
@@ -1286,6 +1309,7 @@ function AgentSession:_persist_and_start_turn(prepared, opts)
         kernel_type = self.kernel_type,
         model_id = self.model_id,
         reasoning_effort = self:effective_reasoning_effort(),
+        fast_mode = self.fast_mode == true,
         cloud_project = self.cloud_project,
         project_id = self.project_id,
         attachments = attachments,

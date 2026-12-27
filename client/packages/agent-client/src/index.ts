@@ -46,6 +46,7 @@ import {
     MAX_PENDING_STEERS,
     MAX_QUESTION_OTHER_TEXT_BYTES,
     activeCloudProjects,
+    activeFastMode,
     activeKernelCapabilities,
     activeKernelInfo,
     activeKernelModels,
@@ -149,6 +150,7 @@ function cliAuthModelsToOptions(
             image_input: Boolean(item.image_input),
             context_window: item.context_window ?? 0,
             reasoning_efforts: item.reasoning_efforts ?? [],
+            fast_mode_supported: Boolean(item.fast_mode_supported),
             provider_id: kernelType,
             provider_name: providerName,
             model_id: item.id,
@@ -318,6 +320,7 @@ class Turn {
         page?: number,
         chain?: number,
         reasoningEffort?: string,
+        fastMode?: boolean,
     ) {
         const { connection } = this.state;
         if (!connection.gatewayOnline) throw Error("请先连接服务器");
@@ -332,6 +335,7 @@ class Turn {
             target,
             text,
             reasoningEffort,
+            fastMode,
             before,
             cursor,
             page,
@@ -2948,6 +2952,22 @@ export function reduceAgent(
                     model,
                     requestedEffort || currentEffort,
                 );
+                const currentFastMode = activeFastMode(
+                    state,
+                    session,
+                    currentModel,
+                );
+                const requestedFastMode =
+                    typeof body.fastMode === "boolean"
+                        ? body.fastMode
+                        : currentFastMode;
+                if (requestedFastMode && !model.fast_mode_supported) {
+                    if (typeof body.fastMode === "boolean")
+                        throw Error("当前模型不支持快速模式");
+                }
+                const targetFastMode = Boolean(
+                    model.fast_mode_supported && requestedFastMode,
+                );
                 state.error = "";
                 if (state.connection.status !== "online")
                     throw Error("请先连接服务器");
@@ -2957,6 +2977,7 @@ export function reduceAgent(
                         prefs[kernelType] = {
                             modelId,
                             reasoningEffort: targetEffort,
+                            fastMode: targetFastMode,
                         };
                         break;
                     }
@@ -3005,7 +3026,8 @@ export function reduceAgent(
                     if (
                         changing &&
                         changing.text === modelId &&
-                        (changing.reasoningEffort ?? "") === targetEffort
+                        (changing.reasoningEffort ?? "") === targetEffort &&
+                        Boolean(changing.fastMode) === targetFastMode
                     )
                         break;
                     if (changing) throw Error("模型切换正在进行");
@@ -3014,7 +3036,8 @@ export function reduceAgent(
                         resolveReasoningEffort(
                             model,
                             session.reasoning_effort,
-                        ) === targetEffort
+                        ) === targetEffort &&
+                        Boolean(session.fast_mode) === targetFastMode
                     )
                         break;
                     turn.request(
@@ -3023,6 +3046,7 @@ export function reduceAgent(
                             session_id: state.selectedId,
                             model_id: modelId,
                             reasoning_effort: targetEffort,
+                            ...(targetFastMode ? { fast_mode: true } : {}),
                         },
                         state.selectedId,
                         modelId,
@@ -3031,6 +3055,7 @@ export function reduceAgent(
                         undefined,
                         undefined,
                         targetEffort,
+                        targetFastMode,
                     );
                 }
                 break;
@@ -3224,6 +3249,8 @@ export function reduceAgent(
                           activeReasoningEffort(state, undefined),
                       )
                     : "";
+                const initialFastMode =
+                    !session && activeFastMode(state, undefined, selectedModel);
                 turn.request(
                     "AgentChatReq",
                     {
@@ -3233,6 +3260,7 @@ export function reduceAgent(
                         ...(initialReasoningEffort
                             ? { reasoning_effort: initialReasoningEffort }
                             : {}),
+                        ...(initialFastMode ? { fast_mode: true } : {}),
                         ...(effectiveAttachmentPaths.length > 0
                             ? { attachment_paths: effectiveAttachmentPaths }
                             : {}),

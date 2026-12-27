@@ -80,6 +80,7 @@ local function session_meta_fields(session, overrides)
         external_session_id = session.external_session_id or "",
         model_id = session.model_id,
         reasoning_effort = session.reasoning_effort or "",
+        fast_mode = session.fast_mode == true,
         context_tokens = session.context_tokens or 0,
     }
     local forked_from = normalize_forked_from(session.forked_from)
@@ -288,12 +289,14 @@ function Store.append(session, kind, data, doc_opts)
             project_id = data.project_id,
             model_id = data.model_id,
             reasoning_effort = data.reasoning_effort or "",
+            fast_mode = data.fast_mode == true,
         }))
         session.has_session_meta = true
     elseif kind == "model" then
         save_session_meta(session, session_meta_fields(session, {
             model_id = data.model_id,
             reasoning_effort = data.reasoning_effort or "",
+            fast_mode = data.fast_mode == true,
         }))
     elseif kind == "compaction" and data.status == "completed" then
         save_session_meta(session, session_meta_fields(session, {
@@ -517,6 +520,9 @@ local function apply(s, state, kind, d)
         if type(d.reasoning_effort) == "string" then
             s.reasoning_effort = d.reasoning_effort
         end
+        if d.fast_mode ~= nil then
+            s.fast_mode = d.fast_mode == true
+        end
         assert(d.cloud_project ~= nil, "缺少会话项目")
         assert(require("agent.workspace").valid_name(d.cloud_project))
         s.cloud_project = d.cloud_project
@@ -574,6 +580,9 @@ local function apply(s, state, kind, d)
         s.model_id = d.model_id
         if type(d.reasoning_effort) == "string" then
             s.reasoning_effort = d.reasoning_effort
+        end
+        if d.fast_mode ~= nil then
+            s.fast_mode = d.fast_mode == true
         end
     elseif kind == "rollback" then
         assert(type(d.checkpoint_id) == "string" and d.checkpoint_id ~= "")
@@ -1404,7 +1413,15 @@ function Store.restore(app)
             local reasoning_effort = type(row.reasoning_effort) == "string" and row.reasoning_effort or ""
             local kernel_type = type(row.kernel_type) == "string" and row.kernel_type ~= ""
                 and row.kernel_type or "native"
-            local session = Session:new(app, model_id, id, row.cloud_project, reasoning_effort, kernel_type)
+            local session = Session:new(
+                app,
+                model_id,
+                id,
+                row.cloud_project,
+                reasoning_effort,
+                kernel_type,
+                row.fast_mode == true
+            )
             session.project_id = type(row.project_id) == "string" and row.project_id or nil
             session.external_session_id = type(row.external_session_id) == "string"
                 and row.external_session_id ~= "" and row.external_session_id or nil

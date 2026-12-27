@@ -221,6 +221,7 @@ function CodexKernel:drive_protocol(ctx)
             ephemeral = is_ephemeral,
         }
         if self.model_id ~= "" then params.model = self.model_id end
+        if self.fast_mode then params.serviceTier = "priority" end
         if type(req.role_instruction) == "string" and req.role_instruction ~= "" then
             params.baseInstructions = req.role_instruction
         end
@@ -249,6 +250,7 @@ function CodexKernel:drive_protocol(ctx)
         }
         if self.model_id ~= "" then params.model = self.model_id end
         if self.reasoning_effort ~= "" then params.effort = self.reasoning_effort end
+        params.serviceTierForTurn = self.fast_mode and "priority" or "default"
         if require_schema then params.outputSchema = req.output_schema end
         rpc_ids.turn_start = send_rpc("turn/start", params)
         return true

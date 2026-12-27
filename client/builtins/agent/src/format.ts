@@ -1135,6 +1135,8 @@ export const REASONING_EFFORT_LABELS: Record<ReasoningEffort, string> = {
     high: "高",
     xhigh: "超高",
     max: "极限",
+    ultra: "超强",
+    persistent: "持续",
 };
 
 export function formatReasoningEffort(effort?: string): string {
@@ -1150,6 +1152,7 @@ export function formatModelCapabilities(
         | "web_search"
         | "reasoning_efforts"
         | "model_id"
+        | "fast_mode_supported"
     >,
 ): string {
     const parts: string[] = [];
@@ -1159,6 +1162,7 @@ export function formatModelCapabilities(
     parts.push(
         efforts.length > 0 ? `支持思考（${efforts.length} 档）` : "不支持思考",
     );
+    if (model.fast_mode_supported) parts.push("支持快速模式");
     if (model.image_input) parts.push("支持图片");
     if (model.web_search) parts.push("联网搜索");
     return parts.join(" · ");

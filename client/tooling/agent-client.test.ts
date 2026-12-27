@@ -1225,6 +1225,7 @@ describe("Agent actor", () => {
                 provider_id: "",
                 provider_name: "",
                 model_id: "",
+                fast_mode_supported: false,
             },
         ]);
     });
@@ -1351,6 +1352,7 @@ describe("Agent actor", () => {
                 provider_id: "",
                 provider_name: "",
                 model_id: "",
+                fast_mode_supported: false,
             },
         ]);
         expect(client.state.selectedId).toBe("s1");
@@ -5051,5 +5053,106 @@ describe("Multi-kernel sessions and CLI auth state machine", () => {
         const restarted = startAgent(client.state);
         expect(restarted.state.cliAuth?.status).toBe("idle");
         expect(restarted.state.cliAuth?.flows).toEqual({});
+    });
+
+    it("supports Codex 7-level reasoning efforts (ultra/persistent) and fast_mode toggle across draft and active sessions", () => {
+        const client = new Client();
+        client.connect();
+        const snap = externalKernelsSnapshot({
+            models: [],
+            codexAuthorized: true,
+        });
+        snap.kernels = snap.kernels!.map((k) =>
+            k.type === "codex"
+                ? {
+                      ...k,
+                      default_model_id: "gpt-6.3-astra",
+                      models: [
+                          {
+                              id: "gpt-6.3-astra",
+                              name: "GPT-6.3-Astra",
+                              image_input: true,
+                              fast_mode_supported: true,
+                              reasoning_efforts: [
+                                  "low",
+                                  "medium",
+                                  "high",
+                                  "xhigh",
+                                  "max",
+                                  "ultra",
+                                  "persistent",
+                              ],
+                              provider_id: "codex",
+                              provider_name: "Codex",
+                              model_id: "gpt-6.3-astra",
+                          },
+                          {
+                              id: "gpt-6.2-basic",
+                              name: "GPT-6.2-Basic",
+                              image_input: false,
+                              fast_mode_supported: false,
+                              reasoning_efforts: ["low", "medium"],
+                              provider_id: "codex",
+                              provider_name: "Codex",
+                              model_id: "gpt-6.2-basic",
+                          },
+                      ],
+                  }
+                : k,
+        );
+        client.resource(
+            "AgentSnapshotRes",
+            { ret: 1, snapshot: snap },
+            client.pending("AgentSnapshotReq")!,
+        );
+        client.command("project.select", { id: "演示" });
+        client.command("kernel.select", { kernel_type: "codex" });
+
+        // 开启快速模式并选 ultra 思考深度
+        client.command("model.select", {
+            id: "gpt-6.3-astra",
+            reasoningEffort: "ultra",
+            fastMode: true,
+        });
+        expect(client.state.draftKernelModels?.codex).toEqual({
+            modelId: "gpt-6.3-astra",
+            reasoningEffort: "ultra",
+            fastMode: true,
+        });
+
+        // 发起新会话携带 fast_mode=true 与 reasoning_effort="ultra"
+        const sent = client.command("chat.send", {
+            target: "",
+            text: "快速执行",
+        });
+        const chatEffect = sent.effects?.find(
+            (e) => e.kind === "gateway.request",
+        );
+        expect(chatEffect).toBeTruthy();
+        expect((chatEffect!.input as { data: string }).data).toBe(
+            encodeBody(
+                "AgentChatReq",
+                {
+                    session_id: "",
+                    text: "快速执行",
+                    model_id: "gpt-6.3-astra",
+                    reasoning_effort: "ultra",
+                    fast_mode: true,
+                    cloud_project: "演示",
+                    project_id: "project/demo",
+                    kernel_type: "codex",
+                },
+                "agent",
+            ),
+        );
+
+        // 切到不支持快速模式的模型时自动关闭 fastMode，显式强开被拦截
+        client.command("model.select", { id: "gpt-6.2-basic" });
+        expect(client.state.draftKernelModels?.codex?.fastMode).toBe(false);
+        client.command("model.select", {
+            id: "gpt-6.2-basic",
+            fastMode: true,
+        });
+        expect(client.state.error).toContain("不支持快速模式");
     });
 });

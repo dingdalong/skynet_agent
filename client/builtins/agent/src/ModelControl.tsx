@@ -29,10 +29,13 @@ import {
 } from "@astryxdesign/core";
 import {
     ArrowPathIcon,
+    BoltIcon as BoltOutlineIcon,
     ChevronLeftIcon,
     ChevronRightIcon,
 } from "@heroicons/react/24/outline";
+import { BoltIcon as BoltSolidIcon } from "@heroicons/react/24/solid";
 import {
+    activeFastMode,
     activeKernelInfo,
     activeKernelModels,
     activeKernelType,
@@ -142,11 +145,18 @@ export function ModelControl({
         (model) => model.id === currentModelId,
     );
     const supportedEfforts = modelReasoningEfforts(currentModel);
+    const supportsFastMode = Boolean(currentModel?.fast_mode_supported);
     const committedEffort = resolveReasoningEffort(
         currentModel,
         pendingModelChange?.reasoningEffort ||
             activeReasoningEffort(state, session),
     );
+    const committedFastMode = supportsFastMode
+        ? typeof pendingModelChange?.fastMode === "boolean"
+            ? pendingModelChange.fastMode
+            : activeFastMode(state, session, currentModel)
+        : false;
+    const hasTuningView = supportedEfforts.length > 0 || supportsFastMode;
     const busy = Boolean(pendingModelChange);
     const popoverDisabled = Boolean(session?.read_only) || !online;
     const isDisabled = popoverDisabled || busy;
@@ -188,7 +198,7 @@ export function ModelControl({
             if (nextOpen) {
                 cancelledRef.current = false;
                 setDraftEffort(committedEffort);
-                setView(supportedEfforts.length > 0 ? "effort" : "models");
+                setView(hasTuningView ? "effort" : "models");
                 setOpen(true);
             } else {
                 cancelledRef.current = true;
@@ -196,7 +206,7 @@ export function ModelControl({
                 setDraftEffort(committedEffort);
             }
         },
-        [committedEffort, supportedEfforts.length],
+        [committedEffort, hasTuningView],
     );
 
     const activeEffort =
@@ -249,13 +259,31 @@ export function ModelControl({
         [committedEffort, currentModel, isDisabled, send, supportedEfforts],
     );
 
+    const handleToggleFastMode = useCallback(() => {
+        if (isDisabled || !currentModel || !supportsFastMode) return;
+        void send("model.select", {
+            id: currentModel.id,
+            reasoningEffort: committedEffort,
+            fastMode: !committedFastMode,
+        });
+    }, [
+        committedEffort,
+        committedFastMode,
+        currentModel,
+        isDisabled,
+        send,
+        supportsFastMode,
+    ]);
+
     const handlePickModel = useCallback(
         (model: ModelOption) => {
             const nextSupported = modelReasoningEfforts(model);
+            const nextHasTuning =
+                nextSupported.length > 0 || Boolean(model.fast_mode_supported);
             if (model.id !== currentModelId) {
                 void send("model.select", { id: model.id });
             }
-            if (nextSupported.length > 0) {
+            if (nextHasTuning) {
                 setView("effort");
             } else {
                 setOpen(false);
@@ -277,7 +305,7 @@ export function ModelControl({
 
     const showEffortView =
         view === "effort" &&
-        supportedEfforts.length > 0 &&
+        hasTuningView &&
         !externalUnauthorized &&
         !externalLocked;
     const showContextRing = Boolean(!isExternal && (currentModel || session));
@@ -326,7 +354,7 @@ export function ModelControl({
                 placement="above"
                 alignment="end"
                 label="模型与思考深度"
-                width={276}
+                width={304}
                 padding={3}
                 isEnabled={!popoverDisabled}
                 isOpen={open && !popoverDisabled}
@@ -339,47 +367,113 @@ export function ModelControl({
                             hAlign="center"
                             data-agent-model-popover="effort"
                         >
-                            <Button
-                                data-agent-model-switch="true"
-                                label={`切换模型，当前为 ${currentModel?.name ?? ""}`}
-                                variant="secondary"
-                                size="sm"
-                                onClick={() => setView("models")}
+                            <HStack
+                                width="100%"
+                                vAlign="start"
+                                hAlign="between"
+                                gap={1}
                             >
-                                <VStack
-                                    gap={0.5}
-                                    hAlign="center"
-                                    style={{ minWidth: 0 }}
-                                >
-                                    <Text
-                                        size="lg"
-                                        weight="semibold"
-                                        data-agent-effort-heading="true"
+                                {supportsFastMode ? (
+                                    <IconButton
+                                        data-agent-fast-mode-toggle="true"
+                                        data-fast-mode-active={
+                                            committedFastMode ? "true" : "false"
+                                        }
+                                        label={
+                                            committedFastMode
+                                                ? "关闭快速模式"
+                                                : "开启快速模式"
+                                        }
+                                        tooltip={
+                                            committedFastMode
+                                                ? "快速模式已开启（更高响应速度与额度消耗，点击关闭）"
+                                                : "开启快速模式（更高响应速度与额度消耗）"
+                                        }
+                                        size="sm"
+                                        variant={
+                                            committedFastMode
+                                                ? "secondary"
+                                                : "ghost"
+                                        }
+                                        icon={
+                                            <Icon
+                                                icon={
+                                                    committedFastMode
+                                                        ? BoltSolidIcon
+                                                        : BoltOutlineIcon
+                                                }
+                                                size="sm"
+                                                color={
+                                                    committedFastMode
+                                                        ? "accent"
+                                                        : "secondary"
+                                                }
+                                            />
+                                        }
+                                        isDisabled={isDisabled}
+                                        onClick={handleToggleFastMode}
+                                    />
+                                ) : (
+                                    <Center
+                                        width={28}
+                                        aria-hidden="true"
+                                        style={{ flexShrink: 0 }}
                                     >
-                                        {displayEffortLabel}
-                                    </Text>
-                                    <HStack
+                                        {null}
+                                    </Center>
+                                )}
+                                <Button
+                                    data-agent-model-switch="true"
+                                    label={`切换模型，当前为 ${currentModel?.name ?? ""}`}
+                                    variant="secondary"
+                                    size="sm"
+                                    onClick={() => setView("models")}
+                                >
+                                    <VStack
                                         gap={0.5}
-                                        vAlign="center"
+                                        hAlign="center"
                                         style={{ minWidth: 0 }}
                                     >
                                         <Text
-                                            type="supporting"
-                                            color="secondary"
-                                            maxLines={1}
+                                            size="lg"
+                                            weight="semibold"
+                                            data-agent-effort-heading="true"
+                                        >
+                                            {displayEffortLabel ||
+                                                (committedFastMode
+                                                    ? "快速模式"
+                                                    : "标准模式")}
+                                        </Text>
+                                        <HStack
+                                            gap={0.5}
+                                            vAlign="center"
                                             style={{ minWidth: 0 }}
                                         >
-                                            {currentModel?.name ?? ""}
-                                        </Text>
-                                        <Icon
-                                            icon={ChevronRightIcon}
-                                            size="sm"
-                                            color="secondary"
-                                            style={{ flexShrink: 0 }}
-                                        />
-                                    </HStack>
-                                </VStack>
-                            </Button>
+                                            <Text
+                                                type="supporting"
+                                                color="secondary"
+                                                maxLines={1}
+                                                style={{ minWidth: 0 }}
+                                            >
+                                                {currentModel?.name ?? ""}
+                                            </Text>
+                                            <Icon
+                                                icon={ChevronRightIcon}
+                                                size="sm"
+                                                color="secondary"
+                                                style={{ flexShrink: 0 }}
+                                            />
+                                        </HStack>
+                                    </VStack>
+                                </Button>
+                                <Center
+                                    width={28}
+                                    aria-hidden="true"
+                                    style={{ flexShrink: 0 }}
+                                >
+                                    {null}
+                                </Center>
+                            </HStack>
                             {supportedEfforts.length >= 2 && (
                                 <VStack
                                     width="100%"
@@ -428,7 +522,7 @@ export function ModelControl({
                                 width="100%"
                             >
                                 <HStack gap={1} vAlign="center">
-                                    {supportedEfforts.length > 0 && (
+                                    {hasTuningView && (
                                         <IconButton
                                             label="返回思考深度"
                                             tooltip="返回思考深度"
@@ -698,9 +792,15 @@ export function ModelControl({
                     tooltip={
                         disabledMessage ??
                         (currentModel
-                            ? triggerEffortLabel
-                                ? `${currentModel.name} · 思考深度：${triggerEffortLabel}`
-                                : currentModel.name
+                            ? [
+                                  currentModel.name,
+                                  triggerEffortLabel
+                                      ? `思考深度：${triggerEffortLabel}`
+                                      : "",
+                                  committedFastMode ? "快速模式已开启" : "",
+                              ]
+                                  .filter(Boolean)
+                                  .join(" · ")
                             : undefined)
                     }
                     isLoading={busy}
@@ -711,6 +811,16 @@ export function ModelControl({
                         vAlign="center"
                         style={{ minWidth: 0, maxWidth: "100%" }}
                     >
+                        {committedFastMode && (
+                            <Icon
+                                icon={BoltSolidIcon}
+                                size="sm"
+                                color="accent"
+                                label="快速模式已开启"
+                                data-agent-model-fast-badge="true"
+                                style={{ flexShrink: 0 }}
+                            />
+                        )}
                         <Text
                             size="sm"
                             weight="medium"

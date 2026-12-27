@@ -151,6 +151,18 @@ export function activeReasoningEffort(
     return state.draftKernelModels?.[kernelType]?.reasoningEffort ?? "";
 }
 
+export function activeFastMode(
+    state: Pick<AgentState, "draftKernelType" | "draftKernelModels">,
+    session?: Pick<ChatSession, "kernel_type" | "fast_mode">,
+    model?: Pick<ModelOption, "fast_mode_supported">,
+): boolean {
+    if (!model?.fast_mode_supported) return false;
+    if (session) return Boolean(session.fast_mode);
+    const kernelType = activeKernelType(state, session);
+    if (kernelType === "native") return false;
+    return Boolean(state.draftKernelModels?.[kernelType]?.fastMode);
+}
+
 export function isCliAuthRequestPending(
     state: Pick<AgentState, "connection">,
     kernelType?: string,
@@ -176,6 +188,15 @@ export const REASONING_EFFORTS: readonly ReasoningEffort[] = [
     "high",
     "xhigh",
     "max",
+];
+export const ALL_REASONING_EFFORTS: readonly ReasoningEffort[] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
 ];
 export const DEFAULT_REASONING_EFFORT: ReasoningEffort = "medium";
 export const MAX_PENDING_STEERS = 5;
@@ -510,6 +531,8 @@ const REASONING_EFFORT_RANK: Record<ReasoningEffort, number> = {
     high: 2,
     xhigh: 3,
     max: 4,
+    ultra: 5,
+    persistent: 6,
 };
 
 export function isReasoningEffort(value: unknown): value is ReasoningEffort {
@@ -527,7 +550,7 @@ export function normalizeReasoningEfforts(
     for (const item of efforts) {
         if (isReasoningEffort(item)) seen.add(item);
     }
-    return REASONING_EFFORTS.filter((effort) => seen.has(effort));
+    return ALL_REASONING_EFFORTS.filter((effort) => seen.has(effort));
 }
 
 export function modelReasoningEfforts(

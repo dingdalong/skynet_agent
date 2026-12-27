@@ -136,6 +136,7 @@ message ModelOption {
   string provider_name = 8;
   string model_id = 9;
   bool web_search = 10;
+  bool fast_mode_supported = 11;
 }
 
 message PatchFileDiff {
@@ -261,6 +262,7 @@ message ChatSession {
   string project_id = 14;
   string kernel_type = 15;
   KernelCapabilities kernel_capabilities = 16;
+  bool fast_mode = 17;
 }
 
 message AgentProject {

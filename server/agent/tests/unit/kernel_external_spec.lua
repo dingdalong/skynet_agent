@@ -1657,4 +1657,155 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
             assert.are.equal("not_started", o_nil.termination_state)
             assert.are.equal("meta_persist_failed", o_nil.error_kind)
         end)
+
+    it("Agy ACP 依次应用 model 与 thought_level（无 thought_level 时跳过），Codex 正确下发 serviceTier 与 serviceTierForTurn", function()
+        -- 1. Agy ACP：Gemini Neon + xhigh 先 set model、再 set thought_level、再发 prompt；Orchestrator 跳过 thought_level
+        local app_a = h.make_app("u-agy-thought-level", {
+            agy = { authorized = true, auth_mode = "oauth", status = "authorized" },
+        })
+        local sent_agy = {}
+        h.set_open_stream(function(_cfg, opts)
+            return h.make_stream_handle(opts, {
+                on_stdin_line = function(handle, line, emit_out)
+                    local msg = cjson.decode(line)
+                    sent_agy[#sent_agy + 1] = msg
+                    if msg.method == "initialize" then
+                        emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"protocolVersion":1}}\n')
+                    elseif msg.method == "session/new" then
+                        emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"sessionId":"s-agy-tl"}}\n')
+                    elseif msg.method == "session/set_config_option" and msg.params.configId == "model" then
+                        if msg.params.value == "gemini-4-neon" then
+                            emit_out(cjson.encode({
+                                jsonrpc = "2.0",
+                                id = msg.id,
+                                result = {
+                                    configOptions = {
+                                        {
+                                            id = "thought_level",
+                                            options = {
+                                                { value = "low" }, { value = "medium" },
+                                                { value = "high" }, { value = "xhigh" },
+                                            },
+                                        },
+                                    },
+                                },
+                            }) .. "\n")
+                        else
+                            -- Orchestrator 无 thought_level
+                            emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"configOptions":[]}}\n')
+                        end
+                    elseif msg.method == "session/set_config_option" and msg.params.configId == "thought_level" then
+                        emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"configOptions":[]}}\n')
+                    elseif msg.method == "session/prompt" then
+                        emit_out(
+                            '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"ok"}}}}\n')
+                        emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"stopReason":"end_turn"}}\n')
+                        handle:finish(0, true)
+                    end
+                end,
+            })
+        end)
+
+        local k_neon = h.AgyKernel:new({
+            app = app_a,
+            binding = h.make_binding("u-agy-thought-level"),
+            model_id = "gemini-4-neon",
+            reasoning_effort = "xhigh",
+        })
+        local out_neon
+        h.skynet.fork(function()
+            out_neon = k_neon:run_turn({ text = "hi", mode = "read_only" }, h.Run:new(), {})
+        end)
+        h.pump()
+        assert.is_true(out_neon.ok)
+        local methods_neon = {}
+        for _, m in ipairs(sent_agy) do
+            if m.method == "session/set_config_option" then
+                methods_neon[#methods_neon + 1] = m.params.configId .. "=" .. m.params.value
+            elseif m.method == "session/prompt" then
+                methods_neon[#methods_neon + 1] = "prompt"
+            end
+        end
+        assert.are.same({ "model=gemini-4-neon", "thought_level=xhigh", "prompt" }, methods_neon)
+
+        -- Orchestrator 模型：不发送 thought_level，直接进入 prompt
+        sent_agy = {}
+        local k_orch = h.AgyKernel:new({
+            app = app_a,
+            binding = h.make_binding("u-agy-thought-level"),
+            model_id = "gemini-pro-orchestrator-neon",
+            reasoning_effort = "high",
+        })
+        local out_orch
+        h.skynet.fork(function()
+            out_orch = k_orch:run_turn({ text = "hi", mode = "read_only" }, h.Run:new(), {})
+        end)
+        h.pump()
+        assert.is_true(out_orch.ok)
+        local methods_orch = {}
+        for _, m in ipairs(sent_agy) do
+            if m.method == "session/set_config_option" then
+                methods_orch[#methods_orch + 1] = m.params.configId .. "=" .. m.params.value
+            elseif m.method == "session/prompt" then
+                methods_orch[#methods_orch + 1] = "prompt"
+            end
+        end
+        assert.are.same({ "model=gemini-pro-orchestrator-neon", "prompt" }, methods_orch)
+
+        -- 2. Codex：fast_mode=true 下发 serviceTier="priority" 与 serviceTierForTurn="priority" + effort="ultra"；关闭后下发 "default"
+        local app_c = h.make_app("u-codex-fast-mode", {
+            codex = { authorized = true, auth_mode = "oauth", status = "authorized" },
+        })
+        local thread_params, turn_params = nil, nil
+        h.set_open_stream(function(_cfg, opts)
+            return h.make_stream_handle(opts, {
+                on_stdin_line = function(handle, line, emit_out)
+                    local msg = cjson.decode(line)
+                    if msg.method == "initialize" then
+                        emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"userAgent":"codex/0.180.0"}}\n')
+                    elseif msg.method == "account/read" then
+                        emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"account":{"type":"chatgpt"}}}\n')
+                    elseif msg.method == "thread/start" then
+                        thread_params = msg.params
+                        emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"thread":{"id":"thr-fm"}}}\n')
+                    elseif msg.method == "thread/resume" then
+                        emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"thread":{"id":"thr-fm"}}}\n')
+                    elseif msg.method == "turn/start" then
+                        turn_params = msg.params
+                        emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"turn":{"id":"turn-fm"}}}\n')
+                        emit_out(
+                            '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"turn-fm","status":"completed","error":null,"items":[{"type":"agentMessage","phase":"final_answer","text":"fast ok"}]}}}\n')
+                        handle:finish(0, true)
+                    end
+                end,
+            })
+        end)
+        local k_fast = h.CodexKernel:new({
+            app = app_c,
+            binding = h.make_binding("u-codex-fast-mode"),
+            model_id = "gpt-6.3-astra",
+            reasoning_effort = "ultra",
+            fast_mode = true,
+        })
+        local o_fast
+        h.skynet.fork(function()
+            o_fast = k_fast:run_turn({ text = "快跑", mode = "read_only" }, h.Run:new(), {})
+        end)
+        h.pump()
+        assert.is_true(o_fast.ok)
+        assert.are.equal("priority", thread_params.serviceTier)
+        assert.are.equal("priority", turn_params.serviceTierForTurn)
+        assert.are.equal("ultra", turn_params.effort)
+
+        -- 同会话关闭快速模式后，下轮显式传 serviceTierForTurn="default" 还原标准速度
+        k_fast:set_model("gpt-6.3-astra", "persistent", false)
+        local o_std
+        h.skynet.fork(function()
+            o_std = k_fast:run_turn({ text = "标准跑", mode = "read_only" }, h.Run:new(), {})
+        end)
+        h.pump()
+        assert.is_true(o_std.ok)
+        assert.are.equal("default", turn_params.serviceTierForTurn)
+        assert.are.equal("persistent", turn_params.effort)
+    end)
 end)

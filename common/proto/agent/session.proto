@@ -32,6 +32,7 @@ message AgentSessionModelSetReq {
   string session_id = 1;
   string model_id = 2;
   string reasoning_effort = 3;
+  bool fast_mode = 4;
 }
 
 message AgentSessionModelSetRes {
@@ -60,6 +61,7 @@ message AgentChatReq {
   repeated string attachment_paths = 9;
   string reasoning_effort = 10;
   string kernel_type = 11;
+  bool fast_mode = 12;
 }
 
 message AgentChatRes {

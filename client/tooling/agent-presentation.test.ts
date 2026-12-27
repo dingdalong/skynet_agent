@@ -4125,22 +4125,42 @@ describe("agent UI presentation helpers", () => {
                 message: "",
                 models: [
                     {
-                        id: "gpt-5.4",
-                        name: "GPT-5.4",
-                        reasoning_efforts: ["low", "medium", "high"],
+                        id: "gpt-6.3-astra",
+                        name: "GPT-6.3-Astra",
+                        fast_mode_supported: true,
+                        reasoning_efforts: [
+                            "low",
+                            "medium",
+                            "high",
+                            "xhigh",
+                            "max",
+                            "ultra",
+                            "persistent",
+                        ],
                     },
                 ],
-                default_model_id: "gpt-5.4",
+                default_model_id: "gpt-6.3-astra",
                 busy: false,
                 quota_summary: "",
             },
         ];
+        draftState.draftKernelModels = {
+            codex: {
+                modelId: "gpt-6.3-astra",
+                reasoningEffort: "ultra",
+                fastMode: true,
+            },
+        };
         const modelHtml = renderToStaticMarkup(
             createElement(ModelControl, {
                 state: draftState,
                 send: async () => {},
             }),
         );
-        expect(modelHtml).toContain("Codex · GPT-5.4");
+        expect(modelHtml).toContain("Codex · GPT-6.3-Astra");
+        expect(modelHtml).toContain("超强");
+        expect(modelHtml).toContain('data-agent-model-fast-badge="true"');
+        expect(formatReasoningEffort("ultra")).toBe("超强");
+        expect(formatReasoningEffort("persistent")).toBe("持续");
     });
 });

@@ -35,6 +35,35 @@ function AgyKernel:_agy_env()
     return env
 end
 
+local AGY_HEADLESS_EFFORTS = { low = true, medium = true, high = true, xhigh = true }
+
+local function resolve_headless_model_id(model_id, effort)
+    if type(model_id) ~= "string" or model_id == "" then return "" end
+    local tail = model_id:match("%-([a-z]+)$")
+    if type(effort) == "string" and AGY_HEADLESS_EFFORTS[effort]
+        and not (tail and AGY_HEADLESS_EFFORTS[tail])
+        and not model_id:find("orchestrator", 1, true) then
+        return model_id .. "-" .. effort
+    end
+    return model_id
+end
+
+local function acp_supports_thought_level(config_options, effort)
+    if type(config_options) ~= "table" or type(effort) ~= "string" or effort == "" then
+        return false
+    end
+    for _, opt in ipairs(config_options) do
+        if type(opt) == "table" and opt.id == "thought_level" and type(opt.options) == "table" then
+            for _, item in ipairs(opt.options) do
+                if type(item) == "table" and item.value == effort then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
 function AgyKernel:_settings_override()
     local obj = { showThinking = true }
     if self.model_id ~= "" then
@@ -98,9 +127,10 @@ function AgyKernel:build_launch_spec(req, _mode)
             "--dangerously-skip-permissions",
             "--settings", settings_json,
         }
-        if self.model_id ~= "" then
+        local headless_model = resolve_headless_model_id(self.model_id, self.reasoning_effort)
+        if headless_model ~= "" then
             argv[#argv + 1] = "--model"
-            argv[#argv + 1] = self.model_id
+            argv[#argv + 1] = headless_model
         end
         return {
             argv = argv,
@@ -274,11 +304,13 @@ function AgyKernel:_drive_acp(ctx)
         session_load = nil,
         session_new = nil,
         set_model = nil,
+        set_thought_level = nil,
         prompt = nil,
     }
     local tools_by_id = {}
     local text_chunks = {}
     local latest_usage = nil
+    local latest_config_options = nil
     local fatal_error = nil
     local stop_reason = nil
     ctx.prompt_sent = false
@@ -321,6 +353,19 @@ function AgyKernel:_drive_acp(ctx)
         return true
     end
 
+    local function apply_thought_level_or_prompt(session_id, config_options)
+        if is_cancelled() then return false end
+        if self.reasoning_effort ~= "" and acp_supports_thought_level(config_options, self.reasoning_effort) then
+            rpc_ids.set_thought_level = send_rpc("session/set_config_option", {
+                sessionId = session_id,
+                configId = "thought_level",
+                value = self.reasoning_effort,
+            })
+            return true
+        end
+        return dispatch_prompt(session_id)
+    end
+
     local function send_prompt(session_id)
         if is_cancelled() then return false end
         ctx.session_id = session_id
@@ -339,7 +384,7 @@ function AgyKernel:_drive_acp(ctx)
             })
             return true
         end
-        return dispatch_prompt(session_id)
+        return apply_thought_level_or_prompt(session_id, latest_config_options)
     end
 
     while true do
@@ -380,6 +425,9 @@ function AgyKernel:_drive_acp(ctx)
                         if not create_session() then break end
                     else
                         if is_cancelled() then break end
+                        if type(msg.result) == "table" and type(msg.result.configOptions) == "table" then
+                            latest_config_options = msg.result.configOptions
+                        end
                         local sid = (type(msg.result) == "table" and msg.result.sessionId) or self.external_session_id
                         if not send_prompt(sid) then break end
                     end
@@ -389,6 +437,9 @@ function AgyKernel:_drive_acp(ctx)
                         break
                     end
                     if is_cancelled() then break end
+                    if type(msg.result) == "table" and type(msg.result.configOptions) == "table" then
+                        latest_config_options = msg.result.configOptions
+                    end
                     local sid = type(msg.result) == "table" and msg.result.sessionId or nil
                     if not sid then
                         fatal_error = { kind = "cli_failed", message = "Agy ACP 未返回有效 sessionId" }
@@ -396,6 +447,16 @@ function AgyKernel:_drive_acp(ctx)
                     end
                     if not send_prompt(sid) then break end
                 elseif msg.id == rpc_ids.set_model then
+                    if json_present(msg.error) then
+                        fatal_error = EventMapper.classify_agy_error(msg.error)
+                        break
+                    end
+                    if is_cancelled() then break end
+                    local next_opts = (type(msg.result) == "table" and type(msg.result.configOptions) == "table")
+                        and msg.result.configOptions or latest_config_options
+                    latest_config_options = next_opts
+                    if not apply_thought_level_or_prompt(ctx.session_id, next_opts) then break end
+                elseif msg.id == rpc_ids.set_thought_level then
                     if json_present(msg.error) then
                         fatal_error = EventMapper.classify_agy_error(msg.error)
                         break
