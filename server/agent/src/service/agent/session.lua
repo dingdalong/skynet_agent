@@ -569,7 +569,7 @@ end
 ---@param messages agent.session.Message[]
 ---@return table
 function AgentSession:_build_snapshot(start, messages)
-    local notice = self.recovery_notice
+    local notice = self.recovery_notice or self.followup_notice
     if not notice and not self.unloaded then
         if self.kernel_type == KernelRegistry.DEFAULT then
             if not Provider.contains(self.owner.model_provider, self.model_id) then
@@ -1369,13 +1369,19 @@ function AgentSession:send_message(args)
                 return failure(error_code.server_busy, "当前任务正在收尾，请稍候重新发送", true)
             end
         end
-        local ok, err = self.run:enqueue_steer(steer_entry)
+        local max_merged = self.kernel_type ~= KernelRegistry.DEFAULT and config.max_message_length or nil
+        local ok, err, invalid_param = self.run:enqueue_steer(steer_entry, max_merged)
         if not ok then
-            return failure(error_code.server_busy, err or "排队插话已达上限，请等待当前步骤完成", true)
+            return failure(
+                invalid_param and error_code.invalid_param or error_code.server_busy,
+                err or "排队插话已达上限，请等待当前步骤完成",
+                not invalid_param
+            )
         end
         self:_publish()
         return { ret = error_code.succ, chat_session = self:snapshot() }
     end
+    self.followup_notice = nil
     local prepared, prep_err = self:_prepare_turn(args)
     if not prepared then return prep_err end
     local response = self:_persist_and_start_turn(prepared)
@@ -2173,7 +2179,7 @@ function AgentSession:_run_request(run, text, attachments)
             log.failure("agent.session", "auto_title session=" .. tostring(self.id) .. " run=" .. tostring(run.id),
                 title_err)
         end
-        -- 外部内核（如 Agy 或尚未就绪时的 Codex）排队中的 `pending_steers` 在本轮完成后自动续发。
+        -- 外部内核（如 Agy 或尚未就绪/拒收原生插话的 Codex）排队中的 `pending_steers` 在本轮完成后自动续发。
         if queued_external_steers and #queued_external_steers > 0
             and not self.owner.closed and not self.storage_failed and not self.run then
             local parts = {}
@@ -2183,10 +2189,24 @@ function AgentSession:_run_request(run, text, attachments)
                 end
             end
             if #parts > 0 then
-                local next_prompt = table.concat(parts, "\n\n")
+                local next_prompt = table.concat(parts, Run.STEER_MERGE_SEPARATOR)
                 skynet.fork(function()
                     if not self.owner.closed and not self.run and self.owner.sessions[self.id] == self then
-                        pcall(self.send_message, self, { text = next_prompt })
+                        local ok_send, send_res = pcall(self.send_message, self, { text = next_prompt })
+                        if not ok_send or type(send_res) ~= "table" or send_res.ret ~= error_code.succ then
+                            local reason = (not ok_send and tostring(send_res))
+                                or (type(send_res) == "table" and type(send_res.error) == "table"
+                                    and type(send_res.error.message) == "string" and send_res.error.message ~= ""
+                                    and send_res.error.message)
+                                or "请手动重新发送"
+                            log.failure(
+                                "agent.session",
+                                "auto_followup_steer session=" .. tostring(self.id),
+                                reason
+                            )
+                            self.followup_notice = "排队插话自动续发失败：" .. reason .. "，请手动重新发送"
+                            self:_publish()
+                        end
                     end
                 end)
             end
@@ -2255,9 +2275,13 @@ function AgentSession:edit_steer(args)
     if not run or run.id ~= args.run_id then
         return failure(error_code.fail, "该插话已注入任务，无法修改")
     end
-    local ok, err = run:edit_steer(args.steer_id, text)
+    local max_merged = self.kernel_type ~= KernelRegistry.DEFAULT and config.max_message_length or nil
+    local ok, err, invalid_param = run:edit_steer(args.steer_id, text, max_merged)
     if not ok then
-        return failure(error_code.fail, err or "该插话已注入任务，无法修改")
+        return failure(
+            invalid_param and error_code.invalid_param or error_code.fail,
+            err or "该插话已注入任务，无法修改"
+        )
     end
     self:_publish()
     return { ret = error_code.succ, chat_session = self:snapshot() }
@@ -2268,7 +2292,7 @@ end
 ---@return table
 function AgentSession:rewind_and_resend(args)
     if not KernelRegistry.capabilities(self.kernel_type).supports_rewind then
-        return failure(error_code.invalid_param, "当前外部内核会话不支持原地回退重发，请使用会话分叉")
+        return failure(error_code.invalid_param, "当前外部内核会话不支持原地回退重发")
     end
     if self.read_only or self.storage_failed then
         return failure(error_code.fail, "历史不完整，请另开会话")

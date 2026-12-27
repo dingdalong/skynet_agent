@@ -768,4 +768,106 @@ describe("任务 1.5：外部内核会话适配、并发外部工具四边界回
         assert.matches("沙盒容量已满", s1.messages[4].error.message)
         assert.is_true(s1.messages[4].error.retryable)
     end)
+
+    it("三轮复审 P1：外部内核排队插话合并字节校验（恰好达上限允许、新增超限拒收、编辑超限保留原队列、自动续发失败显式提示）", function()
+        local app = h.make_app("u-ext-steer-cap")
+        h.Store.save_cli_auth_kernel(app, "agy", {
+            authorized = true,
+            auth_mode = "oauth",
+            status = "authorized",
+            models = { { id = "gemini-3.1-pro", name = "Gemini" } },
+            default_model_id = "gemini-3.1-pro",
+        })
+        h.Store.restore(app)
+        assert.is_true(h.Projects.create_cloud(app, "demo"))
+
+        local prompts_seen = {}
+        local resume_first = nil
+        h.set_turn_handler(function(_k, req, run, cb)
+            prompts_seen[#prompts_seen + 1] = req.text
+            if #prompts_seen == 1 then
+                local co = coroutine.running()
+                resume_first = function() h.skynet.wakeup(co) end
+                h.skynet.wait(co)
+            end
+            cb.on_text("reply", "ok", "streaming")
+            run:mark_terminated("confirmed_exited")
+            return { ok = true, text = "ok", dispatched_to_remote = true, termination_state = "confirmed_exited" }
+        end)
+
+        local ra = app:chat({ kernel_type = "agy", cloud_project = "demo", text = "轮1" })
+        assert.are.equal(error_code.succ, ra.ret)
+        h.pump()
+        local sid = ra.chat_session.session.id
+        local sess = app.sessions[sid]
+
+        -- 1. 新增第 1 条 10,000 字节插话成功
+        local s10k = string.rep("a", 10000)
+        local q1 = app:chat({ session_id = sid, text = s10k })
+        assert.are.equal(error_code.succ, q1.ret)
+        assert.are.equal(1, #sess.run.pending_steers)
+
+        -- 2. 新增第 2 条 10,000 字节插话（加 "\n\n" 合并 20,002 > 20,000）-> 直接拒收，保留原队列！
+        local q_over = app:chat({ session_id = sid, text = s10k })
+        assert.are.equal(error_code.invalid_param, q_over.ret)
+        assert.matches("长度上限", q_over.error.message)
+        assert.are.equal(1, #sess.run.pending_steers)
+
+        -- 3. 恰好达到 20,000 字节上限（10,000 + 2 + 9,998 = 20,000）-> 允许入队！
+        local s9998 = string.rep("b", 9998)
+        local q_exact = app:chat({ session_id = sid, text = s9998 })
+        assert.are.equal(error_code.succ, q_exact.ret)
+        assert.are.equal(2, #sess.run.pending_steers)
+        local second_id = sess.run.pending_steers[2].id
+
+        -- 4. 编辑第 2 条使其超限（9,999 字节 -> 合并 20,001 > 20,000）-> 拒收且保留原 9,998 字节内容！
+        local ed_over = sess:edit_steer({
+            run_id = sess.run.id,
+            steer_id = second_id,
+            text = string.rep("c", 9999),
+        })
+        assert.are.equal(error_code.invalid_param, ed_over.ret)
+        assert.matches("超过上限", ed_over.error.message)
+        assert.are.equal(s9998, sess.run.pending_steers[2].text)
+
+        -- 放行轮 1 -> 恰好 20,000 字节合并续发成功执行
+        resume_first()
+        h.pump()
+        assert.are.equal(2, #prompts_seen)
+        assert.are.equal(20000, #prompts_seen[2])
+        assert.is_nil(sess:snapshot().recovery_notice)
+
+        -- 5. 自动续发失败场景（本轮 finish 正常落库，随后自动续发 send_message 返回失败）-> 不静默丢弃，明确设置 recovery_notice 提示用户！
+        local resume_fail_turn = nil
+        h.set_turn_handler(function(_k, _req, run, cb)
+            local co = coroutine.running()
+            resume_fail_turn = function() h.skynet.wakeup(co) end
+            h.skynet.wait(co)
+            cb.on_text("reply", "ok-before-fail", "streaming")
+            run:mark_terminated("confirmed_exited")
+            return {
+                ok = true,
+                text = "ok-before-fail",
+                dispatched_to_remote = true,
+                termination_state = "confirmed_exited",
+            }
+        end)
+        local rf = app:chat({ session_id = sid, text = "准备失败续发" })
+        assert.are.equal(error_code.succ, rf.ret)
+        h.pump()
+        local qf = app:chat({ session_id = sid, text = "会被挡下的续发" })
+        assert.are.equal(error_code.succ, qf.ret)
+        -- 模拟本轮正常落库完成后，自动续发调用 send_message -> _prepare_turn 失败
+        local orig_prepare = sess._prepare_turn
+        sess._prepare_turn = function()
+            return nil, { ret = error_code.fail, error = { message = "项目存储空间不足" } }
+        end
+        resume_fail_turn()
+        h.pump()
+        sess._prepare_turn = orig_prepare
+        local snap_after = sess:snapshot()
+        assert.is_truthy(snap_after.recovery_notice)
+        assert.matches("排队插话自动续发失败", snap_after.recovery_notice)
+        assert.matches("项目存储空间不足", snap_after.recovery_notice)
+    end)
 end)

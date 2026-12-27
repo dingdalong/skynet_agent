@@ -1,6 +1,7 @@
 local class = require("class")
 
 local MAX_PENDING_STEERS = 5
+local STEER_MERGE_SEPARATOR = "\n\n"
 local MAX_OTHER_TEXT_BYTES = 4096
 
 ---@class agent.Error
@@ -75,6 +76,8 @@ local MAX_OTHER_TEXT_BYTES = 4096
 ---@field terminated boolean
 ---@field terminated_waiters thread[]
 local Run = class()
+
+Run.STEER_MERGE_SEPARATOR = STEER_MERGE_SEPARATOR
 
 Run.MAX_PENDING_STEERS = MAX_PENDING_STEERS
 
@@ -406,14 +409,47 @@ function Run:answer_question(call_id, raw_answers, before_wake)
     return true, nil
 end
 
+---计算排队插话按 `STEER_MERGE_SEPARATOR` 合并后的总字节数（支持新增试算或替换指定插话试算）。
+---@param list agent.SteerMessage[]
+---@param extra_text string?
+---@param replace_id string?
+---@param replace_text string?
+---@return integer
+local function merged_steer_bytes(list, extra_text, replace_id, replace_text)
+    local total = 0
+    local count = 0
+    for _, item in ipairs(list) do
+        local t = (replace_id ~= nil and item.id == replace_id) and replace_text or item.text
+        if type(t) == "string" and #t > 0 then
+            if count > 0 then total = total + #STEER_MERGE_SEPARATOR end
+            total = total + #t
+            count = count + 1
+        end
+    end
+    if type(extra_text) == "string" and #extra_text > 0 then
+        if count > 0 then total = total + #STEER_MERGE_SEPARATOR end
+        total = total + #extra_text
+    end
+    return total
+end
+
 ---@param steer agent.SteerMessage
----@return boolean, string?
-function Run:enqueue_steer(steer)
-    if self.cancelled then return false, "正在停止当前任务，请稍候" end
-    if self.finalizing then return false, "当前任务正在收尾，请稍候重新发送" end
-    if self.pending_question then return false, "请先回答上方问题，或停止当前任务" end
+---@param max_merged_bytes integer?
+---@return boolean, string?, boolean?
+function Run:enqueue_steer(steer, max_merged_bytes)
+    if self.cancelled then return false, "正在停止当前任务，请稍候", false end
+    if self.finalizing then return false, "当前任务正在收尾，请稍候重新发送", false end
+    if self.pending_question then return false, "请先回答上方问题，或停止当前任务", false end
     if #self.pending_steers >= MAX_PENDING_STEERS then
-        return false, "排队插话已达上限，请等待当前步骤完成"
+        return false, "排队插话已达上限，请等待当前步骤完成", false
+    end
+    if type(max_merged_bytes) == "number" and max_merged_bytes > 0 then
+        if merged_steer_bytes(self.pending_steers, steer.text) > max_merged_bytes then
+            return false,
+                string.format("排队插话合并后超过单条消息长度上限（%d 字节），请精简内容或等待本轮结束后发送",
+                    max_merged_bytes),
+                true
+        end
     end
     self.pending_steers[#self.pending_steers + 1] = {
         id = steer.id,
@@ -424,7 +460,7 @@ function Run:enqueue_steer(steer)
     if self.scheduler then
         self.scheduler:wake_for_steer()
     end
-    return true, nil
+    return true, nil, false
 end
 
 ---@return agent.SteerMessage[]?
@@ -453,17 +489,30 @@ end
 ---修改尚未被 drain_steers() 注入的排队插话正文。
 ---@param steer_id string
 ---@param text string
----@return boolean, string?
-function Run:edit_steer(steer_id, text)
-    if self.cancelled then return false, "任务已停止，无法修改插话" end
-    if self.finalizing then return false, "当前任务正在收尾，该插话已无法修改" end
+---@param max_merged_bytes integer?
+---@return boolean, string?, boolean?
+function Run:edit_steer(steer_id, text, max_merged_bytes)
+    if self.cancelled then return false, "任务已停止，无法修改插话", false end
+    if self.finalizing then return false, "当前任务正在收尾，该插话已无法修改", false end
+    local target = nil
     for _, item in ipairs(self.pending_steers) do
         if item.id == steer_id then
-            item.text = text
-            return true, nil
+            target = item
+            break
         end
     end
-    return false, "该插话已注入任务，无法修改"
+    if not target then
+        return false, "该插话已注入任务，无法修改", false
+    end
+    if type(max_merged_bytes) == "number" and max_merged_bytes > 0 then
+        if merged_steer_bytes(self.pending_steers, nil, steer_id, text) > max_merged_bytes then
+            return false,
+                string.format("修改后排队插话合并长度超过上限（%d 字节），已保留原内容", max_merged_bytes),
+                true
+        end
+    end
+    target.text = text
+    return true, nil, false
 end
 
 ---在退避等待期间可被 cancel() 或关服立即唤醒中断。
