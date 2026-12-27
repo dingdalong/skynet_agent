@@ -228,6 +228,7 @@ local function execute_parallel_batch(self, batch_calls, context, run, tool_posi
     local next_index = 1
     local active = 0
     local completed = 0
+    local fatal_barrier_err = nil
 
     local function launch()
         if launching then return end
@@ -235,7 +236,7 @@ local function execute_parallel_batch(self, batch_calls, context, run, tool_posi
         while active < limit and next_index <= count do
             local index = next_index
             next_index = next_index + 1
-            if run.cancelled then
+            if run.cancelled or fatal_barrier_err then
                 records[index].status = "cancelled"
                 results[index] = { ok = false, error = "任务已停止" }
                 completed = completed + 1
@@ -249,6 +250,11 @@ local function execute_parallel_batch(self, batch_calls, context, run, tool_posi
                     end, debug.traceback)
                     if ok then
                         results[index] = res
+                    elseif Run.is_error(res) and (res.code == "meta_persist_failed" or res.code == "sandbox_capacity_full") then
+                        fatal_barrier_err = fatal_barrier_err or res
+                        record.status = "failed"
+                        record.error = res.message or res.code
+                        results[index] = { ok = false, error = record.error }
                     else
                         record.status = "failed"
                         record.error = "工具执行失败"
@@ -271,6 +277,9 @@ local function execute_parallel_batch(self, batch_calls, context, run, tool_posi
     while completed < count do
         waiting = true
         skynet.wait(waiter)
+    end
+    if fatal_barrier_err then
+        error(fatal_barrier_err, 0)
     end
     return records, results
 end
@@ -325,7 +334,11 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
     local prev_llm_purpose = self.llm.purpose
     local prev_tools_registry = self.tools and self.tools.registry or nil
     local prev_runtime_lease = self.tools and self.tools.runtime and self.tools.runtime.lease_key_override or nil
+    local prev_runtime_two_step = self.tools and self.tools.runtime and self.tools.runtime.two_step_barrier or nil
     local prev_runtime_meta_cb = self.tools and self.tools.runtime and self.tools.runtime.on_instance_meta or nil
+    local prev_runtime_dispatched_cb = self.tools and self.tools.runtime
+        and self.tools.runtime.on_sandbox_dispatched or nil
+    local prev_runtime_exit_cb = self.tools and self.tools.runtime and self.tools.runtime.on_process_exit or nil
     local _turn_override_guard <close> = setmetatable({}, {
         __close = function()
             self.llm.purpose = prev_llm_purpose
@@ -333,7 +346,10 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
                 self.tools.registry = prev_tools_registry
                 if self.tools.runtime then
                     self.tools.runtime.lease_key_override = prev_runtime_lease
+                    self.tools.runtime.two_step_barrier = prev_runtime_two_step
                     self.tools.runtime.on_instance_meta = prev_runtime_meta_cb
+                    self.tools.runtime.on_sandbox_dispatched = prev_runtime_dispatched_cb
+                    self.tools.runtime.on_process_exit = prev_runtime_exit_cb
                 end
             end
         end,
@@ -350,8 +366,17 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
         if type(opts_turn.exclusive_lease_key) == "string" and opts_turn.exclusive_lease_key ~= "" then
             self.tools.runtime.lease_key_override = opts_turn.exclusive_lease_key
         end
+        if opts_turn.two_step_barrier == true then
+            self.tools.runtime.two_step_barrier = true
+        end
         if type(opts_turn.on_instance_meta) == "function" then
             self.tools.runtime.on_instance_meta = opts_turn.on_instance_meta
+        end
+        if type(opts_turn.on_sandbox_dispatched) == "function" then
+            self.tools.runtime.on_sandbox_dispatched = opts_turn.on_sandbox_dispatched
+        end
+        if type(opts_turn.on_process_exit) == "function" then
+            self.tools.runtime.on_process_exit = opts_turn.on_process_exit
         end
     end
 

@@ -1198,4 +1198,90 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
             end
         end
     end)
+
+    it("P0-3 派发前取消竞态：Agy/Codex 在初始化阶段被取消时绝不继续发 session/new、session/prompt、thread/start 或 turn/start", function()
+        -- 1. Agy 在 ACP initialize 尚未响应前取消 -> 收到 initialize 响应后立即退出，绝不发 session/new 或 session/prompt
+        local app_agy = h.make_app("u-cancel-race-agy", {
+            agy = { authorized = true, auth_mode = "oauth", status = "authorized" },
+        })
+        local k_agy = h.AgyKernel:new({
+            app = app_agy,
+            binding = h.make_binding("u-cancel-race-agy"),
+            model_id = "gemini-2.5-pro",
+        })
+        local agy_methods = {}
+        local pending_init_emit = nil
+        local init_req_id = nil
+        h.set_open_stream(function(_cfg, opts)
+            return h.make_stream_handle(opts, {
+                on_stdin_line = function(_handle, line, emit_out)
+                    local msg = cjson.decode(line)
+                    agy_methods[#agy_methods + 1] = msg.method
+                    if msg.method == "initialize" then
+                        init_req_id = msg.id
+                        pending_init_emit = emit_out
+                    end
+                end,
+            })
+        end)
+        local run_agy = h.Run:new()
+        local out_agy
+        h.skynet.fork(function()
+            out_agy = k_agy:run_turn({ text = "别发出去", mode = "workspace_write" }, run_agy, {})
+        end)
+        h.pump()
+        assert.is_truthy(pending_init_emit)
+        -- 在 initialize 完成前取消
+        run_agy:cancel()
+        pending_init_emit(cjson.encode({ jsonrpc = "2.0", id = init_req_id, result = { protocolVersion = 1 } }) .. "\n")
+        h.pump()
+        assert.is_false(out_agy.ok)
+        assert.are.equal("cancelled", out_agy.error_kind)
+        assert.are.same({ "initialize" }, agy_methods)
+
+        -- 2. Codex 在 account/read 尚未响应前取消 -> 绝不发 thread/start 或 turn/start
+        local app_codex = h.make_app("u-cancel-race-codex", {
+            codex = { authorized = true, auth_mode = "oauth", status = "authorized" },
+        })
+        local k_codex = h.CodexKernel:new({
+            app = app_codex,
+            binding = h.make_binding("u-cancel-race-codex"),
+            model_id = "gpt-5.4",
+        })
+        local codex_methods = {}
+        local pending_acct_emit = nil
+        local acct_req_id = nil
+        h.set_open_stream(function(_cfg, opts)
+            return h.make_stream_handle(opts, {
+                on_stdin_line = function(_handle, line, emit_out)
+                    local msg = cjson.decode(line)
+                    codex_methods[#codex_methods + 1] = msg.method
+                    if msg.method == "account/read" then
+                        acct_req_id = msg.id
+                        pending_acct_emit = emit_out
+                    end
+                end,
+            })
+        end)
+        local run_codex = h.Run:new()
+        local out_codex
+        h.skynet.fork(function()
+            out_codex = k_codex:run_turn({ text = "别发出去", mode = "workspace_write" }, run_codex, {})
+        end)
+        h.pump()
+        assert.is_truthy(pending_acct_emit)
+        run_codex:cancel()
+        pending_acct_emit(cjson.encode({
+            jsonrpc = "2.0",
+            id = acct_req_id,
+            result = { account = { type = "chatgpt" } },
+        }) .. "\n")
+        h.pump()
+        assert.is_false(out_codex.ok)
+        assert.are.equal("cancelled", out_codex.error_kind)
+        for _, m in ipairs(codex_methods) do
+            assert.is_not.equal("thread/start", m)
+            assert.is_not.equal("turn/start", m)
+        end
+    end)
 end)

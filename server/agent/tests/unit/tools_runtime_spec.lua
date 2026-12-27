@@ -378,6 +378,117 @@ describe("agent.tools.runtime 两步屏障、退出确认、精确销毁与日�
         assert.are.equal("confirmed_destroyed", st_ok)
         assert.are.equal("unconfirmed", st_fail)
     end)
+
+    it("Runtime:start 两步屏障：持久化失败绝不发 KIND_STDIN 载荷；正常两步先落坐标再发载荷；断连无 KIND_EXIT 标未确认", function()
+        local runtime = env.Runtime:new({
+            workspace = "/workspace",
+            project_root = "/tmp/p1",
+            session_id = "s-native-1",
+            project = {
+                directory = "u1/projects-by-id/p1",
+                project_id = "p1",
+                project_name = "demo",
+            },
+            tools = {
+                sandbox_addr = "127.0.0.1:18091",
+                sandbox_token = "tok",
+                app_id = "agent",
+                max_processes = 4,
+                timeout_ms = 5000,
+            },
+        })
+
+        -- 1. 独占租约 + on_instance_meta 拒绝 -> 仅发出 1 帧握手，绝不发 KIND_STDIN，抛出 meta_persist_failed 且释放槽位
+        runtime.lease_key_override = "workflow:p1:t1"
+        runtime.two_step_barrier = true
+        local meta_called_before_payload = false
+        local dispatched_called = false
+        local first_writes = nil
+        env.set_on_write(function(s)
+            first_writes = s.writes
+            if #s.writes == 1 then
+                env.push(s.sid, pack_frame(KIND_META, cjson.encode({
+                    lease_hash = "lh-native",
+                    pod_name = "sb-native-1",
+                    pod_uid = "uid-native-1",
+                })))
+            end
+        end)
+
+        runtime.on_instance_meta = function(meta)
+            assert.are.equal("sb-native-1", meta.pod_name)
+            meta_called_before_payload = (#first_writes == 1)
+            return false, "db write failed"
+        end
+        runtime.on_sandbox_dispatched = function()
+            dispatched_called = true
+        end
+
+        local ok_start, start_err
+        local co1 = coroutine.create(function()
+            ok_start, start_err = pcall(function()
+                runtime:start({ kind = "shell", cmd = "touch touched.txt" }, 5000, { cancelled = false }, { output = "" })
+            end)
+        end)
+        assert(coroutine.resume(co1))
+        env.pump()
+
+        assert.is_false(ok_start)
+        assert.is_true(meta_called_before_payload)
+        assert.is_false(dispatched_called)
+        assert.are.equal(1, #first_writes) -- 绝无第 2 次写（KIND_STDIN）
+        assert.are.equal("meta_persist_failed", start_err.code)
+        assert.are.equal(0, runtime.active_slots)
+
+        -- 2. 接受持久化 -> 先收 KIND_META 并回调，再写第 2 帧 KIND_STDIN，且 EOF 无 KIND_EXIT 时 exit_frame_received == false
+        local order = {}
+        local exit_proc = nil
+        env.set_on_write(function(s, data)
+            if #s.writes == 1 then
+                order[#order + 1] = "handshake"
+                env.push(s.sid, pack_frame(KIND_META, cjson.encode({
+                    lease_hash = "lh-native",
+                    pod_name = "sb-native-2",
+                    pod_uid = "uid-native-2",
+                })))
+            elseif #s.writes == 2 then
+                local kind = string.unpack(">B", data, 1)
+                assert.are.equal(KIND_STDIN, kind)
+                order[#order + 1] = "stdin_payload"
+                -- 模拟连接直接断连 EOF（未发 KIND_EXIT 帧）
+                s.closed = true
+                if s.reader_co then
+                    local rco = s.reader_co
+                    s.reader_co = nil
+                    env.Runtime._test_noop = rco
+                end
+                env.push(s.sid, "")
+            end
+        end)
+        runtime.on_instance_meta = function(meta)
+            order[#order + 1] = "meta:" .. meta.pod_uid
+            return true
+        end
+        runtime.on_sandbox_dispatched = function()
+            order[#order + 1] = "dispatched"
+        end
+        runtime.on_process_exit = function(proc)
+            exit_proc = proc
+        end
+
+        local proc2
+        local co2 = coroutine.create(function()
+            proc2 = runtime:start({ kind = "shell", cmd = "echo hi" }, 5000, { cancelled = false }, { output = "" })
+            runtime:wait_process(proc2)
+        end)
+        assert(coroutine.resume(co2))
+        env.pump()
+
+        assert.same({ "handshake", "meta:uid-native-2", "dispatched", "stdin_payload" }, order)
+        assert.is_truthy(exit_proc)
+        assert.is_false(exit_proc.exit_frame_received)
+        assert.are.equal(125, exit_proc.exit_code)
+    end)
 end)
 
 describe("deploy.project.kernel_exec 沙盒内双向透传与管道 EOF 结束帧门禁", function()

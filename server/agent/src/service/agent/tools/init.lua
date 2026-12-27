@@ -413,6 +413,13 @@ function Tools:execute(call, context, run, record)
         return execution
     end, debug.traceback)
     if not ok then
+        local Run = require("agent.run")
+        if Run.is_error(result) and (result.code == "meta_persist_failed"
+                or (self.runtime and self.runtime.two_step_barrier and result.code == "sandbox_capacity_full")) then
+            record.status, record.error = "failed", result.message or result.code
+            self:publish(run, record)
+            error(result, 0)
+        end
         local detail = tostring(result):match("^[^\n]+") or "未知错误"
         detail = detail:gsub("^.-:%d+:%s*", "")
         record.status, record.error = "failed", "工具执行失败: " .. detail

@@ -185,7 +185,12 @@ function CodexKernel:drive_protocol(ctx)
         return id
     end
 
+    local function is_cancelled()
+        return ctx.cancel_requested == true or ctx.run.cancelled == true
+    end
+
     local function start_new_thread()
+        if is_cancelled() then return false end
         local params = {
             approvalPolicy = "never",
             cwd = "/workspace",
@@ -196,9 +201,11 @@ function CodexKernel:drive_protocol(ctx)
             params.baseInstructions = req.role_instruction
         end
         rpc_ids.thread_start = send_rpc("thread/start", params)
+        return true
     end
 
     local function start_turn(thread_id)
+        if is_cancelled() then return false end
         ctx.thread_id = thread_id
         if not is_ephemeral then
             self.external_session_id = thread_id
@@ -219,6 +226,7 @@ function CodexKernel:drive_protocol(ctx)
         if self.reasoning_effort ~= "" then params.effort = self.reasoning_effort end
         if require_schema then params.outputSchema = req.output_schema end
         rpc_ids.turn_start = send_rpc("turn/start", params)
+        return true
     end
 
     while true do
@@ -233,6 +241,7 @@ function CodexKernel:drive_protocol(ctx)
                         fatal_error = EventMapper.classify_codex_error(msg.error)
                         break
                     end
+                    if is_cancelled() then break end
                     local acct = type(msg.result) == "table" and msg.result.account or nil
                     if type(acct) ~= "table" or next(acct) == nil then
                         fatal_error = {
@@ -251,33 +260,35 @@ function CodexKernel:drive_protocol(ctx)
                         if self.model_id ~= "" then resume_params.model = self.model_id end
                         rpc_ids.thread_resume = send_rpc("thread/resume", resume_params)
                     else
-                        start_new_thread()
+                        if not start_new_thread() then break end
                     end
                 elseif msg.id == rpc_ids.thread_resume then
+                    if is_cancelled() then break end
                     if msg.error then
                         -- 外部会话丢失自愈：清除失效 threadId 并自动新建线程继续服务。
                         self.external_session_id = nil
                         if type(cb.on_status_notice) == "function" then
                             cb.on_status_notice("外部 Codex 会话已过期，已自动重建新会话上下文")
                         end
-                        start_new_thread()
+                        if not start_new_thread() then break end
                     else
                         local tid = (type(msg.result) == "table" and type(msg.result.thread) == "table"
                             and msg.result.thread.id) or self.external_session_id
-                        start_turn(tid)
+                        if not start_turn(tid) then break end
                     end
                 elseif msg.id == rpc_ids.thread_start then
                     if msg.error then
                         fatal_error = EventMapper.classify_codex_error(msg.error)
                         break
                     end
+                    if is_cancelled() then break end
                     local tid = type(msg.result) == "table" and type(msg.result.thread) == "table"
                         and msg.result.thread.id or nil
                     if not tid then
                         fatal_error = { kind = "cli_failed", message = "Codex 未返回有效 threadId" }
                         break
                     end
-                    start_turn(tid)
+                    if not start_turn(tid) then break end
                 elseif msg.id == rpc_ids.turn_start then
                     if msg.error then
                         fatal_error = EventMapper.classify_codex_error(msg.error)

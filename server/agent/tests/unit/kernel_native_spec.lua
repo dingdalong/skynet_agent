@@ -231,4 +231,331 @@ describe("Task 1.2 统一 Kernel 契约、NativeKernel 与 Run 四态优雅取�
         scope:restore()
         assert.is_true(ok_test, tostring(err_test))
     end)
+
+    it("P0-1 真实 Runtime:start() + Agent 联动：持久化失败零发载荷返 not_started；缺失退出证据绝不默认 confirmed_exited", function()
+        local cjson = require("cjson")
+        local KIND_EXIT, KIND_STDIN, KIND_META = 3, 4, 5
+        local function pack_frame(kind, body)
+            body = body or ""
+            return string.pack(">BI4", kind, #body) .. body
+        end
+
+        local ready_queue = {}
+        local sockets = {}
+        local next_sid = 500
+        local on_write = nil
+        local release_confirm_handler = nil
+        local release_confirm_calls = {}
+
+        local function enqueue(co) ready_queue[#ready_queue + 1] = co end
+        local function pump()
+            local guard = 0
+            while #ready_queue > 0 do
+                guard = guard + 1
+                assert(guard < 5000, "协程死循环")
+                local co = table.remove(ready_queue, 1)
+                if coroutine.status(co) == "suspended" then
+                    local ok, err = coroutine.resume(co)
+                    assert(ok, tostring(err))
+                end
+            end
+        end
+
+        local socket_mock = {
+            open = function()
+                next_sid = next_sid + 1
+                sockets[next_sid] = { sid = next_sid, buffer = "", writes = {}, closed = false }
+                return next_sid
+            end,
+            write = function(sid, data)
+                local s = sockets[sid]
+                if not s or s.closed then return false end
+                s.writes[#s.writes + 1] = data
+                if on_write then on_write(s, data) end
+                return true
+            end,
+            read = function(sid, n)
+                local s = sockets[sid]
+                if not s then return nil end
+                while #s.buffer < n do
+                    if s.closed then return nil end
+                    s.reader_co = coroutine.running()
+                    coroutine.yield()
+                end
+                local out = s.buffer:sub(1, n)
+                s.buffer = s.buffer:sub(n + 1)
+                return out
+            end,
+            shutdown = function(sid)
+                local s = sockets[sid]
+                if not s then return end
+                s.closed = true
+                if s.reader_co then
+                    local co = s.reader_co
+                    s.reader_co = nil
+                    enqueue(co)
+                end
+            end,
+            close = function(sid)
+                local s = sockets[sid]
+                if not s then return end
+                s.closed = true
+                if s.reader_co then
+                    local co = s.reader_co
+                    s.reader_co = nil
+                    enqueue(co)
+                end
+            end,
+        }
+        local function push(sid, bytes)
+            local s = sockets[sid]
+            s.buffer = s.buffer .. bytes
+            if s.reader_co then
+                local co = s.reader_co
+                s.reader_co = nil
+                enqueue(co)
+            end
+        end
+
+        local skynet_mock = {
+            now = function() return 100 end,
+            getenv = function() return nil end,
+            fork = function(fn, ...)
+                local args = { ... }
+                local co = coroutine.create(function() fn(table.unpack(args)) end)
+                enqueue(co)
+                return co
+            end,
+            wait = function() coroutine.yield() end,
+            wakeup = function(co)
+                if co and coroutine.status(co) == "suspended" then enqueue(co) end
+            end,
+            sleep = function()
+                enqueue(coroutine.running())
+                coroutine.yield()
+            end,
+            timeout = function() end,
+        }
+
+        local failure_logs = {}
+        local scope = Scope.new({
+            skynet = skynet_mock,
+            ["skynet.socket"] = socket_mock,
+            ["helper.dns"] = { resolve = function() return "127.0.0.1" end },
+            ["etc.cfg"] = {
+                agent = {
+                    tools = { timeout_ms = 5000, max_processes = 4 },
+                    tasks = {
+                        max_active_tasks = 4,
+                        max_background_commands = 4,
+                    },
+                },
+            },
+            log = {
+                info = function() end,
+                failure = function(tag, action, err)
+                    failure_logs[#failure_logs + 1] = tostring(tag) .. ":" .. tostring(action) .. ":" .. tostring(err)
+                end,
+            },
+            ["agent.tools.runtime"] = false,
+            ["agent.tools"] = false,
+            ["agent.agent"] = false,
+            ["agent.scheduler"] = false,
+            ["agent.monitor"] = false,
+            ["agent.kernel.native"] = false,
+            ["agent.run"] = false,
+        })
+
+        local ok_test, err_test = pcall(function()
+            local Agent = require("agent.agent")
+            local Tools = require("agent.tools")
+            local Runtime = require("agent.tools.runtime")
+            local NativeKernel = require("agent.kernel.native")
+            local Run = require("agent.run")
+
+            local orig_release_confirm = Runtime.release_and_confirm
+            Runtime.release_and_confirm = function(params, cfg)
+                release_confirm_calls[#release_confirm_calls + 1] = params
+                if release_confirm_handler then return release_confirm_handler(params, cfg) end
+                return orig_release_confirm(params, cfg)
+            end
+
+            -- 构造极简自定义工具（直接触发真实 Runtime:start()）
+            local fake_tool = {
+                spec = {
+                    type = "function",
+                    name = "run_probe",
+                    description = "probe",
+                    parameters = {
+                        type = "object",
+                        properties = {},
+                        required = {},
+                        additionalProperties = false,
+                    },
+                },
+                supports_parallel = false,
+                prepare = function(action)
+                    action.needs_permission = false
+                    action.cwd = "/workspace"
+                end,
+                execute = function(_action, runtime, run, record)
+                    local proc = runtime:start({ kind = "shell", cmd = "echo probe" }, 5000, run, record)
+                    runtime:wait_process(proc)
+                    return { ok = (proc.exit_code == 0), exit_code = proc.exit_code }
+                end,
+            }
+            local registry = { specs = { fake_tool.spec }, by_name = { run_probe = fake_tool } }
+
+            local llm_cfg = {
+                model = "m1",
+                context_window = 128000,
+                api_mode = "responses",
+                base_url = "http://mock",
+                api_key = "test",
+            }
+            local step_idx = 0
+            local fake_llm = {
+                purpose = "main",
+                config = llm_cfg,
+                stream = function()
+                    step_idx = step_idx + 1
+                    if step_idx == 1 then
+                        return "", nil, {
+                            output = {},
+                            calls = { { call_id = "c1", name = "run_probe", arguments = "{}" } },
+                        }
+                    end
+                    return "done", nil, {
+                        output = { { role = "assistant", content = "done" } },
+                        calls = {},
+                    }
+                end,
+            }
+            local prompts = require("agent.prompts")
+            local templates = prompts.load_templates()
+
+            local function make_agent_and_kernel()
+                step_idx = 0
+                local ag = Agent:new(llm_cfg, templates, {
+                    workspace = "/workspace",
+                    session_id = "s-p0-1",
+                    tool_registry = registry,
+                    project = { directory = "u1/projects-by-id/p1", project_id = "p1", project_name = "demo" },
+                    tools = {
+                        sandbox_addr = "127.0.0.1:18091",
+                        sandbox_token = "tok",
+                        sandbox_template = "workspace",
+                        app_id = "agent",
+                        max_processes = 4,
+                        timeout_ms = 5000,
+                    },
+                    permission = { timeout_ticks = 100 },
+                })
+                ag.llm = fake_llm
+                return ag, NativeKernel:new({ agent = ag, tool_registry = registry })
+            end
+
+            local function make_run()
+                local r = Run:new()
+                r.assistant = { tool_calls = {} }
+                return r
+            end
+
+            -- 场景 1：cb.on_instance_meta 拒绝 -> 真实 Runtime:start() 绝不发 KIND_STDIN，立即返 not_started
+            local writes_case1 = nil
+            on_write = function(s)
+                writes_case1 = s.writes
+                if #s.writes == 1 then
+                    push(s.sid, pack_frame(KIND_META, cjson.encode({
+                        lease_hash = "lh-p01",
+                        pod_name = "sb-p01-a",
+                        pod_uid = "uid-p01-a",
+                    })))
+                end
+            end
+            local _, k1 = make_agent_and_kernel()
+            local o1
+            skynet_mock.fork(function()
+                o1 = k1:run_turn({
+                    text = "implement",
+                    mode = "workspace_write",
+                    is_orchestrated = true,
+                    exclusive_lease_key = "workflow:p1:t1",
+                    require_destroy_on_exit = true,
+                }, make_run(), {
+                    on_instance_meta = function() return false, "persist rejected" end,
+                })
+            end)
+            pump()
+            assert.is_false(o1.ok)
+            assert.are.equal("meta_persist_failed", o1.error_kind, tostring(o1.error))
+            assert.is_false(o1.dispatched_to_remote)
+            assert.are.equal("not_started", o1.termination_state)
+            assert.are.equal("meta_persist_failed", o1.error_kind)
+            assert.are.equal(1, #writes_case1)
+            assert.are.equal(0, #release_confirm_calls)
+
+            -- 场景 2：持久化成功后按两步发 KIND_STDIN，但 release_and_confirm 返回 unconfirmed -> 绝不默认 confirmed_exited
+            local writes_case2 = nil
+            on_write = function(s, data)
+                writes_case2 = s.writes
+                if #s.writes == 1 then
+                    push(s.sid, pack_frame(KIND_META, cjson.encode({
+                        lease_hash = "lh-p01",
+                        pod_name = "sb-p01-b",
+                        pod_uid = "uid-p01-b",
+                    })))
+                elseif #s.writes == 2 then
+                    assert.are.equal(KIND_STDIN, string.unpack(">B", data, 1))
+                    push(s.sid, pack_frame(KIND_EXIT, string.char(0)))
+                end
+            end
+            release_confirm_handler = function() return "unconfirmed", "pod still terminating" end
+            local _, k2 = make_agent_and_kernel()
+            local o2
+            skynet_mock.fork(function()
+                o2 = k2:run_turn({
+                    text = "implement",
+                    mode = "workspace_write",
+                    is_orchestrated = true,
+                    exclusive_lease_key = "workflow:p1:t1",
+                    require_destroy_on_exit = true,
+                }, make_run(), {
+                    on_instance_meta = function() return true end,
+                })
+            end)
+            pump()
+            assert.is_false(o2.ok)
+            assert.are.equal("unconfirmed", o2.termination_state)
+            assert.are.equal("remote_stop_unconfirmed", o2.error_kind)
+            assert.are.equal(2, #writes_case2)
+            assert.are.equal(1, #release_confirm_calls)
+
+            -- 场景 3：普通任务（非 require_destroy_on_exit）沙盒连接 EOF 无 KIND_EXIT -> 缺少退出证据，绝不默认 confirmed_exited
+            on_write = function(s)
+                if #s.writes == 1 then
+                    -- 普通 1-RTT 模式下直接模拟连接异常断连（无 KIND_EXIT）
+                    socket_mock.close(s.sid)
+                end
+            end
+            local _, k3 = make_agent_and_kernel()
+            local o3
+            skynet_mock.fork(function()
+                o3 = k3:run_turn({ text = "chat probe" }, make_run(), {})
+            end)
+            pump()
+            assert.is_false(o3.ok)
+            assert.are.equal("unconfirmed", o3.termination_state)
+            assert.are.equal("remote_stop_unconfirmed", o3.error_kind)
+
+            -- 场景 4：require_destroy_on_exit=true 却缺少 exclusive_lease_key -> 直接 fail-closed 返 not_started
+            local _, k4 = make_agent_and_kernel()
+            local o4 = k4:run_turn({ text = "bad req", require_destroy_on_exit = true }, make_run(), {})
+            assert.is_false(o4.ok)
+            assert.is_false(o4.dispatched_to_remote)
+            assert.are.equal("not_started", o4.termination_state)
+        end)
+        scope:restore()
+        assert.is_true(ok_test, tostring(err_test))
+    end)
 end)

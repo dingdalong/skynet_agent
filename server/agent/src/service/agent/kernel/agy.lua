@@ -136,15 +136,16 @@ end
 ---@param ctx table
 function AgyKernel:send_protocol_cancel(ctx)
     if ctx.cancel_sent then return end
-    ctx.cancel_sent = true
     if type(ctx.req.output_schema) == "table" then
         if ctx.handle and not ctx.handle.done then
+            ctx.cancel_sent = true
             ctx.handle:close_stdin()
             ctx.handle:terminate()
         end
         return
     end
     if ctx.handle and not ctx.handle.done and ctx.session_id then
+        ctx.cancel_sent = true
         ctx.handle:write_stdin(json.encode({
             jsonrpc = "2.0",
             method = "session/cancel",
@@ -289,14 +290,21 @@ function AgyKernel:_drive_acp(ctx)
         return id
     end
 
+    local function is_cancelled()
+        return ctx.cancel_requested == true or ctx.run.cancelled == true
+    end
+
     local function create_session()
+        if is_cancelled() then return false end
         rpc_ids.session_new = send_rpc("session/new", {
             cwd = "/workspace",
             mcpServers = {},
         })
+        return true
     end
 
     local function send_prompt(session_id)
+        if is_cancelled() then return false end
         ctx.session_id = session_id
         if not is_ephemeral then
             self.external_session_id = session_id
@@ -305,19 +313,22 @@ function AgyKernel:_drive_acp(ctx)
             end
         end
         if self.model_id ~= "" then
+            if is_cancelled() then return false end
             rpc_ids.set_model = send_rpc("session/set_config_option", {
                 sessionId = session_id,
                 configId = "model",
                 value = self.model_id,
             })
         end
+        if is_cancelled() then return false end
         rpc_ids.prompt = send_rpc("session/prompt", {
             sessionId = session_id,
             prompt = build_acp_prompt_blocks(req),
         })
-        if ctx.cancel_requested then
+        if is_cancelled() then
             self:send_protocol_cancel(ctx)
         end
+        return true
     end
 
     while true do
@@ -331,6 +342,7 @@ function AgyKernel:_drive_acp(ctx)
                         fatal_error = EventMapper.classify_agy_error(msg.error)
                         break
                     end
+                    if is_cancelled() then break end
                     if not is_ephemeral and type(self.external_session_id) == "string"
                         and self.external_session_id ~= "" then
                         rpc_ids.session_load = send_rpc("session/load", {
@@ -338,7 +350,7 @@ function AgyKernel:_drive_acp(ctx)
                             cwd = "/workspace",
                         })
                     else
-                        create_session()
+                        if not create_session() then break end
                     end
                 elseif msg.id == rpc_ids.session_load then
                     if msg.error then
@@ -348,26 +360,29 @@ function AgyKernel:_drive_acp(ctx)
                             fatal_error = classified
                             break
                         end
+                        if is_cancelled() then break end
                         self.external_session_id = nil
                         if type(cb.on_status_notice) == "function" then
                             cb.on_status_notice("外部 Agy 会话已过期，已自动重建新会话上下文")
                         end
-                        create_session()
+                        if not create_session() then break end
                     else
+                        if is_cancelled() then break end
                         local sid = (type(msg.result) == "table" and msg.result.sessionId) or self.external_session_id
-                        send_prompt(sid)
+                        if not send_prompt(sid) then break end
                     end
                 elseif msg.id == rpc_ids.session_new then
                     if msg.error then
                         fatal_error = EventMapper.classify_agy_error(msg.error)
                         break
                     end
+                    if is_cancelled() then break end
                     local sid = type(msg.result) == "table" and msg.result.sessionId or nil
                     if not sid then
                         fatal_error = { kind = "cli_failed", message = "Agy ACP 未返回有效 sessionId" }
                         break
                     end
-                    send_prompt(sid)
+                    if not send_prompt(sid) then break end
                 elseif msg.id == rpc_ids.set_model then
                     if msg.error then
                         fatal_error = EventMapper.classify_agy_error(msg.error)

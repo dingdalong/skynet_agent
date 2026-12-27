@@ -267,6 +267,122 @@ function Runtime.release_and_confirm(params, tools_config)
     return "unconfirmed", tostring(reason)
 end
 
+---两步握手公共实现：仅先发握手帧，读回 KIND_META 后同步调用持久化回调；
+---任何失败或取消直接返回错误，由调用方关连且绝不发送 KIND_STDIN 执行载荷。
+---@param sid integer
+---@param handshake string
+---@param opts table
+---@return table? instance_meta, table? err_info
+local function perform_two_step_handshake(sid, handshake, opts)
+    local ok_hs, hs_written = pcall(socket.write, sid, handshake)
+    if not ok_hs or not hs_written then
+        return nil, {
+            error_kind = "runtime_unavailable",
+            dispatched_to_remote = false,
+            termination_state = "not_started",
+            message = "沙盒握手发送失败",
+        }
+    end
+
+    local meta_done = false
+    local meta_timeout_ticks = math.max(100, math.ceil((opts.handshake_timeout_ms or 60000) / 10))
+    skynet.timeout(meta_timeout_ticks, function()
+        if not meta_done then
+            pcall(socket.shutdown, sid)
+        end
+    end)
+
+    local instance_meta = nil
+    local meta_err_body = nil
+    local ok_read_meta = pcall(function()
+        local header = socket.read(sid, 5)
+        if not header or #header < 5 then
+            meta_err_body = "沙盒握手未返回实例元信息"
+            return
+        end
+        local kind, length = string.unpack(">BI4", header)
+        if length > MAX_FRAME_BYTES then
+            meta_err_body = "沙盒元信息帧超出上限"
+            return
+        end
+        local body = length > 0 and socket.read(sid, length) or ""
+        if length > 0 and (not body or #body < length) then
+            meta_err_body = "沙盒元信息帧读取中断"
+            return
+        end
+        if kind == KIND_ERROR then
+            meta_err_body = body
+            return
+        end
+        if kind ~= KIND_META then
+            meta_err_body = "沙盒握手未返回 KIND_META"
+            return
+        end
+        local ok_dec, decoded = pcall(json.decode, body)
+        if not ok_dec or type(decoded) ~= "table" then
+            meta_err_body = "沙盒元信息 JSON 无效"
+            return
+        end
+        instance_meta = decoded
+    end)
+    meta_done = true
+
+    if not ok_read_meta or not instance_meta then
+        local raw_err = meta_err_body or "沙盒握手失败"
+        local is_cap = Runtime.is_capacity_full_error(raw_err)
+        if not opts.suppress_raw_stderr_log then
+            log.failure("agent.tools.runtime", "stream_handshake", raw_err)
+        else
+            log.info("agent.tools.runtime", "stream_handshake_rejected", "template=%s reason=%s",
+                tostring(opts.template or ""), sanitized_error_tag(raw_err))
+        end
+        return nil, {
+            error_kind = is_cap and "sandbox_capacity_full" or "runtime_unavailable",
+            capacity_full = is_cap,
+            sandbox_error = raw_err,
+            dispatched_to_remote = false,
+            termination_state = "not_started",
+            message = is_cap and "sandbox_capacity_full" or raw_err,
+        }
+    end
+
+    if type(opts.is_cancelled) == "function" and opts.is_cancelled() then
+        return nil, {
+            error_kind = "cancelled",
+            instance_meta = instance_meta,
+            dispatched_to_remote = false,
+            termination_state = "not_started",
+            message = "任务已取消",
+        }
+    end
+
+    -- 必须先由调用方确认持久化 Pod 坐标，失败则直接关连、绝不发送执行载荷。
+    if type(opts.on_instance_meta) == "function" then
+        local ok_cb, cb_res, cb_err = pcall(opts.on_instance_meta, instance_meta)
+        if not ok_cb or cb_res == false then
+            return nil, {
+                error_kind = "meta_persist_failed",
+                instance_meta = instance_meta,
+                dispatched_to_remote = false,
+                termination_state = "not_started",
+                message = tostring(cb_err or (not ok_cb and cb_res) or "持久化沙盒坐标失败"),
+            }
+        end
+    end
+
+    if type(opts.is_cancelled) == "function" and opts.is_cancelled() then
+        return nil, {
+            error_kind = "cancelled",
+            instance_meta = instance_meta,
+            dispatched_to_remote = false,
+            termination_state = "not_started",
+            message = "任务已取消",
+        }
+    end
+
+    return instance_meta, nil
+end
+
 ---无项目绑定或指定模板的流式沙盒通道（支持两步屏障：先收 KIND_META 落库坐标再发载荷、
 ---双向流式 stdin、skynet_exec_terminated(exec_nonce) 校验与抑制原始 stderr 凭据日志）。
 ---@param tools_config agent.ToolConfig?
@@ -328,103 +444,17 @@ function Runtime.open_stream(tools_config, opts)
 
     local instance_meta = nil
     if two_step then
-        local ok_hs, hs_written = pcall(socket.write, sid, handshake)
-        if not ok_hs or not hs_written then
+        local hs_err
+        instance_meta, hs_err = perform_two_step_handshake(sid, handshake, {
+            template = opts.template,
+            handshake_timeout_ms = opts.handshake_timeout_ms,
+            suppress_raw_stderr_log = suppress_raw,
+            is_cancelled = function() return run and run.cancelled == true end,
+            on_instance_meta = opts.on_instance_meta,
+        })
+        if not instance_meta then
             pcall(socket.close, sid)
-            return nil, {
-                error_kind = "runtime_unavailable",
-                dispatched_to_remote = false,
-                termination_state = "not_started",
-                message = "沙盒握手发送失败",
-            }
-        end
-
-        local meta_done = false
-        local meta_timeout_ticks = math.max(100, math.ceil((opts.handshake_timeout_ms or 60000) / 10))
-        skynet.timeout(meta_timeout_ticks, function()
-            if not meta_done then
-                pcall(socket.shutdown, sid)
-            end
-        end)
-
-        local meta_err_body = nil
-        local ok_read_meta = pcall(function()
-            local header = socket.read(sid, 5)
-            if not header or #header < 5 then
-                meta_err_body = "沙盒握手未返回实例元信息"
-                return
-            end
-            local kind, length = string.unpack(">BI4", header)
-            if length > MAX_FRAME_BYTES then
-                meta_err_body = "沙盒元信息帧超出上限"
-                return
-            end
-            local body = length > 0 and socket.read(sid, length) or ""
-            if length > 0 and (not body or #body < length) then
-                meta_err_body = "沙盒元信息帧读取中断"
-                return
-            end
-            if kind == KIND_ERROR then
-                meta_err_body = body
-                return
-            end
-            if kind ~= KIND_META then
-                meta_err_body = "沙盒握手未返回 KIND_META"
-                return
-            end
-            local ok_dec, decoded = pcall(json.decode, body)
-            if not ok_dec or type(decoded) ~= "table" then
-                meta_err_body = "沙盒元信息 JSON 无效"
-                return
-            end
-            instance_meta = decoded
-        end)
-        meta_done = true
-
-        if not ok_read_meta or not instance_meta then
-            pcall(socket.close, sid)
-            local raw_err = meta_err_body or "沙盒握手失败"
-            local is_cap = Runtime.is_capacity_full_error(raw_err)
-            if not suppress_raw then
-                log.failure("agent.tools.runtime", "stream_handshake", raw_err)
-            else
-                log.info("agent.tools.runtime", "stream_handshake_rejected", "template=%s reason=%s",
-                    opts.template, sanitized_error_tag(raw_err))
-            end
-            return nil, {
-                error_kind = is_cap and "sandbox_capacity_full" or "runtime_unavailable",
-                capacity_full = is_cap,
-                sandbox_error = raw_err,
-                dispatched_to_remote = false,
-                termination_state = "not_started",
-                message = is_cap and "sandbox_capacity_full" or raw_err,
-            }
-        end
-
-        if run and run.cancelled then
-            pcall(socket.close, sid)
-            return nil, {
-                error_kind = "cancelled",
-                instance_meta = instance_meta,
-                dispatched_to_remote = false,
-                termination_state = "not_started",
-                message = "任务已取消",
-            }
-        end
-
-        -- 必须先由调用方确认持久化 Pod 坐标，失败则直接关连、绝不发送执行载荷。
-        if type(opts.on_instance_meta) == "function" then
-            local ok_cb, cb_res, cb_err = pcall(opts.on_instance_meta, instance_meta)
-            if not ok_cb or cb_res == false then
-                pcall(socket.close, sid)
-                return nil, {
-                    error_kind = "meta_persist_failed",
-                    instance_meta = instance_meta,
-                    dispatched_to_remote = false,
-                    termination_state = "not_started",
-                    message = tostring(cb_err or (not ok_cb and cb_res) or "持久化沙盒坐标失败"),
-                }
-            end
+            return nil, hs_err
         end
 
         local ok_send, sent = pcall(socket.write, sid, encode_stdin_task(request_task))
@@ -822,12 +852,14 @@ function Runtime:_read(process)
                 local ok_m, decoded = pcall(json.decode, body)
                 if ok_m and type(decoded) == "table" then
                     process.instance_meta = decoded
-                    if type(process.on_instance_meta) == "function" then
+                    if not process.meta_notified and type(process.on_instance_meta) == "function" then
+                        process.meta_notified = true
                         pcall(process.on_instance_meta, decoded)
                     end
                 end
             elseif kind == KIND_EXIT then
                 local body = length > 0 and socket.read(sid, length) or ""
+                process.exit_frame_received = true
                 if body and #body >= 1 then
                     process.exit_code = body:byte(1)
                 end
@@ -911,6 +943,9 @@ function Runtime:_read(process)
         process.slot_released = true
         self:_release_slot()
     end
+    if type(process.on_process_exit) == "function" then
+        pcall(process.on_process_exit, process)
+    end
     self:publish(process)
 end
 
@@ -989,9 +1024,16 @@ function Runtime:start(task, timeout, run, record, opts)
     local target_mounts = opt_tbl.mount_subpaths or { workspace = self.binding.directory }
     local target_channel = opt_tbl.channel or (is_browser and "browser" or "exec")
     local on_instance_meta = opt_tbl.on_instance_meta or self.on_instance_meta
+    local on_sandbox_dispatched = opt_tbl.on_sandbox_dispatched or self.on_sandbox_dispatched
+    local on_process_exit = opt_tbl.on_process_exit or self.on_process_exit
     local suppress_raw_stderr = opt_tbl.suppress_raw_stderr_log == true
         or (type(record) == "table" and record.suppress_raw_stderr_log == true)
-    local packet = encode_handshake({
+    local use_two_step = opt_tbl.two_step_barrier == true
+        or self.two_step_barrier == true
+        or type(on_instance_meta) == "function"
+        or (type(self.lease_key_override) == "string" and self.lease_key_override ~= "")
+        or (type(opt_tbl.lease_key) == "string" and opt_tbl.lease_key ~= "")
+    local handshake = encode_handshake({
         op = "exec",
         app_id = self.app_id,
         token = self.config.sandbox_token,
@@ -1001,17 +1043,57 @@ function Runtime:start(task, timeout, run, record, opts)
         display_name = self.binding.project_name,
         channel = target_channel,
         existing_only = task.existing_only == true or nil,
-    }) .. encode_stdin_task(request_task)
+    })
+    local payload = encode_stdin_task(request_task)
     local sid = connect_sandbox(self.config.sandbox_addr)
     if self.closed or (run and run.cancelled) then
         pcall(socket.close, sid)
         if self.closed then error(Run.error("runtime_closed", "工具执行器已经关闭"), 0) end
         error(Run.error("llm_cancelled", "任务已取消"), 0)
     end
-    local written_ok, written = pcall(socket.write, sid, packet)
-    if not written_ok or not written then
-        pcall(socket.close, sid)
-        error(Run.error("runtime_unavailable", "沙盒执行请求发送失败"), 0)
+    local instance_meta = nil
+    if use_two_step then
+        local hs_err
+        instance_meta, hs_err = perform_two_step_handshake(sid, handshake, {
+            template = target_template,
+            handshake_timeout_ms = opt_tbl.handshake_timeout_ms or 60000,
+            suppress_raw_stderr_log = suppress_raw_stderr,
+            is_cancelled = function() return self.closed or (run and run.cancelled == true) end,
+            on_instance_meta = on_instance_meta,
+        })
+        if not instance_meta then
+            pcall(socket.close, sid)
+            if self.closed then
+                error(Run.error("runtime_closed", "工具执行器已经关闭"), 0)
+            end
+            if hs_err and hs_err.error_kind == "cancelled" then
+                error(Run.error("llm_cancelled", "任务已取消"), 0)
+            end
+            if hs_err and hs_err.error_kind == "meta_persist_failed" then
+                error(Run.error("meta_persist_failed", hs_err.message or "持久化沙盒坐标失败"), 0)
+            end
+            if hs_err and hs_err.capacity_full then
+                error(Run.error("sandbox_capacity_full", hs_err.message or "sandbox_capacity_full"), 0)
+            end
+            error(Run.error("runtime_unavailable", (hs_err and hs_err.message) or "沙盒握手失败"), 0)
+        end
+        if type(on_sandbox_dispatched) == "function" then
+            pcall(on_sandbox_dispatched, instance_meta)
+        end
+        local written_ok, written = pcall(socket.write, sid, payload)
+        if not written_ok or not written then
+            pcall(socket.close, sid)
+            error(Run.error("runtime_unavailable", "沙盒执行载荷发送失败"), 0)
+        end
+    else
+        if type(on_sandbox_dispatched) == "function" then
+            pcall(on_sandbox_dispatched, nil)
+        end
+        local written_ok, written = pcall(socket.write, sid, handshake .. payload)
+        if not written_ok or not written then
+            pcall(socket.close, sid)
+            error(Run.error("runtime_unavailable", "沙盒执行请求发送失败"), 0)
+        end
     end
     self.sequence = self.sequence + 1
     local id = tostring(self.session_id) .. ":" .. self.sequence
@@ -1031,9 +1113,12 @@ function Runtime:start(task, timeout, run, record, opts)
         truncated = false,
         slot_released = false,
         exit_code = nil,
+        exit_frame_received = false,
         sandbox_error = nil,
-        instance_meta = nil,
+        instance_meta = instance_meta,
+        meta_notified = (instance_meta ~= nil),
         on_instance_meta = on_instance_meta,
+        on_process_exit = on_process_exit,
         suppress_raw_stderr_log = suppress_raw_stderr,
         done_waiters = {},
     }
