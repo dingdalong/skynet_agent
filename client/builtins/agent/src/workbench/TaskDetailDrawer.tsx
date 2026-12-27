@@ -44,6 +44,7 @@ import type { Send } from "../Composer";
 import { ProjectChanges } from "../ProjectChanges";
 import { formatFileMtime } from "../format";
 import {
+    hasUnconfirmedActiveExec,
     isImplementEntered,
     legalRecoveryOptions,
     workflowBlockedReasonLabel,
@@ -129,6 +130,7 @@ export function TaskDetailDrawer({
         task.status === "dropped";
     const isArchived = project.status === "archived";
     const hasActiveExec = Boolean(task.active_exec?.exec_id);
+    const unconfirmedActiveExec = hasUnconfirmedActiveExec(task);
     const recoveryOptions = legalRecoveryOptions(task);
 
     const canRequestChange =
@@ -210,9 +212,15 @@ export function TaskDetailDrawer({
                                         label={`基线：${task.base_checkpoint_id}`}
                                     />
                                 )}
+                                {hasActiveExec && !unconfirmedActiveExec && (
+                                    <Badge
+                                        variant="info"
+                                        label="独占编码沙盒运行中"
+                                    />
+                                )}
                             </HStack>
 
-                            {hasActiveExec && task.active_exec && (
+                            {unconfirmedActiveExec && task.active_exec && (
                                 <Banner
                                     status="error"
                                     title="存在未确认退出的独占沙盒"
@@ -263,7 +271,7 @@ export function TaskDetailDrawer({
                                                 )}
                                             </Text>
                                         </HStack>
-                                        {!hasActiveExec &&
+                                        {!unconfirmedActiveExec &&
                                             recoveryOptions.length > 0 && (
                                                 <>
                                                     <TextArea
@@ -472,7 +480,11 @@ export function TaskDetailDrawer({
                                             />
                                         }
                                         isDisabled={
-                                            !online || busy || hasActiveExec
+                                            !online ||
+                                            busy ||
+                                            hasActiveExec ||
+                                            task.status === "running" ||
+                                            task.status === "cooling_down"
                                         }
                                         onClick={() => onRequestSplit(task)}
                                     />
@@ -485,7 +497,11 @@ export function TaskDetailDrawer({
                                             <Icon icon={TrashIcon} size="sm" />
                                         }
                                         isDisabled={
-                                            !online || busy || hasActiveExec
+                                            !online ||
+                                            busy ||
+                                            hasActiveExec ||
+                                            task.status === "running" ||
+                                            task.status === "cooling_down"
                                         }
                                         onClick={() => onRequestDrop(task)}
                                     />

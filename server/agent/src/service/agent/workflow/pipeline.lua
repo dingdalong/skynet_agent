@@ -1115,9 +1115,14 @@ function Pipeline.run_task_loop(wf, task_id)
                 break
             end
 
-            -- 2. 先校验当前 `current_run_id` 是否已有满足 4 项绑定的已提交结果（防重复重跑）
+            -- 2. 先校验当前 `current_run_id` 是否已有满足 4 项绑定的已提交结果（防重复重跑，且互审达上限时严禁突破轮次）
             local committed = Pipeline.find_committed_current_run(user_id, task)
-            if committed and not (task.stage == "review_loop" and committed.role == "reviewer" and committed.verdict == "revise") then
+            local can_revise_from_committed = committed ~= nil
+                and task.stage == "review_loop"
+                and committed.role == "reviewer"
+                and committed.verdict == "revise"
+                and (task.round or 1) < max_rounds
+            if committed and not can_revise_from_committed then
                 local cont = advance_from_committed_run(wf, proj, task, committed)
                 if not cont then break end
                 -- 进入下一阶段重新加载 task
@@ -1168,8 +1173,7 @@ function Pipeline.run_task_loop(wf, task_id)
                     end
                 end
             elseif task.stage == "review_loop" then
-                local need_revise_from = (committed and committed.role == "reviewer" and committed.verdict == "revise")
-                    and committed or nil
+                local need_revise_from = can_revise_from_committed and committed or nil
                 if not need_revise_from then
                     local prompt = format_task_context(proj, task,
                         "## 待审实施方案（第 " .. tostring(task.round or 1) .. " 轮互审）\n"

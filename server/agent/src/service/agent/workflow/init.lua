@@ -913,10 +913,13 @@ function Workflow:execute_proposal_pending_op(proposal)
             WStore.clear_proposal_pending_op(user_id, proposal._id, op.op_id, { status = "rejected" })
             return false, "所属工作台项目不存在"
         end
-        if type(payload.proposal_doc) == "string" then
-            WStore.update_project_cas(user_id, proj._id, proj.revision, {
+        if type(payload.proposal_doc) == "string" and proj.proposal_doc ~= payload.proposal_doc then
+            local ok_u = WStore.update_project_cas(user_id, proj._id, proj.revision, {
                 proposal_doc = payload.proposal_doc,
             })
+            if not ok_u then
+                return false, "项目状态已并发变更，请重试采纳提案"
+            end
             self:publish_project(proj._id)
         end
     elseif kind == "add_milestone" then
@@ -1019,10 +1022,16 @@ function Workflow:execute_proposal_pending_op(proposal)
         return false, "不支持在此恢复的提案类型: " .. tostring(kind)
     end
 
-    WStore.clear_proposal_pending_op(user_id, proposal._id, op.op_id, {
+    local cleared = WStore.clear_proposal_pending_op(user_id, proposal._id, op.op_id, {
         status = "approved",
         revision = (proposal.revision or 1) + 1,
     })
+    if not cleared then
+        local latest = WStore.get_proposal(user_id, proposal._id)
+        if not latest or latest.status ~= "approved" or type(latest.pending_op) == "table" then
+            return false, "提案终态写入未确认，请重试"
+        end
+    end
     self:publish_proposal(proposal._id)
     if changed_task_id then
         self:publish_task(changed_task_id)
@@ -1273,6 +1282,9 @@ function Workflow:delete_project(args)
         return failure(error_code.fail, "工作台项目不存在")
     end
     if type(proj.pending_op) == "table" then
+        if proj.pending_op.kind ~= "delete_project" then
+            return failure(error_code.server_busy, "项目存在未完成的初始化操作，请稍后重试", true)
+        end
         local ok_exec, err_msg = self:execute_project_pending_op(proj)
         if not ok_exec then return failure(error_code.call_fail, err_msg or "项目清理未完成，请重试", true) end
         self:publish_project(proj._id, true)
@@ -1472,6 +1484,9 @@ function Workflow:approve_task(args)
     if task.status ~= "pending_approval" and task.status ~= "draft" then
         return failure(error_code.invalid_param, "当前任务状态不可批准入队")
     end
+    if type(task.pending_op) == "table" then
+        return failure(error_code.server_busy, "任务存在未完成的结构变更操作，请先完成原操作重试", true)
+    end
     local proj = WStore.get_project(user_id, task.project_id)
     if not proj then return failure(error_code.fail, "所属工作台项目不存在") end
     if proj.status ~= "active" then
@@ -1499,6 +1514,9 @@ function Workflow:pause_task(args)
     local user_id = self.app.identity.user_id
     local task = WStore.get_task(user_id, args and args.task_id)
     if not task then return failure(error_code.fail, "目标任务不存在") end
+    if type(task.pending_op) == "table" then
+        return failure(error_code.server_busy, "任务存在未完成的结构变更操作，请先完成原操作重试", true)
+    end
     if task.status ~= "queued" and task.status ~= "running"
         and task.status ~= "cooling_down" and task.status ~= "pending_start" then
         return failure(error_code.invalid_param, "当前任务状态不可暂停")
@@ -1629,6 +1647,9 @@ function Workflow:accept_task(args)
     if not task then return failure(error_code.fail, "目标任务不存在") end
     if task.status ~= "awaiting_acceptance" then
         return failure(error_code.invalid_param, "仅待验收任务可以确认通过")
+    end
+    if type(task.pending_op) == "table" then
+        return failure(error_code.server_busy, "任务存在未完成的结构变更操作，请先完成原操作重试", true)
     end
     if has_active_exec(task) then
         return failure(error_code.server_busy, "任务独占沙盒尚未确认销毁，无法完成验收", true)
@@ -1773,7 +1794,7 @@ function Workflow:request_task_change(args)
     return { ret = error_code.succ, task = fresh, proto_task = Workflow.to_proto_task(fresh) }
 end
 
----核实并确认销毁残留的独占可写沙盒 `active_exec`（严禁无退出证据强制清锁）。
+---核实并确认销毁残留的独占可写沙盒 `active_exec`（严禁无退出证据强制清锁，亦禁止销毁当前活跃运行中的沙盒）。
 function Workflow:retry_destroy_active_exec(args)
     local user_id = self.app.identity.user_id
     local task = WStore.get_task(user_id, args and args.task_id)
@@ -1781,7 +1802,13 @@ function Workflow:retry_destroy_active_exec(args)
     if not has_active_exec(task) then
         return { ret = error_code.succ, state = "cleared", task = task, proto_task = Workflow.to_proto_task(task) }
     end
+    if self.running_tasks[task._id] or self.active_runs[task._id] then
+        return failure(error_code.server_busy, "任务当前正在执行中，请先通过暂停或停止入口中止后再核查沙盒", true)
+    end
     local ae = task.active_exec
+    if task.status == "running" and ae.state ~= "unconfirmed" then
+        return failure(error_code.server_busy, "任务处于正常运行状态，请先暂停任务后再核查旧沙盒", true)
+    end
     if ae.state == "starting" then
         local cleared = WStore.clear_task_active_exec_if(user_id, task._id, ae.exec_id, {
             implement_dispatched = false,
@@ -2046,6 +2073,27 @@ function Workflow:split_task(args)
     if has_active_exec(task) then
         return failure(error_code.server_busy, "任务独占沙盒尚未确认销毁，请先核查并销毁旧沙盒", true)
     end
+    if type(task.pending_op) == "table" then
+        if task.pending_op.kind ~= "split" then
+            return failure(error_code.server_busy, "任务存在未完成的其他结构变更操作，请先完成原操作重试", true)
+        end
+        local req_prop = type(args.source_proposal_id) == "string" and args.source_proposal_id or ""
+        local op_prop = type(task.pending_op.source_proposal_id) == "string" and task.pending_op.source_proposal_id or ""
+        if req_prop ~= "" and op_prop ~= "" and req_prop ~= op_prop then
+            return failure(error_code.server_busy, "目标任务正在执行另一条未完成的拆分操作，请先完成原操作重试", true)
+        end
+        local ok_exec, err_msg = self:execute_task_pending_op(task)
+        if not ok_exec then
+            return failure(error_code.fail, err_msg or "拆分任务恢复执行失败", true)
+        end
+        local final_task = WStore.get_task(user_id, task._id)
+        return {
+            ret = error_code.succ,
+            task = final_task,
+            proto_task = Workflow.to_proto_task(final_task),
+            sub_task_ids = (final_task or {}).split_into_task_ids or {},
+        }
+    end
     if args.expected_revision ~= nil and task.revision ~= math.tointeger(args.expected_revision) then
         return failure(error_code.invalid_param, "目标任务已发生变更，请刷新后重试")
     end
@@ -2136,6 +2184,17 @@ function Workflow:drop_task(args)
     end
     if has_active_exec(task) then
         return failure(error_code.server_busy, "任务独占沙盒尚未确认销毁，请先核查并销毁旧沙盒", true)
+    end
+    if type(task.pending_op) == "table" then
+        if task.pending_op.kind ~= "drop" then
+            return failure(error_code.server_busy, "任务存在未完成的其他结构变更操作，请先完成原操作重试", true)
+        end
+        local ok_exec, err_msg = self:execute_task_pending_op(task)
+        if not ok_exec then
+            return failure(error_code.fail, err_msg or "作废任务恢复执行失败", true)
+        end
+        local final_task = WStore.get_task(user_id, task._id)
+        return { ret = error_code.succ, task = final_task, proto_task = Workflow.to_proto_task(final_task) }
     end
     local proj = WStore.get_project(user_id, task.project_id)
     if not proj then
@@ -2272,10 +2331,40 @@ function Workflow:approve_proposal(args)
         return failure(error_code.invalid_param, "该提案已处理，无法重复审批")
     end
 
+    -- 原地重试幂等恢复：已有 pending_op 时直接继续执行原 op_id 与原目标 ID，绝不覆写操作意图或重复建记录！
+    if type(prop.pending_op) == "table" then
+        local ok_exec, err_msg = self:execute_proposal_pending_op(prop)
+        if not ok_exec then
+            return failure(error_code.fail, err_msg or "采纳提案恢复未完成，请重试", true)
+        end
+        local final_prop = WStore.get_proposal(user_id, prop._id)
+        return { ret = error_code.succ, proposal = final_prop, proto_proposal = Workflow.to_proto_proposal(final_prop) }
+    end
+
     if prop.kind == "split_task" then
         local payload = type(prop.payload) == "table" and prop.payload or {}
+        local target_task_id = prop.source_task_id or payload.task_id
+        local existing_target = WStore.get_task(user_id, target_task_id)
+        if existing_target and existing_target.status == "split"
+            and type(existing_target.split_into_task_ids) == "table"
+            and #existing_target.split_into_task_ids > 0 then
+            local first_sub = WStore.get_task(user_id, existing_target.split_into_task_ids[1])
+            if first_sub and first_sub.source_proposal_id == prop._id then
+                WStore.mark_proposal_approved_idempotent(user_id, prop._id)
+                self:publish_proposal(prop._id)
+                local final_prop = WStore.get_proposal(user_id, prop._id)
+                return {
+                    ret = error_code.succ,
+                    task = existing_target,
+                    proto_task = Workflow.to_proto_task(existing_target),
+                    sub_task_ids = existing_target.split_into_task_ids,
+                    proposal = final_prop,
+                    proto_proposal = Workflow.to_proto_proposal(final_prop),
+                }
+            end
+        end
         local split_res = self:split_task({
-            task_id = prop.source_task_id or payload.task_id,
+            task_id = target_task_id,
             expected_revision = prop.target_task_revision,
             sub_tasks = payload.sub_tasks,
             workspace_action = args.workspace_action,
@@ -2345,6 +2434,25 @@ function Workflow:reject_proposal(args)
     if not prop then return failure(error_code.fail, "目标提案不存在") end
     if prop.status ~= "pending" then
         return failure(error_code.invalid_param, "该提案已处理")
+    end
+    if type(prop.pending_op) == "table" then
+        return failure(error_code.server_busy, "该提案存在未完成的采纳操作，请重试批准完成恢复，不可中途拒绝", true)
+    end
+    if prop.kind == "split_task" then
+        local payload = type(prop.payload) == "table" and prop.payload or {}
+        local target_task = WStore.get_task(user_id, prop.source_task_id or payload.task_id)
+        if target_task and type(target_task.pending_op) == "table"
+            and target_task.pending_op.source_proposal_id == prop._id then
+            return failure(error_code.server_busy, "该拆分提案已有未完成的执行操作，请重试批准完成恢复，不可中途拒绝", true)
+        end
+        if target_task and target_task.status == "split"
+            and type(target_task.split_into_task_ids) == "table"
+            and #target_task.split_into_task_ids > 0 then
+            local first_sub = WStore.get_task(user_id, target_task.split_into_task_ids[1])
+            if first_sub and first_sub.source_proposal_id == prop._id then
+                return failure(error_code.server_busy, "该拆分提案已完成拆分，请重试批准同步状态，不可拒绝", true)
+            end
+        end
     end
     local ok_cas = WStore.update_proposal_cas(user_id, prop._id, prop.revision, { status = "rejected" })
     if not ok_cas then return failure(error_code.fail, "提案状态已变化，请刷新后重试") end

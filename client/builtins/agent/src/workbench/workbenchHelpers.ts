@@ -178,6 +178,13 @@ export interface RecoveryOption {
     readonly needsRollbackConfirm?: boolean;
 }
 
+export function hasUnconfirmedActiveExec(task: WorkflowTask): boolean {
+    if (!task.active_exec?.exec_id) return false;
+    return (
+        task.status !== "running" || task.active_exec.state === "unconfirmed"
+    );
+}
+
 export function isImplementEntered(task: WorkflowTask): boolean {
     return (
         task.stage === "implement" ||
@@ -198,8 +205,7 @@ const PLAN_BLOCKED_REASONS = new Set([
 export function legalRecoveryOptions(task: WorkflowTask): RecoveryOption[] {
     if (task.status !== "needs_human") return [];
     if (task.stage === "pending_approval") return [];
-    const hasUnconfirmedExec = Boolean(task.active_exec?.exec_id);
-    if (hasUnconfirmedExec) return [];
+    if (hasUnconfirmedActiveExec(task)) return [];
     const reason = task.blocked_reason || "";
     const inImplement = isImplementEntered(task);
     if (reason === "cli_auth_expired" || reason === "cli_locked_unconfirmed") {
