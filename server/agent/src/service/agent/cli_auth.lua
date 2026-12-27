@@ -1028,7 +1028,7 @@ local function run_auth_command(app, kernel_type, slot, opts)
     local stdout_chunks = {}
     local handle, open_err = runtime_mod().open_stream(tools_cfg(), {
         template = template_name,
-        channel = "cli_auth",
+        channel = "auth",
         lease_key = lease_key,
         mount_subpaths = { ["cli-state"] = cli_dir.subpath },
         display_name = "cli-auth:" .. kernel_type,
@@ -1642,7 +1642,7 @@ function CliAuth.start(app, args)
 
     local handle, open_err = runtime_mod().open_stream(tools_cfg(), {
         template = template_name,
-        channel = "cli_auth",
+        channel = "auth",
         lease_key = lease_key,
         mount_subpaths = { ["cli-state"] = cli_dir.subpath },
         display_name = "cli-auth:" .. kernel_type,

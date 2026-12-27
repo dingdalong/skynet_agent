@@ -310,7 +310,7 @@ function ExternalBase:run_turn(req, run, cb)
     local timeout_ms = launch_spec.timeout_ms or self.cli_config.turn_timeout_ms or DEFAULT_TURN_TIMEOUT_MS
     local handle, open_err = Runtime.open_stream(self.tools_config, {
         template = template_name,
-        channel = "external_kernel",
+        channel = "kernel",
         lease_key = lease_key,
         mount_subpaths = mount_subpaths,
         display_name = self.binding.project_name or self.type,

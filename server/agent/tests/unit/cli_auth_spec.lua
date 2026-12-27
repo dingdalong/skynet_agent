@@ -837,4 +837,34 @@ describe("agent.database clear_field_if 与 agent.cli_auth 授权及 Codex 锁�
         -- 用户 A 仍处于锁定
         assert.are.equal("running", env.Store.get_cli_auth_doc(app_a_restarted).codex.active_exec.state)
     end)
+
+    it("cli-auth 通道名与挂载声明与 deploy.json 100% 一致", function()
+        local f = io.open("deploy/deploy.json", "rb")
+        assert.is_truthy(f)
+        local raw = f:read("*a")
+        f:close()
+        assert.is_string(raw)
+        local deploy_doc = cjson.decode(raw)
+        local tpl_def = deploy_doc.sandboxes.templates["cli-auth"]
+        assert.is_table(tpl_def)
+
+        local app = env.make_app("u-auth-channel")
+        env.set_open_stream(function(_cfg, opts)
+            assert.are.equal("cli-auth", opts.template)
+            assert.is_table(tpl_def.channels[opts.channel],
+                "cli-auth 模板未声明通道: " .. tostring(opts.channel))
+            assert.is_string(opts.mount_subpaths["cli-state"])
+            return nil, { error_kind = "runtime_unavailable", message = "stop" }
+        end)
+
+        env.skynet.fork(function()
+            env.CliAuth.start(app, { kernel_type = "agy", auth_mode = "oauth" })
+        end)
+        env.pump()
+        env.skynet.fork(function()
+            env.CliAuth.refresh(app, { kernel_type = "agy" })
+        end)
+        env.pump()
+        assert.are.equal(2, #env.open_stream_calls)
+    end)
 end)

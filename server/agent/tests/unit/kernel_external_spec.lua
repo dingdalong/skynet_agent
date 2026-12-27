@@ -836,10 +836,10 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
                     local msg = cjson.decode(line)
                     if msg.method == "account/read" then
                         emit_out(cjson.encode({ jsonrpc = "2.0", id = msg.id, result = { account = { type = "chatgpt" } } }) ..
-                        "\n")
+                            "\n")
                     elseif msg.method == "thread/start" then
                         emit_out(cjson.encode({ jsonrpc = "2.0", id = msg.id, result = { thread = { id = "t-429" } } }) ..
-                        "\n")
+                            "\n")
                     elseif msg.method == "turn/start" then
                         emit_out(cjson.encode({
                             jsonrpc = "2.0",
@@ -870,10 +870,10 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
                     local msg = cjson.decode(line)
                     if msg.method == "account/read" then
                         emit_out(cjson.encode({ jsonrpc = "2.0", id = msg.id, result = { account = { type = "chatgpt" } } }) ..
-                        "\n")
+                            "\n")
                     elseif msg.method == "thread/start" then
                         emit_out(cjson.encode({ jsonrpc = "2.0", id = msg.id, result = { thread = { id = "t-impl" } } }) ..
-                        "\n")
+                            "\n")
                     elseif msg.method == "turn/start" then
                         emit_out(cjson.encode({
                             jsonrpc = "2.0",
@@ -1020,7 +1020,7 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
                         emit_out(cjson.encode({ jsonrpc = "2.0", id = msg.id, result = { protocolVersion = 1 } }) .. "\n")
                     elseif msg.method == "session/new" then
                         emit_out(cjson.encode({ jsonrpc = "2.0", id = msg.id, result = { sessionId = "acp-s-1" } }) ..
-                        "\n")
+                            "\n")
                     elseif msg.method == "session/set_config_option" then
                         emit_out(cjson.encode({ jsonrpc = "2.0", id = msg.id, result = {} }) .. "\n")
                     elseif msg.method == "session/prompt" then
@@ -1148,5 +1148,54 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
         assert.are.equal("cli_auth_expired", o_unauth.error_kind)
         assert.are.equal("not_started", o_unauth.termination_state)
         assert.are.equal(before_calls, #h.open_stream_calls)
+    end)
+
+    it("全部外部内核与授权沙盒调用的 template / channel / mount_subpaths 与 deploy.json 白名单 100% 对齐", function()
+        local f = io.open("deploy/deploy.json", "rb")
+        assert.is_truthy(f)
+        local raw = f:read("*a")
+        f:close()
+        assert.is_string(raw)
+        local deploy_doc = cjson.decode(raw)
+        local templates = deploy_doc.sandboxes.templates
+
+        local app = h.make_app("u-contract", {
+            agy = { authorized = true, auth_mode = "oauth", status = "authorized" },
+            codex = { authorized = true, auth_mode = "oauth", status = "authorized" },
+        })
+        local binding = h.make_binding("u-contract")
+
+        -- 检查 agy-rw / agy-ro / codex-rw / codex-ro
+        for _, pair in ipairs({
+            { kernel = h.AgyKernel:new({ app = app, binding = binding, model_id = "gemini-2.5-pro" }), mode = "workspace_write", tpl = "agy-rw" },
+            { kernel = h.AgyKernel:new({ app = app, binding = binding, model_id = "gemini-2.5-pro" }), mode = "read_only",       tpl = "agy-ro" },
+            { kernel = h.CodexKernel:new({ app = app, binding = binding, model_id = "gpt-5.4" }),      mode = "workspace_write", tpl = "codex-rw" },
+            { kernel = h.CodexKernel:new({ app = app, binding = binding, model_id = "gpt-5.4" }),      mode = "read_only",       tpl = "codex-ro" },
+        }) do
+            local captured = nil
+            h.set_open_stream(function(_cfg, opts)
+                captured = opts
+                return nil, { error_kind = "sandbox_capacity_full", capacity_full = true, message = "full" }
+            end)
+            h.skynet.fork(function()
+                pair.kernel:run_turn({ text = "ping", mode = pair.mode }, h.Run:new(), {})
+            end)
+            h.pump()
+            assert.is_table(captured)
+            assert.are.equal(pair.tpl, captured.template)
+            local tpl_def = assert(templates[captured.template], "未知模板: " .. tostring(captured.template))
+            assert.is_table(tpl_def.channels[captured.channel],
+                "模板 " .. captured.template .. " 未声明通道 " .. tostring(captured.channel))
+            local expected_mounts = {}
+            for _, vol in ipairs(tpl_def.containers[1].mountAppVolumes or {}) do
+                expected_mounts[vol.name] = true
+            end
+            for name in pairs(expected_mounts) do
+                assert.is_string(captured.mount_subpaths[name], "缺少必填挂载: " .. name)
+            end
+            for name in pairs(captured.mount_subpaths) do
+                assert.is_true(expected_mounts[name] == true, "存在未声明挂载: " .. name)
+            end
+        end
     end)
 end)

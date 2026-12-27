@@ -502,8 +502,14 @@ describe("任务 1.5：外部内核会话适配、并发外部工具四边界回
                 { ok = true, output = "step1-ok" })
             cb.on_tool_start("tc-2", { id = "tc-2", name = "step2", arguments = "{}", status = "running" })
             run:mark_terminated("confirmed_exited")
-            return { ok = false, error_kind = "cli_transient", message = "网络抖动", dispatched_to_remote = true, termination_state =
-            "confirmed_exited" }
+            return {
+                ok = false,
+                error_kind = "cli_transient",
+                message = "网络抖动",
+                dispatched_to_remote = true,
+                termination_state =
+                "confirmed_exited"
+            }
         end)
 
         local r1 = app:chat({ kernel_type = "codex", cloud_project = "demo", text = "第1轮" })
@@ -619,8 +625,13 @@ describe("任务 1.5：外部内核会话适配、并发外部工具四边界回
             end
             cb.on_text("reply", "ok:" .. req.text, "streaming")
             run:mark_terminated("confirmed_exited")
-            return { ok = true, text = "ok:" .. req.text, dispatched_to_remote = true, termination_state =
-            "confirmed_exited" }
+            return {
+                ok = true,
+                text = "ok:" .. req.text,
+                dispatched_to_remote = true,
+                termination_state =
+                "confirmed_exited"
+            }
         end)
         local ra = app:chat({ kernel_type = "agy", cloud_project = "demo", text = "第一句" })
         assert.are.equal(error_code.succ, ra.ret)
@@ -665,5 +676,59 @@ describe("任务 1.5：外部内核会话适配、并发外部工具四边界回
         -- 2. 确认项目源码目录与独立 project-cli-state/<storage_key> 均彻底清理干净
         assert.is_nil(lfs.attributes(proj_root))
         assert.is_nil(lfs.attributes(h.Workspace.project_cli_state_root(tmp_root, "u-ext-del", item.storage_key)))
+    end)
+
+    it("外部内核可操作错误保留精准提示并区分 retryable（过期与锁定不可盲目重试，满容量可重试）", function()
+        local Run = require("agent.run")
+        local app = h.make_app("u-ext-err")
+        assert.is_true(h.Projects.create_cloud(app, "err-demo"))
+        h.Store.save_cli_auth_kernel(app, "codex", {
+            authorized = true,
+            auth_mode = "oauth",
+            account_label = "ChatGPT OAuth",
+            status = "authorized",
+            message = "",
+            updated_at = 1000,
+            models = { { id = "gpt-5.4", name = "GPT-5.4" } },
+            default_model_id = "gpt-5.4",
+            quota_summary = "",
+        })
+        h.Store.restore(app)
+
+        -- 1. cli_auth_expired -> 保留提示且 retryable = false
+        h.set_turn_handler(function(_k, _req, run)
+            run:mark_terminated("confirmed_exited")
+            return {
+                ok = false,
+                error = Run.error("cli_auth_expired", "授权已过期，请重新登录"),
+                error_kind = "cli_auth_expired",
+                dispatched_to_remote = true,
+                termination_state = "confirmed_exited",
+            }
+        end)
+        local r1 = app:chat({ kernel_type = "codex", cloud_project = "err-demo", text = "测试过期" })
+        assert.are.equal(error_code.succ, r1.ret)
+        h.pump()
+        local s1 = app.sessions[r1.chat_session.session.id]
+        assert.are.equal(enum.message_status.failed, s1.messages[2].status)
+        assert.matches("授权已过期", s1.messages[2].error.message)
+        assert.is_false(s1.messages[2].error.retryable)
+
+        -- 2. sandbox_capacity_full -> 保留满容量提示且 retryable = true
+        h.set_turn_handler(function(_k, _req, run)
+            run:mark_terminated("not_started")
+            return {
+                ok = false,
+                error = Run.error("sandbox_capacity_full", "sandbox_capacity_full"),
+                error_kind = "sandbox_capacity_full",
+                dispatched_to_remote = false,
+                termination_state = "not_started",
+            }
+        end)
+        local r2 = app:chat({ session_id = s1.id, text = "测试满容量" })
+        assert.are.equal(error_code.succ, r2.ret)
+        h.pump()
+        assert.matches("沙盒容量已满", s1.messages[4].error.message)
+        assert.is_true(s1.messages[4].error.retryable)
     end)
 end)

@@ -76,6 +76,7 @@ describe("平台 protobuf 与公共帧协议", function()
             cloud_project = "",
             attachment_paths = {},
             reasoning_effort = "high",
+            kernel_type = "",
         })
 
         local self_hash = hash.fnv1a32("skynet.agent.v1.UserManagementSelfReq")
@@ -120,6 +121,7 @@ describe("平台 protobuf 与公共帧协议", function()
             cloud_project = "",
             attachment_paths = {},
             reasoning_effort = "",
+            kernel_type = "",
         }, args)
     end)
 

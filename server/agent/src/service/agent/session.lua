@@ -632,7 +632,7 @@ function AgentSession:_build_snapshot(start, messages)
         kernel_capabilities = KernelRegistry.capabilities(self.kernel_type),
         model_id = self.model_id,
         permission_model_id = self.kernel_type == KernelRegistry.DEFAULT and self:permission_model_id(self.model_id) or
-        "",
+            "",
         subagent_model_id = self.kernel_type == KernelRegistry.DEFAULT and self:subagent_model_id(self.model_id) or "",
         reasoning_effort = self:effective_reasoning_effort(),
         context_tokens = context_tokens,
@@ -1918,7 +1918,7 @@ function AgentSession:_run_request(run, text, attachments)
                             })
                         end
                         card.status = record.status or
-                        (clean_result and clean_result.ok == false and "failed" or "completed")
+                            (clean_result and clean_result.ok == false and "failed" or "completed")
                         if record.output ~= nil then card.output = record.output end
                         if record.exit_code ~= nil then card.exit_code = record.exit_code end
                         if record.changed_files ~= nil then card.changed_files = record.changed_files end
@@ -2032,15 +2032,36 @@ function AgentSession:_run_request(run, text, attachments)
         run:log_failure(run.stage, failure_err)
         assistant.status = enum.message_status.failed
         assistant.ret = error_code.call_fail
-        local is_overflow = Run.is_error(failure_err) and failure_err.code == "context_length_exceeded"
-        local base_message = is_overflow
-            and "上下文已超出当前模型窗口，请新开会话或切换到更大窗口的模型"
-            or "对话请求失败，请稍后重试"
+        local err_code = Run.is_error(failure_err) and failure_err.code or nil
+        local base_message = "对话请求失败，请稍后重试"
+        local retryable = true
+        if err_code == "context_length_exceeded" then
+            base_message = "上下文已超出当前模型窗口，请新开会话或切换到更大窗口的模型"
+        elseif err_code == "cli_auth_expired" then
+            base_message = (type(failure_err.message) == "string" and failure_err.message ~= "")
+                and failure_err.message or "外部引擎授权已过期，请前往「Agent 设置 → 外部引擎」重新登录"
+            retryable = false
+        elseif err_code == "codex_locked_unconfirmed" or err_code == "remote_stop_unconfirmed" then
+            base_message = (type(failure_err.message) == "string" and failure_err.message ~= "")
+                and failure_err.message or "远端沙盒退出状态未确认，请前往「Agent 设置 → 外部引擎」核查并销毁旧沙盒"
+            retryable = false
+        elseif err_code == "checkpoint_failed" then
+            base_message = (type(failure_err.message) == "string" and failure_err.message ~= "")
+                and failure_err.message or "建立代码保护快照失败，已阻止外部内核修改文件"
+            retryable = false
+        elseif err_code == "sandbox_capacity_full" then
+            base_message = "沙盒容量已满，请稍后重试"
+            retryable = true
+        elseif err_code == "cli_rate_limited" then
+            base_message = (type(failure_err.message) == "string" and failure_err.message ~= "")
+                and failure_err.message or "外部引擎触发限流，请稍后重试"
+            retryable = true
+        end
         if dropped_steers > 0 then
             base_message = base_message
                 .. string.format("（另有 %d 条排队插话未执行，请重新发送）", dropped_steers)
         end
-        assistant.error = { message = base_message, retryable = true }
+        assistant.error = { message = base_message, retryable = retryable }
         terminal_block_status = "failed"
     else
         assistant.status = enum.message_status.completed
