@@ -1983,15 +1983,22 @@ function CliAuth.submit_code(app, args)
     if not flow or flow.done or (flow_id ~= "" and flow.flow_id ~= flow_id) then
         return { ret = error_code.fail, error = { message = "当前没有等待提交授权码的登录流程，请重新发起" } }
     end
-    local written = flow.handle:write_stdin(code .. "\n")
-    flow.handle:close_stdin()
-    if not written then
-        return { ret = error_code.call_fail, error = { message = "授权通道已断开，请重新发起登录" } }
+    if not flow.code_submitted then
+        -- 严禁在此调用 close_stdin()：agy 读到换行符后会自行完成换取 token 并退出；
+        -- 提前关闭父级 stdin 会触发 kernel_exec 的 3 秒孤儿强杀保护，导致跨网换 token 被中途 SIGKILL。
+        local written = flow.handle:write_stdin(code .. "\n")
+        if not written then
+            return { ret = error_code.call_fail, error = { message = "授权通道已断开，请重新发起登录" } }
+        end
+        flow.code_submitted = true
     end
-    -- 等待后台完成探测（控制在网关 15s RPC 超时以内），同步返回最新授权视图。
+    -- 等待后台完成换票与模型探测（控制在网关 15s RPC 超时以内）；若仍在校验则返回 succ 由通知推送终态。
     wait_for_flow_done(flow, SUBMIT_CODE_WAIT_TICKS)
     local view = CliAuth.view_kernel(app, "agy")
-    if flow.done and flow.flow_state == "completed" and view.authorized then
+    if not flow.done then
+        return { ret = error_code.succ, status = view }
+    end
+    if flow.flow_state == "completed" and view.authorized then
         return { ret = error_code.succ, status = view }
     end
     return {

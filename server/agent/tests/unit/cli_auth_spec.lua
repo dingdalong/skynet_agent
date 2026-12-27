@@ -779,7 +779,7 @@ describe("agent.database clear_field_if 与 agent.cli_auth 授权及 Codex 锁�
             if agy_step == 1 then
                 agy_login_handle = env.make_fake_handle({
                     done = false,
-                    on_close_stdin = function(self)
+                    on_write_stdin = function(self)
                         self:finish(0, true)
                     end,
                 })
@@ -824,6 +824,7 @@ describe("agent.database clear_field_if 与 agent.cli_auth 授权及 Codex 锁�
         end)
         env.pump()
         assert.are.equal(error_code.succ, r4.ret)
+        assert.is_false(agy_login_handle.stdin_closed, "submit_code 不应提前关闭 stdin 触发 3 秒孤儿强杀")
         assert.is_true(r4.status.authorized)
         assert.are.equal("oauth", r4.status.auth_mode)
         responses[#responses + 1] = r4
@@ -1017,7 +1018,7 @@ describe("agent.database clear_field_if 与 agent.cli_auth 授权及 Codex 锁�
             if step == 1 then
                 local h = env.make_fake_handle({
                     done = false,
-                    on_close_stdin = function(self) self:finish(0, true) end,
+                    on_write_stdin = function(self) self:finish(0, true) end,
                 })
                 env.skynet.fork(function()
                     opts.on_stderr("Open https://accounts.google.com/o/oauth2/auth?client=1\n")
@@ -1182,7 +1183,7 @@ describe("agent.database clear_field_if 与 agent.cli_auth 授权及 Codex 锁�
                 if step_db == 1 then
                     local h = env.make_fake_handle({
                         done = false,
-                        on_close_stdin = function(self) self:finish(0, true) end,
+                        on_write_stdin = function(self) self:finish(0, true) end,
                     })
                     env.skynet.fork(function()
                         opts.on_stderr("Open https://accounts.google.com/o/oauth2/auth?client=1\n")
@@ -1316,5 +1317,63 @@ describe("agent.database clear_field_if 与 agent.cli_auth 授权及 Codex 锁�
         assert.is_truthy(refresh_res)
         assert.are.equal(error_code.succ, refresh_res.ret)
         assert.is_false(refresh_res.status.authorized)
+    end)
+
+    it("Agy submit_code 绝不关闭 stdin，且后台换票超过同步等待窗口时返回 succ 等待通知推送终态", function()
+        local app = env.make_app("u-agy-submit-slow")
+        local login_h = nil
+        local step = 0
+        env.set_open_stream(function(_cfg, opts)
+            step = step + 1
+            if step == 1 then
+                login_h = env.make_fake_handle({ done = false })
+                env.skynet.fork(function()
+                    opts.on_stderr("Open https://accounts.google.com/o/oauth2/auth?client=1\n")
+                end)
+                return login_h, nil
+            elseif step == 2 then
+                return env.make_fake_handle({ done = true, cli_exit_code = 0 }), nil
+            elseif step == 3 then
+                env.skynet.fork(function() opts.on_stdout("gemini-3.1-pro  Gemini 3.1 Pro\n") end)
+                return env.make_fake_handle({ done = true, cli_exit_code = 0 }), nil
+            else
+                env.skynet.fork(function() opts.on_stdout('{"gemini-5h":{"remainingPercent":99}}') end)
+                return env.make_fake_handle({ done = true, cli_exit_code = 0 }), nil
+            end
+        end)
+
+        local r_start, r_sub
+        env.skynet.fork(function()
+            r_start = env.CliAuth.start(app, { kernel_type = "agy", auth_mode = "oauth" })
+        end)
+        env.pump()
+        assert.are.equal(error_code.succ, r_start.ret)
+
+        env.skynet.fork(function()
+            r_sub = env.CliAuth.submit_code(app, {
+                kernel_type = "agy",
+                flow_id = r_start.flow_id,
+                code = "4/slow-code",
+            })
+        end)
+        env.pump()
+        assert.is_false(login_h.stdin_closed)
+        assert.are.equal("4/slow-code\n", login_h.stdin_written[1])
+
+        -- 同步等待 12s 超时但 agy 仍在换票 -> submit_code 返回 succ，绝不误报失败
+        env.fire_timers()
+        env.pump()
+        assert.is_truthy(r_sub)
+        assert.are.equal(error_code.succ, r_sub.ret)
+        assert.is_false(r_sub.status.authorized)
+
+        -- 稍后 agy 正常完成换票 -> 后台探测并推送 completed
+        login_h:finish(0, true)
+        env.pump()
+        assert.is_true(app.cli_auth_status.agy.authorized)
+        local last_ntf = app.published[#app.published]
+        assert.are.equal("AgentCliAuthUpdatedNtf", last_ntf.name)
+        assert.are.equal("completed", last_ntf.payload.flow_state)
+        assert.is_true(last_ntf.payload.status.authorized)
     end)
 end)
