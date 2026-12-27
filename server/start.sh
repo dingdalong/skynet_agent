@@ -100,6 +100,14 @@ run_clean_fds() {
     fi
 }
 
+# POSIX sh 中「VAR=val shell_func」会把变量泄漏到后续命令；用子 shell 隔离 BUILD_NETWORK=none。
+run_clean_fds_offline() {
+    (
+        export BUILD_NETWORK=none
+        run_clean_fds "$@"
+    )
+}
+
 kctl() {
     if [ -n "${KUBE_CONTEXT:-}" ]; then
         run_clean_fds kubectl --context "$KUBE_CONTEXT" "$@"
@@ -139,20 +147,20 @@ if [ "$skip_build" != "1" ]; then
     k8s_tools_image=$(run_clean_fds sh server/env/env-images.sh image k8s-tools)
     run_clean_fds sh deploy/docker-build.sh --load --provenance=false -f client/Dockerfile --target app-toolchain \
         -t skynet-client-app-toolchain:local .
-    BUILD_NETWORK=none run_clean_fds sh deploy/docker-build.sh --load \
+    run_clean_fds_offline sh deploy/docker-build.sh --load \
         --build-arg "PLATFORM_ENV_K8S_TOOLS_IMAGE=${k8s_tools_image}" \
         -f server/app_center/Dockerfile --target app-center \
         -t "${push_registry}/skynet-platform-app-center:local" .
-    BUILD_NETWORK=none run_clean_fds sh deploy/docker-build.sh --load \
+    run_clean_fds_offline sh deploy/docker-build.sh --load \
         --build-arg "PLATFORM_ENV_K8S_TOOLS_IMAGE=${k8s_tools_image}" \
         --build-arg "CLIENT_APP_TOOLCHAIN_IMAGE=skynet-client-app-toolchain:local" \
         -f server/app_builder/Dockerfile --target app-builder \
         -t "${push_registry}/skynet-platform-app-builder:local" .
-    BUILD_NETWORK=none run_clean_fds sh deploy/docker-build.sh --load \
+    run_clean_fds_offline sh deploy/docker-build.sh --load \
         --build-arg "PLATFORM_ENV_K8S_TOOLS_IMAGE=${k8s_tools_image}" \
         -f server/sandbox_manager/Dockerfile --target sandbox-manager \
         -t "${push_registry}/skynet-platform-sandbox-manager:local" .
-    BUILD_NETWORK=none run_clean_fds sh deploy/docker-build.sh --load \
+    run_clean_fds_offline sh deploy/docker-build.sh --load \
         -f server/gateway/Dockerfile --target gateway \
         -t "${push_registry}/skynet-platform-gateway:local" .
     run_clean_fds sh deploy/docker-build.sh --load -f client/Dockerfile --target web \

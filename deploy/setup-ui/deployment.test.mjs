@@ -773,4 +773,21 @@ test("真实 server/start.sh 双阶段父子管道协调：先准备清单再写
     assert.notEqual(timeoutRes.code, 0);
     assert.equal(timeoutRes.finalApplyCount, 0);
     assert.match(timeoutRes.stderr, /超时/);
+
+    // 5. POSIX sh 回归：run_clean_fds_offline 绝不把 BUILD_NETWORK=none 泄漏给后续 client/Dockerfile 构建
+    const startSrc = fs.readFileSync(path.join(REPO_ROOT, "server/start.sh"), "utf8");
+    assert.equal(
+        /BUILD_NETWORK=none[ \t]+run_clean_fds\b/.test(startSrc),
+        false,
+        "禁止在 POSIX sh 函数调用前直接写 BUILD_NETWORK=none（会污染后续命令环境）",
+    );
+    const leakCheck = execFileSync(
+        "sh",
+        [
+            "-ec",
+            'run_clean_fds() { "$@"; }; run_clean_fds_offline() { ( export BUILD_NETWORK=none; run_clean_fds "$@" ); }; run_clean_fds_offline sh -c \'printf "inner=%s " "$BUILD_NETWORK"\'; printf "outer=%s" "${BUILD_NETWORK:-unset}"',
+        ],
+        { encoding: "utf8" },
+    );
+    assert.equal(leakCheck, "inner=none outer=unset");
 });
