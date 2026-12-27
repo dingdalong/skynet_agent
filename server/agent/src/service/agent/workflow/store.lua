@@ -117,8 +117,15 @@ local function cas_update_doc(collection, user_id, doc_id, expected_revision, se
 
     local retry_code, retry_matched = database_once("update_fields", collection, filter, fields)
     if retry_code == error_code.succ then
-        local ok = retry_matched == 1
-        return ok, fields.revision, ok and "matched" or "conflict"
+        if retry_matched == 1 then
+            return true, fields.revision, "matched"
+        end
+        -- 首次写入曾超时：可能在首次回读后才延迟落盘导致补发返回 matched=0，再核实一次实际状态。
+        local retry_state = inspect_after_timeout()
+        if retry_state == "confirmed" then
+            return true, fields.revision, "confirmed_by_read"
+        end
+        return false, fields.revision, "conflict"
     end
     local after_state = inspect_after_timeout()
     if after_state == "confirmed" then
@@ -396,7 +403,10 @@ function Store.set_task_active_exec_if_absent(user_id, task_id, active_exec, ext
     local state = inspect_exec()
     if state == "confirmed" then return true elseif state == "conflict" then return false end
     local retry_code, retry_matched = database_once("update_fields", "workflow_tasks", filter, fields)
-    if retry_code == error_code.succ then return retry_matched == 1 end
+    if retry_code == error_code.succ then
+        if retry_matched == 1 then return true end
+        return inspect_exec() == "confirmed"
+    end
     local after_state = inspect_exec()
     if after_state == "confirmed" then return true elseif after_state == "conflict" then return false end
     error(Run.error("db_unconfirmed", "工作台执行锁写入未确认"), 0)

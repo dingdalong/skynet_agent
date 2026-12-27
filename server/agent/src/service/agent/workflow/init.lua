@@ -249,10 +249,20 @@ local function verify_task_pending_op_intent(task, expected_kind, args)
             string.format("任务已存在未完成的原操作（策略为「%s」），与本次请求不一致，请按原策略重试或刷新确认现场", op_label),
             true
     end
-    if op_action == "rollback" and req_tree ~= (op.expected_tree_id or "") then
-        return false, error_code.server_busy,
-            "任务已存在未完成的回滚操作，且本次工作区快照与原回滚授权不一致，请刷新确认现场后再按原操作恢复",
-            true
+    local finalize_target_only = false
+    if op_action == "rollback" then
+        local op_expected = type(op.expected_tree_id) == "string" and op.expected_tree_id or ""
+        local op_target = type(op.target_base_tree_id) == "string" and op.target_base_tree_id or ""
+        local matches_expected = op_expected ~= "" and req_tree == op_expected
+        local matches_target = op_target ~= "" and req_tree == op_target
+        if not matches_expected and not matches_target then
+            return false, error_code.server_busy,
+                "任务已存在未完成的回滚操作，且本次工作区快照与原回滚授权不一致，请刷新确认现场后再按原操作恢复",
+                true
+        end
+        if not matches_expected and matches_target then
+            finalize_target_only = true
+        end
     end
 
     if expected_kind == "split" then
@@ -279,7 +289,7 @@ local function verify_task_pending_op_intent(task, expected_kind, args)
         end
     end
 
-    return true
+    return true, nil, nil, nil, { finalize_target_only = finalize_target_only }
 end
 
 ---判定单条任务是否占用项目串行施工槽。
@@ -877,10 +887,11 @@ end
 ---@param proj table
 ---@param task table
 ---@param op table
+---@param opts { finalize_target_only?: boolean }?
 ---@return boolean ok
 ---@return string? err_code
 ---@return string? err_msg
-function Workflow:_execute_dual_tree_rollback(proj, task, op)
+function Workflow:_execute_dual_tree_rollback(proj, task, op, opts)
     local user_id = self.app.identity.user_id
     local base_cp = task.base_checkpoint_id
     if type(base_cp) ~= "string" or base_cp == "" then
@@ -905,6 +916,12 @@ function Workflow:_execute_dual_tree_rollback(proj, task, op)
     -- 分支 1：当前树已等于目标基准树（包含正常空改动或崩溃前已回滚落地）→ 目标已达成，幂等跳过重复回滚。
     if type(target_tree) == "string" and target_tree ~= "" and current_tree == target_tree then
         return true, nil, nil
+    end
+
+    -- 仅凭目标基准树收尾的重试（未匹配原授权 expected_tree_id）绝不允许重新授权执行 Git 回滚！
+    if type(opts) == "table" and opts.finalize_target_only == true then
+        return false, "target_not_reached",
+            "工作区尚未处于目标基准快照，禁止凭基准快照重新触发回滚，请刷新预览后按原操作重试"
     end
 
     -- 分支 2：当前树等于老板确认时的原树 → 正常执行带 expected_tree_id 的回滚。
@@ -933,7 +950,7 @@ function Workflow:_execute_dual_tree_rollback(proj, task, op)
 end
 
 ---@param task table
----@param opts { defer_dispatch?: boolean }?
+---@param opts { defer_dispatch?: boolean, finalize_target_only?: boolean }?
 ---@return boolean ok
 ---@return string? err_message
 function Workflow:execute_task_pending_op(task, opts)
@@ -950,9 +967,11 @@ function Workflow:execute_task_pending_op(task, opts)
     end
 
     if op.workspace_action == "rollback" and has_base_checkpoint(task) then
-        local rb_ok, rb_code, rb_err = self:_execute_dual_tree_rollback(proj, task, op)
+        local rb_ok, rb_code, rb_err = self:_execute_dual_tree_rollback(proj, task, op, opts)
         if not rb_ok then
-            if rb_code == "stale" then
+            if rb_code == "target_not_reached" then
+                return false, rb_err
+            elseif rb_code == "stale" then
                 WStore.clear_task_pending_op(user_id, task._id, op.op_id)
             else
                 WStore.clear_task_pending_op(user_id, task._id, op.op_id, {
@@ -2198,11 +2217,12 @@ function Workflow:split_task(args)
         return failure(error_code.server_busy, "任务独占沙盒尚未确认销毁，请先核查并销毁旧沙盒", true)
     end
     if type(task.pending_op) == "table" then
-        local intent_ok, intent_code, intent_err, intent_retry = verify_task_pending_op_intent(task, "split", args)
+        local intent_ok, intent_code, intent_err, intent_retry, intent_opts =
+            verify_task_pending_op_intent(task, "split", args)
         if not intent_ok then
             return failure(intent_code, intent_err, intent_retry)
         end
-        local ok_exec, err_msg = self:execute_task_pending_op(task)
+        local ok_exec, err_msg = self:execute_task_pending_op(task, intent_opts)
         if not ok_exec then
             return failure(error_code.fail, err_msg or "拆分任务恢复执行失败", true)
         end
@@ -2306,11 +2326,12 @@ function Workflow:drop_task(args)
         return failure(error_code.server_busy, "任务独占沙盒尚未确认销毁，请先核查并销毁旧沙盒", true)
     end
     if type(task.pending_op) == "table" then
-        local intent_ok, intent_code, intent_err, intent_retry = verify_task_pending_op_intent(task, "drop", args)
+        local intent_ok, intent_code, intent_err, intent_retry, intent_opts =
+            verify_task_pending_op_intent(task, "drop", args)
         if not intent_ok then
             return failure(intent_code, intent_err, intent_retry)
         end
-        local ok_exec, err_msg = self:execute_task_pending_op(task)
+        local ok_exec, err_msg = self:execute_task_pending_op(task, intent_opts)
         if not ok_exec then
             return failure(error_code.fail, err_msg or "作废任务恢复执行失败", true)
         end
