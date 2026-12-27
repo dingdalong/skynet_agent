@@ -1441,10 +1441,21 @@ function measureStageGeometry(
     }
 
     // Right pill elements (present on both wide and narrow!)
-    const rightSvgs = Array.from(rightPill.querySelectorAll("svg"));
-    if (rightSvgs[0]) {
-        const r = rightSvgs[0].getBoundingClientRect();
-        const cs = getComputedStyle(rightSvgs[0]);
+    const rightPillRect = rightPill.getBoundingClientRect();
+    const visibleRightSvgs = Array.from(
+        rightPill.querySelectorAll("svg"),
+    ).filter((svg) => {
+        const r = svg.getBoundingClientRect();
+        return (
+            r.width > 1 &&
+            r.height > 1 &&
+            r.left >= rightPillRect.left - 1 &&
+            r.right <= rightPillRect.right + 1
+        );
+    });
+    if (visibleRightSvgs[0]) {
+        const r = visibleRightSvgs[0].getBoundingClientRect();
+        const cs = getComputedStyle(visibleRightSvgs[0]);
         elements.push({
             id: "overview-icon",
             pillId: "topbar-right",
@@ -1459,6 +1470,25 @@ function measureStageGeometry(
             computedColor: cs.color,
         });
     }
+    const avatarEl = rightPill.querySelector<HTMLElement>(".astryx-avatar");
+    if (avatarEl) {
+        const r = avatarEl.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+            elements.push({
+                id: "user-avatar",
+                pillId: "topbar-right",
+                role: "avatar",
+                minContrast: null,
+                label: "用户头像",
+                x: round2(r.left),
+                y: round2(r.top),
+                w: round2(r.width),
+                h: round2(r.height),
+                fontSizePx: null,
+                computedColor: getComputedStyle(avatarEl).backgroundColor,
+            });
+        }
+    }
     const userText = findTextNodeRect(rightPill, "示例用户");
     if (userText) {
         elements.push({
@@ -1472,8 +1502,8 @@ function measureStageGeometry(
             computedColor: userText.color,
         });
     }
-    if (rightSvgs.length >= 2) {
-        const chevron = rightSvgs[rightSvgs.length - 1];
+    if (visibleRightSvgs.length >= 2) {
+        const chevron = visibleRightSvgs[visibleRightSvgs.length - 1];
         const r = chevron.getBoundingClientRect();
         const cs = getComputedStyle(chevron);
         elements.push({
@@ -1838,6 +1868,9 @@ async function runAutomatedSuite(
                                     marks: d0.marks,
                                 };
                             }
+                            // Allow LiquidUI's adaptive readability transition (0.35s delay + 0.5s cross-fade)
+                            // to fully settle before capturing steady-state full & backdrop frames.
+                            await waitMs(950);
                             await waitFrames(3);
                         }
                         const diag = mountedHandle

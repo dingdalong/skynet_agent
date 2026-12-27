@@ -140,12 +140,12 @@ final class WKCompareHost: NSObject, NSApplicationDelegate, WKScriptMessageHandl
             }
             let w = (dict["width"] as? NSNumber)?.doubleValue ?? Double(web.bounds.width)
             let h = (dict["height"] as? NSNumber)?.doubleValue ?? Double(web.bounds.height)
-            let scale = (dict["scale"] as? NSNumber)?.doubleValue ?? 2.0
 
             pendingSnaps += 1
             let cfg = WKSnapshotConfiguration()
             cfg.rect = CGRect(x: 0, y: 0, width: w, height: h)
-            cfg.snapshotWidth = NSNumber(value: w * scale)
+            // WKSnapshotConfiguration.snapshotWidth is specified in points (multiplied by backingScaleFactor=2 on Retina -> 2560x1600 / 860x1600 px)
+            cfg.snapshotWidth = NSNumber(value: w)
             let outPath = URL(fileURLWithPath: snapRoot).appendingPathComponent(relPath).path
 
             web.takeSnapshot(with: cfg) { img, err in

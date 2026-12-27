@@ -94,8 +94,17 @@ bash client/tooling/liquid-glass-calibration/shared/run-shared-verify.sh \
 # 全量运行（生成显式 sRGB 压力图 -> WKWebView -> 宿主机硬件 Chromium -> macOS 原生采集 -> 汇总报告）
 node client/tooling/liquid-glass-calibration/compare/run.mjs
 
+# 对已有采集目录单独重生成报告与 1:1 局部裁切图
+node client/tooling/liquid-glass-calibration/compare/report.ts client/test-artifacts/liquid-glass/compare/<run>
+
 # 启动仅回环监听的本机交互评审页（默认加载最新运行目录，也可指定目录）
 node client/tooling/liquid-glass-calibration/compare/run.mjs --preview
 ```
 
-所有输出写入已 gitignore 的独立目录 `client/test-artifacts/liquid-glass/compare/<run>/`。
+### 报告指标口径与门禁
+
+- **固定掩膜对比度（`compare/report.ts`）**：通过纯白底+纯黑字固定高对比掩膜图锁定字形/图标覆盖区（向内 1px 腐蚀排除抗锯齿边缘），再从同布局真实成图与 `visibility: hidden` 无前景底图分别提取实测前景与底板像素计算 WCAG 2.1 对比度；以 `min(P10, 最差局部窗口均值)` 判定门槛（文字 `4.5:1`、图标 `3.0:1`），禁止用全图均值掩盖局部失败，也不会在低对比糊底场景漏检。
+- **自动异常拦截（`compare/report.test.ts`，随 `make client-check` 自动执行）**：自动识别并拦截隐藏前景引起底板材质变化（`MAE > 3.5` 标为不可比）、几何偏差 `> 1px`、裸背景色域/裁切失配、CSS 回退冒充 WebGL、软件渲染冒充硬件计时、空白/损坏图像及样本缺失。
+- **性能分列口径**：首次真冷启与热缓存重挂载分列；热态 `topbar-motion` / `dock-motion` 3 轮×45 帧的 `rAF` 间隔、主线程脚本耗时、WebGL `drawArrays` 与 LiquidUI Worker 分项耗时及 `subscribeFrames` 呈现间隔严格分列，不与 `calibrator.ts` 批量绘制加同步 `readPixels` 耗时混算。
+
+所有输出写入已 gitignore 的独立目录 `client/test-artifacts/liquid-glass/compare/<run>/`（报告入口为 `<run>/web/report.html` 与 `<run>/report.json`）。
