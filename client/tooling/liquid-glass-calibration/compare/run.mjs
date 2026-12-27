@@ -1162,20 +1162,23 @@ async function runOpticsSweepMode(opts) {
     }
 
     // Write preview-manifest.json so `--preview` opens straight into Blind Selection across A / B / C / E
+    // (exclude e-identity control since formal A is already in the blind lineup)
     await fsp.writeFile(
         path.join(webDir, "preview-manifest.json"),
         JSON.stringify(
             {
                 runId: path.basename(outDir),
                 createdAt: new Date().toISOString(),
-                variants: variantRecords.map((v) => ({
-                    id: v.id,
-                    bundleSlug: v.bundleSlug,
-                    label: v.label,
-                    description: v.description,
-                    stage: v.stage,
-                    recommended: v.recommended,
-                })),
+                variants: variantRecords
+                    .filter((v) => v.id !== "e-identity")
+                    .map((v) => ({
+                        id: v.id,
+                        bundleSlug: v.bundleSlug,
+                        label: v.label,
+                        description: v.description,
+                        stage: v.stage,
+                        recommended: v.recommended,
+                    })),
             },
             null,
             2,
@@ -1199,8 +1202,10 @@ async function runOpticsSweepMode(opts) {
     const extraFlags = `${opts.withPerf ? "&withPerf=1" : ""}${opts.withFullAudit ? "&withFullAudit=1" : ""}`;
 
     try {
-        for (const vr of variantRecords) {
-            for (const engine of opts.sweepEngines) {
+        // Interleave engines/variants cleanly: run variant-by-variant per engine so A (e-identity)
+        // and experimental candidates share the same thermal/system window when --with-perf is set.
+        for (const engine of opts.sweepEngines) {
+            for (const vr of variantRecords) {
                 const outJson = path.join(
                     outDir,
                     `variant-${engine}-${vr.bundleSlug}.json`,

@@ -398,6 +398,22 @@ export const OPTICS_VARIANTS = {
             "保留抗闪烁积分与顶栏首像素高光，收紧内侧 1–2px 展宽减少 Dock 偏亮。",
         factors: ["2d-rim"],
     },
+    "e-core-3": {
+        id: "e-core-3",
+        stage: "combo",
+        label: "E1 稳健三合一（折射+透色+圆角）",
+        description:
+            "组合 2A 圆弧折射 + 2B 亮度色差分离透色 + 2D-1 圆角转向：零额外采样、代码更简、真实壁纸与压力图均零可读性退步。",
+        factors: ["2a-lens", "2b-luma", "2d-corner"],
+    },
+    "e-optics-4": {
+        id: "e-optics-4",
+        stage: "combo",
+        label: "E2 通透四合一（折射+透色+温和扩散+圆角）",
+        description:
+            "在 E1 基础上叠加 2C-3 温和 25 点清晰重分配：真实壁纸 0 退步且顶栏/Dock/压力图全区误差全面优于 LiquidUI Clear（密集文字压力图仅微增 2–3 项低对比，交盲测与评审权衡）。",
+        factors: ["2a-lens", "2b-luma", "2c-mild", "2d-corner"],
+    },
 };
 
 export function registerComboVariant(spec) {
