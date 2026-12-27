@@ -22,6 +22,113 @@ local function database(command, collection, ...)
     return result
 end
 
+---单次调用 `.database`，不盲目重试（供 CAS 与条件锁写入区分「明确版本冲突」与「首次写入回执丢失」）。
+local function database_once(command, collection, ...)
+    return rpc.call_timeout(ATTEMPT_TICKS, ".database", command, collection, ...)
+end
+
+local function deep_equal(a, b)
+    if a == b then return true end
+    if type(a) ~= "table" or type(b) ~= "table" then return false end
+    for k, v in pairs(a) do
+        if not deep_equal(v, b[k]) then return false end
+    end
+    for k in pairs(b) do
+        if a[k] == nil then return false end
+    end
+    return true
+end
+
+local function get_field_value(doc, path)
+    if not path:find(".", 1, true) then
+        return doc[path]
+    end
+    local cur = doc
+    for seg in path:gmatch("[^%.]+") do
+        if type(cur) ~= "table" then return nil end
+        cur = cur[seg]
+    end
+    return cur
+end
+
+local function doc_matches_fields(doc, expected_fields)
+    if type(doc) ~= "table" then return false end
+    for k, v in pairs(expected_fields) do
+        if not deep_equal(get_field_value(doc, k), v) then
+            return false
+        end
+    end
+    return true
+end
+
+---回执容错型 CAS 更新：
+---1) 正常首次响应直接区分成功与明确版本冲突（零额外读库开销）；
+---2) 首次 RPC 回执丢失/超时时，先回读文档核对 `revision == expected_revision + 1` 与全部目标字段（含执行上下文）：
+---   - 确认已按预期落盘 → 返回 `true, next_rev, "confirmed_by_read"`，绝不因盲目重发旧版本号误判冲突；
+---   - 确认仍处于 `expected_revision`（首次未落盘）→ 安全补发一次条件写；
+---   - 发现版本已被并发改写为其他状态 → 返回 `false, next_rev, "conflict"`。
+---@param collection string
+---@param user_id string
+---@param doc_id string
+---@param expected_revision number
+---@param set_fields table?
+---@return boolean ok
+---@return number next_revision
+---@return string reason
+local function cas_update_doc(collection, user_id, doc_id, expected_revision, set_fields)
+    local fields = table.copy(set_fields or {})
+    fields.revision = expected_revision + 1
+    fields.updated_at = fields.updated_at or now_ms()
+    local filter = {
+        _id = doc_id,
+        user_id = user_id,
+        revision = expected_revision,
+    }
+
+    local function inspect_after_timeout()
+        local current = database("find_one", collection, { _id = doc_id, user_id = user_id })
+        if type(current) ~= "table" then
+            return "conflict"
+        end
+        if current.revision == expected_revision then
+            return "not_applied"
+        end
+        if current.revision == expected_revision + 1 and doc_matches_fields(current, fields) then
+            if fields.pending_op == nil and current.pending_op ~= nil then
+                return "conflict"
+            end
+            return "confirmed"
+        end
+        return "conflict"
+    end
+
+    local code, matched = database_once("update_fields", collection, filter, fields)
+    if code == error_code.succ then
+        local ok = matched == 1
+        return ok, fields.revision, ok and "matched" or "conflict"
+    end
+
+    local state = inspect_after_timeout()
+    if state == "confirmed" then
+        return true, fields.revision, "confirmed_by_read"
+    elseif state == "conflict" then
+        return false, fields.revision, "conflict"
+    end
+
+    local retry_code, retry_matched = database_once("update_fields", collection, filter, fields)
+    if retry_code == error_code.succ then
+        local ok = retry_matched == 1
+        return ok, fields.revision, ok and "matched" or "conflict"
+    end
+    local after_state = inspect_after_timeout()
+    if after_state == "confirmed" then
+        return true, fields.revision, "confirmed_by_read"
+    elseif after_state == "conflict" then
+        return false, fields.revision, "conflict"
+    end
+    error(Run.error("db_unconfirmed", "工作台数据库条件更新未确认"), 0)
+end
+
 local function random_hex(bytes)
     local parts = {}
     local remaining = bytes
@@ -107,15 +214,7 @@ end
 
 function Store.update_project_cas(user_id, project_id, expected_revision, set_fields)
     assert(type(expected_revision) == "number", "缺少项目 revision")
-    local fields = table.copy(set_fields or {})
-    fields.revision = expected_revision + 1
-    fields.updated_at = fields.updated_at or now_ms()
-    local matched = database("update_fields", "workflow_projects", {
-        _id = project_id,
-        user_id = user_id,
-        revision = expected_revision,
-    }, fields)
-    return matched == 1, fields.revision
+    return cas_update_doc("workflow_projects", user_id, project_id, expected_revision, set_fields)
 end
 
 function Store.clear_project_pending_op(user_id, project_id, op_id, set_fields)
@@ -181,15 +280,7 @@ end
 
 function Store.update_milestone_cas(user_id, milestone_id, expected_revision, set_fields)
     assert(type(expected_revision) == "number", "缺少里程碑 revision")
-    local fields = table.copy(set_fields or {})
-    fields.revision = expected_revision + 1
-    fields.updated_at = fields.updated_at or now_ms()
-    local matched = database("update_fields", "workflow_milestones", {
-        _id = milestone_id,
-        user_id = user_id,
-        revision = expected_revision,
-    }, fields)
-    return matched == 1, fields.revision
+    return cas_update_doc("workflow_milestones", user_id, milestone_id, expected_revision, set_fields)
 end
 
 --------------------------------------------------------------------------------
@@ -242,15 +333,7 @@ end
 
 function Store.update_task_cas(user_id, task_id, expected_revision, set_fields)
     assert(type(expected_revision) == "number", "缺少任务 revision")
-    local fields = table.copy(set_fields or {})
-    fields.revision = expected_revision + 1
-    fields.updated_at = fields.updated_at or now_ms()
-    local matched = database("update_fields", "workflow_tasks", {
-        _id = task_id,
-        user_id = user_id,
-        revision = expected_revision,
-    }, fields)
-    return matched == 1, fields.revision
+    return cas_update_doc("workflow_tasks", user_id, task_id, expected_revision, set_fields)
 end
 
 function Store.update_task_fields(user_id, task_id, set_fields)
@@ -285,7 +368,7 @@ function Store.clear_task_pending_op(user_id, task_id, op_id, set_fields)
     return Store.clear_task_fields(user_id, task_id, { pending_op = "" }, set_fields, extra_filter)
 end
 
----在 `active_exec` 不存在时原子预写 `starting` 执行锁（与 `implement_dispatched` / `current_run_id` 同一次原子写）。
+---在 `active_exec` 不存在时原子预写 `starting` 执行锁（与 `implement_dispatched` / `current_run_id` 同一次原子写，支持回执丢失回读确认）。
 function Store.set_task_active_exec_if_absent(user_id, task_id, active_exec, extra_set)
     assert(type(active_exec) == "table" and type(active_exec.exec_id) == "string" and active_exec.exec_id ~= "",
         "task active_exec 缺少 exec_id")
@@ -293,12 +376,30 @@ function Store.set_task_active_exec_if_absent(user_id, task_id, active_exec, ext
     local fields = type(extra_set) == "table" and table.copy(extra_set) or {}
     fields.active_exec = active_exec
     fields.updated_at = fields.updated_at or now_ms()
-    local matched = database("update_fields", "workflow_tasks", {
+    local filter = {
         _id = task_id,
         user_id = user_id,
         active_exec = { ["$exists"] = false },
-    }, fields)
-    return matched == 1
+    }
+    local function inspect_exec()
+        local current = database("find_one", "workflow_tasks", { _id = task_id, user_id = user_id })
+        if type(current) ~= "table" then return "conflict" end
+        if current.active_exec == nil then return "not_applied" end
+        if type(current.active_exec) == "table" and current.active_exec.exec_id == active_exec.exec_id then
+            return "confirmed"
+        end
+        return "conflict"
+    end
+
+    local code, matched = database_once("update_fields", "workflow_tasks", filter, fields)
+    if code == error_code.succ then return matched == 1 end
+    local state = inspect_exec()
+    if state == "confirmed" then return true elseif state == "conflict" then return false end
+    local retry_code, retry_matched = database_once("update_fields", "workflow_tasks", filter, fields)
+    if retry_code == error_code.succ then return retry_matched == 1 end
+    local after_state = inspect_exec()
+    if after_state == "confirmed" then return true elseif after_state == "conflict" then return false end
+    error(Run.error("db_unconfirmed", "工作台执行锁写入未确认"), 0)
 end
 
 function Store.update_task_active_exec_if(user_id, task_id, exec_id, sub_fields)
@@ -385,15 +486,7 @@ end
 
 function Store.update_proposal_cas(user_id, proposal_id, expected_revision, set_fields)
     assert(type(expected_revision) == "number", "缺少提案 revision")
-    local fields = table.copy(set_fields or {})
-    fields.revision = expected_revision + 1
-    fields.updated_at = fields.updated_at or now_ms()
-    local matched = database("update_fields", "workflow_proposals", {
-        _id = proposal_id,
-        user_id = user_id,
-        revision = expected_revision,
-    }, fields)
-    return matched == 1, fields.revision
+    return cas_update_doc("workflow_proposals", user_id, proposal_id, expected_revision, set_fields)
 end
 
 function Store.clear_proposal_pending_op(user_id, proposal_id, op_id, set_fields)

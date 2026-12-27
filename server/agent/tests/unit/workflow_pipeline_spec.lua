@@ -636,6 +636,7 @@ local function create_harness(tmp_root, shared_collections)
         fake_endpoint_addr = fake_endpoint_addr,
         set_kernel_handler = function(fn) kernel_handler = fn end,
         set_db_hook = function(fn) db_hook = fn end,
+        db_dispatch = db_dispatch,
         set_release_confirm_result = function(v) release_confirm_result = v end,
         advance_ms = function(ms) now_ms = now_ms + ms end,
         pump = pump,
@@ -2219,5 +2220,438 @@ describe("任务 2.2：固定编排流水线、独占沙盒销毁屏障、暂停
         assert.are.equal("needs_human", recovered.status)
         assert.are.equal("review_max_rounds", recovered.blocked_reason)
         assert.are.equal(3, recovered.round)
+    end)
+
+    it("终审二轮回归 P0-1：作废与拆分 pending_op 原地重试严格核对策略、预期快照、提案来源与子任务内容", function()
+        local app = h.make_app("u-r2-p01", "alice")
+        local proj = app.workflow:create_project({
+            name = "重试意图核对",
+            confirm_before_implement = false,
+            role_bindings = { developer = { kernel_type = "codex", model_id = "gpt-5.4" } },
+        }).project
+        assert.are.equal(error_code.succ, app.workflow:approve_proposal_doc({ project_id = proj._id }).ret)
+
+        local tree_base = string.rep("1", 40)
+        local tree_dirty = string.rep("2", 40)
+        local tree_other = string.rep("3", 40)
+        h.git_mock.current_tree = tree_base
+
+        local rollback_count = 0
+        h.git_mock.rollback_handler = function(_project_root, _repo_dir, _cp_id, opts)
+            if opts.expected_tree_id ~= h.git_mock.current_tree then
+                return { ok = false, stale = true, error = "stale" }
+            end
+            rollback_count = rollback_count + 1
+            h.git_mock.current_tree = tree_base
+            return { ok = true }
+        end
+
+        -- 1. drop_task：rollback 写 pending_op 成功但回执/回读均超时 -> 改选 keep 或换快照必须拒绝且零回滚 -> 按原 rollback 重试才回滚
+        local tA = app.workflow:create_task({ project_id = proj._id, title = "作废意图校验", flow_mode = "fast_track" }).task
+        local pause_waiter = nil
+        h.set_kernel_handler(function(call)
+            assert.is_true(call.cb.on_instance_meta({ pod_name = "pod-r2-a", pod_uid = "uid-r2-a" }))
+            h.git_mock.current_tree = tree_dirty
+            pause_waiter = coroutine.running()
+            call.run:set_kernel_canceller(function()
+                if pause_waiter then
+                    local w = pause_waiter
+                    pause_waiter = nil
+                    require("skynet").wakeup(w)
+                end
+            end)
+            if not call.run.cancelled then require("skynet").wait(pause_waiter) end
+            return {
+                ok = false,
+                error = Run.error("llm_cancelled", "暂停"),
+                error_kind = "cancelled",
+                dispatched_to_remote = true,
+                termination_state = "confirmed_destroyed",
+            }
+        end)
+        assert.are.equal(error_code.succ, app.workflow:approve_task({ task_id = tA._id }).ret)
+        h.step_ready(100)
+        assert.are.equal(error_code.succ, h.run_co(function()
+            return app.workflow:pause_task({ task_id = tA._id })
+        end).ret)
+
+        -- 模拟首次 rollback 成功将 pending_op 写入 DB，但 RPC 回执与随后的回读全部超时，客户端收到失败
+        local committed_drop_op = false
+        h.set_db_hook(function(cmd, col, a1, a2, a3)
+            if col == "workflow_tasks" and cmd == "update_fields" and type(a2) == "table" and type(a2.pending_op) == "table" then
+                if not committed_drop_op then
+                    committed_drop_op = true
+                    h.db_dispatch(cmd, col, a1, a2, a3)
+                end
+                return error_code.call_fail, nil
+            end
+            if committed_drop_op and col == "workflow_tasks" and cmd == "find_one" then
+                return error_code.call_fail, nil
+            end
+        end)
+        local ok_first_drop = pcall(app.workflow.drop_task, app.workflow, {
+            task_id = tA._id,
+            workspace_action = "rollback",
+            expected_tree_id = tree_dirty,
+        })
+        assert.is_false(ok_first_drop)
+        h.set_db_hook(nil)
+        assert.are.equal(0, rollback_count)
+        assert.are.equal("rollback", h.WStore.get_task("u-r2-p01", tA._id).pending_op.workspace_action)
+
+        -- 用户重新打开确认框改选 keep：必须拒绝，绝不能执行旧回滚！
+        local keep_res = app.workflow:drop_task({
+            task_id = tA._id,
+            workspace_action = "keep",
+        })
+        assert.are.equal(error_code.server_busy, keep_res.ret)
+        assert.are.equal(0, rollback_count)
+        assert.are.equal(tree_dirty, h.git_mock.current_tree)
+        assert.are.equal("paused", h.WStore.get_task("u-r2-p01", tA._id).status)
+
+        -- 换一个不同的 expected_tree_id 同样必须拒绝！
+        local bad_tree_res = app.workflow:drop_task({
+            task_id = tA._id,
+            workspace_action = "rollback",
+            expected_tree_id = tree_other,
+        })
+        assert.are.equal(error_code.server_busy, bad_tree_res.ret)
+        assert.are.equal(0, rollback_count)
+
+        -- 按原 rollback + 原 expected_tree_id 重试：幂等恢复成功
+        local exact_drop = app.workflow:drop_task({
+            task_id = tA._id,
+            workspace_action = "rollback",
+            expected_tree_id = tree_dirty,
+        })
+        assert.are.equal(error_code.succ, exact_drop.ret)
+        assert.are.equal(1, rollback_count)
+        assert.are.equal(tree_base, h.git_mock.current_tree)
+        assert.are.equal("dropped", exact_drop.task.status)
+
+        -- 2. split_task：旧拆分内容写 pending_op 后超时 -> 改选 keep / 改子任务内容 / 换入口均拒绝 -> 原内容重试成功
+        local tB = app.workflow:create_task({ project_id = proj._id, title = "拆分意图校验", flow_mode = "fast_track" }).task
+        h.git_mock.current_tree = tree_base
+        assert.are.equal(error_code.succ, app.workflow:approve_task({ task_id = tB._id }).ret)
+        h.step_ready(100)
+        assert.are.equal(error_code.succ, h.run_co(function()
+            return app.workflow:pause_task({ task_id = tB._id })
+        end).ret)
+
+        local tb_paused = h.WStore.get_task("u-r2-p01", tB._id)
+        local prop_split = app.workflow:create_proposal({
+            project_id = proj._id,
+            source_task_id = tB._id,
+            target_task_revision = tb_paused.revision,
+            kind = "split_task",
+            rationale = "按模块拆分",
+            payload = { sub_tasks = { { title = "旧子任务1" }, { title = "旧子任务2" } } },
+        }).proposal
+
+        local committed_split_op = false
+        h.set_db_hook(function(cmd, col, a1, a2, a3)
+            if col == "workflow_tasks" and cmd == "update_fields" and type(a2) == "table" and type(a2.pending_op) == "table" then
+                if not committed_split_op then
+                    committed_split_op = true
+                    h.db_dispatch(cmd, col, a1, a2, a3)
+                end
+                return error_code.call_fail, nil
+            end
+            if committed_split_op and col == "workflow_tasks" and cmd == "find_one" then
+                return error_code.call_fail, nil
+            end
+        end)
+        local ok_first_split = pcall(app.workflow.approve_proposal, app.workflow, {
+            proposal_id = prop_split._id,
+            workspace_action = "rollback",
+            expected_tree_id = tree_dirty,
+        })
+        assert.is_false(ok_first_split)
+        h.set_db_hook(nil)
+        assert.are.equal(1, rollback_count)
+
+        -- 改选 keep 拒绝
+        assert.are.equal(error_code.server_busy, app.workflow:approve_proposal({
+            proposal_id = prop_split._id,
+            workspace_action = "keep",
+        }).ret)
+        -- 改为手工拆分（缺少原 source_proposal_id）拒绝
+        assert.are.equal(error_code.server_busy, app.workflow:split_task({
+            task_id = tB._id,
+            workspace_action = "rollback",
+            expected_tree_id = tree_dirty,
+            sub_tasks = { { title = "旧子任务1" }, { title = "旧子任务2" } },
+        }).ret)
+        -- 改用新子任务内容（即便传入相同 source_proposal_id 与 rollback）拒绝
+        assert.are.equal(error_code.server_busy, app.workflow:split_task({
+            task_id = tB._id,
+            source_proposal_id = prop_split._id,
+            workspace_action = "rollback",
+            expected_tree_id = tree_dirty,
+            sub_tasks = { { title = "新子任务1" }, { title = "新子任务2" } },
+        }).ret)
+        assert.are.equal(1, rollback_count)
+
+        -- 按原提案 + 原 rollback + 原快照重试：恢复成功并生成原确定性子任务
+        local exact_split = app.workflow:approve_proposal({
+            proposal_id = prop_split._id,
+            workspace_action = "rollback",
+            expected_tree_id = tree_dirty,
+        })
+        assert.are.equal(error_code.succ, exact_split.ret)
+        assert.are.equal(2, rollback_count)
+        assert.are.equal("split", exact_split.task.status)
+        assert.are.equal("approved", exact_split.proposal.status)
+        assert.are.equal(2, #(exact_split.sub_task_ids or {}))
+        assert.are.equal("旧子任务1", h.WStore.get_task("u-r2-p01", exact_split.sub_task_ids[1]).title)
+        assert.are.equal("旧子任务2", h.WStore.get_task("u-r2-p01", exact_split.sub_task_ids[2]).title)
+    end)
+
+    it("终审二轮回归 P1-1：编辑未开工暂停任务（手工与提案）保持 paused 不抢占施工槽，避免同项目双任务互锁", function()
+        local app = h.make_app("u-r2-p11", "bob")
+        local proj = app.workflow:create_project({
+            name = "防互锁项目",
+            confirm_before_implement = true,
+            role_bindings = {
+                drafter = { kernel_type = "agy", model_id = "gemini-neon" },
+                reviewer = { kernel_type = "codex", model_id = "gpt-5.4" },
+                final_reviewer = { kernel_type = "codex", model_id = "gpt-5.4" },
+                developer = { kernel_type = "codex", model_id = "gpt-5.4" },
+            },
+        }).project
+        assert.are.equal(error_code.succ, app.workflow:approve_proposal_doc({ project_id = proj._id }).ret)
+
+        local tB = app.workflow:create_task({ project_id = proj._id, title = "任务B", flow_mode = "standard" }).task
+        local tA = app.workflow:create_task({ project_id = proj._id, title = "任务A", flow_mode = "fast_track" }).task
+
+        h.set_kernel_handler(function(call)
+            if call.req.mode == "workspace_write" then
+                assert.is_true(call.cb.on_instance_meta({ pod_name = "pod-r2-p11", pod_uid = "uid-r2-p11" }))
+                return {
+                    ok = true,
+                    text = "coded",
+                    dispatched_to_remote = true,
+                    termination_state =
+                    "confirmed_destroyed"
+                }
+            end
+            if call.req.output_schema then
+                return {
+                    ok = true,
+                    text = "{}",
+                    structured_result = { verdict = "approve", summary = "ok", blocking_issues = {}, suggestions = {} },
+                    dispatched_to_remote = true,
+                    termination_state = "confirmed_exited",
+                }
+            end
+            return { ok = true, text = "初版方案", dispatched_to_remote = true, termination_state = "confirmed_exited" }
+        end)
+
+        -- 1. B 跑到 pending_start（未开工、无 base_checkpoint_id），A 排队；暂停 B 后 A 自动推到 pending_start
+        assert.are.equal(error_code.succ, app.workflow:approve_task({ task_id = tB._id }).ret)
+        assert.are.equal(error_code.succ, app.workflow:approve_task({ task_id = tA._id }).ret)
+        h.pump(200)
+        assert.are.equal("pending_start", h.WStore.get_task("u-r2-p11", tB._id).status)
+
+        assert.are.equal(error_code.succ, app.workflow:pause_task({ task_id = tB._id }).ret)
+        h.pump(200)
+        assert.are.equal("paused", h.WStore.get_task("u-r2-p11", tB._id).status)
+        assert.are.equal("pending_start", h.WStore.get_task("u-r2-p11", tA._id).status)
+
+        -- 2. 手工编辑未开工暂停的 B 的方案：保持 paused 不抢占施工槽，方案升版并回退至 review_loop
+        local upd_b = app.workflow:update_task({ task_id = tB._id, plan_content = "# 修订后的方案 v2" })
+        assert.are.equal(error_code.succ, upd_b.ret)
+        assert.are.equal("paused", upd_b.task.status)
+        assert.are.equal("review_loop", upd_b.task.stage)
+        assert.are.equal(2, upd_b.task.plan_version)
+
+        -- 3. 审批 update_task 提案修改 B 的需求：同样保持 paused 不抢占施工槽，回退至 draft_plan v3
+        local prop_upd = app.workflow:create_proposal({
+            project_id = proj._id,
+            source_task_id = tB._id,
+            target_task_revision = upd_b.task.revision,
+            kind = "update_task",
+            rationale = "同步补充需求",
+            payload = { description = "新需求说明 v3" },
+        }).proposal
+        assert.are.equal(error_code.succ, app.workflow:approve_proposal({ proposal_id = prop_upd._id }).ret)
+        local b_after_prop = h.WStore.get_task("u-r2-p11", tB._id)
+        assert.are.equal("paused", b_after_prop.status)
+        assert.are.equal("draft_plan", b_after_prop.stage)
+        assert.are.equal(3, b_after_prop.plan_version)
+
+        -- 4. A 确认开工与验收完全不被 B 互锁阻断！
+        assert.are.equal(error_code.succ, app.workflow:confirm_start_implement({ task_id = tA._id }).ret)
+        h.pump(200)
+        assert.are.equal("awaiting_acceptance", h.WStore.get_task("u-r2-p11", tA._id).status)
+        assert.are.equal(error_code.succ, app.workflow:accept_task({ task_id = tA._id }).ret)
+        assert.are.equal("done", h.WStore.get_task("u-r2-p11", tA._id).status)
+
+        -- 5. A 释放施工槽后，恢复 B 正常重跑新方案流程直至 pending_start
+        assert.are.equal(error_code.succ, app.workflow:resume_task({ task_id = tB._id }).ret)
+        h.pump(200)
+        local b_resumed = h.WStore.get_task("u-r2-p11", tB._id)
+        assert.are.equal("pending_start", b_resumed.status)
+        assert.are.equal(3, b_resumed.plan_version)
+    end)
+
+    it("终审二轮回归 P1-2：开机恢复期间 pending_op 暂缓自动拉单，新启动任务绝不被恢复扫描误判为崩溃遗留", function()
+        local app = h.make_app("u-r2-p12", "carol")
+        local proj = app.workflow:create_project({
+            name = "恢复时序护栏",
+            confirm_before_implement = false,
+            role_bindings = { developer = { kernel_type = "codex", model_id = "gpt-5.4" } },
+        }).project
+        assert.are.equal(error_code.succ, app.workflow:approve_proposal_doc({ project_id = proj._id }).ret)
+
+        local tOld = app.workflow:create_task({ project_id = proj._id, title = "待恢复作废任务", flow_mode = "fast_track" })
+            .task
+        local tNew = app.workflow:create_task({ project_id = proj._id, title = "紧随其后的新任务", flow_mode = "fast_track" })
+            .task
+
+        -- 构造重启前现场：tOld 带未完成的 drop pending_op，tNew 处于 queued
+        h.WStore.update_task_fields("u-r2-p12", tOld._id, {
+            status = "paused",
+            pending_op = {
+                op_id = "op-boot-drop-1",
+                kind = "drop",
+                workspace_action = "keep",
+            },
+        })
+        h.WStore.update_task_fields("u-r2-p12", tNew._id, {
+            status = "queued",
+        })
+
+        local write_waiter = nil
+        local write_dispatched = 0
+        h.set_kernel_handler(function(call)
+            write_dispatched = write_dispatched + 1
+            assert.is_true(call.cb.on_instance_meta({ pod_name = "pod-new-boot", pod_uid = "uid-new-boot" }))
+            write_waiter = coroutine.running()
+            require("skynet").wait(write_waiter)
+            return { ok = true, text = "新任务正常完成", dispatched_to_remote = true, termination_state = "confirmed_destroyed" }
+        end)
+
+        -- 模拟重启后的新 app 实例执行 ensure_recovered；在步骤 2 扫描前主动推进就绪队列，验证即使发生协程交错也不会把新任务误判为崩溃遗留！
+        local app2 = h.make_app("u-r2-p12", "carol")
+        local stepped_before_scan = false
+        h.set_db_hook(function(cmd, col, filter)
+            if not stepped_before_scan and cmd == "find" and col == "workflow_tasks"
+                and type(filter) == "table" and type(filter.active_exec) == "table" then
+                stepped_before_scan = true
+                h.step_ready(50)
+            end
+        end)
+        app2.workflow:ensure_recovered()
+        h.set_db_hook(nil)
+        h.step_ready(100)
+
+        -- tOld 已恢复为 dropped，tNew 已在恢复扫描完成后才被拉起且保持正常 running（绝非 remote_stop_unconfirmed！）
+        assert.is_true(stepped_before_scan)
+        assert.are.equal("dropped", h.WStore.get_task("u-r2-p12", tOld._id).status)
+        assert.are.equal(1, write_dispatched)
+        assert.is_not_nil(write_waiter)
+        local live_new = h.WStore.get_task("u-r2-p12", tNew._id)
+        assert.are.equal("running", live_new.status)
+        assert.are.equal("", live_new.blocked_reason)
+        assert.are.equal("running", live_new.active_exec.state)
+        assert.is_true(app2.workflow.running_tasks[tNew._id])
+        -- 二层防线：即便再次针对当前进程已持有的活跃任务触发 _recover_task_state，也必须直接跳过！
+        app2.workflow:_recover_task_state(live_new)
+        assert.are.equal("running", h.WStore.get_task("u-r2-p12", tNew._id).status)
+
+        -- 放行编码完成后，新任务正常进入 awaiting_acceptance
+        require("skynet").wakeup(write_waiter)
+        h.pump(100)
+        local done_new = h.WStore.get_task("u-r2-p12", tNew._id)
+        assert.are.equal("awaiting_acceptance", done_new.status)
+        assert.is_nil(done_new.active_exec)
+    end)
+
+    it("终审二轮回归 P1-3：CAS 首次写入成功但回执丢失时回读确认继续推进不卡死，且明确冲突与已派发编码严禁误放行", function()
+        local app = h.make_app("u-r2-p13", "dave")
+        local proj = app.workflow:create_project({
+            name = "CAS回执容错",
+            confirm_before_implement = false,
+            role_bindings = { developer = { kernel_type = "codex", model_id = "gpt-5.4" } },
+        }).project
+        assert.are.equal(error_code.succ, app.workflow:approve_proposal_doc({ project_id = proj._id }).ret)
+
+        -- 1. 首次 CAS 写入成功落盘（stage=implement, status=running）但 RPC 回执超时：回读确认后必须继续启动编码协程，绝不永久停在 running！
+        local t1 = app.workflow:create_task({ project_id = proj._id, title = "回执丢失续推", flow_mode = "fast_track" }).task
+        local write_count = 0
+        h.set_kernel_handler(function(call)
+            write_count = write_count + 1
+            assert.is_true(call.cb.on_instance_meta({ pod_name = "pod-cas-1", pod_uid = "uid-cas-1" }))
+            return { ok = true, text = "编码落地", dispatched_to_remote = true, termination_state = "confirmed_destroyed" }
+        end)
+
+        local lost_once = false
+        h.set_db_hook(function(cmd, col, a1, a2, a3)
+            if not lost_once and col == "workflow_tasks" and cmd == "update_fields"
+                and type(a2) == "table" and a2.stage == "implement" and a2.status == "running" then
+                lost_once = true
+                -- 真实提交到内存库，但模拟回执超时丢失！
+                h.db_dispatch(cmd, col, a1, a2, a3)
+                return error_code.call_fail, nil
+            end
+        end)
+
+        assert.are.equal(error_code.succ, app.workflow:approve_task({ task_id = t1._id }).ret)
+        h.pump(200)
+        h.set_db_hook(nil)
+
+        assert.is_true(lost_once)
+        assert.are.equal(1, write_count)
+        local t1_done = h.WStore.get_task("u-r2-p13", t1._id)
+        assert.are.equal("awaiting_acceptance", t1_done.status)
+
+        -- 2. 回执丢失期间被并发改写为其他状态（如 paused）：回读必须明确识别为 conflict，绝不误确认！
+        local t2 = app.workflow:create_task({ project_id = proj._id, title = "并发冲突拒绝", flow_mode = "fast_track" }).task
+        local t2_rev = t2.revision
+        h.set_db_hook(function(cmd, col, a1, a2, a3)
+            if col == "workflow_tasks" and cmd == "update_fields" and a1 and a1._id == t2._id then
+                -- 模拟另一请求先提交了 paused 且递增了 revision
+                h.db_dispatch("update_fields", "workflow_tasks", { _id = t2._id, user_id = "u-r2-p13" }, {
+                    status = "paused",
+                    revision = t2_rev + 1,
+                })
+                return error_code.call_fail, nil
+            end
+        end)
+        local ok_conflict, _, conflict_reason = h.WStore.update_task_cas("u-r2-p13", t2._id, t2_rev, {
+            stage = "implement",
+            status = "running",
+            implement_dispatched = false,
+            current_run_id = "",
+        })
+        h.set_db_hook(nil)
+        assert.is_false(ok_conflict)
+        assert.are.equal("conflict", conflict_reason)
+
+        -- 3. 已派发编码的任务（implement_dispatched=true）在回执丢失时严禁误确认为新开工！
+        local t3 = app.workflow:create_task({ project_id = proj._id, title = "已派发禁重跑", flow_mode = "fast_track" }).task
+        local t3_rev = t3.revision
+        h.set_db_hook(function(cmd, col, a1)
+            if col == "workflow_tasks" and cmd == "update_fields" and a1 and a1._id == t3._id then
+                h.db_dispatch("update_fields", "workflow_tasks", { _id = t3._id, user_id = "u-r2-p13" }, {
+                    stage = "implement",
+                    status = "running",
+                    implement_dispatched = true,
+                    current_run_id = "wrun-already-dispatched",
+                    revision = t3_rev + 1,
+                })
+                return error_code.call_fail, nil
+            end
+        end)
+        local ok_dispatched, _, disp_reason = h.WStore.update_task_cas("u-r2-p13", t3._id, t3_rev, {
+            stage = "implement",
+            status = "running",
+            implement_dispatched = false,
+            current_run_id = "",
+        })
+        h.set_db_hook(nil)
+        assert.is_false(ok_dispatched)
+        assert.are.equal("conflict", disp_reason)
     end)
 end)

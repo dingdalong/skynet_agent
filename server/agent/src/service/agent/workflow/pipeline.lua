@@ -328,6 +328,7 @@ function Pipeline.enter_implement_or_pending_start(wf, _proj, task)
         stage = "implement",
         status = "running",
         blocked_reason = "",
+        implement_dispatched = false,
         current_run_id = "",
         step_auto_resume_count = 0,
     })

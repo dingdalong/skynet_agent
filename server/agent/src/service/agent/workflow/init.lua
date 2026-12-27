@@ -788,6 +788,7 @@ function Workflow:try_dispatch_next(project_id)
         round = 1,
         status = "running",
         blocked_reason = "",
+        current_run_id = "",
         step_auto_resume_count = 0,
     })
     if not ok_cas then return end
@@ -932,9 +933,10 @@ function Workflow:_execute_dual_tree_rollback(proj, task, op)
 end
 
 ---@param task table
+---@param opts { defer_dispatch?: boolean }?
 ---@return boolean ok
 ---@return string? err_message
-function Workflow:execute_task_pending_op(task)
+function Workflow:execute_task_pending_op(task, opts)
     local op = type(task) == "table" and task.pending_op or nil
     if type(op) ~= "table" then return true, nil end
     local user_id, username = self:_identity()
@@ -1026,7 +1028,9 @@ function Workflow:execute_task_pending_op(task)
     for _, sid in ipairs(split_ids) do
         self:publish_task(sid)
     end
-    self:try_dispatch_next(task.project_id)
+    if not (type(opts) == "table" and opts.defer_dispatch == true) then
+        self:try_dispatch_next(task.project_id)
+    end
     return true, nil
 end
 
@@ -2585,6 +2589,10 @@ end
 ---恢复单个存在崩溃遗留 `active_exec` 或 `running`/`cooling_down` 的任务。
 ---@param task table
 function Workflow:_recover_task_state(task)
+    -- 跳过当前进程已持有活跃运行协程或执行实例的任务，绝不把本进程刚拉起的任务误判为崩溃遗留！
+    if self.running_tasks[task._id] or self.active_runs[task._id] then
+        return
+    end
     local user_id = self.app.identity.user_id
     local proj = WStore.get_project(user_id, task.project_id)
     if not proj or proj.status ~= "active" or type(proj.pending_op) == "table" then
@@ -2705,13 +2713,16 @@ function Workflow:ensure_recovered()
         return true
     end
     local user_id = self.app.identity.user_id
+    local queued_projects = {}
 
-    -- 1. 先恢复三类单一权威 `pending_op`
+    -- 1. 先恢复三类单一权威 `pending_op`（恢复期间暂缓自动拉单，避免新任务写入 active_exec 被后续恢复扫描误判为崩溃遗留）
     for _, task in ipairs(WStore.find_tasks_with_pending_op(user_id)) do
-        local ok_call, ok_exec, err = pcall(self.execute_task_pending_op, self, task)
+        local ok_call, ok_exec, err = pcall(self.execute_task_pending_op, self, task, { defer_dispatch = true })
         if not ok_call or not ok_exec then
             log.failure("agent.workflow", "recover_task_pending_op task=" .. tostring(task._id),
                 ok_call and err or ok_exec)
+        elseif type(task.project_id) == "string" and task.project_id ~= "" then
+            queued_projects[task.project_id] = true
         end
     end
     for _, prop in ipairs(WStore.find_proposals_with_pending_op(user_id)) do
@@ -2729,20 +2740,21 @@ function Workflow:ensure_recovered()
         end
     end
 
-    -- 2. 再处理崩溃遗留 `active_exec` 以及 `running`/`cooling_down` 任务
+    -- 2. 再处理崩溃遗留 `active_exec` 以及 `running`/`cooling_down` 任务（自动跳过本进程已持有的活跃任务）
     local seen_tasks = {}
     for _, task in ipairs(WStore.find_tasks_with_active_exec(user_id)) do
         seen_tasks[task._id] = true
-        local ok_r, err_r = pcall(self._recover_task_state, self, task)
-        if not ok_r then
-            log.failure("agent.workflow", "recover_active_exec task=" .. tostring(task._id), err_r)
+        if not self.running_tasks[task._id] and not self.active_runs[task._id] then
+            local ok_r, err_r = pcall(self._recover_task_state, self, task)
+            if not ok_r then
+                log.failure("agent.workflow", "recover_active_exec task=" .. tostring(task._id), err_r)
+            end
         end
     end
-    local queued_projects = {}
     for _, task in ipairs(WStore.find_tasks_by_statuses(user_id, { "running", "cooling_down", "queued" })) do
         if task.status == "queued" then
             queued_projects[task.project_id] = true
-        elseif not seen_tasks[task._id] then
+        elseif not seen_tasks[task._id] and not self.running_tasks[task._id] and not self.active_runs[task._id] then
             seen_tasks[task._id] = true
             local ok_r, err_r = pcall(self._recover_task_state, self, task)
             if not ok_r then
@@ -2751,7 +2763,7 @@ function Workflow:ensure_recovered()
         end
     end
 
-    -- 3. 标记已恢复，再为仅剩 `queued` 且未被占用的项目统一拉起下一条
+    -- 3. 标记已恢复，再统一为存在排队任务或刚释放施工槽的项目拉起下一条
     self.recovered = true
     for project_id in pairs(queued_projects) do
         local ok_d, err_d = pcall(self.try_dispatch_next, self, project_id)
