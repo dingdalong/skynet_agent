@@ -1,0 +1,476 @@
+syntax = "proto3";
+
+package skynet.agent.v1;
+
+import "common.proto";
+import "agent/types.proto";
+
+message WorkflowRoleBinding {
+  // "planner" | "drafter" | "reviewer" | "final_reviewer" | "developer"
+  string role = 1;
+  // "native" | "agy" | "codex"
+  string kernel_type = 2;
+  string model_id = 3;
+  string reasoning_effort = 4;
+  bool fast_mode = 5;
+}
+
+message WorkflowActiveExec {
+  string exec_id = 1;
+  // "starting" | "running" | "unconfirmed"
+  string state = 2;
+  string template_name = 3;
+  string lease_key = 4;
+  string pod_name = 5;
+  string pod_uid = 6;
+  uint64 started_at = 7;
+}
+
+message WorkflowStageSession {
+  string stage = 1;
+  string session_id = 2;
+}
+
+message WorkflowChangeNote {
+  string note = 1;
+  uint64 created_at = 2;
+  string source = 3;
+}
+
+message WorkflowSubTaskInput {
+  string title = 1;
+  string description = 2;
+  string acceptance_criteria = 3;
+  // "standard" | "fast_track"
+  string flow_mode = 4;
+  string milestone_id = 5;
+  uint32 order = 6;
+}
+
+message WorkflowProject {
+  string id = 1;
+  // "proposal" | "active" | "archived"
+  string status = 2;
+  string name = 3;
+  string proposal_doc = 4;
+  string cloud_project_id = 5;
+  repeated WorkflowRoleBinding role_bindings = 6;
+  bool confirm_before_implement = 7;
+  string planner_session_id = 8;
+  uint32 revision = 9;
+  uint64 updated_at = 10;
+}
+
+message WorkflowMilestone {
+  string id = 1;
+  string project_id = 2;
+  string title = 3;
+  string goal = 4;
+  uint32 order = 5;
+  // "draft" | "active" | "completed" | "dropped"
+  string status = 6;
+  string source_proposal_id = 7;
+  uint32 revision = 8;
+  uint64 updated_at = 9;
+}
+
+message WorkflowTask {
+  string id = 1;
+  string project_id = 2;
+  string milestone_id = 3;
+  string title = 4;
+  string description = 5;
+  string acceptance_criteria = 6;
+  // "standard" | "fast_track"
+  string flow_mode = 7;
+  uint32 order = 8;
+  // "pending_approval" | "draft_plan" | "review_loop" | "self_review" |
+  // "final_review" | "pending_start" | "implement" | "awaiting_acceptance"
+  string stage = 9;
+  uint32 round = 10;
+  // "draft" | "pending_approval" | "queued" | "running" | "cooling_down" |
+  // "pending_start" | "needs_human" | "awaiting_acceptance" | "paused" |
+  // "done" | "split" | "dropped"
+  string status = 11;
+  string blocked_reason = 12;
+  string plan_content = 13;
+  uint32 plan_version = 14;
+  string review_summary = 15;
+  string base_checkpoint_id = 16;
+  string current_run_id = 17;
+  bool implement_dispatched = 18;
+  WorkflowActiveExec active_exec = 19;
+  uint32 step_auto_resume_count = 20;
+  repeated WorkflowChangeNote change_notes = 21;
+  string parent_task_id = 22;
+  repeated string split_into_task_ids = 23;
+  repeated WorkflowStageSession stage_sessions = 24;
+  uint64 cooldown_until = 25;
+  string source_proposal_id = 26;
+  uint32 revision = 27;
+  uint64 updated_at = 28;
+}
+
+message WorkflowProposal {
+  string id = 1;
+  string project_id = 2;
+  string source_session_id = 3;
+  string source_task_id = 4;
+  uint32 target_task_revision = 5;
+  // "update_proposal" | "add_milestone" | "add_task" | "split_task" |
+  // "update_task"
+  string kind = 6;
+  string rationale = 7;
+  string payload_json = 8;
+  // "pending" | "approved" | "rejected"
+  string status = 9;
+  uint32 revision = 10;
+  uint64 created_at = 11;
+  uint64 updated_at = 12;
+}
+
+message WorkflowRun {
+  string id = 1;
+  string project_id = 2;
+  string task_id = 3;
+  string stage = 4;
+  uint32 round = 5;
+  uint32 plan_version = 6;
+  string role = 7;
+  string kernel_type = 8;
+  string model_id = 9;
+  string session_id = 10;
+  string agent_run_id = 11;
+  // "running" | "completed" | "failed" | "cancelled" | "rate_limited" |
+  // "shutdown_interrupted" | "crash_interrupted"
+  string status = 12;
+  string verdict = 13;
+  string summary = 14;
+  repeated string blocking_issues = 15;
+  bool result_committed = 16;
+  string checkpoint_id = 17;
+  uint32 revision = 18;
+  uint64 started_at = 19;
+  uint64 finished_at = 20;
+}
+
+message AgentWorkflowProjectListReq {}
+
+message AgentWorkflowProjectListRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  repeated WorkflowProject projects = 3;
+}
+
+message AgentWorkflowProjectDetailReq {
+  string project_id = 1;
+}
+
+message AgentWorkflowProjectDetailRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowProject project = 3;
+  repeated WorkflowMilestone milestones = 4;
+  repeated WorkflowTask tasks = 5;
+  repeated WorkflowProposal proposals = 6;
+  repeated WorkflowRun runs = 7;
+}
+
+message AgentWorkflowProjectCreateReq {
+  string name = 1;
+  string proposal_doc = 2;
+  repeated WorkflowRoleBinding role_bindings = 3;
+  bool confirm_before_implement = 4;
+}
+
+message AgentWorkflowProjectCreateRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowProject project = 3;
+}
+
+message AgentWorkflowProjectUpdateReq {
+  string project_id = 1;
+  optional string proposal_doc = 2;
+  bool update_role_bindings = 3;
+  repeated WorkflowRoleBinding role_bindings = 4;
+  optional bool confirm_before_implement = 5;
+}
+
+message AgentWorkflowProjectUpdateRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowProject project = 3;
+}
+
+message AgentWorkflowProjectApproveProposalReq {
+  string project_id = 1;
+  optional string proposal_doc = 2;
+}
+
+message AgentWorkflowProjectApproveProposalRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowProject project = 3;
+}
+
+message AgentWorkflowProjectArchiveReq {
+  string project_id = 1;
+}
+
+message AgentWorkflowProjectArchiveRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowProject project = 3;
+}
+
+message AgentWorkflowProjectDeleteReq {
+  string project_id = 1;
+}
+
+message AgentWorkflowProjectDeleteRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+}
+
+message AgentWorkflowPlannerOpenReq {
+  string project_id = 1;
+}
+
+message AgentWorkflowPlannerOpenRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  string session_id = 3;
+  ChatSession chat_session = 4;
+}
+
+message AgentWorkflowMilestoneCreateReq {
+  string project_id = 1;
+  string title = 2;
+  string goal = 3;
+  uint32 order = 4;
+}
+
+message AgentWorkflowMilestoneCreateRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowMilestone milestone = 3;
+}
+
+message AgentWorkflowMilestoneUpdateReq {
+  string milestone_id = 1;
+  optional string title = 2;
+  optional string goal = 3;
+  optional uint32 order = 4;
+  optional string status = 5;
+}
+
+message AgentWorkflowMilestoneUpdateRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowMilestone milestone = 3;
+}
+
+message AgentWorkflowTaskCreateReq {
+  string project_id = 1;
+  string milestone_id = 2;
+  string title = 3;
+  string description = 4;
+  string acceptance_criteria = 5;
+  string flow_mode = 6;
+  uint32 order = 7;
+}
+
+message AgentWorkflowTaskCreateRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowTask task = 3;
+}
+
+message AgentWorkflowTaskUpdateReq {
+  string task_id = 1;
+  optional string title = 2;
+  optional string description = 3;
+  optional string acceptance_criteria = 4;
+  optional string plan_content = 5;
+  optional string milestone_id = 6;
+  optional string flow_mode = 7;
+  optional uint32 order = 8;
+  optional uint32 expected_revision = 9;
+}
+
+message AgentWorkflowTaskUpdateRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowTask task = 3;
+}
+
+message AgentWorkflowTaskApproveReq {
+  string task_id = 1;
+  string flow_mode = 2;
+}
+
+message AgentWorkflowTaskApproveRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowTask task = 3;
+}
+
+message AgentWorkflowTaskPauseReq {
+  string task_id = 1;
+}
+
+message AgentWorkflowTaskPauseRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowTask task = 3;
+}
+
+message AgentWorkflowTaskResumeReq {
+  string task_id = 1;
+}
+
+message AgentWorkflowTaskResumeRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowTask task = 3;
+}
+
+message AgentWorkflowTaskConfirmStartReq {
+  string task_id = 1;
+}
+
+message AgentWorkflowTaskConfirmStartRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowTask task = 3;
+}
+
+message AgentWorkflowTaskAcceptReq {
+  string task_id = 1;
+}
+
+message AgentWorkflowTaskAcceptRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowTask task = 3;
+}
+
+message AgentWorkflowTaskRejectAcceptanceReq {
+  string task_id = 1;
+  string note = 2;
+}
+
+message AgentWorkflowTaskRejectAcceptanceRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowTask task = 3;
+}
+
+message AgentWorkflowTaskRequestChangeReq {
+  string task_id = 1;
+  string note = 2;
+}
+
+message AgentWorkflowTaskRequestChangeRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowTask task = 3;
+}
+
+message AgentWorkflowTaskRecoverNeedsHumanReq {
+  string task_id = 1;
+  // "redraft" | "rereview" | "approve_plan" | "continue_implement" |
+  // "rollback_and_redo" | "resume_stage"
+  string action = 2;
+  string note = 3;
+  string expected_tree_id = 4;
+}
+
+message AgentWorkflowTaskRecoverNeedsHumanRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowTask task = 3;
+}
+
+message AgentWorkflowTaskRetryDestroyReq {
+  string task_id = 1;
+}
+
+message AgentWorkflowTaskRetryDestroyRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  string state = 3;
+  WorkflowTask task = 4;
+}
+
+message AgentWorkflowTaskSplitReq {
+  string task_id = 1;
+  repeated WorkflowSubTaskInput sub_tasks = 2;
+  // "keep" | "rollback"
+  string workspace_action = 3;
+  string expected_tree_id = 4;
+  optional uint32 expected_revision = 5;
+}
+
+message AgentWorkflowTaskSplitRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowTask task = 3;
+  repeated string sub_task_ids = 4;
+}
+
+message AgentWorkflowTaskDropReq {
+  string task_id = 1;
+  // "keep" | "rollback"
+  string workspace_action = 2;
+  string expected_tree_id = 3;
+}
+
+message AgentWorkflowTaskDropRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowTask task = 3;
+}
+
+message AgentWorkflowProposalApproveReq {
+  string proposal_id = 1;
+  // "keep" | "rollback"（仅当目标已开工任务执行 split_task 提案时有效）
+  string workspace_action = 2;
+  string expected_tree_id = 3;
+}
+
+message AgentWorkflowProposalApproveRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowProposal proposal = 3;
+  WorkflowTask task = 4;
+  repeated string sub_task_ids = 5;
+}
+
+message AgentWorkflowProposalRejectReq {
+  string proposal_id = 1;
+}
+
+message AgentWorkflowProposalRejectRes {
+  int32 ret = 1;
+  ErrorInfo error = 2;
+  WorkflowProposal proposal = 3;
+}
+
+message AgentWorkflowProjectUpdatedNtf {
+  string project_id = 1;
+  bool deleted = 2;
+  WorkflowProject project = 3;
+}
+
+message AgentWorkflowTaskUpdatedNtf {
+  string project_id = 1;
+  WorkflowTask task = 2;
+  repeated WorkflowRun runs = 3;
+}
+
+message AgentWorkflowProposalUpdatedNtf {
+  string project_id = 1;
+  WorkflowProposal proposal = 2;
+}

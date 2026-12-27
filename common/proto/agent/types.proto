@@ -218,6 +218,11 @@ message SessionState {
   // 主 Agent 休眠或 wait_tasks 挂起时的单行等待提示，由 Session
   // 统一维护并随状态推送同步。
   string waiting_summary = 17;
+  // "chat" | "workbench"
+  string scope = 18;
+  string workflow_role = 19;
+  string workflow_project_id = 20;
+  string workflow_task_id = 21;
 }
 
 message KernelCapabilities {
@@ -271,6 +276,8 @@ message AgentProject {
   string display_name = 4;
   bool pinned = 5;
   bool removed = 6;
+  // "chat" | "workbench"
+  string scope = 7;
 }
 
 message AgentSnapshot {

@@ -629,6 +629,14 @@ local needs_provider = {
     AgentSessionRewindReq = true,
     AgentSessionModelSetReq = true,
     AgentPreferenceSetReq = true,
+    AgentWorkflowProjectCreateReq = true,
+    AgentWorkflowProjectUpdateReq = true,
+    AgentWorkflowPlannerOpenReq = true,
+    AgentWorkflowTaskApproveReq = true,
+    AgentWorkflowTaskResumeReq = true,
+    AgentWorkflowTaskConfirmStartReq = true,
+    AgentWorkflowTaskRejectAcceptanceReq = true,
+    AgentWorkflowTaskRecoverNeedsHumanReq = true,
 }
 
 function App:handle_request(name, args, administrator)

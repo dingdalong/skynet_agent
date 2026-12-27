@@ -309,7 +309,8 @@
                     "display_name": { "id": 4, "type": "string" },
                     "id": { "id": 1, "type": "string" },
                     "pinned": { "id": 5, "type": "bool" },
-                    "removed": { "id": 6, "type": "bool" }
+                    "removed": { "id": 6, "type": "bool" },
+                    "scope": { "id": 7, "type": "string" }
                   }
                 },
                 "AgentProjectDeleteReq": {
@@ -445,7 +446,8 @@
                 "AgentSessionSearchReq": {
                   "fields": {
                     "limit": { "id": 2, "type": "uint32" },
-                    "query": { "id": 1, "type": "string" }
+                    "query": { "id": 1, "type": "string" },
+                    "scope": { "id": 3, "type": "string" }
                   }
                 },
                 "AgentSessionSearchRes": {
@@ -675,6 +677,489 @@
                     "error": { "id": 2, "type": "ErrorInfo" },
                     "ret": { "id": 1, "type": "int32" },
                     "total": { "id": 3, "type": "TokenUsage" }
+                  }
+                },
+                "AgentWorkflowMilestoneCreateReq": {
+                  "fields": {
+                    "goal": { "id": 3, "type": "string" },
+                    "order": { "id": 4, "type": "uint32" },
+                    "project_id": { "id": 1, "type": "string" },
+                    "title": { "id": 2, "type": "string" }
+                  }
+                },
+                "AgentWorkflowMilestoneCreateRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "milestone": { "id": 3, "type": "WorkflowMilestone" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AgentWorkflowMilestoneUpdateReq": {
+                  "fields": {
+                    "goal": {
+                      "id": 3,
+                      "options": { "proto3_optional": true },
+                      "type": "string"
+                    },
+                    "milestone_id": { "id": 1, "type": "string" },
+                    "order": {
+                      "id": 4,
+                      "options": { "proto3_optional": true },
+                      "type": "uint32"
+                    },
+                    "status": {
+                      "id": 5,
+                      "options": { "proto3_optional": true },
+                      "type": "string"
+                    },
+                    "title": {
+                      "id": 2,
+                      "options": { "proto3_optional": true },
+                      "type": "string"
+                    }
+                  },
+                  "oneofs": {
+                    "_goal": { "oneof": ["goal"] },
+                    "_order": { "oneof": ["order"] },
+                    "_status": { "oneof": ["status"] },
+                    "_title": { "oneof": ["title"] }
+                  }
+                },
+                "AgentWorkflowMilestoneUpdateRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "milestone": { "id": 3, "type": "WorkflowMilestone" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AgentWorkflowPlannerOpenReq": {
+                  "fields": { "project_id": { "id": 1, "type": "string" } }
+                },
+                "AgentWorkflowPlannerOpenRes": {
+                  "fields": {
+                    "chat_session": { "id": 4, "type": "ChatSession" },
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "session_id": { "id": 3, "type": "string" }
+                  }
+                },
+                "AgentWorkflowProjectApproveProposalReq": {
+                  "fields": {
+                    "project_id": { "id": 1, "type": "string" },
+                    "proposal_doc": {
+                      "id": 2,
+                      "options": { "proto3_optional": true },
+                      "type": "string"
+                    }
+                  },
+                  "oneofs": { "_proposal_doc": { "oneof": ["proposal_doc"] } }
+                },
+                "AgentWorkflowProjectApproveProposalRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "project": { "id": 3, "type": "WorkflowProject" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AgentWorkflowProjectArchiveReq": {
+                  "fields": { "project_id": { "id": 1, "type": "string" } }
+                },
+                "AgentWorkflowProjectArchiveRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "project": { "id": 3, "type": "WorkflowProject" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AgentWorkflowProjectCreateReq": {
+                  "fields": {
+                    "confirm_before_implement": { "id": 4, "type": "bool" },
+                    "name": { "id": 1, "type": "string" },
+                    "proposal_doc": { "id": 2, "type": "string" },
+                    "role_bindings": {
+                      "id": 3,
+                      "rule": "repeated",
+                      "type": "WorkflowRoleBinding"
+                    }
+                  }
+                },
+                "AgentWorkflowProjectCreateRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "project": { "id": 3, "type": "WorkflowProject" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AgentWorkflowProjectDeleteReq": {
+                  "fields": { "project_id": { "id": 1, "type": "string" } }
+                },
+                "AgentWorkflowProjectDeleteRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AgentWorkflowProjectDetailReq": {
+                  "fields": { "project_id": { "id": 1, "type": "string" } }
+                },
+                "AgentWorkflowProjectDetailRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "milestones": {
+                      "id": 4,
+                      "rule": "repeated",
+                      "type": "WorkflowMilestone"
+                    },
+                    "project": { "id": 3, "type": "WorkflowProject" },
+                    "proposals": {
+                      "id": 6,
+                      "rule": "repeated",
+                      "type": "WorkflowProposal"
+                    },
+                    "ret": { "id": 1, "type": "int32" },
+                    "runs": {
+                      "id": 7,
+                      "rule": "repeated",
+                      "type": "WorkflowRun"
+                    },
+                    "tasks": {
+                      "id": 5,
+                      "rule": "repeated",
+                      "type": "WorkflowTask"
+                    }
+                  }
+                },
+                "AgentWorkflowProjectListReq": { "fields": {} },
+                "AgentWorkflowProjectListRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "projects": {
+                      "id": 3,
+                      "rule": "repeated",
+                      "type": "WorkflowProject"
+                    },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AgentWorkflowProjectUpdateReq": {
+                  "fields": {
+                    "confirm_before_implement": {
+                      "id": 5,
+                      "options": { "proto3_optional": true },
+                      "type": "bool"
+                    },
+                    "project_id": { "id": 1, "type": "string" },
+                    "proposal_doc": {
+                      "id": 2,
+                      "options": { "proto3_optional": true },
+                      "type": "string"
+                    },
+                    "role_bindings": {
+                      "id": 4,
+                      "rule": "repeated",
+                      "type": "WorkflowRoleBinding"
+                    },
+                    "update_role_bindings": { "id": 3, "type": "bool" }
+                  },
+                  "oneofs": {
+                    "_confirm_before_implement": {
+                      "oneof": ["confirm_before_implement"]
+                    },
+                    "_proposal_doc": { "oneof": ["proposal_doc"] }
+                  }
+                },
+                "AgentWorkflowProjectUpdateRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "project": { "id": 3, "type": "WorkflowProject" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AgentWorkflowProjectUpdatedNtf": {
+                  "fields": {
+                    "deleted": { "id": 2, "type": "bool" },
+                    "project": { "id": 3, "type": "WorkflowProject" },
+                    "project_id": { "id": 1, "type": "string" }
+                  }
+                },
+                "AgentWorkflowProposalApproveReq": {
+                  "fields": {
+                    "expected_tree_id": { "id": 3, "type": "string" },
+                    "proposal_id": { "id": 1, "type": "string" },
+                    "workspace_action": { "id": 2, "type": "string" }
+                  }
+                },
+                "AgentWorkflowProposalApproveRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "proposal": { "id": 3, "type": "WorkflowProposal" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "sub_task_ids": {
+                      "id": 5,
+                      "rule": "repeated",
+                      "type": "string"
+                    },
+                    "task": { "id": 4, "type": "WorkflowTask" }
+                  }
+                },
+                "AgentWorkflowProposalRejectReq": {
+                  "fields": { "proposal_id": { "id": 1, "type": "string" } }
+                },
+                "AgentWorkflowProposalRejectRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "proposal": { "id": 3, "type": "WorkflowProposal" },
+                    "ret": { "id": 1, "type": "int32" }
+                  }
+                },
+                "AgentWorkflowProposalUpdatedNtf": {
+                  "fields": {
+                    "project_id": { "id": 1, "type": "string" },
+                    "proposal": { "id": 2, "type": "WorkflowProposal" }
+                  }
+                },
+                "AgentWorkflowTaskAcceptReq": {
+                  "fields": { "task_id": { "id": 1, "type": "string" } }
+                },
+                "AgentWorkflowTaskAcceptRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "task": { "id": 3, "type": "WorkflowTask" }
+                  }
+                },
+                "AgentWorkflowTaskApproveReq": {
+                  "fields": {
+                    "flow_mode": { "id": 2, "type": "string" },
+                    "task_id": { "id": 1, "type": "string" }
+                  }
+                },
+                "AgentWorkflowTaskApproveRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "task": { "id": 3, "type": "WorkflowTask" }
+                  }
+                },
+                "AgentWorkflowTaskConfirmStartReq": {
+                  "fields": { "task_id": { "id": 1, "type": "string" } }
+                },
+                "AgentWorkflowTaskConfirmStartRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "task": { "id": 3, "type": "WorkflowTask" }
+                  }
+                },
+                "AgentWorkflowTaskCreateReq": {
+                  "fields": {
+                    "acceptance_criteria": { "id": 5, "type": "string" },
+                    "description": { "id": 4, "type": "string" },
+                    "flow_mode": { "id": 6, "type": "string" },
+                    "milestone_id": { "id": 2, "type": "string" },
+                    "order": { "id": 7, "type": "uint32" },
+                    "project_id": { "id": 1, "type": "string" },
+                    "title": { "id": 3, "type": "string" }
+                  }
+                },
+                "AgentWorkflowTaskCreateRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "task": { "id": 3, "type": "WorkflowTask" }
+                  }
+                },
+                "AgentWorkflowTaskDropReq": {
+                  "fields": {
+                    "expected_tree_id": { "id": 3, "type": "string" },
+                    "task_id": { "id": 1, "type": "string" },
+                    "workspace_action": { "id": 2, "type": "string" }
+                  }
+                },
+                "AgentWorkflowTaskDropRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "task": { "id": 3, "type": "WorkflowTask" }
+                  }
+                },
+                "AgentWorkflowTaskPauseReq": {
+                  "fields": { "task_id": { "id": 1, "type": "string" } }
+                },
+                "AgentWorkflowTaskPauseRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "task": { "id": 3, "type": "WorkflowTask" }
+                  }
+                },
+                "AgentWorkflowTaskRecoverNeedsHumanReq": {
+                  "fields": {
+                    "action": { "id": 2, "type": "string" },
+                    "expected_tree_id": { "id": 4, "type": "string" },
+                    "note": { "id": 3, "type": "string" },
+                    "task_id": { "id": 1, "type": "string" }
+                  }
+                },
+                "AgentWorkflowTaskRecoverNeedsHumanRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "task": { "id": 3, "type": "WorkflowTask" }
+                  }
+                },
+                "AgentWorkflowTaskRejectAcceptanceReq": {
+                  "fields": {
+                    "note": { "id": 2, "type": "string" },
+                    "task_id": { "id": 1, "type": "string" }
+                  }
+                },
+                "AgentWorkflowTaskRejectAcceptanceRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "task": { "id": 3, "type": "WorkflowTask" }
+                  }
+                },
+                "AgentWorkflowTaskRequestChangeReq": {
+                  "fields": {
+                    "note": { "id": 2, "type": "string" },
+                    "task_id": { "id": 1, "type": "string" }
+                  }
+                },
+                "AgentWorkflowTaskRequestChangeRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "task": { "id": 3, "type": "WorkflowTask" }
+                  }
+                },
+                "AgentWorkflowTaskResumeReq": {
+                  "fields": { "task_id": { "id": 1, "type": "string" } }
+                },
+                "AgentWorkflowTaskResumeRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "task": { "id": 3, "type": "WorkflowTask" }
+                  }
+                },
+                "AgentWorkflowTaskRetryDestroyReq": {
+                  "fields": { "task_id": { "id": 1, "type": "string" } }
+                },
+                "AgentWorkflowTaskRetryDestroyRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "state": { "id": 3, "type": "string" },
+                    "task": { "id": 4, "type": "WorkflowTask" }
+                  }
+                },
+                "AgentWorkflowTaskSplitReq": {
+                  "fields": {
+                    "expected_revision": {
+                      "id": 5,
+                      "options": { "proto3_optional": true },
+                      "type": "uint32"
+                    },
+                    "expected_tree_id": { "id": 4, "type": "string" },
+                    "sub_tasks": {
+                      "id": 2,
+                      "rule": "repeated",
+                      "type": "WorkflowSubTaskInput"
+                    },
+                    "task_id": { "id": 1, "type": "string" },
+                    "workspace_action": { "id": 3, "type": "string" }
+                  },
+                  "oneofs": {
+                    "_expected_revision": { "oneof": ["expected_revision"] }
+                  }
+                },
+                "AgentWorkflowTaskSplitRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "sub_task_ids": {
+                      "id": 4,
+                      "rule": "repeated",
+                      "type": "string"
+                    },
+                    "task": { "id": 3, "type": "WorkflowTask" }
+                  }
+                },
+                "AgentWorkflowTaskUpdateReq": {
+                  "fields": {
+                    "acceptance_criteria": {
+                      "id": 4,
+                      "options": { "proto3_optional": true },
+                      "type": "string"
+                    },
+                    "description": {
+                      "id": 3,
+                      "options": { "proto3_optional": true },
+                      "type": "string"
+                    },
+                    "expected_revision": {
+                      "id": 9,
+                      "options": { "proto3_optional": true },
+                      "type": "uint32"
+                    },
+                    "flow_mode": {
+                      "id": 7,
+                      "options": { "proto3_optional": true },
+                      "type": "string"
+                    },
+                    "milestone_id": {
+                      "id": 6,
+                      "options": { "proto3_optional": true },
+                      "type": "string"
+                    },
+                    "order": {
+                      "id": 8,
+                      "options": { "proto3_optional": true },
+                      "type": "uint32"
+                    },
+                    "plan_content": {
+                      "id": 5,
+                      "options": { "proto3_optional": true },
+                      "type": "string"
+                    },
+                    "task_id": { "id": 1, "type": "string" },
+                    "title": {
+                      "id": 2,
+                      "options": { "proto3_optional": true },
+                      "type": "string"
+                    }
+                  },
+                  "oneofs": {
+                    "_acceptance_criteria": {
+                      "oneof": ["acceptance_criteria"]
+                    },
+                    "_description": { "oneof": ["description"] },
+                    "_expected_revision": { "oneof": ["expected_revision"] },
+                    "_flow_mode": { "oneof": ["flow_mode"] },
+                    "_milestone_id": { "oneof": ["milestone_id"] },
+                    "_order": { "oneof": ["order"] },
+                    "_plan_content": { "oneof": ["plan_content"] },
+                    "_title": { "oneof": ["title"] }
+                  }
+                },
+                "AgentWorkflowTaskUpdateRes": {
+                  "fields": {
+                    "error": { "id": 2, "type": "ErrorInfo" },
+                    "ret": { "id": 1, "type": "int32" },
+                    "task": { "id": 3, "type": "WorkflowTask" }
+                  }
+                },
+                "AgentWorkflowTaskUpdatedNtf": {
+                  "fields": {
+                    "project_id": { "id": 1, "type": "string" },
+                    "runs": {
+                      "id": 3,
+                      "rule": "repeated",
+                      "type": "WorkflowRun"
+                    },
+                    "task": { "id": 2, "type": "WorkflowTask" }
                   }
                 },
                 "AgentWorkspaceRollbackReq": {
@@ -1057,6 +1542,7 @@
                   "fields": {
                     "cloud_project": { "id": 3, "type": "string" },
                     "matched_at": { "id": 5, "type": "uint64" },
+                    "project_id": { "id": 6, "type": "string" },
                     "session_id": { "id": 1, "type": "string" },
                     "snippet": { "id": 4, "type": "string" },
                     "title": { "id": 2, "type": "string" }
@@ -1092,11 +1578,15 @@
                     },
                     "revision": { "id": 4, "type": "uint32" },
                     "run_id": { "id": 6, "type": "string" },
+                    "scope": { "id": 18, "type": "string" },
                     "status_notice": { "id": 12, "type": "string" },
                     "title": { "id": 2, "type": "string" },
                     "title_locked": { "id": 14, "type": "bool" },
                     "updated_at": { "id": 3, "type": "uint64" },
-                    "waiting_summary": { "id": 17, "type": "string" }
+                    "waiting_summary": { "id": 17, "type": "string" },
+                    "workflow_project_id": { "id": 20, "type": "string" },
+                    "workflow_role": { "id": 19, "type": "string" },
+                    "workflow_task_id": { "id": 21, "type": "string" }
                   }
                 },
                 "SteerMessage": {
@@ -1192,6 +1682,168 @@
                   "fields": {
                     "title": { "id": 2, "type": "string" },
                     "url": { "id": 1, "type": "string" }
+                  }
+                },
+                "WorkflowActiveExec": {
+                  "fields": {
+                    "exec_id": { "id": 1, "type": "string" },
+                    "lease_key": { "id": 4, "type": "string" },
+                    "pod_name": { "id": 5, "type": "string" },
+                    "pod_uid": { "id": 6, "type": "string" },
+                    "started_at": { "id": 7, "type": "uint64" },
+                    "state": { "id": 2, "type": "string" },
+                    "template_name": { "id": 3, "type": "string" }
+                  }
+                },
+                "WorkflowChangeNote": {
+                  "fields": {
+                    "created_at": { "id": 2, "type": "uint64" },
+                    "note": { "id": 1, "type": "string" },
+                    "source": { "id": 3, "type": "string" }
+                  }
+                },
+                "WorkflowMilestone": {
+                  "fields": {
+                    "goal": { "id": 4, "type": "string" },
+                    "id": { "id": 1, "type": "string" },
+                    "order": { "id": 5, "type": "uint32" },
+                    "project_id": { "id": 2, "type": "string" },
+                    "revision": { "id": 8, "type": "uint32" },
+                    "source_proposal_id": { "id": 7, "type": "string" },
+                    "status": { "id": 6, "type": "string" },
+                    "title": { "id": 3, "type": "string" },
+                    "updated_at": { "id": 9, "type": "uint64" }
+                  }
+                },
+                "WorkflowProject": {
+                  "fields": {
+                    "cloud_project_id": { "id": 5, "type": "string" },
+                    "confirm_before_implement": { "id": 7, "type": "bool" },
+                    "id": { "id": 1, "type": "string" },
+                    "name": { "id": 3, "type": "string" },
+                    "planner_session_id": { "id": 8, "type": "string" },
+                    "proposal_doc": { "id": 4, "type": "string" },
+                    "revision": { "id": 9, "type": "uint32" },
+                    "role_bindings": {
+                      "id": 6,
+                      "rule": "repeated",
+                      "type": "WorkflowRoleBinding"
+                    },
+                    "status": { "id": 2, "type": "string" },
+                    "updated_at": { "id": 10, "type": "uint64" }
+                  }
+                },
+                "WorkflowProposal": {
+                  "fields": {
+                    "created_at": { "id": 11, "type": "uint64" },
+                    "id": { "id": 1, "type": "string" },
+                    "kind": { "id": 6, "type": "string" },
+                    "payload_json": { "id": 8, "type": "string" },
+                    "project_id": { "id": 2, "type": "string" },
+                    "rationale": { "id": 7, "type": "string" },
+                    "revision": { "id": 10, "type": "uint32" },
+                    "source_session_id": { "id": 3, "type": "string" },
+                    "source_task_id": { "id": 4, "type": "string" },
+                    "status": { "id": 9, "type": "string" },
+                    "target_task_revision": { "id": 5, "type": "uint32" },
+                    "updated_at": { "id": 12, "type": "uint64" }
+                  }
+                },
+                "WorkflowRoleBinding": {
+                  "fields": {
+                    "fast_mode": { "id": 5, "type": "bool" },
+                    "kernel_type": { "id": 2, "type": "string" },
+                    "model_id": { "id": 3, "type": "string" },
+                    "reasoning_effort": { "id": 4, "type": "string" },
+                    "role": { "id": 1, "type": "string" }
+                  }
+                },
+                "WorkflowRun": {
+                  "fields": {
+                    "agent_run_id": { "id": 11, "type": "string" },
+                    "blocking_issues": {
+                      "id": 15,
+                      "rule": "repeated",
+                      "type": "string"
+                    },
+                    "checkpoint_id": { "id": 17, "type": "string" },
+                    "finished_at": { "id": 20, "type": "uint64" },
+                    "id": { "id": 1, "type": "string" },
+                    "kernel_type": { "id": 8, "type": "string" },
+                    "model_id": { "id": 9, "type": "string" },
+                    "plan_version": { "id": 6, "type": "uint32" },
+                    "project_id": { "id": 2, "type": "string" },
+                    "result_committed": { "id": 16, "type": "bool" },
+                    "revision": { "id": 18, "type": "uint32" },
+                    "role": { "id": 7, "type": "string" },
+                    "round": { "id": 5, "type": "uint32" },
+                    "session_id": { "id": 10, "type": "string" },
+                    "stage": { "id": 4, "type": "string" },
+                    "started_at": { "id": 19, "type": "uint64" },
+                    "status": { "id": 12, "type": "string" },
+                    "summary": { "id": 14, "type": "string" },
+                    "task_id": { "id": 3, "type": "string" },
+                    "verdict": { "id": 13, "type": "string" }
+                  }
+                },
+                "WorkflowStageSession": {
+                  "fields": {
+                    "session_id": { "id": 2, "type": "string" },
+                    "stage": { "id": 1, "type": "string" }
+                  }
+                },
+                "WorkflowSubTaskInput": {
+                  "fields": {
+                    "acceptance_criteria": { "id": 3, "type": "string" },
+                    "description": { "id": 2, "type": "string" },
+                    "flow_mode": { "id": 4, "type": "string" },
+                    "milestone_id": { "id": 5, "type": "string" },
+                    "order": { "id": 6, "type": "uint32" },
+                    "title": { "id": 1, "type": "string" }
+                  }
+                },
+                "WorkflowTask": {
+                  "fields": {
+                    "acceptance_criteria": { "id": 6, "type": "string" },
+                    "active_exec": { "id": 19, "type": "WorkflowActiveExec" },
+                    "base_checkpoint_id": { "id": 16, "type": "string" },
+                    "blocked_reason": { "id": 12, "type": "string" },
+                    "change_notes": {
+                      "id": 21,
+                      "rule": "repeated",
+                      "type": "WorkflowChangeNote"
+                    },
+                    "cooldown_until": { "id": 25, "type": "uint64" },
+                    "current_run_id": { "id": 17, "type": "string" },
+                    "description": { "id": 5, "type": "string" },
+                    "flow_mode": { "id": 7, "type": "string" },
+                    "id": { "id": 1, "type": "string" },
+                    "implement_dispatched": { "id": 18, "type": "bool" },
+                    "milestone_id": { "id": 3, "type": "string" },
+                    "order": { "id": 8, "type": "uint32" },
+                    "parent_task_id": { "id": 22, "type": "string" },
+                    "plan_content": { "id": 13, "type": "string" },
+                    "plan_version": { "id": 14, "type": "uint32" },
+                    "project_id": { "id": 2, "type": "string" },
+                    "review_summary": { "id": 15, "type": "string" },
+                    "revision": { "id": 27, "type": "uint32" },
+                    "round": { "id": 10, "type": "uint32" },
+                    "source_proposal_id": { "id": 26, "type": "string" },
+                    "split_into_task_ids": {
+                      "id": 23,
+                      "rule": "repeated",
+                      "type": "string"
+                    },
+                    "stage": { "id": 9, "type": "string" },
+                    "stage_sessions": {
+                      "id": 24,
+                      "rule": "repeated",
+                      "type": "WorkflowStageSession"
+                    },
+                    "status": { "id": 11, "type": "string" },
+                    "step_auto_resume_count": { "id": 20, "type": "uint32" },
+                    "title": { "id": 4, "type": "string" },
+                    "updated_at": { "id": 28, "type": "uint64" }
                   }
                 }
               }

@@ -341,4 +341,183 @@ function REQUEST:AgentCliAuthRecoverLockReq(args)
     return require("agent.cli_auth").recover_lock(self, args)
 end
 
+local function role_bindings_from_proto(list)
+    if type(list) ~= "table" then return {} end
+    local out = {}
+    for _, item in ipairs(list) do
+        if type(item) == "table" and type(item.role) == "string" and item.role ~= "" then
+            out[item.role] = {
+                kernel_type = item.kernel_type or "",
+                model_id = item.model_id or "",
+                reasoning_effort = item.reasoning_effort or "",
+                fast_mode = item.fast_mode == true,
+            }
+        end
+    end
+    return out
+end
+
+local function project_res(res)
+    if res.ret ~= error_code.succ then return res end
+    return { ret = res.ret, project = res.proto_project or res.project }
+end
+
+local function milestone_res(res)
+    if res.ret ~= error_code.succ then return res end
+    return { ret = res.ret, milestone = res.proto_milestone or res.milestone }
+end
+
+local function task_res(res)
+    if res.ret ~= error_code.succ then return res end
+    return { ret = res.ret, task = res.proto_task or res.task }
+end
+
+function REQUEST:AgentWorkflowProjectListReq()
+    return self.workflow:list_projects()
+end
+
+function REQUEST:AgentWorkflowProjectDetailReq(args)
+    return self.workflow:get_project_detail(args)
+end
+
+function REQUEST:AgentWorkflowProjectCreateReq(args)
+    return project_res(self.workflow:create_project({
+        name = args.name,
+        proposal_doc = args.proposal_doc,
+        role_bindings = role_bindings_from_proto(args.role_bindings),
+        confirm_before_implement = args.confirm_before_implement == true,
+    }))
+end
+
+function REQUEST:AgentWorkflowProjectUpdateReq(args)
+    local patch = { project_id = args.project_id }
+    if args.proposal_doc ~= nil then patch.proposal_doc = args.proposal_doc end
+    if args.update_role_bindings == true then
+        patch.role_bindings = role_bindings_from_proto(args.role_bindings)
+    end
+    if args.confirm_before_implement ~= nil then
+        patch.confirm_before_implement = args.confirm_before_implement == true
+    end
+    return project_res(self.workflow:update_project(patch))
+end
+
+function REQUEST:AgentWorkflowProjectApproveProposalReq(args)
+    return project_res(self.workflow:approve_proposal_doc({
+        project_id = args.project_id,
+        proposal_doc = args.proposal_doc,
+    }))
+end
+
+function REQUEST:AgentWorkflowProjectArchiveReq(args)
+    return project_res(self.workflow:archive_project(args))
+end
+
+function REQUEST:AgentWorkflowProjectDeleteReq(args)
+    return self.workflow:delete_project(args)
+end
+
+function REQUEST:AgentWorkflowPlannerOpenReq(args)
+    return self.workflow:open_planner_session(args)
+end
+
+function REQUEST:AgentWorkflowMilestoneCreateReq(args)
+    return milestone_res(self.workflow:create_milestone({
+        project_id = args.project_id,
+        title = args.title,
+        goal = args.goal,
+        order = (args.order and args.order > 0) and args.order or nil,
+    }))
+end
+
+function REQUEST:AgentWorkflowMilestoneUpdateReq(args)
+    return milestone_res(self.workflow:update_milestone(args))
+end
+
+function REQUEST:AgentWorkflowTaskCreateReq(args)
+    return task_res(self.workflow:create_task({
+        project_id = args.project_id,
+        milestone_id = args.milestone_id,
+        title = args.title,
+        description = args.description,
+        acceptance_criteria = args.acceptance_criteria,
+        flow_mode = args.flow_mode,
+        order = (args.order and args.order > 0) and args.order or nil,
+    }))
+end
+
+function REQUEST:AgentWorkflowTaskUpdateReq(args)
+    return task_res(self.workflow:update_task(args))
+end
+
+function REQUEST:AgentWorkflowTaskApproveReq(args)
+    return task_res(self.workflow:approve_task(args))
+end
+
+function REQUEST:AgentWorkflowTaskPauseReq(args)
+    return task_res(self.workflow:pause_task(args))
+end
+
+function REQUEST:AgentWorkflowTaskResumeReq(args)
+    return task_res(self.workflow:resume_task(args))
+end
+
+function REQUEST:AgentWorkflowTaskConfirmStartReq(args)
+    return task_res(self.workflow:confirm_start_implement(args))
+end
+
+function REQUEST:AgentWorkflowTaskAcceptReq(args)
+    return task_res(self.workflow:accept_task(args))
+end
+
+function REQUEST:AgentWorkflowTaskRejectAcceptanceReq(args)
+    return task_res(self.workflow:reject_acceptance(args))
+end
+
+function REQUEST:AgentWorkflowTaskRequestChangeReq(args)
+    return task_res(self.workflow:request_task_change(args))
+end
+
+function REQUEST:AgentWorkflowTaskRecoverNeedsHumanReq(args)
+    return task_res(self.workflow:recover_needs_human(args))
+end
+
+function REQUEST:AgentWorkflowTaskRetryDestroyReq(args)
+    local res = self.workflow:retry_destroy_active_exec(args)
+    if res.ret ~= error_code.succ then return res end
+    return { ret = res.ret, state = res.state or "cleared", task = res.proto_task or res.task }
+end
+
+function REQUEST:AgentWorkflowTaskSplitReq(args)
+    local res = self.workflow:split_task({
+        task_id = args.task_id,
+        sub_tasks = args.sub_tasks,
+        workspace_action = args.workspace_action,
+        expected_tree_id = args.expected_tree_id,
+        expected_revision = args.expected_revision,
+    })
+    if res.ret ~= error_code.succ then return res end
+    return { ret = res.ret, task = res.proto_task or res.task, sub_task_ids = res.sub_task_ids or {} }
+end
+
+function REQUEST:AgentWorkflowTaskDropReq(args)
+    return task_res(self.workflow:drop_task(args))
+end
+
+function REQUEST:AgentWorkflowProposalApproveReq(args)
+    local res = self.workflow:approve_proposal(args)
+    if res.ret ~= error_code.succ then return res end
+    return {
+        ret = res.ret,
+        proposal = res.proto_proposal,
+        task = res.proto_task,
+        sub_task_ids = res.sub_task_ids or {},
+    }
+end
+
+function REQUEST:AgentWorkflowProposalRejectReq(args)
+    local res = self.workflow:reject_proposal(args)
+    if res.ret ~= error_code.succ then return res end
+    return { ret = res.ret, proposal = res.proto_proposal or res.proposal }
+end
+
 return { REQUEST = REQUEST }

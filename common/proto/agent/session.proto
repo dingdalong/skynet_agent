@@ -216,11 +216,14 @@ message SessionSearchHit {
   string cloud_project = 3;
   string snippet = 4;
   uint64 matched_at = 5;
+  string project_id = 6;
 }
 
 message AgentSessionSearchReq {
   string query = 1;
   uint32 limit = 2;
+  // "chat" | "workbench"
+  string scope = 3;
 }
 
 message AgentSessionSearchRes {
