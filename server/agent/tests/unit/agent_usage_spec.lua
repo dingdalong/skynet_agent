@@ -107,7 +107,7 @@ describe("Token 用量统计（单次无重发写入、7 类用途、管理员�
             },
         }
 
-        local purposes = { "main", "permission", "compaction", "title", "ai_review", "subagent", "monitor" }
+        local purposes = { "main", "permission", "compaction", "title", "ai_review", "subagent", "monitor", "workflow" }
         for i, p in ipairs(purposes) do
             db_obj:inc_usage(nil, {
                 date = "2026-12-25",
@@ -137,16 +137,16 @@ describe("Token 用量统计（单次无重发写入、7 类用途、管理员�
 
         -- 普通用户仅查本人，不返回 by_user
         local me = db_obj:query_usage(nil, { user_id = "u1", since_date = "2026-12-19", include_users = false })
-        luassert.are.equal(2800, me.total.input_tokens)
-        luassert.are.equal(1400, me.total.cached_tokens)
-        luassert.are.equal(560, me.total.output_tokens)
-        luassert.are.equal(7, me.total.requests)
-        luassert.are.equal(7, #me.by_purpose)
+        luassert.are.equal(3600, me.total.input_tokens)
+        luassert.are.equal(1800, me.total.cached_tokens)
+        luassert.are.equal(720, me.total.output_tokens)
+        luassert.are.equal(8, me.total.requests)
+        luassert.are.equal(8, #me.by_purpose)
         luassert.are.same({}, me.by_user)
 
         -- 全站视角含全部用户排行及用户名（bob 用量最高排第 1）
         local all = db_obj:query_usage(nil, { since_date = "2026-12-19", include_users = true })
-        luassert.are.equal(7800, all.total.input_tokens)
+        luassert.are.equal(8600, all.total.input_tokens)
         luassert.are.equal(2, #all.by_user)
         luassert.are.equal("u2", all.by_user[1].user_id)
         luassert.are.equal("bob", all.by_user[1].username)

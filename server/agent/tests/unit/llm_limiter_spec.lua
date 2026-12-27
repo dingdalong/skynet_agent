@@ -242,11 +242,17 @@ describe("全局 LLM 并发叫号机（.llm_limiter 与 agent.llm.limiter）", f
         luassert.are.equal(0, h.svc:stats().active)
     end)
 
-    it("高优先级（main/permission/compaction）插队优先于普通优先级（subagent），同级保持 FIFO", function()
+    it("高优先级（main/permission/compaction）插队优先于普通优先级（subagent/monitor/workflow），同级保持 FIFO", function()
         local h = create_harness(function()
             return error_code.succ, { _id = "model_provider", max_concurrent_requests = 1 }
         end)
         h.svc:init()
+
+        luassert.are.equal("high", h.Limiter.priority_for_purpose("main"))
+        luassert.are.equal("high", h.Limiter.priority_for_purpose("permission"))
+        luassert.are.equal("normal", h.Limiter.priority_for_purpose("subagent"))
+        luassert.are.equal("normal", h.Limiter.priority_for_purpose("monitor"))
+        luassert.are.equal("normal", h.Limiter.priority_for_purpose("workflow"))
 
         local holder = assert(h.Limiter.acquire("main", nil, h.Run:new()))
         local granted = {}
@@ -261,7 +267,7 @@ describe("全局 LLM 并发叫号机（.llm_limiter 与 agent.llm.limiter）", f
         end
 
         queue_one("sub-1", "subagent")
-        queue_one("sub-2", "subagent")
+        queue_one("wf-1", "workflow")
         queue_one("main-1", "main")
         queue_one("perm-1", "permission")
 
@@ -282,9 +288,9 @@ describe("全局 LLM 并发叫号机（.llm_limiter 与 agent.llm.limiter）", f
 
         held["sub-1"]:release()
         h.pump()
-        luassert.are.same({ "main-1", "perm-1", "sub-1", "sub-2" }, granted)
+        luassert.are.same({ "main-1", "perm-1", "sub-1", "wf-1" }, granted)
 
-        held["sub-2"]:release()
+        held["wf-1"]:release()
         luassert.are.equal(0, h.svc:stats().active)
     end)
 

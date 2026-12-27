@@ -16,6 +16,7 @@ local PURPOSE_LABELS = {
     ai_review = "AI 审查",
     subagent = "子智能体",
     monitor = "任务监控",
+    workflow = "工作台编排",
 }
 
 local VALID_PURPOSES = {
@@ -26,6 +27,7 @@ local VALID_PURPOSES = {
     ai_review = true,
     subagent = true,
     monitor = true,
+    workflow = true,
 }
 
 ---@param value any
