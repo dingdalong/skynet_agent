@@ -37,6 +37,8 @@ local builtin_modules = {
     "agent.tools.buildin.update_plan",
     "agent.tools.buildin.wait_tasks",
     "agent.tools.buildin.web_fetch",
+    "agent.tools.buildin.workflow_get_state",
+    "agent.tools.buildin.workflow_propose_changes",
 }
 
 ---只读子智能体允许使用的工具白名单（严禁写入、嵌套派发、串行过审 web_fetch 与 ffmpeg 视频抽帧）。
@@ -46,6 +48,24 @@ local READONLY_SUBAGENT_TOOLS = {
     "grep_search",
     "read_file",
     "read_skill",
+}
+
+---工作台规划指挥官严格白名单：只读工具 + ask_user + 两把工作台工具（绝不包含任何代码写入/命令/发布工具）。
+local WORKFLOW_COMMANDER_TOOLS = {
+    "find_files",
+    "get_test_logs",
+    "grep_search",
+    "read_file",
+    "read_skill",
+    "ask_user",
+    "workflow_get_state",
+    "workflow_propose_changes",
+}
+
+---仅限工作台规划指挥官使用的专属工具（普通对话与自动编排轮次自动剔除）。
+local WORKFLOW_ONLY_TOOLS = {
+    workflow_get_state = true,
+    workflow_propose_changes = true,
 }
 
 ---@class agent.ToolConfig
@@ -104,6 +124,8 @@ local READONLY_SUBAGENT_TOOLS = {
 local Tools = class()
 
 Tools.READONLY_SUBAGENT_TOOLS = READONLY_SUBAGENT_TOOLS
+Tools.WORKFLOW_COMMANDER_TOOLS = WORKFLOW_COMMANDER_TOOLS
+Tools.WORKFLOW_ONLY_TOOLS = WORKFLOW_ONLY_TOOLS
 
 ---@param options agent.Options
 ---@param llm_config llm.Config
@@ -305,6 +327,36 @@ function Tools.subset(registry, allowed_names)
     local filtered = { specs = {}, by_name = {} }
     for _, spec in ipairs(registry and registry.specs or {}) do
         if allow[spec.name] and registry.by_name[spec.name] then
+            filtered.by_name[spec.name] = registry.by_name[spec.name]
+            filtered.specs[#filtered.specs + 1] = spec
+        end
+    end
+    return filtered
+end
+
+---从注册表中排除指定工具集合（供普通对话剔除工作台规划专属工具）。
+---@param registry agent.ToolRegistry
+---@param excluded_map table<string, boolean>
+---@return agent.ToolRegistry
+function Tools.without(registry, excluded_map)
+    if type(registry) ~= "table" or type(excluded_map) ~= "table" then
+        return registry
+    end
+    local has_excluded = false
+    if type(registry.by_name) == "table" then
+        for name, excluded in pairs(excluded_map) do
+            if excluded and registry.by_name[name] ~= nil then
+                has_excluded = true
+                break
+            end
+        end
+    end
+    if not has_excluded then
+        return registry
+    end
+    local filtered = { specs = {}, by_name = {} }
+    for _, spec in ipairs(registry.specs or {}) do
+        if not excluded_map[spec.name] and registry.by_name[spec.name] then
             filtered.by_name[spec.name] = registry.by_name[spec.name]
             filtered.specs[#filtered.specs + 1] = spec
         end

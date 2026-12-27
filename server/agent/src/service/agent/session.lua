@@ -484,17 +484,35 @@ function AgentSession:open_agent()
     local Skills = require("agent.skills")
     local project_skills = Skills.load_project(project_root)
     local effective_skills = Skills.merge(owner.skill_registry, owner.custom_skills, project_skills)
+    local is_commander = (self.scope == "workbench" and self.workflow_role == "planner")
+    local effective_registry = owner.tool_registry
+    if effective_registry then
+        if is_commander then
+            if owner._commander_tool_registry_src ~= effective_registry then
+                owner._commander_tool_registry_src = effective_registry
+                owner._commander_tool_registry = Tools.subset(effective_registry, Tools.WORKFLOW_COMMANDER_TOOLS)
+            end
+            effective_registry = owner._commander_tool_registry
+        else
+            if owner._standard_tool_registry_src ~= effective_registry then
+                owner._standard_tool_registry_src = effective_registry
+                owner._standard_tool_registry = Tools.without(effective_registry, Tools.WORKFLOW_ONLY_TOOLS)
+            end
+            effective_registry = owner._standard_tool_registry
+        end
+    end
     self.agent = Agent:new(Provider.resolve(owner.model_provider, model_id, effort), owner.prompt_templates, {
         workspace = "/workspace",
         project = project,
         project_root = project_root,
         project_name = item and (item.display_name or item.cloud_project),
         tools = config.tools,
-        tool_registry = owner.tool_registry,
+        tool_registry = effective_registry,
         skill_registry = effective_skills,
         project_instructions_max_bytes = config.project_instructions_max_bytes,
         permission_llm = Provider.resolve(owner.model_provider, self:permission_model_id(model_id), false),
         permission = config.permission,
+        prompt_mode = is_commander and "workflow_commander" or nil,
         owner = self,
         session_id = self.id,
     })
@@ -509,7 +527,7 @@ function AgentSession:open_agent()
     end
     self.kernel = KernelRegistry.create(self.kernel_type, {
         agent = self.agent,
-        tool_registry = owner.tool_registry,
+        tool_registry = effective_registry,
     })
 end
 

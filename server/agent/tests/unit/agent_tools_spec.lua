@@ -88,10 +88,12 @@ describe("Agent 工作区与内置工具", function()
                 "ai_review_release", "app_repo", "apply_patch", "ask_user", "browser", "cancel_task",
                 "deploy_test_app", "exec_command", "find_files", "get_test_logs", "grep_search", "inspect_video",
                 "message_subagent", "read_file", "read_skill", "spawn_subagent", "submit_release", "update_plan",
-                "wait_tasks", "web_fetch",
+                "wait_tasks", "web_fetch", "workflow_get_state", "workflow_propose_changes",
             }, names)
             local instance = Tools:new({ tool_registry = registry, workspace = root, tools = {}, permission = {} }, {})
             assert.is_false(instance:supports_parallel("web_fetch"))
+            assert.is_true(instance:supports_parallel("workflow_get_state"))
+            assert.is_false(instance:supports_parallel("workflow_propose_changes"))
             assert.is_false(instance:supports_parallel("ai_review_release"))
             assert.is_false(instance:supports_parallel("app_repo"))
             assert.is_true(instance:supports_parallel("cancel_task"))

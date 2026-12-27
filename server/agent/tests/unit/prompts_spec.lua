@@ -106,7 +106,14 @@ describe("Agent 提示词装配", function()
             scope:restore()
             assert.are.same(first, second)
             assert.are_not.equal(first, second)
-            assert.are.equal(18, opens)
+            assert.are.equal(20, opens)
+            local cmd_msgs = Prompts.initial_messages(first, {
+                workspace = "/workspace",
+                tools = { { name = "workflow_get_state" }, { name = "workflow_propose_changes" } },
+                prompt_mode = "workflow_commander",
+            })
+            assert.are.equal(2, #cmd_msgs)
+            assert.are.equal(first.workflow_commander, cmd_msgs[1].content)
             local sub_msgs = Prompts.initial_messages(first, {
                 workspace = "/workspace",
                 tools = { { name = "read_file" }, { name = "grep_search" } },
@@ -149,7 +156,7 @@ describe("Agent 提示词装配", function()
         local ok, err = pcall(function()
             local Tools = require("agent.tools")
             local registry = Tools.discover()
-            assert.are.equal(20, #registry.specs)
+            assert.are.equal(22, #registry.specs)
             for _, spec in ipairs(registry.specs) do
                 assert.is_not_nil(
                     templates.permissions:find("`" .. spec.name .. "`", 1, true),
