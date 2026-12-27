@@ -70,9 +70,20 @@ local MAX_OTHER_TEXT_BYTES = 4096
 ---@field monitors table<string, table>
 ---@field current_tool_name string?
 ---@field finalizing boolean 任务是否已进入收尾阶段（拒绝新插话避免丢失）
+---@field kernel_canceller (fun(run: agent.Run))? 外部内核协议级优雅取消回调（优先于直接断 socket）
+---@field termination_state "not_started"|"confirmed_exited"|"confirmed_destroyed"|"unconfirmed"|nil
+---@field terminated boolean
+---@field terminated_waiters thread[]
 local Run = class()
 
 Run.MAX_PENDING_STEERS = MAX_PENDING_STEERS
+
+local VALID_TERMINATION_STATES = {
+    not_started = true,
+    confirmed_exited = true,
+    confirmed_destroyed = true,
+    unconfirmed = true,
+}
 
 ---结构化错误元表，保持模块级稳定引用以兼容热更新。
 Run.Error = {
@@ -184,6 +195,78 @@ function Run:ctor()
     self.monitors = {}
     self.current_tool_name = nil
     self.finalizing = false
+    self.kernel_canceller = nil
+    self.termination_state = nil
+    self.terminated = false
+    self.terminated_waiters = {}
+end
+
+---注册外部内核协议级优雅取消处理器（取消时优先触发，不提前强断控制通道）。
+---@param canceller (fun(run: agent.Run))?
+function Run:set_kernel_canceller(canceller)
+    self.kernel_canceller = type(canceller) == "function" and canceller or nil
+end
+
+---记录四态终止状态并唤醒全部等待退出屏障的协程。
+---@param state "not_started"|"confirmed_exited"|"confirmed_destroyed"|"unconfirmed"
+function Run:mark_terminated(state)
+    assert(VALID_TERMINATION_STATES[state] == true, "无效的终止状态: " .. tostring(state))
+    self.termination_state = state
+    self.terminated = true
+    if #self.terminated_waiters > 0 then
+        local waiters = self.terminated_waiters
+        self.terminated_waiters = {}
+        local skynet = require("skynet")
+        for _, co in ipairs(waiters) do
+            skynet.wakeup(co)
+        end
+    end
+end
+
+---等待本轮执行到达明确四态终止状态（供回滚、重跑、释槽与启下任务前的退出屏障使用）。
+---@param max_wait_ms integer?
+---@return "not_started"|"confirmed_exited"|"confirmed_destroyed"|"unconfirmed"|nil
+function Run:await_terminated(max_wait_ms)
+    if self.terminated then
+        return self.termination_state
+    end
+    if max_wait_ms == 0 then
+        return nil
+    end
+    local skynet = require("skynet")
+    local co = coroutine.running()
+    local timed_out = false
+    local timer_active = false
+    if max_wait_ms ~= nil then
+        timer_active = true
+        skynet.timeout(math.max(1, math.ceil(max_wait_ms / 10)), function()
+            if timer_active then
+                timer_active = false
+                timed_out = true
+                skynet.wakeup(co)
+            end
+        end)
+    end
+    while not self.terminated and not timed_out do
+        local exists = false
+        for i = 1, #self.terminated_waiters do
+            if self.terminated_waiters[i] == co then
+                exists = true
+                break
+            end
+        end
+        if not exists then
+            self.terminated_waiters[#self.terminated_waiters + 1] = co
+        end
+        skynet.wait(co)
+    end
+    timer_active = false
+    for i = #self.terminated_waiters, 1, -1 do
+        if self.terminated_waiters[i] == co then
+            table.remove(self.terminated_waiters, i)
+        end
+    end
+    return self.terminated and self.termination_state or nil
 end
 
 ---@param stage string
@@ -475,7 +558,13 @@ function Run:cancel()
     local main, permission = self.llm_request, self.permission_request
     local ok = not main or main:cancel()
     if permission and not permission:cancel() then ok = false end
-    for id, runtime in pairs(self.executions) do runtime:terminate(id) end
+    local canceller = self.kernel_canceller
+    if type(canceller) == "function" then
+        -- 外部内核统一走协议级优雅取消，不提前断掉底层控制通道。
+        pcall(canceller, self)
+    else
+        for id, runtime in pairs(self.executions) do runtime:terminate(id) end
+    end
     local skynet = require("skynet")
     if waiter then skynet.wakeup(waiter) end
     if retry_waiter then skynet.wakeup(retry_waiter) end

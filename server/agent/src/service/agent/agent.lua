@@ -280,15 +280,17 @@ end
 ---@param run agent.Run
 ---@param on_reasoning_delta llm.OnReasoningDelta?
 ---@param attachments table[]?
+---@param turn_opts table?
 ---@return string|nil
 ---@return agent.Error|string|nil
-function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachments)
+function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachments, turn_opts)
     local has_attachments = type(attachments) == "table" and #attachments > 0
     assert(
         type(user_input) == "string" and (user_input ~= "" or has_attachments),
         "Agent 的用户消息不能为空"
     )
     assert(type(on_text_delta) == "function", "Agent 的文本回调必须是函数")
+    local opts_turn = type(turn_opts) == "table" and turn_opts or nil
 
     local FilesHttp = require("agent.files_http")
     local Monitor = require("agent.monitor")
@@ -320,6 +322,39 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
     if self.options and not self.tools then
         self.tools = require("agent.tools"):new(self.options, self.permission_llm_config)
     end
+    local prev_llm_purpose = self.llm.purpose
+    local prev_tools_registry = self.tools and self.tools.registry or nil
+    local prev_runtime_lease = self.tools and self.tools.runtime and self.tools.runtime.lease_key_override or nil
+    local prev_runtime_meta_cb = self.tools and self.tools.runtime and self.tools.runtime.on_instance_meta or nil
+    local _turn_override_guard <close> = setmetatable({}, {
+        __close = function()
+            self.llm.purpose = prev_llm_purpose
+            if self.tools then
+                self.tools.registry = prev_tools_registry
+                if self.tools.runtime then
+                    self.tools.runtime.lease_key_override = prev_runtime_lease
+                    self.tools.runtime.on_instance_meta = prev_runtime_meta_cb
+                end
+            end
+        end,
+    })
+    local _ = _turn_override_guard
+
+    if opts_turn and type(opts_turn.llm_purpose) == "string" and opts_turn.llm_purpose ~= "" then
+        self.llm.purpose = opts_turn.llm_purpose
+    end
+    if self.tools and opts_turn and type(opts_turn.tool_registry) == "table" then
+        self.tools.registry = opts_turn.tool_registry
+    end
+    if self.tools and self.tools.runtime and opts_turn then
+        if type(opts_turn.exclusive_lease_key) == "string" and opts_turn.exclusive_lease_key ~= "" then
+            self.tools.runtime.lease_key_override = opts_turn.exclusive_lease_key
+        end
+        if type(opts_turn.on_instance_meta) == "function" then
+            self.tools.runtime.on_instance_meta = opts_turn.on_instance_meta
+        end
+    end
+
     local messages = table.copy(self.messages)
     local text = {}
     local project_loaded = self.project_loaded
@@ -340,17 +375,29 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
         if rule_message then messages[#messages + 1] = rule_message end
         project_loaded = true
     end
-    local tools_specs = self.tools and self.options.tool_registry.specs or nil
-    local base_request_options = tools_specs and { tools = tools_specs, parallel_tool_calls = true } or nil
+    if opts_turn and type(opts_turn.role_instruction) == "string" and opts_turn.role_instruction ~= "" then
+        messages[#messages + 1] = {
+            role = "developer",
+            source = "environment",
+            content = opts_turn.role_instruction,
+        }
+    end
+    local active_registry = (opts_turn and type(opts_turn.tool_registry) == "table" and opts_turn.tool_registry)
+        or (self.tools and self.tools.registry)
+        or (self.options and self.options.tool_registry)
+    local tools_specs = self.tools and active_registry and active_registry.specs or nil
+    local base_request_options = tools_specs and #tools_specs > 0
+        and { tools = tools_specs, parallel_tool_calls = true } or nil
     local max_steps = self.options and math.tointeger(self.options.max_steps) or nil
     local llm_purpose = self.llm.purpose or "main"
+    local output_schema = opts_turn and type(opts_turn.output_schema) == "table" and opts_turn.output_schema or nil
     local wrap_up_mode = false
     local function current_model_request_options()
         local effort = self.llm.config.reasoning_effort
         local has_effort = type(effort) == "string" and effort ~= ""
         local web_search = (not wrap_up_mode) and self.llm.config.web_search == true
         local active_base = (not wrap_up_mode) and base_request_options or nil
-        if not has_effort and not web_search then
+        if not has_effort and not web_search and not output_schema then
             return active_base
         end
         local opts = active_base and table.copy(active_base) or {}
@@ -359,6 +406,9 @@ function Agent:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachm
         end
         if web_search then
             opts.web_search = true
+        end
+        if output_schema then
+            opts.output_schema = output_schema
         end
         return opts
     end
@@ -800,8 +850,9 @@ end
 ---@param run agent.Run?
 ---@param on_reasoning_delta llm.OnReasoningDelta?
 ---@param attachments table[]?
+---@param turn_opts table?
 ---@return string|nil, agent.Error|string|nil
-function Agent:chat(user_input, on_text_delta, run, on_reasoning_delta, attachments)
+function Agent:chat(user_input, on_text_delta, run, on_reasoning_delta, attachments, turn_opts)
     local has_attachments = type(attachments) == "table" and #attachments > 0
     assert(type(user_input) == "string" and (user_input ~= "" or has_attachments), "Agent 的用户消息不能为空")
     assert(type(on_text_delta) == "function", "Agent 的文本回调必须是函数")
@@ -819,7 +870,7 @@ function Agent:chat(user_input, on_text_delta, run, on_reasoning_delta, attachme
     local _ = _running_guard
 
     local ok, text, err = xpcall(function()
-        return self:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachments)
+        return self:_chat(user_input, on_text_delta, run, on_reasoning_delta, attachments, turn_opts)
     end, debug.traceback)
     if run.scheduler then
         local log = require("log")

@@ -7,6 +7,7 @@ local skynet = require("skynet")
 local Run = require("agent.run")
 local Provider = require("agent.model_provider")
 local Tools = require("agent.tools")
+local KernelRegistry = require("agent.kernel.registry")
 local crypt = require("skynet.crypt")
 local log = require("log")
 local config = require("etc.cfg").agent
@@ -49,6 +50,9 @@ local MESSAGE_OVERHEAD = 6
 ---@field revision integer
 ---@field messages agent.session.Message[]
 ---@field agent agent?
+---@field kernel_type "native"|"agy"|"codex"
+---@field kernel table?
+---@field kernel_state table?
 ---@field model_id string
 ---@field reasoning_effort string
 ---@field context_tokens integer
@@ -283,7 +287,8 @@ end
 ---@param existing_id string?
 ---@param cloud_project string?
 ---@param reasoning_effort string?
-function AgentSession:ctor(owner, model_id, existing_id, cloud_project, reasoning_effort)
+---@param kernel_type string?
+function AgentSession:ctor(owner, model_id, existing_id, cloud_project, reasoning_effort, kernel_type)
     self.owner = owner
     self.id = existing_id or make_id("session")
     self.sequence = 0
@@ -310,6 +315,9 @@ function AgentSession:ctor(owner, model_id, existing_id, cloud_project, reasonin
     self.pending_delta = nil
     self.revision = 0
     self.messages = {}
+    self.kernel_type = KernelRegistry.normalize(kernel_type)
+    self.kernel = nil
+    self.kernel_state = nil
     self.model_id = model_id
     self.reasoning_effort = reasoning_effort or ""
     self.context_tokens = 0
@@ -454,6 +462,10 @@ function AgentSession:open_agent()
     for _, context_item in ipairs(self.saved_context) do
         self.agent.messages[#self.agent.messages + 1] = MediaImage.hydrate_context_item(project_root, context_item)
     end
+    self.kernel = KernelRegistry.create(self.kernel_type, {
+        agent = self.agent,
+        tool_registry = owner.tool_registry,
+    })
 end
 
 function AgentSession:record(kind, data, doc_opts)
@@ -1293,7 +1305,8 @@ function AgentSession:ensure_turn_checkpoint(run)
                 or cp.code == "checkpoint_no_space") then
             log.failure(
                 "agent.git_checkpoint",
-                "create_" .. tostring(cp.code) .. " session=" .. tostring(self.id) .. " project=" .. tostring(item.id or ""),
+                "create_" ..
+                tostring(cp.code) .. " session=" .. tostring(self.id) .. " project=" .. tostring(item.id or ""),
                 cp.code
             )
             return false, cp.message, false
@@ -1694,9 +1707,42 @@ function AgentSession:_run_request(run, text, attachments)
         self:_on_reasoning(run, block, delta)
     end
 
-    local ok, result, err = xpcall(function()
-        return self.agent:chat(text, on_text, run, on_reasoning, attachments)
-    end, debug.traceback)
+    local ok, result, err
+    if self.kernel and (self.kernel.type ~= "native" or self.kernel.agent == self.agent) then
+        local outcome
+        ok, outcome = xpcall(function()
+            return self.kernel:run_turn({
+                text = text,
+                attachments = attachments,
+            }, run, {
+                on_text = function(key, delta)
+                    on_text(delta, key)
+                end,
+                on_reasoning = function(key, delta, status)
+                    on_reasoning(delta, key, status == "completed")
+                end,
+                on_status_notice = function(notice)
+                    self:set_status_notice(run, notice)
+                end,
+            })
+        end, debug.traceback)
+        if ok and type(outcome) == "table" then
+            if outcome.ok then
+                result, err = outcome.text or "", nil
+            else
+                result, err = nil, outcome.error
+            end
+        else
+            result, err = outcome, nil
+        end
+    else
+        ok, result, err = xpcall(function()
+            return self.agent:chat(text, on_text, run, on_reasoning, attachments)
+        end, debug.traceback)
+        if not run.terminated then
+            run:mark_terminated("confirmed_exited")
+        end
+    end
     -- 终态先整理已收到的正文与思考并一次落盘，再释放占用；整理异常只记日志，绝不阻塞 finish 落盘或泄漏 run。
     local assistant = run.assistant
     run.finalizing = true
@@ -2018,6 +2064,11 @@ function AgentSession:close()
     if self._title_run then
         pcall(self._title_run.cancel, self._title_run)
         self._title_run = nil
+    end
+    if self.kernel then
+        pcall(self.kernel.close, self.kernel)
+        self.kernel = nil
+        return
     end
     if not self.agent then return end
     self.agent:close()

@@ -76,6 +76,7 @@ local function session_meta_fields(session, overrides)
         updated_at = session.updated_at,
         cloud_project = session.cloud_project,
         project_id = session.project_id,
+        kernel_type = session.kernel_type or "native",
         model_id = session.model_id,
         reasoning_effort = session.reasoning_effort or "",
         context_tokens = session.context_tokens or 0,
@@ -1152,7 +1153,9 @@ function Store.restore(app)
             and workspace.valid_name(row.cloud_project) then
             local model_id = type(row.model_id) == "string" and row.model_id or ""
             local reasoning_effort = type(row.reasoning_effort) == "string" and row.reasoning_effort or ""
-            local session = Session:new(app, model_id, id, row.cloud_project, reasoning_effort)
+            local kernel_type = type(row.kernel_type) == "string" and row.kernel_type ~= ""
+                and row.kernel_type or "native"
+            local session = Session:new(app, model_id, id, row.cloud_project, reasoning_effort, kernel_type)
             session.project_id = type(row.project_id) == "string" and row.project_id or nil
             session.title = type(row.title) == "string" and row.title ~= "" and row.title or "会话"
             session.pinned = row.pinned == true
@@ -1223,6 +1226,9 @@ function Store.reload(app, old)
         restored.title_locked = meta_doc.title_locked == true
         restored.title_auto_generated = meta_doc.title_auto_generated == true
         restored.forked_from = normalize_forked_from(meta_doc.forked_from)
+        if type(meta_doc.kernel_type) == "string" and meta_doc.kernel_type ~= "" then
+            restored.kernel_type = meta_doc.kernel_type
+        end
         restored.has_session_meta = true
         restored.updated_at = math.max(tonumber(meta_doc.updated_at) or 0, restored.updated_at or 0)
     elseif old.has_session_meta or old.title_locked or old.title_auto_generated or old.pinned or old.forked_from then

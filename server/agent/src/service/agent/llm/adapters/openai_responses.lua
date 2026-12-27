@@ -364,6 +364,18 @@ function Adapter.stream(client, input, on_text_delta, request, options, on_reaso
     if type(reasoning_effort) == "string" and reasoning_effort ~= "" then
         request_options.reasoning = { effort = reasoning_effort }
     end
+    local output_schema = request_options.output_schema
+    request_options.output_schema = nil
+    if type(output_schema) == "table" then
+        request_options.text = {
+            format = {
+                type = "json_schema",
+                name = "structured_output",
+                strict = true,
+                schema = output_schema,
+            },
+        }
+    end
     request_options.stream = true
     local effective_image_input = allow_image_input == true and not omit_images
     local messages = {}

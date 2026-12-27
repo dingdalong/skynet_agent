@@ -5,6 +5,7 @@ local log = require("log")
 local error_code = require("error_code")
 local handler = require("agent.handler")
 local Provider = require("agent.model_provider")
+local KernelRegistry = require("agent.kernel.registry")
 local config = require("etc.cfg").agent
 
 local SNAPSHOT_FRAME_BUDGET = 192 * 1024
@@ -169,7 +170,15 @@ function App:chat(args)
         if (args.cloud_project or "") ~= "" or (args.project_id or "") ~= "" then
             return failure(error_code.invalid_param, "已有会话的项目已固定")
         end
+        if type(args.kernel_type) == "string" and args.kernel_type ~= ""
+            and args.kernel_type ~= (session.kernel_type or KernelRegistry.DEFAULT) then
+            return failure(error_code.invalid_param, "已有会话的内核已固定")
+        end
         return session:send_message(args)
+    end
+    local ok_kernel, kernel_type = pcall(KernelRegistry.normalize, args.kernel_type)
+    if not ok_kernel then
+        return failure(error_code.invalid_param, "不支持的 Agent 内核类型")
     end
     local has_attachments = type(args.attachment_paths) == "table" and #args.attachment_paths > 0
     if not AgentSession.valid_text(args.text, has_attachments) then
@@ -199,7 +208,7 @@ function App:chat(args)
     end
     local found = pcall(require("agent.projects").cloud, self, project, args.project_id)
     if not found then return failure(error_code.invalid_param, "云端项目不可用，请重新选择") end
-    local ok, session = pcall(AgentSession.new, AgentSession, self, model_id, nil, project, resolved_effort)
+    local ok, session = pcall(AgentSession.new, AgentSession, self, model_id, nil, project, resolved_effort, kernel_type)
     if not ok then
         log.failure("agent.app", "chat 创建 Agent 失败", session)
         return failure(error_code.call_fail, "创建 Agent 失败", true)
