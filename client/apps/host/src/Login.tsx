@@ -14,10 +14,14 @@ import {
     Text,
     TextInput,
     VStack,
+    useToast,
 } from "@astryxdesign/core";
+import { useClipboard } from "@astryxdesign/core/hooks";
 import type { HostAuthState } from "@skynet/contracts";
 import { InfoPopover } from "@skynet/ui";
 import {
+    CheckIcon,
+    ClipboardDocumentIcon,
     EyeIcon,
     EyeSlashIcon,
     GlobeAltIcon,
@@ -32,6 +36,83 @@ import {
 
 type RegistrationStatus = "setup_required" | "open" | "closed";
 export type GatewayInput = { url: string; isFixed: boolean };
+
+const BOOTSTRAP_KEY_COMMAND =
+    "kubectl -n skynet-agent-core logs deploy/gateway | grep '首次超管注册 key'";
+
+function BootstrapKeyHelp() {
+    const showToast = useToast();
+    const { copy, isCopied } = useClipboard({
+        announce: "已复制查看命令",
+    });
+
+    async function handleCopy() {
+        const copied = await copy(BOOTSTRAP_KEY_COMMAND);
+        if (copied) {
+            showToast({
+                uniqueID: "copy-bootstrap-key-cmd",
+                body: "已复制查看命令",
+                type: "info",
+                autoHideDuration: 2200,
+            });
+        } else {
+            showToast({
+                uniqueID: "copy-bootstrap-key-cmd-error",
+                body: "无法写入剪贴板，请手动复制",
+                type: "error",
+            });
+        }
+    }
+
+    return (
+        <VStack gap={2} width="100%">
+            <Text type="supporting" color="secondary">
+                通过安装向导部署时，终端已打印带实际上下文与命名空间的命令；也可在服务器终端执行：
+            </Text>
+            <HStack
+                gap={1.5}
+                vAlign="center"
+                hAlign="between"
+                width="100%"
+                padding={2}
+                style={{
+                    borderRadius: "var(--radius-element)",
+                    backgroundColor: "var(--color-background-muted)",
+                }}
+            >
+                <Text
+                    type="code"
+                    data-selectable="true"
+                    style={{
+                        overflowWrap: "anywhere",
+                        flex: 1,
+                        minWidth: 0,
+                    }}
+                >
+                    {BOOTSTRAP_KEY_COMMAND}
+                </Text>
+                <IconButton
+                    type="button"
+                    label={isCopied ? "已复制查看命令" : "复制查看命令"}
+                    tooltip={isCopied ? "已复制" : "复制命令"}
+                    variant="ghost"
+                    size="sm"
+                    icon={
+                        <Icon
+                            icon={isCopied ? CheckIcon : ClipboardDocumentIcon}
+                            size="sm"
+                        />
+                    }
+                    onClick={() => void handleCopy()}
+                />
+            </HStack>
+            <Text type="supporting" color="secondary">
+                若使用非默认 kubectl 上下文或自定义项目，请补充 --context
+                或替换核心命名空间。
+            </Text>
+        </VStack>
+    );
+}
 
 function discoveryMode(
     url: string,
@@ -777,15 +858,29 @@ export function Login({
                                                                     : undefined
                                                             }
                                                         />
-                                                        <Text
-                                                            id="gateway-bootstrap-key-hint"
-                                                            color="secondary"
-                                                            size="sm"
+                                                        <HStack
+                                                            gap={1}
+                                                            vAlign="center"
+                                                            width="100%"
                                                         >
-                                                            在 Gateway
-                                                            启动日志中查找「首次超管注册
-                                                            key」。
-                                                        </Text>
+                                                            <Text
+                                                                id="gateway-bootstrap-key-hint"
+                                                                color="secondary"
+                                                                size="sm"
+                                                            >
+                                                                在 Gateway
+                                                                启动日志中查找「首次超管注册
+                                                                key」。
+                                                            </Text>
+                                                            <InfoPopover
+                                                                label="获取超级管理员 key 方法"
+                                                                title="获取首次超管注册 key"
+                                                                placement="above"
+                                                                width={320}
+                                                            >
+                                                                <BootstrapKeyHelp />
+                                                            </InfoPopover>
+                                                        </HStack>
                                                     </VStack>
                                                 )}
                                                 <HStack

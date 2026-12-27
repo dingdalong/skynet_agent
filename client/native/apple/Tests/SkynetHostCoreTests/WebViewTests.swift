@@ -826,6 +826,24 @@ final class WebViewTests: XCTestCase {
             """, message: "Fresh Gateway displays registration and a helper below the administrator key")
         _ = try await web.evaluateJavaScript(
             """
+            document.querySelector('button[aria-label="获取超级管理员 key 方法"]')?.click();
+            """)
+        try await until(
+            """
+            (() => {
+                const content = document.querySelector('[data-info-popover-content="true"]');
+                return Boolean(
+                    content?.textContent?.includes("kubectl -n skynet-agent-core logs deploy/gateway") &&
+                    content?.querySelector('button[aria-label="复制查看命令"]')
+                );
+            })()
+            """, message: "Bootstrap key info popover displays the lookup command and copy button")
+        _ = try await web.evaluateJavaScript(
+            """
+            document.querySelector('button[aria-label="获取超级管理员 key 方法"]')?.click();
+            """)
+        _ = try await web.evaluateJavaScript(
+            """
             window.__fill('#gateway-username', 'bootstrap-admin');
             window.__fill('#gateway-password', 'abcde');
             """)
