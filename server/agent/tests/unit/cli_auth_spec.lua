@@ -743,15 +743,18 @@ describe("agent.database clear_field_if 与 agent.cli_auth 授权及 Codex 锁�
         assert.are.equal("gpt-5.4", r1.status.default_model_id)
         responses[#responses + 1] = r1
 
-        -- 2. API Key 模式下无遗留锁时允许并发获取多个 turn 槽
+        -- 2. API Key 模式下与授权变更统一走 single_wal 单并发互斥（活跃轮次期间 logout/refresh/start 立即报 server_busy）
         local k1, e1 = env.CliAuth.acquire_kernel_slot(app, "codex", { kind = "turn", blocking = false })
-        local k2, e2 = env.CliAuth.acquire_kernel_slot(app, "codex", { kind = "turn", blocking = false })
         assert.is_nil(e1)
-        assert.is_nil(e2)
-        assert.are.equal("counted", k1.mode)
-        assert.are.equal("counted", k2.mode)
+        assert.are.equal("single_wal", k1.mode)
+        local k2, e2 = env.CliAuth.acquire_kernel_slot(app, "codex", { kind = "turn", blocking = false })
+        assert.is_nil(k2)
+        assert.are.equal("codex_busy", e2.error_kind)
+        assert.are.equal(error_code.server_busy, env.CliAuth.logout(app, { kernel_type = "codex" }).ret)
+        assert.are.equal(error_code.server_busy, env.CliAuth.refresh(app, { kernel_type = "codex" }).ret)
+        assert.are.equal(error_code.server_busy,
+            env.CliAuth.start(app, { kernel_type = "codex", auth_mode = "oauth" }).ret)
         k1:release_clean()
-        k2:release_clean()
 
         -- 3. Agy ADC 失败场景（adc_json 与 stderr 均含 secret）
         env.set_open_stream(function(_cfg, opts)
@@ -894,5 +897,211 @@ describe("agent.database clear_field_if 与 agent.cli_auth 授权及 Codex 锁�
         end)
         env.pump()
         assert.are.equal(2, #env.open_stream_calls)
+    end)
+
+    it("P1-5 OAuth URL 完整行缓冲解析：保留百分号编码、跨分片不截断、严检官方主机名并拒绝任意 HTTPS 兜底", function()
+        -- 1. Agy: 首个分片混入任意钓鱼 HTTPS（含查询串伪装）与半截 Google URL，完整换行后精准提取完整 %3A%2F%2F URL
+        local app_a = env.make_app("u-oauth-url-agy")
+        local agy_h = nil
+        env.set_open_stream(function(_cfg, opts)
+            agy_h = env.make_fake_handle({ done = false })
+            env.skynet.fork(function()
+                opts.on_stderr("Ignore https://evil.example.com/auth?next=accounts.google.com\n")
+                opts.on_stderr("Visit: https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2F")
+                opts.on_stderr("localhost%3A8085%2Fcallback&scope=openid%20email.\n")
+            end)
+            return agy_h, nil
+        end)
+        local r_a
+        env.skynet.fork(function()
+            r_a = env.CliAuth.start(app_a, { kernel_type = "agy", auth_mode = "oauth" })
+        end)
+        env.pump()
+        assert.are.equal(error_code.succ, r_a.ret)
+        assert.are.equal(
+            "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Flocalhost%3A8085%2Fcallback&scope=openid%20email",
+            r_a.verification_url
+        )
+        agy_h:finish(1, true)
+        env.pump()
+
+        -- 2. Codex: 仅存在非官方 HTTPS 地址时严禁兜底返回该地址
+        local app_c = env.make_app("u-oauth-url-codex")
+        local codex_h = nil
+        env.set_open_stream(function(_cfg, opts)
+            if opts.on_instance_meta then
+                assert.is_true(opts.on_instance_meta({
+                    lease_hash = "lh-url",
+                    pod_name = "sb-url-1",
+                    pod_uid = "uid-url-1",
+                }))
+            end
+            codex_h = env.make_fake_handle({ done = false })
+            env.skynet.fork(function()
+                opts.on_stderr("See docs at https://evil.example.com/device?host=auth.openai.com\n")
+                opts.on_stderr("Code: ABCD-1234\n")
+                env.fire_timers()
+            end)
+            return codex_h, nil
+        end)
+        local r_c
+        env.skynet.fork(function()
+            r_c = env.CliAuth.start(app_c, { kernel_type = "codex", auth_mode = "oauth" })
+        end)
+        env.pump()
+        assert.are.equal(error_code.succ, r_c.ret)
+        assert.are.equal("", r_c.verification_url)
+        assert.are.equal("ABCD-1234", r_c.user_code)
+        codex_h:finish(1, true)
+        env.pump()
+    end)
+
+    it("P1-6 凭据变更原子性与诚实结果：ADC 验证失败保留旧 adc.json；OAuth 探测失败绝不标已授权；Agy/Codex 登出失败或满容绝不伪报成功", function()
+        local Workspace = require("agent.workspace")
+        local app = env.make_app("u-cred-atomic")
+
+        -- 1. 预置有效的旧 adc.json 与已授权状态
+        local cli_dir = Workspace.ensure_cli_state(tmp_root, "u-cred-atomic", "agy")
+        local adc_path = cli_dir.path .. "/adc.json"
+        local old_adc = cjson.encode({ type = "authorized_user", tag = "old-good" })
+        do
+            local f = assert(io.open(adc_path, "wb"))
+            f:write(old_adc)
+            f:close()
+        end
+        env.Store.save_cli_auth_kernel(app, "agy", {
+            authorized = true,
+            auth_mode = "adc",
+            account_label = "GCP ADC",
+            status = "authorized",
+            message = "",
+            updated_at = 1000,
+            models = { { id = "gemini-2.5-pro", name = "Gemini 2.5 Pro" } },
+            default_model_id = "gemini-2.5-pro",
+        })
+        env.Store.restore(app)
+
+        -- 提交无效新 ADC -> 必须经临时路径校验，失败后清理临时文件且旧 adc.json 完好无损！
+        local probed_env = nil
+        env.set_open_stream(function(_cfg, opts)
+            probed_env = opts.task.env
+            return env.make_fake_handle({ done = true, cli_exit_code = 1 }), nil
+        end)
+        local bad_adc = env.CliAuth.start(app, {
+            kernel_type = "agy",
+            auth_mode = "adc",
+            adc_json = cjson.encode({ type = "authorized_user", tag = "new-bad" }),
+        })
+        assert.are.equal(error_code.fail, bad_adc.ret)
+        local found_pending_env = false
+        for _, item in ipairs(probed_env or {}) do
+            if item:find("GOOGLE_APPLICATION_CREDENTIALS=/cli-state/adc.json.pending.", 1, true) then
+                found_pending_env = true
+            end
+        end
+        assert.is_true(found_pending_env)
+        local f_after = assert(io.open(adc_path, "rb"))
+        local content_after = f_after:read("*a")
+        f_after:close()
+        assert.are.equal(old_adc, content_after)
+        assert.is_true(app.cli_auth_status.agy.authorized)
+        for name in lfs.dir(cli_dir.path) do
+            assert.is_nil(name:find("pending", 1, true))
+        end
+
+        -- 2. OAuth 登录退出码 0 但后续探测失败（满容/未授权）-> 绝不标 authorized=true，推送 flow_state="failed"
+        local app_o = env.make_app("u-oauth-probe-fail")
+        local step = 0
+        env.set_open_stream(function(_cfg, opts)
+            step = step + 1
+            if step == 1 then
+                local h = env.make_fake_handle({
+                    done = false,
+                    on_close_stdin = function(self) self:finish(0, true) end,
+                })
+                env.skynet.fork(function()
+                    opts.on_stderr("Open https://accounts.google.com/o/oauth2/auth?client=1\n")
+                end)
+                return h, nil
+            end
+            return nil, {
+                error_kind = "sandbox_capacity_full",
+                capacity_full = true,
+                dispatched_to_remote = false,
+                termination_state = "not_started",
+                message = "sandbox_capacity_full",
+            }
+        end)
+        local r_start, r_sub
+        env.skynet.fork(function()
+            r_start = env.CliAuth.start(app_o, { kernel_type = "agy", auth_mode = "oauth" })
+        end)
+        env.pump()
+        assert.are.equal(error_code.succ, r_start.ret)
+        env.skynet.fork(function()
+            r_sub = env.CliAuth.submit_code(app_o, {
+                kernel_type = "agy",
+                flow_id = r_start.flow_id,
+                code = "4/fake-code",
+            })
+        end)
+        env.pump()
+        assert.are.equal(error_code.fail, r_sub.ret)
+        assert.is_false(app_o.cli_auth_status.agy.authorized)
+        assert.are.equal("failed", app_o.published[#app_o.published].payload.flow_state)
+
+        -- 3. Agy & Codex OAuth 登出遇满容/非零失败 -> 严禁伪报成功，严禁误删凭据或清空已授权状态
+        local app_out = env.make_app("u-logout-fail")
+        env.Store.save_cli_auth_kernel(app_out, "agy", {
+            authorized = true,
+            auth_mode = "oauth",
+            status = "authorized",
+        })
+        env.Store.save_cli_auth_kernel(app_out, "codex", {
+            authorized = true,
+            auth_mode = "oauth",
+            status = "authorized",
+        })
+        env.Store.restore(app_out)
+        local codex_dir = Workspace.ensure_cli_state(tmp_root, "u-logout-fail", "codex")
+        local codex_auth_path = codex_dir.path .. "/auth.json"
+        do
+            local f = assert(io.open(codex_auth_path, "wb"))
+            f:write('{"tokens":{}}')
+            f:close()
+        end
+
+        -- 3a. 满容拒收 -> 返回 server_busy，保留状态与 auth.json
+        env.set_open_stream(function()
+            return nil, {
+                error_kind = "sandbox_capacity_full",
+                capacity_full = true,
+                dispatched_to_remote = false,
+                termination_state = "not_started",
+                message = "sandbox_capacity_full",
+            }
+        end)
+        assert.are.equal(error_code.server_busy, env.CliAuth.logout(app_out, { kernel_type = "agy" }).ret)
+        assert.is_true(app_out.cli_auth_status.agy.authorized)
+        assert.are.equal(error_code.server_busy, env.CliAuth.logout(app_out, { kernel_type = "codex" }).ret)
+        assert.is_true(app_out.cli_auth_status.codex.authorized)
+        assert.are.equal("file", lfs.attributes(codex_auth_path, "mode"))
+
+        -- 3b. 命令退出非零 -> 返回 call_fail，保留状态与 auth.json
+        env.set_open_stream(function(_cfg, opts)
+            if opts.on_instance_meta then
+                assert.is_true(opts.on_instance_meta({
+                    lease_hash = "lh-out",
+                    pod_name = "sb-out-1",
+                    pod_uid = "uid-out-1",
+                }))
+            end
+            return env.make_fake_handle({ done = true, cli_exit_code = 1 }), nil
+        end)
+        assert.are.equal(error_code.call_fail, env.CliAuth.logout(app_out, { kernel_type = "agy" }).ret)
+        assert.is_true(app_out.cli_auth_status.agy.authorized)
+        assert.are.equal(error_code.call_fail, env.CliAuth.logout(app_out, { kernel_type = "codex" }).ret)
+        assert.is_true(app_out.cli_auth_status.codex.authorized)
+        assert.are.equal("file", lfs.attributes(codex_auth_path, "mode"))
     end)
 end)

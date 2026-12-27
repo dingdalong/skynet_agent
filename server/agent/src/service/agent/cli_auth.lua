@@ -140,8 +140,6 @@ function CliAuth.new_runtime_state()
         codex_waiters = {},
         agy_active = 0,
         agy_waiters = {},
-        codex_apikey_active = 0,
-        codex_apikey_waiters = {},
         flows = {},
     }
 end
@@ -757,7 +755,8 @@ local function acquire_counted_slot(app, state_field_active, state_field_waiters
 end
 
 ---为外部内核执行轮次获取用户级并发槽：
----Codex OAuth 模式走严格单并发 + `codex.active_exec` 预写锁；Codex API Key 与 Agy 走计数信号量（仍校验无遗留 Codex 锁）。
+---阶段 1 统一对 Codex（含 OAuth 与 API Key）走严格单并发 + `codex.active_exec` 预写锁，确保任意轮次与登录/刷新/登出完全互斥；
+---Agy 走计数信号量。
 ---@param app agent.App
 ---@param kernel_type "agy"|"codex"
 ---@param opts { kind?: string, blocking?: boolean, run?: agent.Run, exec_id?: string }?
@@ -768,27 +767,6 @@ function CliAuth.acquire_kernel_slot(app, kernel_type, opts)
     local cfg = cli_cfg()
     if kernel_type == "agy" then
         return acquire_counted_slot(app, "agy_active", "agy_waiters", cfg.agy_max_concurrent, "agy", opts)
-    end
-    local status = ensure_state(app)
-    local mode = status.codex and status.codex.auth_mode or ""
-    -- 仅当明确处于 API Key 模式且库中不存在遗留锁时允许并发；否则一律走单并发 + WAL。
-    if mode == "api_key" and opts.kind == "turn" then
-        local ok_sync = pcall(sync_from_db, app)
-        if not ok_sync then
-            return nil, {
-                error_kind = "db_unconfirmed",
-                dispatched_to_remote = false,
-                termination_state = "not_started",
-                message = "无法确认 Codex 并发锁状态，请重试",
-            }
-        end
-        local db_exec = status.codex and status.codex.active_exec or nil
-        if db_exec == nil and app.cli_auth_state.codex_owner == nil then
-            return acquire_counted_slot(
-                app, "codex_apikey_active", "codex_apikey_waiters",
-                cfg.codex_apikey_max_concurrent, "codex", opts
-            )
-        end
     end
     return CliAuth.acquire_codex_single_slot(app, {
         kind = opts.kind or "turn",
@@ -912,22 +890,30 @@ local function strip_ansi(text)
     return (text:gsub("\27%[[0-9;?]*[ -/]*[@-~]", ""))
 end
 
----从无头 OAuth 输出中仅提取白名单 URL 与设备码，严禁暴露原始 stdout/stderr。
-local function extract_oauth_hint(kernel_type, text)
-    local clean = strip_ansi(text)
+local OAUTH_ALLOWED_HOSTS = {
+    agy = {
+        ["accounts.google.com"] = true,
+    },
+    codex = {
+        ["auth.openai.com"] = true,
+        ["chatgpt.com"] = true,
+    },
+}
+
+---从单条完整无头 OAuth 输出行中提取官方域名白名单 URL（保留百分号编码）与设备码；
+---严禁任意 HTTPS 兜底，严禁暴露原始 stdout/stderr。
+local function extract_oauth_hint(kernel_type, line)
+    local clean = strip_ansi(line)
+    local allowed = OAUTH_ALLOWED_HOSTS[kernel_type]
     local url = nil
-    for raw_candidate in clean:gmatch("https://[A-Za-z0-9._~:/?#%[%]@!$&'()*+,;=-]+") do
-        -- 去除尾随标点
-        local candidate = raw_candidate:gsub("[.,;:)>%]]+$", "")
-        if kernel_type == "agy" and candidate:find("accounts%.google%.com") then
-            url = candidate
-            break
-        elseif kernel_type == "codex"
-            and (candidate:find("auth%.openai%.com") or candidate:find("chatgpt%.com") or candidate:find("openai%.com")) then
-            url = candidate
-            break
-        elseif not url then
-            url = candidate
+    if allowed then
+        for raw_candidate in clean:gmatch("https://[A-Za-z0-9._~:/?#%[%]@!$&'()*+,;=%%-]+") do
+            local candidate = raw_candidate:gsub("[.,;:)>%]]+$", "")
+            local host = candidate:match("^https://([^/:?#]+)")
+            if host and allowed[host:lower()] then
+                url = candidate
+                break
+            end
         end
     end
     local user_code = nil
@@ -1381,17 +1367,19 @@ local function probe_codex_in_slot(app, slot)
     }, nil, nil
 end
 
----探测 Agy 授权、模型与配额状态（支持 OAuth 与 ADC 模式）。
-local function probe_agy(app, auth_mode_hint)
+---探测 Agy 授权、模型与配额状态（支持 OAuth 与 ADC 模式，可指定临时 ADC 路径用于原子替换前校验）。
+local function probe_agy(app, auth_mode_hint, adc_container_path)
     local user_id = app.identity.user_id
     local cli_dir = Workspace.ensure_cli_state(workspace_root(), user_id, "agy")
     local adc_file = cli_dir.path .. "/adc.json"
     local use_adc = auth_mode_hint == "adc"
         or (auth_mode_hint == nil and lfs.attributes(adc_file, "mode") == "file"
             and app.cli_auth_status and app.cli_auth_status.agy and app.cli_auth_status.agy.auth_mode == "adc")
+    local target_adc_path = (type(adc_container_path) == "string" and adc_container_path ~= "")
+        and adc_container_path or "/cli-state/adc.json"
     local extra_env = use_adc and {
         "AGY_ADC_AUTH=1",
-        "GOOGLE_APPLICATION_CREDENTIALS=/cli-state/adc.json",
+        "GOOGLE_APPLICATION_CREDENTIALS=" .. target_adc_path,
     } or nil
 
     if not use_adc then
@@ -1400,7 +1388,7 @@ local function probe_agy(app, auth_mode_hint)
             close_stdin_immediately = true,
             timeout_ms = PROBE_TIMEOUT_MS,
         })
-        if status_res.termination_state == "not_started" then
+        if status_res.termination_state == "not_started" or status_res.termination_state == "unconfirmed" then
             return nil, status_res.error_kind or "runtime_unavailable", status_res.message
         end
         if not status_res.ok then
@@ -1423,6 +1411,9 @@ local function probe_agy(app, auth_mode_hint)
         close_stdin_immediately = true,
         timeout_ms = PROBE_TIMEOUT_MS,
     })
+    if models_res.termination_state == "not_started" or models_res.termination_state == "unconfirmed" then
+        return nil, models_res.error_kind or "runtime_unavailable", models_res.message
+    end
     if not models_res.ok then
         if use_adc then
             return nil, "adc_invalid", "GCP ADC 凭据验证失败，请检查凭据文件内容与权限"
@@ -1557,7 +1548,7 @@ function CliAuth.start(app, args)
         return { ret = error_code.succ, status = CliAuth.view_kernel(app, "codex") }
     end
 
-    -- 2. Agy GCP ADC（同步写入隔离 cli-state 并校验，严禁日志/历史/DB 记录明文 JSON）
+    -- 2. Agy GCP ADC（先写临时文件验证，仅确认通过后再原子替换 adc.json，失败绝不破坏已有凭据）
     if kernel_type == "agy" and auth_mode == "adc" then
         local adc_json = type(args.adc_json) == "string" and args.adc_json or ""
         if adc_json == "" or #adc_json > MAX_ADC_JSON_BYTES then
@@ -1569,13 +1560,26 @@ function CliAuth.start(app, args)
         end
         local cli_dir = Workspace.ensure_cli_state(workspace_root(), app.identity.user_id, "agy")
         local adc_path = cli_dir.path .. "/adc.json"
-        filesystem.atomic_write(adc_path, adc_json, false)
-        local probed, err_kind, err_msg = probe_agy(app, "adc")
+        local pending_name = "adc.json.pending." .. crypto.random_hex(8)
+        local pending_path = cli_dir.path .. "/" .. pending_name
+        filesystem.atomic_write(pending_path, adc_json, false)
+        local probed, err_kind, err_msg = probe_agy(app, "adc", "/cli-state/" .. pending_name)
         if not probed or not probed.authorized then
-            pcall(os.remove, adc_path)
+            pcall(os.remove, pending_path)
+            local ret_code = err_kind == "sandbox_capacity_full" and error_code.server_busy
+                or (err_kind == "runtime_unavailable" and error_code.call_fail or error_code.fail)
             return {
-                ret = err_kind == "runtime_unavailable" and error_code.call_fail or error_code.fail,
+                ret = ret_code,
                 error = { message = err_msg or "GCP ADC 凭据验证失败" },
+                status = CliAuth.view_kernel(app, "agy"),
+            }
+        end
+        local ok_ren = os.rename(pending_path, adc_path)
+        if not ok_ren then
+            pcall(os.remove, pending_path)
+            return {
+                ret = error_code.call_fail,
+                error = { message = "保存 GCP ADC 凭据失败，请重试" },
                 status = CliAuth.view_kernel(app, "agy"),
             }
         end
@@ -1641,22 +1645,44 @@ function CliAuth.start(app, args)
         needs_callback_code = (kernel_type == "agy"),
         cancelled = false,
         done = false,
+        flow_state = nil,
+        notify_msg = nil,
         hint_waiter = nil,
         done_waiters = {},
     }
-    local raw_hint_buf = ""
-    local function inspect_output(chunk)
+    local line_bufs = { stdout = "", stderr = "" }
+    local function process_hint_line(line)
         if flow.verification_url and (kernel_type ~= "codex" or flow.user_code) then
             return
         end
-        raw_hint_buf = (raw_hint_buf .. chunk):sub(-4096)
-        local url, code = extract_oauth_hint(kernel_type, raw_hint_buf)
+        if type(line) ~= "string" or line == "" then return end
+        local url, code = extract_oauth_hint(kernel_type, line)
         if url and not flow.verification_url then flow.verification_url = url end
         if code and not flow.user_code then flow.user_code = code end
         if flow.verification_url and (kernel_type ~= "codex" or flow.user_code) and flow.hint_waiter then
             local co = flow.hint_waiter
             flow.hint_waiter = nil
             skynet.wakeup(co)
+        end
+    end
+    local function make_line_inspector(stream_name)
+        return function(chunk)
+            if type(chunk) ~= "string" or chunk == "" then return end
+            if flow.verification_url and (kernel_type ~= "codex" or flow.user_code) then
+                return
+            end
+            local combined = line_bufs[stream_name] .. chunk
+            while true do
+                local nl = combined:find("[\r\n]")
+                if not nl then break end
+                local line = combined:sub(1, nl - 1)
+                combined = combined:sub(nl + 1)
+                process_hint_line(line)
+            end
+            if #combined > 4096 then
+                combined = combined:sub(-4096)
+            end
+            line_bufs[stream_name] = combined
         end
     end
 
@@ -1680,8 +1706,8 @@ function CliAuth.start(app, args)
             end
             return true
         end,
-        on_stdout = inspect_output,
-        on_stderr = inspect_output,
+        on_stdout = make_line_inspector("stdout"),
+        on_stderr = make_line_inspector("stderr"),
         task = {
             kind = "cli_auth",
             argv = argv,
@@ -1711,6 +1737,10 @@ function CliAuth.start(app, args)
     -- 后台协程持续等待登录完成并探测模型清单，不占用用户串行锁。
     skynet.fork(function()
         handle:wait()
+        process_hint_line(line_bufs.stdout)
+        process_hint_line(line_bufs.stderr)
+        line_bufs.stdout = ""
+        line_bufs.stderr = ""
         if flow.hint_waiter then
             local co = flow.hint_waiter
             flow.hint_waiter = nil
@@ -1730,19 +1760,21 @@ function CliAuth.start(app, args)
             flow_state = "cancelled"
             notify_msg = "已取消授权流程"
         elseif term_state == "confirmed_exited" and cli_exit_code == 0 then
-            if slot then slot:release_clean() end
-            local probed = nil
+            local probed, p_err_kind, p_msg = nil, nil, nil
             if kernel_type == "codex" then
-                local p_slot = CliAuth.acquire_codex_single_slot(app, { kind = "refresh", blocking = false })
-                if p_slot then
-                    local p_res, p_err_kind = probe_codex_in_slot(app, p_slot)
+                local ok_step, step_err = slot:next_step()
+                if not ok_step then
+                    slot:release_clean()
+                    p_err_kind = "db_unconfirmed"
+                    p_msg = step_err or "授权后校验状态失败，请稍后点击刷新重试"
+                else
+                    probed, p_err_kind, p_msg = probe_codex_in_slot(app, slot)
                     if p_err_kind ~= "unconfirmed" then
-                        p_slot:release_clean()
-                        probed = p_res
+                        slot:release_clean()
                     end
                 end
             else
-                probed = probe_agy(app, "oauth")
+                probed, p_err_kind, p_msg = probe_agy(app, "oauth")
             end
             if probed and probed.authorized then
                 pcall(persist_kernel_status, app, kernel_type, probed)
@@ -1751,15 +1783,14 @@ function CliAuth.start(app, args)
                 log.info("agent.cli_auth", "oauth_ok", "user=%s kernel=%s models=%d",
                     tostring(user_id), kernel_type, #probed.models)
             else
-                pcall(persist_kernel_status, app, kernel_type, {
-                    authorized = true,
-                    auth_mode = "oauth",
-                    account_label = kernel_type == "agy" and "Google OAuth" or "ChatGPT",
-                    status = "authorized",
-                    message = "授权已完成，如未显示模型列表请点击手动刷新",
-                })
-                flow_state = "completed"
-                notify_msg = "授权已完成"
+                -- 探测失败/未确认绝不伪报已授权，由用户刷新或重登核实。
+                flow_state = "failed"
+                notify_msg = (p_err_kind == "unconfirmed" and (p_msg or "授权后校验沙盒退出未确认，已保持锁定保护凭据安全"))
+                    or (p_err_kind == "sandbox_capacity_full" and "沙盒容量已满，授权校验未完成，请稍后点击刷新重试")
+                    or p_msg
+                    or "授权后校验未通过，未确认登录状态，请稍后刷新或重新登录"
+                log.info("agent.cli_auth", "oauth_probe_failed", "user=%s kernel=%s err=%s",
+                    tostring(user_id), kernel_type, tostring(p_err_kind or "unauthorized"))
             end
         else
             if slot then slot:release_clean() end
@@ -1770,6 +1801,8 @@ function CliAuth.start(app, args)
                 tostring(user_id), kernel_type, tostring(term_state))
         end
 
+        flow.flow_state = flow_state
+        flow.notify_msg = notify_msg
         flow.done = true
         for _, co in ipairs(flow.done_waiters) do
             skynet.wakeup(co)
@@ -1860,12 +1893,12 @@ function CliAuth.submit_code(app, args)
         end
     end
     local view = CliAuth.view_kernel(app, "agy")
-    if view.authorized then
+    if flow.done and flow.flow_state == "completed" and view.authorized then
         return { ret = error_code.succ, status = view }
     end
     return {
         ret = error_code.fail,
-        error = { message = "授权码验证未通过或已过期，请重新发起登录" },
+        error = { message = flow.notify_msg or "授权码验证未通过或已过期，请重新发起登录" },
         status = view,
     }
 end
@@ -1982,9 +2015,35 @@ function CliAuth.logout(app, args)
                 status = CliAuth.view_kernel(app, "codex"),
             }
         end
-        -- 无论 CLI 是否已清除，都兜底删除本地 `auth.json` 避免残留。
+        if res.termination_state == "not_started" then
+            slot:release_clean()
+            return {
+                ret = res.error_kind == "sandbox_capacity_full" and error_code.server_busy or error_code.call_fail,
+                error = { message = res.message or "无法启动 Codex 登出沙盒，请稍后重试", retryable = true },
+                status = CliAuth.view_kernel(app, "codex"),
+            }
+        end
+        if not res.ok then
+            slot:release_clean()
+            return {
+                ret = error_code.call_fail,
+                error = { message = "Codex 登出未确认成功，请稍后重试", retryable = true },
+                status = CliAuth.view_kernel(app, "codex"),
+            }
+        end
         local cli_dir = Workspace.cli_state_dir(workspace_root(), app.identity.user_id, "codex")
-        pcall(os.remove, cli_dir.path .. "/auth.json")
+        local auth_path = cli_dir.path .. "/auth.json"
+        if lfs.attributes(auth_path) ~= nil then
+            pcall(os.remove, auth_path)
+            if lfs.attributes(auth_path) ~= nil then
+                slot:release_clean()
+                return {
+                    ret = error_code.call_fail,
+                    error = { message = "清理本地 Codex 凭据文件失败，请稍后重试", retryable = true },
+                    status = CliAuth.view_kernel(app, "codex"),
+                }
+            end
+        end
         slot:release_clean()
         persist_kernel_status(app, "codex", {
             authorized = false,
@@ -2001,18 +2060,45 @@ function CliAuth.logout(app, args)
         return { ret = error_code.succ, status = CliAuth.view_kernel(app, "codex") }
     end
 
-    local _, state = ensure_state(app)
+    local status, state = ensure_state(app)
     if state.flows.agy then
         close_flow_handle(state.flows.agy)
         state.flows.agy = nil
     end
-    run_auth_command(app, "agy", nil, {
-        argv = { AGY_BIN, "logout" },
-        close_stdin_immediately = true,
-        timeout_ms = PROBE_TIMEOUT_MS,
-    })
+    local agy_mode = status.agy and status.agy.auth_mode or ""
+    if agy_mode ~= "adc" then
+        local res = run_auth_command(app, "agy", nil, {
+            argv = { AGY_BIN, "logout" },
+            close_stdin_immediately = true,
+            timeout_ms = PROBE_TIMEOUT_MS,
+        })
+        if res.termination_state == "not_started" then
+            return {
+                ret = res.error_kind == "sandbox_capacity_full" and error_code.server_busy or error_code.call_fail,
+                error = { message = res.message or "无法启动 Agy 登出沙盒，请稍后重试", retryable = true },
+                status = CliAuth.view_kernel(app, "agy"),
+            }
+        end
+        if res.termination_state == "unconfirmed" or not res.ok then
+            return {
+                ret = error_code.call_fail,
+                error = { message = "Agy 登出未确认成功，请稍后重试", retryable = true },
+                status = CliAuth.view_kernel(app, "agy"),
+            }
+        end
+    end
     local cli_dir = Workspace.cli_state_dir(workspace_root(), app.identity.user_id, "agy")
-    pcall(os.remove, cli_dir.path .. "/adc.json")
+    local adc_path = cli_dir.path .. "/adc.json"
+    if lfs.attributes(adc_path) ~= nil then
+        pcall(os.remove, adc_path)
+        if lfs.attributes(adc_path) ~= nil then
+            return {
+                ret = error_code.call_fail,
+                error = { message = "清理本地 Agy ADC 凭据文件失败，请稍后重试", retryable = true },
+                status = CliAuth.view_kernel(app, "agy"),
+            }
+        end
+    end
     persist_kernel_status(app, "agy", {
         authorized = false,
         auth_mode = "",
@@ -2038,7 +2124,6 @@ function CliAuth.close(app)
     end
     wake_all_waiters(state.codex_waiters)
     wake_all_waiters(state.agy_waiters)
-    wake_all_waiters(state.codex_apikey_waiters)
 end
 
 return CliAuth

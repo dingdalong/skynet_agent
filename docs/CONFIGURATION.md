@@ -132,7 +132,7 @@ Agent 模型、重试、异步任务调度与统一监控的配置项默认值�
 - **云端存储与会话基础（`agent.*`）**：`storage_limit_mib` 为全站账号默认云端项目存储上限（由 `AGENT_STORAGE_LIMIT_MIB` 覆盖，管理员调整值存于 Agent 专属库 `app_settings`）；`max_message_length` 为单条输入 UTF-8 字节上限（随快照下发客户端）；`session_title_length` 控制首句兜底标题长度；`project_instructions_max_bytes` 为根目录项目规则字节上限（`0` 关闭自动加载）。
 - **模型请求与分级重试（`agent.llm.*`）**：覆盖请求总超时（`request_timeout_ticks`）、SSE 200 空闲看门狗（`stream_idle_timeout_ms`，`0` 关闭）、退避延迟与 `Retry-After` 上限（`retry_base_delay_ms` / `retry_max_delay_ms` / `retry_after_max_ms` / `retry_max_elapsed_ms`）、「可能已花钱」阈值与重试上限（`paid_failure_threshold_ms` / `paid_max_retries`）、默认上下文窗口（`default_context_window`）以及全局并发默认上限（`max_concurrent_requests`，管理员覆盖值存于 `app_settings`）。
 - **异步协作任务与两层监控（`agent.tasks.*`）**：控制单轮并发任务与后台命令数上限（`max_active_tasks` / `max_background_commands`）、只读子智能体步数上限（`subagent_max_steps`，`0` 不限步数）以及四类任务（`main` / `subagent` / `command` / `tool`）监控开关与静默/周期巡检秒数（`monitor_*`）。
-- **外部 CLI 引擎（`agent.cli.*`）**：配置外部内核单轮与授权超时（`turn_timeout_ms` / `auth_timeout_ms`），以及 `agy_max_concurrent`、`codex_oauth_max_concurrent`（默认 `1`，按 OpenAI 官方防并发刷新冲突约束保护 ChatGPT OAuth 凭据）与 `codex_apikey_max_concurrent` 并发上限。
+- **外部 CLI 引擎（`agent.cli.*`）**：配置外部内核单轮与授权超时（`turn_timeout_ms` / `auth_timeout_ms`），以及 `agy_max_concurrent`、`codex_oauth_max_concurrent`（默认 `1`，阶段 1 统一对 Codex 全部轮次与授权变更走单并发互斥锁，保护凭据变更一致性）与预留的 `codex_apikey_max_concurrent` 并发上限。
 
 #### 模型服务
 
