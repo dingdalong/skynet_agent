@@ -144,16 +144,20 @@ local function ensure_stage_session(wf, proj, task, stage_key, role, binding)
             and existing.kernel_type == binding.kernel_type then
             if existing.unloaded then
                 pcall(Persistence.reload, app, existing)
+                existing = app.sessions[existing_id]
             end
-            if existing.model_id ~= binding.model_id and binding.model_id ~= "" then
-                existing.model_id = binding.model_id
-                existing.reasoning_effort = binding.reasoning_effort or ""
-                existing.fast_mode = binding.fast_mode == true
-                if existing.kernel and existing.kernel_type ~= KernelRegistry.DEFAULT then
-                    existing.kernel:set_model(existing.model_id, existing.reasoning_effort, existing.fast_mode)
+            if existing and not existing.storage_failed and not existing.read_only
+                and existing.kernel_type == binding.kernel_type then
+                if existing.model_id ~= binding.model_id and binding.model_id ~= "" then
+                    existing.model_id = binding.model_id
+                    existing.reasoning_effort = binding.reasoning_effort or ""
+                    existing.fast_mode = binding.fast_mode == true
+                    if existing.kernel and existing.kernel_type ~= KernelRegistry.DEFAULT then
+                        existing.kernel:set_model(existing.model_id, existing.reasoning_effort, existing.fast_mode)
+                    end
                 end
+                return existing, nil
             end
-            return existing, nil
         end
     end
 
@@ -319,10 +323,13 @@ local function advance_from_committed_run(wf, proj, task, run)
     local stage = task.stage
 
     if stage == "draft_plan" then
-        if type(task.plan_content) ~= "string" or task.plan_content == "" then
+        local plan = (type(run.output_text) == "string" and run.output_text ~= "")
+            and run.output_text or task.plan_content
+        if type(plan) ~= "string" or plan == "" then
             return false
         end
         WStore.update_task_cas(user_id, task._id, task.revision, {
+            plan_content = plan,
             stage = "review_loop",
             round = task.round or 1,
             step_auto_resume_count = 0,
@@ -352,17 +359,24 @@ local function advance_from_committed_run(wf, proj, task, run)
             -- reviewer 要求 revise 且未达上限：由后续主循环直接执行 drafter 修订
             return true
         else
-            -- drafter 修订已完成：递增轮次进入下一轮互审
-            WStore.update_task_cas(user_id, task._id, task.revision, {
+            -- drafter 修订已完成：合并方案正文并递增轮次进入下一轮互审
+            local fields = {
                 round = (task.round or 1) + 1,
                 step_auto_resume_count = 0,
                 blocked_reason = "",
-            })
+            }
+            if type(run.output_text) == "string" and run.output_text ~= "" then
+                fields.plan_content = run.output_text
+            end
+            WStore.update_task_cas(user_id, task._id, task.revision, fields)
             wf:publish_task(task._id)
             return true
         end
     elseif stage == "self_review" then
+        local summary = (type(run.summary) == "string" and run.summary ~= "")
+            and run.summary or (task.review_summary or "")
         WStore.update_task_cas(user_id, task._id, task.revision, {
+            review_summary = summary,
             stage = "final_review",
             step_auto_resume_count = 0,
             blocked_reason = "",
@@ -601,6 +615,7 @@ local function execute_readonly_step(wf, proj, task, stage_key, role, prompt, ro
     })
     WStore.update_task_fields(user_id, task._id, { current_run_id = run_id })
     task.current_run_id = run_id
+    wf:publish_task(task._id)
 
     local outcome, agent_run_id = stage_session:run_orchestrated_turn({
         text = prompt,
@@ -766,6 +781,7 @@ local function execute_implement_stage(wf, proj, task)
         end
         return false
     end
+    wf:publish_task(task._id)
 
     local plan_section = ""
     if task.flow_mode == "standard" and type(task.plan_content) == "string" and task.plan_content ~= "" then
@@ -1067,6 +1083,7 @@ function Pipeline.run_task_loop(wf, task_id)
                     WStore.update_run_fields(user_id, run_id, {
                         status = "completed",
                         summary = "已完成方案初稿",
+                        output_text = outcome.text,
                         result_committed = true,
                         finished_at = WStore.now_ms(),
                     })
@@ -1170,6 +1187,7 @@ function Pipeline.run_task_loop(wf, task_id)
                     WStore.update_run_fields(user_id, rev_run_id, {
                         status = "completed",
                         summary = "已按审稿意见修订方案",
+                        output_text = rev_outcome.text,
                         result_committed = true,
                         finished_at = WStore.now_ms(),
                     })

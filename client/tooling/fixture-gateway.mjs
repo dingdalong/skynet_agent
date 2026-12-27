@@ -32,6 +32,8 @@ const names = [
     "AgentStoragePolicySetReq",
     "AgentUsageSummaryReq",
     "AgentCustomSkillsListReq",
+    "AgentCliAuthStatusReq",
+    "AgentWorkflowProjectListReq",
     "AgentSessionHistoryReq",
     "AgentCloudProjectCreateReq",
     "AgentChatReq",
@@ -1692,6 +1694,20 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                     ret: 1,
                     skills: [],
                     builtin_skills: [],
+                });
+                return;
+            }
+            if (name === "AgentCliAuthStatusReq") {
+                send(socket, "AgentCliAuthStatusRes", requestId, {
+                    ret: 1,
+                    kernels: [],
+                });
+                return;
+            }
+            if (name === "AgentWorkflowProjectListReq") {
+                send(socket, "AgentWorkflowProjectListRes", requestId, {
+                    ret: 1,
+                    projects: [],
                 });
                 return;
             }

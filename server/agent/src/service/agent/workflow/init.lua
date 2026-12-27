@@ -1136,8 +1136,13 @@ function Workflow:open_planner_session(args)
     if type(proj.planner_session_id) == "string" and proj.planner_session_id ~= "" then
         local existing = self.app.sessions[proj.planner_session_id]
         if existing and not existing.storage_failed then
-            if existing.unloaded then pcall(Persistence.reload, self.app, existing) end
-            return { ret = error_code.succ, session_id = existing.id, chat_session = existing:snapshot() }
+            if existing.unloaded then
+                pcall(Persistence.reload, self.app, existing)
+                existing = self.app.sessions[proj.planner_session_id]
+            end
+            if existing and not existing.storage_failed then
+                return { ret = error_code.succ, session_id = existing.id, chat_session = existing:snapshot() }
+            end
         end
     end
     if not self.app.model_provider then
@@ -2121,7 +2126,7 @@ function Workflow:approve_proposal(args)
 
     if prop.kind == "split_task" then
         local payload = type(prop.payload) == "table" and prop.payload or {}
-        return self:split_task({
+        local split_res = self:split_task({
             task_id = prop.source_task_id or payload.task_id,
             expected_revision = prop.target_task_revision,
             sub_tasks = payload.sub_tasks,
@@ -2129,6 +2134,12 @@ function Workflow:approve_proposal(args)
             expected_tree_id = args.expected_tree_id,
             source_proposal_id = prop._id,
         })
+        if split_res.ret == error_code.succ then
+            local final_prop = WStore.get_proposal(user_id, prop._id)
+            split_res.proposal = final_prop
+            split_res.proto_proposal = Workflow.to_proto_proposal(final_prop)
+        end
+        return split_res
     end
 
     if not VALID_PROPOSAL_KINDS[prop.kind] then

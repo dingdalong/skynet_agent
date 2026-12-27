@@ -751,8 +751,11 @@ function Agent() {
         !shortViewport &&
         !session.needs_workspace,
     );
+    const inWorkbenchSession = isWorkbenchSession(session);
+    const inAutomatedWorkflowSession = isWorkflowAutomatedSession(session);
     const canRetryLast =
         !!last &&
+        !inAutomatedWorkflowSession &&
         canRetryUserMessage(previousUser) &&
         last.status === 4 &&
         !!last.error?.retryable &&
@@ -764,6 +767,7 @@ function Agent() {
         !isSending(state, state.selectedId);
     const canContinueLast =
         !!last &&
+        !inAutomatedWorkflowSession &&
         last.role === 2 &&
         (last.status === 3 || (last.status === 4 && !last.error?.retryable)) &&
         !session?.session.run_id &&
@@ -776,6 +780,7 @@ function Agent() {
         session?.recovery_notice === "数据库写入未确认，请重新同步";
     const readOnlyForkAnchor =
         session?.read_only &&
+        !inWorkbenchSession &&
         !isStorageFailedReadOnly &&
         !session.needs_workspace &&
         !session.session.run_id
@@ -786,6 +791,7 @@ function Agent() {
             : null;
     const canOperateMessages =
         !!session &&
+        !inAutomatedWorkflowSession &&
         !session.session.run_id &&
         !session.read_only &&
         !session.needs_workspace &&
@@ -809,8 +815,6 @@ function Agent() {
             );
         }),
     );
-    const inWorkbenchSession = isWorkbenchSession(session);
-    const inAutomatedWorkflowSession = isWorkflowAutomatedSession(session);
     const sessionWorkflowProjectId = session?.session.workflow_project_id || "";
     const sessionWorkflowPendingProposals = sessionWorkflowProjectId
         ? workflowProjectPendingProposals(state, sessionWorkflowProjectId)
@@ -1695,6 +1699,7 @@ function Agent() {
                                                                 activeStatusNotice
                                                             }
                                                             canCancelTasks={Boolean(
+                                                                !inAutomatedWorkflowSession &&
                                                                 message.id ===
                                                                     last?.id &&
                                                                 session?.session

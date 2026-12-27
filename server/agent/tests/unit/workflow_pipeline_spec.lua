@@ -1529,4 +1529,221 @@ describe("任务 2.2：固定编排流水线、独占沙盒销毁屏障、暂停
         assert.is_nil(h4.WStore.get_project("u-s4", "wp-s4"))
         h4.scope:restore()
     end)
+
+    it("独立审查回归：Persistence.reload 替换对象后规划与步骤会话返回最新重载实例，避免 seq 冲突", function()
+        local app = h.make_app("u1", "alice")
+        local proj = app.workflow:create_project({ name = "重载测试项目" }).project
+        assert.are.equal(error_code.succ, app.workflow:approve_proposal_doc({ project_id = proj._id }).ret)
+
+        -- 1. 规划指挥官首次打开并写消息，重建 app 后处于 unloaded，再次打开应返回重载后的最新会话对象而非旧句柄
+        local first_open = app.workflow:open_planner_session({ project_id = proj._id })
+        assert.are.equal(error_code.succ, first_open.ret)
+        local planner = app.sessions[first_open.session_id]
+        planner:record("ask", {
+            run = "r-plan-1",
+            message = "m-a1",
+            user_message = "m-u1",
+            text = "规划需求",
+            time = 1000,
+            kernel_type = "native",
+            model_id = "gpt-test",
+            cloud_project = proj.name,
+            project_id = proj.cloud_project_id,
+            scope = "workbench",
+        })
+        planner:record("response", { run = "r-plan-1", text = "收到", calls = {}, items = {} })
+        planner:record("finish", { run = "r-plan-1", status = 2, time = 1001, content = "收到" })
+
+        local app2 = h.make_app("u1", "alice")
+        assert.is_true(app2.sessions[first_open.session_id].unloaded)
+        local reopened = app2.workflow:open_planner_session({ project_id = proj._id })
+        assert.are.equal(error_code.succ, reopened.ret)
+        assert.are.equal(first_open.session_id, reopened.session_id)
+        assert.is_truthy(reopened.chat_session)
+        assert.is_true(#(reopened.chat_session.session.messages or {}) >= 2)
+        assert.is_falsy(app2.sessions[first_open.session_id].unloaded)
+
+        -- 2. 步骤会话重启后处于 unloaded，打回返工复用 implement 会话应命中重载对象并续接 seq（绝不报 db_write_unconfirmed）
+        local t = app2.workflow:create_task({ project_id = proj._id, title = "续跑步骤会话" }).task
+        local step_calls = 0
+        h.set_kernel_handler(function(call)
+            local req = call.req
+            local cb = call.cb
+            step_calls = step_calls + 1
+            if req.output_schema then
+                if step_calls == 2 then
+                    return {
+                        ok = true,
+                        text = '{"verdict":"revise","summary":"再补细节","blocking_issues":["缺边界"],"suggestions":[]}',
+                        structured_result = {
+                            verdict = "revise",
+                            summary = "再补细节",
+                            blocking_issues = { "缺边界" },
+                            suggestions = {},
+                        },
+                        dispatched_to_remote = true,
+                        termination_state = "confirmed_exited",
+                    }
+                end
+                return {
+                    ok = true,
+                    text = '{"verdict":"approve","summary":"通过","blocking_issues":[],"suggestions":[]}',
+                    structured_result = {
+                        verdict = "approve",
+                        summary = "通过",
+                        blocking_issues = {},
+                        suggestions = {},
+                    },
+                    dispatched_to_remote = true,
+                    termination_state = "confirmed_exited",
+                }
+            end
+            if req.mode == "workspace_write" then
+                if type(cb.on_instance_meta) == "function" then
+                    cb.on_instance_meta({ pod_name = "pod-init", pod_uid = "uid-init" })
+                end
+                return {
+                    ok = true,
+                    text = "编码完成",
+                    dispatched_to_remote = true,
+                    termination_state = "confirmed_destroyed",
+                }
+            end
+            return {
+                ok = true,
+                text = "方案内容 #" .. tostring(step_calls),
+                dispatched_to_remote = true,
+                termination_state = "confirmed_exited",
+            }
+        end)
+
+        app2.workflow:approve_task({ project_id = proj._id, task_id = t._id, flow_mode = "standard" })
+        h.pump(300)
+        local after_t = h.WStore.get_task("u1", t._id)
+        assert.is_string(after_t.stage_sessions.draft_plan)
+        assert.are.equal("awaiting_acceptance", after_t.status)
+
+        -- 重建 app3（所有历史会话重新 unloaded），模拟打回返工复用 implement 会话
+        local app3 = h.make_app("u1", "alice")
+        local impl_sess_id = h.WStore.get_task("u1", t._id).stage_sessions.implement
+        assert.is_true(app3.sessions[impl_sess_id].unloaded)
+        h.set_kernel_handler(function(call)
+            if type(call.cb.on_instance_meta) == "function" then
+                call.cb.on_instance_meta({ pod_name = "pod-reload", pod_uid = "uid-reload" })
+            end
+            return {
+                ok = true,
+                text = "返工完成",
+                dispatched_to_remote = true,
+                termination_state = "confirmed_destroyed",
+            }
+        end)
+        local rej = app3.workflow:reject_acceptance({ task_id = t._id, note = "补充错误处理" })
+        assert.are.equal(error_code.succ, rej.ret)
+        h.pump(200)
+        local after_rework = h.WStore.get_task("u1", t._id)
+        assert.are.equal("awaiting_acceptance", after_rework.status)
+        assert.is_falsy(app3.sessions[impl_sess_id].unloaded)
+        assert.is_falsy(app3.sessions[impl_sess_id].storage_failed)
+    end)
+
+    it("独立审查回归：draft_plan / revise / self_review 在 result_committed 后崩溃可无损推进不卡死", function()
+        local app = h.make_app("u1", "alice")
+        local proj = app.workflow:create_project({
+            name = "只读提交崩溃恢复",
+            confirm_before_implement = true,
+        }).project
+        assert.are.equal(error_code.succ, app.workflow:approve_proposal_doc({ project_id = proj._id }).ret)
+
+        -- 模拟 draft_plan 已提交 run(output_text, result_committed=true)，但尚未落盘 task.plan_content / stage 即崩溃
+        local t1 = app.workflow:create_task({ project_id = proj._id, title = "起草后崩溃" }).task
+        h.WStore.insert_run({
+            _id = "wrun-draft-committed",
+            user_id = "u1",
+            project_id = proj._id,
+            task_id = t1._id,
+            stage = "draft_plan",
+            round = 1,
+            plan_version = 1,
+            role = "drafter",
+            kernel_type = "native",
+            model_id = "gpt-test",
+            status = "completed",
+            summary = "已完成方案初稿",
+            output_text = "# 权威初稿正文",
+            result_committed = true,
+        })
+        h.WStore.update_task_fields("u1", t1._id, {
+            stage = "draft_plan",
+            status = "running",
+            current_run_id = "wrun-draft-committed",
+            plan_content = "",
+        })
+
+        local called_stages = {}
+        h.set_kernel_handler(function(call)
+            if call.req.output_schema then
+                called_stages[#called_stages + 1] = "review_schema"
+                return {
+                    ok = true,
+                    text = '{"verdict":"approve","summary":"通过","blocking_issues":[],"suggestions":[]}',
+                    structured_result = {
+                        verdict = "approve",
+                        summary = "通过",
+                        blocking_issues = {},
+                        suggestions = {},
+                    },
+                    dispatched_to_remote = true,
+                    termination_state = "confirmed_exited",
+                }
+            end
+            called_stages[#called_stages + 1] = "text_stage"
+            return {
+                ok = true,
+                text = "自查结论正文",
+                dispatched_to_remote = true,
+                termination_state = "confirmed_exited",
+            }
+        end)
+
+        local app2 = h.make_app("u1", "alice")
+        app2.workflow:ensure_recovered()
+        h.pump(300)
+
+        local recovered = h.WStore.get_task("u1", t1._id)
+        assert.are.equal("pending_start", recovered.status)
+        assert.are.equal("# 权威初稿正文", recovered.plan_content)
+        assert.are.equal("自查结论正文", recovered.review_summary)
+        -- 绝不重跑 draft_plan：只跑了 review_loop + self_review + final_review 共 3 步
+        assert.are.equal(3, #called_stages)
+    end)
+
+    it("独立审查回归：批准 split_task 提案直接返回 proto_proposal 且标记 approved", function()
+        local app = h.make_app("u1", "alice")
+        local proj = app.workflow:create_project({ name = "拆分提案回执" }).project
+        assert.are.equal(error_code.succ, app.workflow:approve_proposal_doc({ project_id = proj._id }).ret)
+        local task = app.workflow:create_task({ project_id = proj._id, title = "待拆分任务" }).task
+
+        local prop_res = app.workflow:create_proposal({
+            project_id = proj._id,
+            source_task_id = task._id,
+            target_task_revision = task.revision,
+            kind = "split_task",
+            rationale = "粒度过大需拆为两步",
+            payload = {
+                sub_tasks = {
+                    { title = "子任务 A" },
+                    { title = "子任务 B" },
+                },
+            },
+        })
+        assert.are.equal(error_code.succ, prop_res.ret)
+
+        local approve_res = app.workflow:approve_proposal({ proposal_id = prop_res.proposal._id })
+        assert.are.equal(error_code.succ, approve_res.ret)
+        assert.is_truthy(approve_res.proto_proposal)
+        assert.are.equal(prop_res.proposal._id, approve_res.proto_proposal.id)
+        assert.are.equal("approved", approve_res.proto_proposal.status)
+        assert.are.equal(2, #(approve_res.sub_task_ids or {}))
+    end)
 end)
