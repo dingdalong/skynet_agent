@@ -189,6 +189,8 @@ function ExternalBase:run_turn(req, run, cb)
             termination_state = "not_started",
         }
     end
+    local _slot_guard <close> = CliAuth.guard_slot(slot)
+    local _ = _slot_guard
 
     -- 3. 再向节点单例 `.llm_limiter` 领全局并发槽（在线 main -> high，编排 workflow -> normal）。
     local llm_purpose = req.is_orchestrated == true and "workflow" or "main"
@@ -363,6 +365,7 @@ function ExternalBase:run_turn(req, run, cb)
     if not handle then
         -- 明确执行前拒收（如 sandbox_capacity_full、meta_persist_failed、cancelled）：
         -- dispatched_to_remote = false, termination_state = "not_started"，立即安全清零预写锁！
+        if type(slot.mark_stopped_clean) == "function" then slot:mark_stopped_clean() end
         slot:release_clean()
         local err_kind = (open_err and open_err.error_kind) or "runtime_unavailable"
         local msg = (open_err and open_err.message) or "无法启动外部内核沙盒"
@@ -485,6 +488,7 @@ function ExternalBase:run_turn(req, run, cb)
     if termination_state == "unconfirmed" then
         slot:mark_unconfirmed()
     else
+        if type(slot.mark_stopped_clean) == "function" then slot:mark_stopped_clean() end
         slot:release_clean()
     end
     run:mark_terminated(termination_state)

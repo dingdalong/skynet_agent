@@ -1104,4 +1104,130 @@ describe("agent.database clear_field_if 与 agent.cli_auth 授权及 Codex 锁�
         assert.is_true(app_out.cli_auth_status.codex.authorized)
         assert.are.equal("file", lfs.attributes(codex_auth_path, "mode"))
     end)
+
+    it("二轮复审回归 P1-1 & P1-2：Codex 单槽在目录创建/配置写入/预写异常时自动释放且故障恢复后无需重启即可复用；派发后异常保留 unconfirmed；OAuth 落库失败绝不发 completed",
+        function()
+            local Workspace = require("agent.workspace")
+            local filesystem = require("agent_filesystem")
+
+            -- 1a. P1-1：refresh 准备阶段 Workspace.ensure_cli_state 抛异常 -> <close> 自动释放内存槽，后续可直接再次调用
+            local app = env.make_app("u-r2-slot-guard")
+            local orig_ensure = Workspace.ensure_cli_state
+            Workspace.ensure_cli_state = function()
+                error("mock mkdir failed", 0)
+            end
+            local ok_ref, ref_err = pcall(env.CliAuth.refresh, app, { kernel_type = "codex" })
+            Workspace.ensure_cli_state = orig_ensure
+            assert.is_false(ok_ref)
+            assert.matches("mock mkdir failed", tostring(ref_err))
+            assert.is_nil(app.cli_auth_state.codex_owner)
+            assert.is_nil(env.Store.get_cli_auth_doc(app))
+
+            -- 1b. P1-1：start(oauth) 写 config.toml 抛异常 -> <close> 自动释放内存槽，不占死
+            local orig_atomic_write = filesystem.atomic_write
+            filesystem.atomic_write = function()
+                error("mock config write failed", 0)
+            end
+            local ok_cfg, cfg_err = pcall(env.CliAuth.start, app, { kernel_type = "codex", auth_mode = "oauth" })
+            filesystem.atomic_write = orig_atomic_write
+            assert.is_false(ok_cfg)
+            assert.matches("mock config write failed", tostring(cfg_err))
+            assert.is_nil(app.cli_auth_state.codex_owner)
+
+            -- 1c. P1-1：预写期间抛异常（或 open_stream 抛异常）-> <close> 清理 starting WAL 与内存槽
+            env.set_open_stream(function()
+                error("mock open_stream crash", 0)
+            end)
+            local ok_open, open_err = pcall(env.CliAuth.logout, app, { kernel_type = "codex" })
+            assert.is_false(ok_open)
+            assert.matches("mock open_stream crash", tostring(open_err))
+            assert.is_nil(app.cli_auth_state.codex_owner)
+            local doc_after_pre = env.Store.get_cli_auth_doc(app)
+            assert.is_nil(doc_after_pre and doc_after_pre.codex and doc_after_pre.codex.active_exec)
+
+            -- 故障消失后无需重启即可正常获取单槽并完成授权操作
+            local s_retry, err_retry = env.CliAuth.acquire_codex_single_slot(app, { kind = "refresh", blocking = false })
+            assert.is_nil(err_retry)
+            assert.is_truthy(s_retry)
+            assert.is_true(s_retry:release_clean())
+
+            -- 1d. P1-1：派发后（已 mark_running）在 handle:wait() 抛异常 -> <close> 升级为 unconfirmed 并释放内存持有者以允许 recover_lock
+            env.set_open_stream(function(_cfg, opts)
+                if opts.on_instance_meta then
+                    assert.is_true(opts.on_instance_meta({
+                        lease_hash = "lh-post-err",
+                        pod_name = "sb-post-err-1",
+                        pod_uid = "uid-post-err-1",
+                    }))
+                end
+                local h = env.make_fake_handle({ done = false })
+                h.wait = function() error("mock wait crash", 0) end
+                return h, nil
+            end)
+            local ok_post = pcall(env.CliAuth.refresh, app, { kernel_type = "codex" })
+            assert.is_false(ok_post)
+            assert.is_nil(app.cli_auth_state.codex_owner)
+            local doc_post = env.Store.get_cli_auth_doc(app)
+            assert.are.equal("unconfirmed", doc_post.codex.active_exec.state)
+            assert.are.equal("sb-post-err-1", doc_post.codex.active_exec.pod_name)
+            env.set_release_confirm(function() return "confirmed_destroyed", nil end)
+            local rec_post = env.CliAuth.recover_lock(app, { kernel_type = "codex" })
+            assert.are.equal(error_code.succ, rec_post.ret)
+
+            -- 2. P1-2：OAuth 探测成功但数据库保存失败 -> 绝不发 completed 通知，authorized 仍为 false，submit_code 返失败且保留磁盘凭据
+            local app_db = env.make_app("u-r2-oauth-db-fail")
+            local step_db = 0
+            env.set_open_stream(function(_cfg, opts)
+                step_db = step_db + 1
+                if step_db == 1 then
+                    local h = env.make_fake_handle({
+                        done = false,
+                        on_close_stdin = function(self) self:finish(0, true) end,
+                    })
+                    env.skynet.fork(function()
+                        opts.on_stderr("Open https://accounts.google.com/o/oauth2/auth?client=1\n")
+                    end)
+                    return h, nil
+                elseif step_db == 2 then
+                    return env.make_fake_handle({ done = true, cli_exit_code = 0 }), nil
+                elseif step_db == 3 then
+                    env.skynet.fork(function() opts.on_stdout("gemini-3.1-pro  Gemini 3.1 Pro\n") end)
+                    return env.make_fake_handle({ done = true, cli_exit_code = 0 }), nil
+                else
+                    env.skynet.fork(function() opts.on_stdout('{"gemini-5h":{"remainingPercent":99}}') end)
+                    return env.make_fake_handle({ done = true, cli_exit_code = 0 }), nil
+                end
+            end)
+
+            local r_db_start, r_db_sub
+            env.skynet.fork(function()
+                r_db_start = env.CliAuth.start(app_db, { kernel_type = "agy", auth_mode = "oauth" })
+            end)
+            env.pump()
+            assert.are.equal(error_code.succ, r_db_start.ret)
+
+            -- 注入数据库保存失败（仅影响 save_cli_auth_kernel）
+            local orig_save = env.Store.save_cli_auth_kernel
+            env.Store.save_cli_auth_kernel = function()
+                error("mock db write failed", 0)
+            end
+            env.skynet.fork(function()
+                r_db_sub = env.CliAuth.submit_code(app_db, {
+                    kernel_type = "agy",
+                    flow_id = r_db_start.flow_id,
+                    code = "4/fake-code",
+                })
+            end)
+            env.pump()
+            env.Store.save_cli_auth_kernel = orig_save
+
+            assert.are.equal(error_code.fail, r_db_sub.ret)
+            assert.is_false(r_db_sub.status.authorized)
+            assert.is_false(app_db.cli_auth_status.agy.authorized)
+            local last_ntf = app_db.published[#app_db.published]
+            assert.are.equal("AgentCliAuthUpdatedNtf", last_ntf.name)
+            assert.are.equal("failed", last_ntf.payload.flow_state)
+            assert.is_false(last_ntf.payload.status.authorized)
+            assert.matches("数据库未确认", last_ntf.payload.message)
+        end)
 end)

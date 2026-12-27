@@ -431,6 +431,35 @@ local function wait_on_queue(list, run)
     return true
 end
 
+local SLOT_GUARD_MT = {
+    __close = function(g)
+        local s = g.slot
+        if not s or g.transferred or s.released then return end
+        g.slot = nil
+        if s.dispatched_running then
+            pcall(s.mark_unconfirmed, s)
+        else
+            pcall(s.release_clean, s)
+        end
+    end,
+}
+
+---为已获取的并发槽创建 `<close>` 异常守卫：
+---派发前异常自动 `release_clean()`，派发后未确认异常自动 `mark_unconfirmed()`，异步交接支持 `guard:transfer()`。
+---@param slot table?
+---@return table
+function CliAuth.guard_slot(slot)
+    local g = setmetatable({ slot = slot, transferred = false }, SLOT_GUARD_MT)
+    function g:transfer()
+        self.transferred = true
+        local s = self.slot
+        self.slot = nil
+        return s
+    end
+
+    return g
+end
+
 ---获取 Codex 单并发互斥槽（区分内存活跃持有者排队等待、等待者取消零副作用、以及重启后遗留 `active_exec` 锁）。
 ---@param app agent.App
 ---@param opts { kind: "turn"|"auth"|"refresh"|"logout", blocking?: boolean, run?: agent.Run, exec_id?: string }
@@ -540,9 +569,15 @@ function CliAuth.acquire_codex_single_slot(app, opts)
                 exec_id = exec_id,
                 started_at = started_at,
                 prewritten = false,
+                dispatched_running = false,
                 released = false,
                 instance_meta = nil,
             }
+
+            ---标记当前步骤的远端沙盒已确认退出或未启动，后续异常可安全走 `release_clean()`。
+            function slot:mark_stopped_clean()
+                self.dispatched_running = false
+            end
 
             ---第 1 步：发握手前按条件预写 `state = "starting"`。
             function slot:prewrite_starting(meta)
@@ -591,6 +626,7 @@ function CliAuth.acquire_codex_single_slot(app, opts)
                     pod_name = fields.pod_name,
                     pod_uid = fields.pod_uid,
                 }
+                self.dispatched_running = true
                 if status.codex.active_exec and status.codex.active_exec.exec_id == self.exec_id then
                     status.codex.active_exec.state = "running"
                     status.codex.active_exec.lease_hash = fields.lease_hash
@@ -636,6 +672,7 @@ function CliAuth.acquire_codex_single_slot(app, opts)
                     end
                     self.prewritten = false
                 end
+                self.dispatched_running = false
                 self.exec_id = "exec-" .. crypto.random_hex(12)
                 self.started_at = os.time() * 1000
                 self.instance_meta = nil
@@ -964,6 +1001,9 @@ end
 ---根据 handle 退出状态执行确认或实例销毁确认；若 Codex 无法确认销毁则锁死槽位。
 local function finalize_auth_handle(handle, slot, template_name, lease_key)
     if handle:is_confirmed_exited() then
+        if slot and type(slot.mark_stopped_clean) == "function" then
+            slot:mark_stopped_clean()
+        end
         return "confirmed_exited", handle.cli_exit_code
     end
     local meta = handle.instance_meta
@@ -977,6 +1017,9 @@ local function finalize_auth_handle(handle, slot, template_name, lease_key)
             display_name = "cli-auth",
         }, tools_cfg())
         if state == "confirmed_destroyed" then
+            if slot and type(slot.mark_stopped_clean) == "function" then
+                slot:mark_stopped_clean()
+            end
             return "confirmed_destroyed", handle.cli_exit_code
         end
     end
@@ -1053,6 +1096,9 @@ local function run_auth_command(app, kernel_type, slot, opts)
     })
 
     if not handle then
+        if slot and type(slot.mark_stopped_clean) == "function" then
+            slot:mark_stopped_clean()
+        end
         return {
             ok = false,
             termination_state = (open_err and open_err.termination_state) or "not_started",
@@ -1489,6 +1535,8 @@ function CliAuth.start(app, args)
                 status = CliAuth.view_kernel(app, "codex"),
             }
         end
+        local _slot_guard <close> = CliAuth.guard_slot(slot)
+        local _ = _slot_guard
         local login_res = run_auth_command(app, "codex", slot, {
             argv = { CODEX_BIN, "-c", 'cli_auth_credentials_store="file"', "login", "--with-api-key" },
             initial_stdin = api_key .. "\n",
@@ -1529,7 +1577,7 @@ function CliAuth.start(app, args)
         end
         slot:release_clean()
         if not probed or not probed.authorized then
-            persist_kernel_status(app, "codex", {
+            pcall(persist_kernel_status, app, "codex", {
                 authorized = false,
                 status = "unauthorized",
                 message = "API Key 未通过校验，请确认密钥有效",
@@ -1541,7 +1589,15 @@ function CliAuth.start(app, args)
                 status = CliAuth.view_kernel(app, "codex"),
             }
         end
-        persist_kernel_status(app, "codex", probed)
+        local ok_save, save_err = pcall(persist_kernel_status, app, "codex", probed)
+        if not ok_save then
+            log.failure("agent.cli_auth", "apikey_persist_failed user=" .. tostring(app.identity.user_id), save_err)
+            return {
+                ret = error_code.call_fail,
+                error = { message = "API Key 已校验通过，但状态写入数据库未确认，请点击刷新重试", retryable = true },
+                status = CliAuth.view_kernel(app, "codex"),
+            }
+        end
         log.info("agent.cli_auth", "login_ok", "user=%s kernel=codex mode=api_key models=%d",
             tostring(app.identity.user_id), #probed.models)
         publish_update(app, "codex", { flow_state = "completed", message = "Codex API Key 已连接" })
@@ -1583,7 +1639,15 @@ function CliAuth.start(app, args)
                 status = CliAuth.view_kernel(app, "agy"),
             }
         end
-        persist_kernel_status(app, "agy", probed)
+        local ok_save, save_err = pcall(persist_kernel_status, app, "agy", probed)
+        if not ok_save then
+            log.failure("agent.cli_auth", "adc_persist_failed user=" .. tostring(app.identity.user_id), save_err)
+            return {
+                ret = error_code.call_fail,
+                error = { message = "ADC 凭据已校验保存，但状态写入数据库未确认，请点击刷新重试", retryable = true },
+                status = CliAuth.view_kernel(app, "agy"),
+            }
+        end
         log.info("agent.cli_auth", "login_ok", "user=%s kernel=agy mode=adc models=%d",
             tostring(app.identity.user_id), #probed.models)
         publish_update(app, "agy", { flow_state = "completed", message = "Agy ADC 凭据已连接" })
@@ -1611,6 +1675,7 @@ function CliAuth.start(app, args)
             }
         end
     end
+    local slot_guard <close> = CliAuth.guard_slot(slot)
 
     local user_id = app.identity.user_id
     local cli_dir = Workspace.ensure_cli_state(workspace_root(), user_id, kernel_type)
@@ -1719,7 +1784,10 @@ function CliAuth.start(app, args)
     })
 
     if not handle then
-        if slot then slot:release_clean() end
+        if slot then
+            if type(slot.mark_stopped_clean) == "function" then slot:mark_stopped_clean() end
+            slot:release_clean()
+        end
         return {
             ret = error_code.call_fail,
             error = {
@@ -1734,8 +1802,10 @@ function CliAuth.start(app, args)
     flow.handle = handle
     state.flows[kernel_type] = flow
 
-    -- 后台协程持续等待登录完成并探测模型清单，不占用用户串行锁。
+    -- 后台协程持续等待登录完成并探测模型清单，不占用用户串行锁；显式交接单槽 `<close>` 守卫责任。
     skynet.fork(function()
+        local _bg_slot_guard <close> = CliAuth.guard_slot(slot)
+        local _ = _bg_slot_guard
         handle:wait()
         process_hint_line(line_bufs.stdout)
         process_hint_line(line_bufs.stderr)
@@ -1777,11 +1847,18 @@ function CliAuth.start(app, args)
                 probed, p_err_kind, p_msg = probe_agy(app, "oauth")
             end
             if probed and probed.authorized then
-                pcall(persist_kernel_status, app, kernel_type, probed)
-                flow_state = "completed"
-                notify_msg = kernel_type == "agy" and "Agy 授权成功" or "Codex 授权成功"
-                log.info("agent.cli_auth", "oauth_ok", "user=%s kernel=%s models=%d",
-                    tostring(user_id), kernel_type, #probed.models)
+                local ok_save, save_err = pcall(persist_kernel_status, app, kernel_type, probed)
+                if ok_save then
+                    flow_state = "completed"
+                    notify_msg = kernel_type == "agy" and "Agy 授权成功" or "Codex 授权成功"
+                    log.info("agent.cli_auth", "oauth_ok", "user=%s kernel=%s models=%d",
+                        tostring(user_id), kernel_type, #probed.models)
+                else
+                    log.failure("agent.cli_auth", "oauth_persist_failed user=" .. tostring(user_id)
+                        .. " kernel=" .. kernel_type, save_err)
+                    flow_state = "failed"
+                    notify_msg = "授权已通过验证，但状态写入数据库未确认，请点击刷新重试"
+                end
             else
                 -- 探测失败/未确认绝不伪报已授权，由用户刷新或重登核实。
                 flow_state = "failed"
@@ -1814,6 +1891,7 @@ function CliAuth.start(app, args)
             message = notify_msg,
         })
     end)
+    slot_guard:transfer()
 
     -- 短暂等待首屏输出提取登录 URL 与设备码，避免前端空白。
     if not flow.done and not (flow.verification_url and (kernel_type ~= "codex" or flow.user_code)) then
@@ -1951,6 +2029,8 @@ function CliAuth.refresh(app, args)
                 status = CliAuth.view_kernel(app, "codex"),
             }
         end
+        local _slot_guard <close> = CliAuth.guard_slot(slot)
+        local _ = _slot_guard
         local probed, err_kind, err_msg = probe_codex_in_slot(app, slot)
         if err_kind == "unconfirmed" then
             return {
@@ -1967,7 +2047,16 @@ function CliAuth.refresh(app, args)
                 status = CliAuth.view_kernel(app, "codex"),
             }
         end
-        persist_kernel_status(app, "codex", probed)
+        local ok_save, save_err = pcall(persist_kernel_status, app, "codex", probed)
+        if not ok_save then
+            log.failure("agent.cli_auth", "refresh_persist_failed user=" .. tostring(app.identity.user_id)
+                .. " kernel=codex", save_err)
+            return {
+                ret = error_code.call_fail,
+                error = { message = "刷新状态写入数据库未确认，请重试", retryable = true },
+                status = CliAuth.view_kernel(app, "codex"),
+            }
+        end
         publish_update(app, "codex")
         return { ret = error_code.succ, status = CliAuth.view_kernel(app, "codex") }
     end
@@ -1980,7 +2069,16 @@ function CliAuth.refresh(app, args)
             status = CliAuth.view_kernel(app, "agy"),
         }
     end
-    persist_kernel_status(app, "agy", probed)
+    local ok_save, save_err = pcall(persist_kernel_status, app, "agy", probed)
+    if not ok_save then
+        log.failure("agent.cli_auth", "refresh_persist_failed user=" .. tostring(app.identity.user_id)
+            .. " kernel=agy", save_err)
+        return {
+            ret = error_code.call_fail,
+            error = { message = "刷新状态写入数据库未确认，请重试", retryable = true },
+            status = CliAuth.view_kernel(app, "agy"),
+        }
+    end
     publish_update(app, "agy")
     return { ret = error_code.succ, status = CliAuth.view_kernel(app, "agy") }
 end
@@ -2003,6 +2101,8 @@ function CliAuth.logout(app, args)
                 status = CliAuth.view_kernel(app, "codex"),
             }
         end
+        local _slot_guard <close> = CliAuth.guard_slot(slot)
+        local _ = _slot_guard
         local res = run_auth_command(app, "codex", slot, {
             argv = { CODEX_BIN, "-c", 'cli_auth_credentials_store="file"', "logout" },
             close_stdin_immediately = true,
@@ -2045,7 +2145,7 @@ function CliAuth.logout(app, args)
             end
         end
         slot:release_clean()
-        persist_kernel_status(app, "codex", {
+        local ok_save, save_err = pcall(persist_kernel_status, app, "codex", {
             authorized = false,
             auth_mode = "",
             account_label = "",
@@ -2055,6 +2155,15 @@ function CliAuth.logout(app, args)
             default_model_id = "",
             quota_summary = "",
         })
+        if not ok_save then
+            log.failure("agent.cli_auth", "logout_persist_failed user=" .. tostring(app.identity.user_id)
+                .. " kernel=codex", save_err)
+            return {
+                ret = error_code.call_fail,
+                error = { message = "登出已完成，但状态写入数据库未确认，请点击刷新重试", retryable = true },
+                status = CliAuth.view_kernel(app, "codex"),
+            }
+        end
         log.info("agent.cli_auth", "logout", "user=%s kernel=codex", tostring(app.identity.user_id))
         publish_update(app, "codex")
         return { ret = error_code.succ, status = CliAuth.view_kernel(app, "codex") }
@@ -2099,7 +2208,7 @@ function CliAuth.logout(app, args)
             }
         end
     end
-    persist_kernel_status(app, "agy", {
+    local ok_save, save_err = pcall(persist_kernel_status, app, "agy", {
         authorized = false,
         auth_mode = "",
         account_label = "",
@@ -2109,6 +2218,15 @@ function CliAuth.logout(app, args)
         default_model_id = "",
         quota_summary = "",
     })
+    if not ok_save then
+        log.failure("agent.cli_auth", "logout_persist_failed user=" .. tostring(app.identity.user_id)
+            .. " kernel=agy", save_err)
+        return {
+            ret = error_code.call_fail,
+            error = { message = "登出已完成，但状态写入数据库未确认，请点击刷新重试", retryable = true },
+            status = CliAuth.view_kernel(app, "agy"),
+        }
+    end
     log.info("agent.cli_auth", "logout", "user=%s kernel=agy", tostring(app.identity.user_id))
     publish_update(app, "agy")
     return { ret = error_code.succ, status = CliAuth.view_kernel(app, "agy") }
