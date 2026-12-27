@@ -2489,6 +2489,379 @@ function AgentSession:cancel_task(args)
     return { ret = error_code.succ }
 end
 
+---由工作台编排流水线驱动单轮执行：完整复用流式推送、工具卡片落库与终止屏障，
+---但不拍普通 `cp-*` 快照（只读阶段禁写，编码阶段由流水线显式维护 `wf-<task_id>-base`）。
+---@param req table
+---@param opts { on_run_started?: fun(run: agent.Run), on_instance_meta?: fun(meta: table): boolean, string?, base_checkpoint_id?: string }?
+---@return table outcome
+---@return string? agent_run_id
+function AgentSession:run_orchestrated_turn(req, opts)
+    assert(type(req) == "table", "run_orchestrated_turn 缺少 req")
+    opts = type(opts) == "table" and opts or {}
+    local is_external = self.kernel_type ~= KernelRegistry.DEFAULT
+
+    if not is_external then
+        local provider = self.owner and self.owner.model_provider or nil
+        if not provider then
+            return {
+                ok = false,
+                error = Run.error("cli_failed", "Agent 管理员尚未配置模型服务"),
+                error_kind = "cli_failed",
+                dispatched_to_remote = false,
+                termination_state = "not_started",
+            }, nil
+        end
+        if not Provider.contains(provider, self.model_id) then
+            return {
+                ok = false,
+                error = Run.error("cli_failed", "指定内置模型不可用"),
+                error_kind = "cli_failed",
+                dispatched_to_remote = false,
+                termination_state = "not_started",
+            }, nil
+        end
+        if self.agent and self.provider_revision ~= provider.revision then
+            local effort = self:effective_reasoning_effort()
+            self.reasoning_effort = effort
+            self.agent:set_llm(
+                Provider.resolve(provider, self.model_id, effort),
+                Provider.resolve(provider, self:permission_model_id(self.model_id), false)
+            )
+            self.provider_revision = provider.revision
+        end
+    end
+
+    local needs_open = (is_external and not self.kernel) or (not is_external and not self.agent)
+    if needs_open then
+        local ok_open, open_err = pcall(self.open_agent, self)
+        if not ok_open then
+            return {
+                ok = false,
+                error = Run.error("cli_failed", tostring(open_err or "初始化会话内核失败")),
+                error_kind = "cli_failed",
+                dispatched_to_remote = false,
+                termination_state = "not_started",
+            }, nil
+        end
+    end
+    if not self.kernel then
+        return {
+            ok = false,
+            error = Run.error("cli_failed", "会话内核实例缺失"),
+            error_kind = "cli_failed",
+            dispatched_to_remote = false,
+            termination_state = "not_started",
+        }, nil
+    end
+
+    local text = type(req.text) == "string" and req.text or ""
+    local run = Run:new()
+    ---@cast run agent.Run
+    run.id = make_id("run")
+    run.owner = self
+    run.session_id = self.id
+    run.identity = self.owner and self.owner.identity or nil
+    run.is_orchestrated = true
+
+    local user_msg = {
+        id = make_id("message"),
+        role = 1,
+        content = text,
+        created_at = now_ms(),
+        status = enum.message_status.completed,
+        checkpoint_id = (type(opts.base_checkpoint_id) == "string" and opts.base_checkpoint_id ~= "")
+            and opts.base_checkpoint_id or nil,
+    }
+    self.messages[#self.messages + 1] = user_msg
+    run.user_message = user_msg
+    run.assistant = {
+        id = make_id("message"),
+        role = 2,
+        created_at = now_ms(),
+        reasoning = {},
+        tool_calls = {},
+        replies = {},
+        compactions = {},
+        steers = {},
+        tasks = {},
+        content = "",
+        status = enum.message_status.streaming,
+        run_id = run.id,
+    }
+    self.messages[#self.messages + 1] = run.assistant
+    run.message_id = run.assistant.id
+    self.updated_at = now_ms()
+    self.run = run
+    self.pending_runs[run] = true
+
+    local _run_guard <close> = setmetatable({ session = self, target = run }, {
+        __close = function(guard)
+            local sess, target = guard.session, guard.target
+            if not sess or not target then return end
+            guard.session = nil
+            guard.target = nil
+            if sess.run == target then sess.run = nil end
+            sess.pending_runs[target] = nil
+        end,
+    })
+    local _ = _run_guard
+
+    local ok_ask, ask_err = pcall(self.record, self, "ask", {
+        run = run.id,
+        message = run.message_id,
+        text = text,
+        user_message = user_msg.id,
+        time = self.updated_at,
+        kernel_type = self.kernel_type,
+        model_id = self.model_id,
+        reasoning_effort = self:effective_reasoning_effort(),
+        fast_mode = self.fast_mode == true,
+        cloud_project = self.cloud_project,
+        project_id = self.project_id,
+        scope = self.scope,
+    })
+    if not ok_ask then
+        table.remove(self.messages)
+        table.remove(self.messages)
+        run:mark_terminated("not_started")
+        return {
+            ok = false,
+            error = Run.is_error(ask_err) and ask_err or Run.error("db_unconfirmed", "保存步骤输入未确认"),
+            error_kind = "db_unconfirmed",
+            dispatched_to_remote = false,
+            termination_state = "not_started",
+        }, run.id
+    end
+    self:_publish()
+
+    if type(opts.on_run_started) == "function" then
+        pcall(opts.on_run_started, run)
+    end
+
+    local replies_by_key, reasoning_by_key = {}, {}
+    run._replies_by_key = replies_by_key
+    run._reasoning_by_key = reasoning_by_key
+    local function on_text(delta, key)
+        if run.cancelled then error(Run.error("llm_cancelled", "任务已取消"), 0) end
+        local position
+        if key then
+            local block = replies_by_key[key]
+            if not block then
+                block = { position = run:next_position(), text = "" }
+                replies_by_key[key] = block
+                run.assistant.replies = run.assistant.replies or {}
+                run.assistant.replies[#run.assistant.replies + 1] = block
+            end
+            block.text = block.text .. delta
+            position = block.position
+        end
+        self:_on_delta(run, delta, position)
+    end
+    local function on_reasoning(delta, key, complete)
+        if run.cancelled then return end
+        local block = reasoning_by_key[key]
+        if not block then
+            block = {
+                id = key,
+                run_id = run.id,
+                model_id = self.model_id,
+                text = "",
+                position = run:next_position(),
+                status = "streaming",
+            }
+            reasoning_by_key[key] = block
+            run.assistant.reasoning = run.assistant.reasoning or {}
+            run.assistant.reasoning[#run.assistant.reasoning + 1] = block
+        end
+        block.text = block.text .. delta
+        if complete then block.status = "completed" end
+        self:_on_reasoning(run, block, delta)
+    end
+
+    local external_tools_by_id = {}
+    local turn_req = table.copy(req)
+    turn_req.is_orchestrated = true
+    turn_req.disable_ask_user = true
+
+    local cb = {
+        on_text = function(key, delta)
+            on_text(delta, key)
+        end,
+        on_reasoning = function(key, delta, status)
+            on_reasoning(delta, key, status == "completed")
+        end,
+        on_status_notice = function(notice)
+            self:set_status_notice(run, notice)
+        end,
+        on_instance_meta = opts.on_instance_meta,
+        on_external_session = function(ext_id)
+            if type(ext_id) == "string" and ext_id ~= "" and ext_id ~= self.external_session_id then
+                self.external_session_id = ext_id
+                pcall(self.record, self, "external_session", {
+                    run = run.id,
+                    external_session_id = ext_id,
+                    kernel_type = self.kernel_type,
+                    time = now_ms(),
+                })
+                pcall(require("agent.persistence").update_session_meta, self, {
+                    external_session_id = ext_id,
+                }, { upsert = false })
+            end
+        end,
+        on_tool_start = function(call_id, record)
+            local card = table.copy(record)
+            card.id = call_id
+            card.run_id = run.id
+            card.position = run:next_position()
+            card.status = card.status or "running"
+            run.assistant.tool_calls = run.assistant.tool_calls or {}
+            run.assistant.tool_calls[#run.assistant.tool_calls + 1] = card
+            external_tools_by_id[call_id] = card
+            pcall(self.record, self, "external_tool_start", {
+                run = run.id,
+                id = call_id,
+                tool = card,
+                time = now_ms(),
+            })
+            self:_on_tool_update(run.message_id, card)
+        end,
+        on_tool_update = function(call_id, record)
+            local card = external_tools_by_id[call_id]
+            if not card then return end
+            if record.output ~= nil then card.output = record.output end
+            if record.status ~= nil then card.status = record.status end
+            self:_on_tool_update(run.message_id, card)
+        end,
+        on_tool_complete = function(call_id, record, clean_result)
+            local card = external_tools_by_id[call_id]
+            if not card then
+                card = table.copy(record)
+                card.id = call_id
+                card.run_id = run.id
+                card.position = run:next_position()
+                run.assistant.tool_calls = run.assistant.tool_calls or {}
+                run.assistant.tool_calls[#run.assistant.tool_calls + 1] = card
+                external_tools_by_id[call_id] = card
+                pcall(self.record, self, "external_tool_start", {
+                    run = run.id,
+                    id = call_id,
+                    tool = card,
+                    time = now_ms(),
+                })
+            end
+            card.status = record.status or (clean_result and clean_result.ok == false and "failed" or "completed")
+            if record.output ~= nil then card.output = record.output end
+            if record.exit_code ~= nil then card.exit_code = record.exit_code end
+            if record.changed_files ~= nil then card.changed_files = record.changed_files end
+            if record.error ~= nil then card.error = record.error end
+            local res_payload = type(clean_result) == "table" and clean_result or {
+                ok = card.status == "completed",
+                status = card.status,
+                output = card.output,
+                exit_code = card.exit_code,
+                changed_files = card.changed_files,
+                error = card.error,
+            }
+            pcall(self.record, self, "external_tool_result", {
+                run = run.id,
+                id = call_id,
+                tool = card,
+                result = res_payload,
+                time = now_ms(),
+            })
+            self:_on_tool_update(run.message_id, card)
+        end,
+        on_usage = function(usage)
+            run.usage = Usage.add(run.usage, usage)
+        end,
+    }
+
+    local ok_call, outcome = xpcall(function()
+        return self.kernel:run_turn(turn_req, run, cb)
+    end, debug.traceback)
+    if not ok_call or type(outcome) ~= "table" then
+        if not run.terminated then
+            run:mark_terminated("unconfirmed")
+        end
+        outcome = {
+            ok = false,
+            error = Run.error("cli_failed", "编排内核调用异常"),
+            error_kind = "cli_failed",
+            dispatched_to_remote = true,
+            termination_state = run.termination_state or "unconfirmed",
+        }
+    end
+    if not run.terminated then
+        run:mark_terminated(outcome.termination_state or "confirmed_exited")
+    end
+
+    local assistant = run.assistant
+    run.finalizing = true
+    local terminal_block_status
+    if run.cancelled then
+        assistant.status = enum.message_status.cancelled
+        terminal_block_status = "cancelled"
+    elseif outcome.ok then
+        assistant.status = enum.message_status.completed
+        terminal_block_status = "completed"
+        local final_text = type(outcome.text) == "string" and outcome.text or ""
+        if assistant.replies and #assistant.replies > 0 then
+            local chunks = {}
+            for _, reply in ipairs(assistant.replies) do chunks[#chunks + 1] = reply.text end
+            assistant.content = table.concat(chunks)
+        else
+            assistant.content = final_text
+        end
+        if is_external then
+            local resp_items = {
+                { role = "user",      content = text,       source = "user" },
+                { role = "assistant", content = final_text, source = "assistant" },
+            }
+            pcall(self.record, self, "response", {
+                run = run.id,
+                text = final_text,
+                calls = {},
+                items = resp_items,
+            })
+            for _, item in ipairs(resp_items) do
+                self.saved_context[#self.saved_context + 1] = item
+            end
+        end
+    else
+        assistant.status = enum.message_status.failed
+        assistant.ret = error_code.call_fail
+        local err_msg = (Run.is_error(outcome.error) and outcome.error.message)
+            or (type(outcome.message) == "string" and outcome.message)
+            or "编排步骤执行失败"
+        assistant.error = { message = err_msg, retryable = false }
+        terminal_block_status = "failed"
+    end
+
+    for _, block in ipairs(assistant.reasoning or {}) do
+        if block.status == "streaming" then
+            block.status = terminal_block_status
+            self:_on_reasoning(run, block, "")
+        end
+    end
+    assistant.usage = type(run.usage) == "table" and table.copy(run.usage) or nil
+    self.updated_at = now_ms()
+    pcall(self.record, self, "finish", {
+        status = assistant.status,
+        run = run.id,
+        time = self.updated_at,
+        content = assistant.content,
+        error = assistant.error,
+        reasoning = assistant.reasoning,
+        replies = assistant.replies,
+        context_tokens = self:current_context_tokens(),
+        usage = assistant.usage,
+    })
+    if self.run == run then self.run = nil end
+    self.pending_runs[run] = nil
+    pcall(self._publish, self)
+    return outcome, run.id
+end
+
 function AgentSession:close()
     if self._title_run then
         pcall(self._title_run.cancel, self._title_run)

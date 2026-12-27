@@ -371,6 +371,8 @@ local function create_harness(tmp_root)
         ["agent.files_http"] = false,
         ["agent.workflow"] = false,
         ["agent.workflow.store"] = false,
+        ["agent.workflow.pipeline"] = false,
+        ["agent.workflow.cooldown"] = false,
         ["agent.handler"] = false,
         ["agent.cli_auth"] = false,
     })

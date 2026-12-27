@@ -331,6 +331,14 @@ function Store.find_tasks_with_pending_op(user_id)
     return type(rows) == "table" and rows or {}
 end
 
+function Store.find_tasks_with_active_exec(user_id)
+    local rows = database("find", "workflow_tasks", {
+        user_id = user_id,
+        active_exec = { ["$exists"] = true },
+    })
+    return type(rows) == "table" and rows or {}
+end
+
 function Store.find_tasks_by_statuses(user_id, statuses)
     local rows = database("find", "workflow_tasks", {
         user_id = user_id,

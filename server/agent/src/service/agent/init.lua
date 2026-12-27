@@ -25,6 +25,7 @@ AgentService.commands = {
     handle_http_finish = true,
     handle_http_read = true,
     handle_http_abort = true,
+    recover_workflows = true,
     drain = true,
 }
 AgentService.closing_commands = {
@@ -107,12 +108,51 @@ function AgentService:_ensure_app(context, identity)
         local rec_ok, rec_err = pcall(app.workflow.ensure_recovered, app.workflow)
         if not rec_ok then
             log.failure("agent", "workflow.ensure_recovered user=" .. tostring(identity.user_id), rec_err)
+            return nil, 503, "工作台状态恢复未确认，请重试", error_code.call_fail
         end
         if not self.available then
             return nil, 503, "应用服务已下线", error_code.server_busy
         end
     end
     return app
+end
+
+---由 main.lua 开机分批扫描后调用，强校验 `.app_endpoint` 地址并在用户串行锁内复用 `_ensure_app` 恢复工作台。
+---@param _context base.CommandContext
+---@param endpoint integer
+---@param users { user_id: string, username: string }[]
+---@return { recovered: integer, failed: integer, stopped: boolean }
+function AgentService:recover_workflows(_context, endpoint, users)
+    local expected = skynet.localname(".app_endpoint")
+    assert(expected ~= nil and endpoint == expected, "recover_workflows 必须传入当前 .app_endpoint 地址")
+    local recovered, failed, stopped = 0, 0, false
+    if type(users) ~= "table" then
+        return { recovered = 0, failed = 0, stopped = not self.available }
+    end
+    for _, item in ipairs(users) do
+        if not self.available then
+            stopped = true
+            break
+        end
+        if type(item) == "table" and type(item.user_id) == "string" and item.user_id ~= ""
+            and type(item.username) == "string" and item.username ~= "" then
+            local identity = { user_id = item.user_id, username = item.username }
+            local ok_user, app_or_err = pcall(self._run_locked, self, identity.user_id, function()
+                if not self.available then return nil end
+                return self:_ensure_app({ source = endpoint }, identity)
+            end)
+            if ok_user and app_or_err then
+                recovered = recovered + 1
+            elseif not self.available then
+                stopped = true
+                break
+            else
+                failed = failed + 1
+                log.failure("agent", "recover_workflows user=" .. identity.user_id, app_or_err)
+            end
+        end
+    end
+    return { recovered = recovered, failed = failed, stopped = stopped }
 end
 
 function AgentService:handle_request(context, identity, name, args)
