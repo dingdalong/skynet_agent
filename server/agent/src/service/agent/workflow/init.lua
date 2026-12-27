@@ -148,6 +148,140 @@ local function check_task_editable(task)
     return true
 end
 
+---统一的实质修改状态推进规则（供手工编辑与 `update_task` 提案审批共用）：
+---未开工的 `paused`/`queued`/`pending_approval`/`draft` 保持原状态不抢占施工槽，同时递增 `plan_version` 使旧审稿失效；
+---仅已占用施工槽的 `pending_start`/`awaiting_acceptance`/`needs_human` 或已开工任务转为 `needs_human(plan_updated)`。
+---@param task table
+---@param has_nonempty_plan_edit boolean
+---@param next_fields table
+local function apply_substantive_edit_transition(task, has_nonempty_plan_edit, next_fields)
+    next_fields.plan_version = (task.plan_version or 1) + 1
+    next_fields.current_run_id = ""
+
+    local effective_flow = next_fields.flow_mode or task.flow_mode or "standard"
+    local unstarted_non_occupying = task.status == "draft"
+        or task.status == "pending_approval"
+        or task.status == "queued"
+        or (task.status == "paused" and not is_implement_entered(task))
+
+    if unstarted_non_occupying then
+        if task.stage == "review_loop" or task.stage == "self_review"
+            or task.stage == "final_review" or task.stage == "pending_start" then
+            if effective_flow == "fast_track" and task.stage == "pending_start" then
+                next_fields.stage = "pending_start"
+            else
+                next_fields.stage = has_nonempty_plan_edit and "review_loop" or "draft_plan"
+                next_fields.round = 1
+            end
+        end
+        return
+    end
+
+    if task.stage == "review_loop" or task.stage == "self_review" or task.stage == "final_review" then
+        next_fields.stage = has_nonempty_plan_edit and "review_loop" or "draft_plan"
+        next_fields.round = 1
+    elseif task.stage == "pending_start" or task.stage == "implement" or task.stage == "awaiting_acceptance"
+        or has_base_checkpoint(task) then
+        next_fields.status = "needs_human"
+        next_fields.blocked_reason = "plan_updated"
+    end
+end
+
+---比对两组已规范化子任务的核心业务内容（忽略确定性随机 ID），防止原地重试静默忽略新拆分内容。
+---@param a table[]?
+---@param b table[]?
+---@return boolean
+local function sub_tasks_content_equal(a, b)
+    if type(a) ~= "table" or type(b) ~= "table" or #a ~= #b then
+        return false
+    end
+    for i = 1, #a do
+        local x, y = a[i], b[i]
+        if type(x) ~= "table" or type(y) ~= "table" then return false end
+        if (x.title or "") ~= (y.title or "")
+            or (x.description or "") ~= (y.description or "")
+            or (x.acceptance_criteria or "") ~= (y.acceptance_criteria or "")
+            or (x.flow_mode or "standard") ~= (y.flow_mode or "standard")
+            or (x.milestone_id or "") ~= (y.milestone_id or "")
+            or (x.order or 0) ~= (y.order or 0) then
+            return false
+        end
+    end
+    return true
+end
+
+---原地重试 `pending_op` 意图一致性核对（防 rollback 超时后改选 keep 误回滚，或新拆分内容被静默忽略）。
+---@param task table
+---@param expected_kind "split"|"drop"
+---@param args table
+---@return boolean ok
+---@return integer? err_code
+---@return string? err_msg
+---@return boolean? retryable
+local function verify_task_pending_op_intent(task, expected_kind, args)
+    local op = task.pending_op
+    if op.kind ~= expected_kind then
+        return false, error_code.server_busy, "任务存在未完成的其他结构变更操作，请先按原操作重试完成恢复", true
+    end
+
+    local has_base = has_base_checkpoint(task)
+    local req_action = type(args.workspace_action) == "string" and args.workspace_action or ""
+    local req_tree = type(args.expected_tree_id) == "string" and args.expected_tree_id or ""
+    if has_base then
+        if req_action ~= "keep" and req_action ~= "rollback" then
+            return false, error_code.invalid_param,
+                expected_kind == "split" and "已开工任务拆分时必须明确选择保留改动或回滚代码"
+                or "已开工任务作废时必须明确选择保留改动或回滚代码",
+                false
+        end
+        if req_action == "rollback" and req_tree == "" then
+            return false, error_code.invalid_param, "选择回滚代码时必须提供当前预览 expected_tree_id", false
+        end
+    else
+        req_action = "keep"
+        req_tree = ""
+    end
+
+    local op_action = op.workspace_action or "keep"
+    if req_action ~= op_action then
+        local op_label = op_action == "rollback" and "回滚代码" or "保留当前改动"
+        return false, error_code.server_busy,
+            string.format("任务已存在未完成的原操作（策略为「%s」），与本次请求不一致，请按原策略重试或刷新确认现场", op_label),
+            true
+    end
+    if op_action == "rollback" and req_tree ~= (op.expected_tree_id or "") then
+        return false, error_code.server_busy,
+            "任务已存在未完成的回滚操作，且本次工作区快照与原回滚授权不一致，请刷新确认现场后再按原操作恢复",
+            true
+    end
+
+    if expected_kind == "split" then
+        local req_prop = type(args.source_proposal_id) == "string" and args.source_proposal_id or ""
+        local op_prop = type(op.source_proposal_id) == "string" and op.source_proposal_id or ""
+        if req_prop ~= op_prop then
+            return false, error_code.server_busy,
+                "任务已存在来自其他入口的未完成拆分操作，请先按原入口重试完成恢复",
+                true
+        end
+        local req_subs, sub_err = Workflow.normalize_sub_tasks(
+            args.sub_tasks,
+            task.order or 0,
+            task.milestone_id,
+            task.flow_mode
+        )
+        if not req_subs then
+            return false, error_code.invalid_param, sub_err, false
+        end
+        if not sub_tasks_content_equal(req_subs, op.sub_tasks) then
+            return false, error_code.server_busy,
+                "任务已存在未完成的原拆分操作，且本次提交的子任务内容与原操作不一致，请使用原拆分内容重试完成恢复",
+                true
+        end
+    end
+
+    return true
+end
+
 ---判定单条任务是否占用项目串行施工槽。
 ---规则：处于 5 类活跃/待确认态，或 `paused` 且已拍基准快照 `base_checkpoint_id`，均视为占用项目。
 ---@param task table?
@@ -1000,16 +1134,9 @@ function Workflow:execute_proposal_pending_op(proposal)
                 next_fields.flow_mode = payload.flow_mode
             end
             if substantive then
-                next_fields.plan_version = (task.plan_version or 1) + 1
-                next_fields.current_run_id = ""
-                if task.stage == "review_loop" or task.stage == "self_review" or task.stage == "final_review" then
-                    next_fields.stage = type(payload.plan_content) == "string" and "review_loop" or "draft_plan"
-                    next_fields.round = 1
-                elseif task.stage == "implement" or task.stage == "awaiting_acceptance"
-                    or task.stage == "pending_start" or has_base_checkpoint(task) then
-                    next_fields.status = "needs_human"
-                    next_fields.blocked_reason = "plan_updated"
-                end
+                local has_nonempty_plan = type(payload.plan_content) == "string"
+                    and payload.plan_content:match("%S") ~= nil
+                apply_substantive_edit_transition(task, has_nonempty_plan, next_fields)
             end
             local updated = WStore.update_task_cas(user_id, task._id, task.revision, next_fields)
             if not updated then
@@ -1456,16 +1583,9 @@ function Workflow:update_task(args)
         fields.order = math.tointeger(args.order)
     end
     if substantive then
-        fields.plan_version = (task.plan_version or 1) + 1
-        fields.current_run_id = ""
-        if task.stage == "review_loop" or task.stage == "self_review" or task.stage == "final_review" then
-            fields.stage = type(args.plan_content) == "string" and "review_loop" or "draft_plan"
-            fields.round = 1
-        elseif task.stage == "pending_start" or task.stage == "implement" or task.stage == "awaiting_acceptance"
-            or has_base_checkpoint(task) then
-            fields.status = "needs_human"
-            fields.blocked_reason = "plan_updated"
-        end
+        local has_nonempty_plan = type(args.plan_content) == "string"
+            and args.plan_content:match("%S") ~= nil
+        apply_substantive_edit_transition(task, has_nonempty_plan, fields)
     end
     if next(fields) == nil then
         return { ret = error_code.succ, task = task, proto_task = Workflow.to_proto_task(task) }
@@ -2074,13 +2194,9 @@ function Workflow:split_task(args)
         return failure(error_code.server_busy, "任务独占沙盒尚未确认销毁，请先核查并销毁旧沙盒", true)
     end
     if type(task.pending_op) == "table" then
-        if task.pending_op.kind ~= "split" then
-            return failure(error_code.server_busy, "任务存在未完成的其他结构变更操作，请先完成原操作重试", true)
-        end
-        local req_prop = type(args.source_proposal_id) == "string" and args.source_proposal_id or ""
-        local op_prop = type(task.pending_op.source_proposal_id) == "string" and task.pending_op.source_proposal_id or ""
-        if req_prop ~= "" and op_prop ~= "" and req_prop ~= op_prop then
-            return failure(error_code.server_busy, "目标任务正在执行另一条未完成的拆分操作，请先完成原操作重试", true)
+        local intent_ok, intent_code, intent_err, intent_retry = verify_task_pending_op_intent(task, "split", args)
+        if not intent_ok then
+            return failure(intent_code, intent_err, intent_retry)
         end
         local ok_exec, err_msg = self:execute_task_pending_op(task)
         if not ok_exec then
@@ -2186,8 +2302,9 @@ function Workflow:drop_task(args)
         return failure(error_code.server_busy, "任务独占沙盒尚未确认销毁，请先核查并销毁旧沙盒", true)
     end
     if type(task.pending_op) == "table" then
-        if task.pending_op.kind ~= "drop" then
-            return failure(error_code.server_busy, "任务存在未完成的其他结构变更操作，请先完成原操作重试", true)
+        local intent_ok, intent_code, intent_err, intent_retry = verify_task_pending_op_intent(task, "drop", args)
+        if not intent_ok then
+            return failure(intent_code, intent_err, intent_retry)
         end
         local ok_exec, err_msg = self:execute_task_pending_op(task)
         if not ok_exec then

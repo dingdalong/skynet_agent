@@ -686,7 +686,13 @@ export function TaskDetailDrawer({
                                                             size="sm"
                                                             variant="ghost"
                                                             isDisabled={
-                                                                !online || busy
+                                                                !online ||
+                                                                busy ||
+                                                                hasActiveExec ||
+                                                                task.status ===
+                                                                    "running" ||
+                                                                task.status ===
+                                                                    "cooling_down"
                                                             }
                                                             onClick={() =>
                                                                 setEditingPlan(
