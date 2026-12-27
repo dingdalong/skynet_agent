@@ -73,6 +73,8 @@ local function create_service_harness(opts)
 
     function Runtime.release() end
 
+    function Runtime.release_all() end
+
     local fake_llm, scope = FakeLlm.new({
         agent = false,
         ["agent.agent"] = false,

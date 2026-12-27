@@ -4,10 +4,13 @@ local lfs = require("lfs")
 local crypto = require("helper.crypto")
 local filesystem = require("agent_filesystem")
 local Workspace = require("agent.workspace")
-local Runtime = require("agent.tools.runtime")
 local error_code = require("error_code")
 local log = require("log")
 local config = require("etc.cfg").agent
+
+local function runtime_mod()
+    return require("agent.tools.runtime")
+end
 
 local CliAuth = {}
 
@@ -862,7 +865,7 @@ function CliAuth.recover_lock(app, args)
             status = CliAuth.view_kernel(app, "codex"),
         }
     end
-    local confirm_state = Runtime.release_and_confirm({
+    local confirm_state = runtime_mod().release_and_confirm({
         template = db_exec.template_name,
         lease_key = db_exec.lease_key,
         pod_name = db_exec.pod_name,
@@ -930,7 +933,7 @@ local function extract_oauth_hint(kernel_type, text)
     local user_code = nil
     if kernel_type == "codex" then
         user_code = clean:match(
-        "%f[%w]([A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9]%-[A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9]?)%f[%W]")
+            "%f[%w]([A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9]%-[A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9]?)%f[%W]")
     end
     return url, user_code
 end
@@ -980,7 +983,7 @@ local function finalize_auth_handle(handle, slot, template_name, lease_key)
     local meta = handle.instance_meta
     if type(meta) == "table" and type(meta.pod_name) == "string" and meta.pod_name ~= ""
         and type(meta.pod_uid) == "string" and meta.pod_uid ~= "" then
-        local state = Runtime.release_and_confirm({
+        local state = runtime_mod().release_and_confirm({
             template = template_name,
             lease_key = lease_key,
             pod_name = meta.pod_name,
@@ -1023,7 +1026,7 @@ local function run_auth_command(app, kernel_type, slot, opts)
     end
 
     local stdout_chunks = {}
-    local handle, open_err = Runtime.open_stream(tools_cfg(), {
+    local handle, open_err = runtime_mod().open_stream(tools_cfg(), {
         template = template_name,
         channel = "cli_auth",
         lease_key = lease_key,
@@ -1637,7 +1640,7 @@ function CliAuth.start(app, args)
         or { CODEX_BIN, "-c", 'cli_auth_credentials_store="file"', "login", "--device-auth" }
     local auth_timeout = cli_cfg().auth_timeout_ms
 
-    local handle, open_err = Runtime.open_stream(tools_cfg(), {
+    local handle, open_err = runtime_mod().open_stream(tools_cfg(), {
         template = template_name,
         channel = "cli_auth",
         lease_key = lease_key,

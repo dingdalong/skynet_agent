@@ -77,6 +77,7 @@ local function session_meta_fields(session, overrides)
         cloud_project = session.cloud_project,
         project_id = session.project_id,
         kernel_type = session.kernel_type or "native",
+        external_session_id = session.external_session_id or "",
         model_id = session.model_id,
         reasoning_effort = session.reasoning_effort or "",
         context_tokens = session.context_tokens or 0,
@@ -339,6 +340,32 @@ local function settle(s, state)
     state.calls, state.results = {}, {}
 end
 
+---外部内核并发工具全边界结算（不动 native 的 `settle()` 语义）：
+---仅在 4 类边界（终态 `response`、`finish`、新 `ask`、历史末尾）将未销号的外部工具标记为 `interrupted`。
+local function settle_external_tools(s, state)
+    if type(state.open_external_tool_order) ~= "table" or #state.open_external_tool_order == 0 then
+        return
+    end
+    local missing = false
+    for _, call_id in ipairs(state.open_external_tool_order) do
+        local tool = state.open_external_tools[call_id]
+        if tool then
+            missing = true
+            tool.status = "interrupted"
+            tool.error = tool.error or interrupted()
+        end
+    end
+    if missing then
+        table.insert(s.saved_context, {
+            role = "developer",
+            source = "environment",
+            content = "外部内核工具结果未确认，继续前先核查副作用，避免重复执行。",
+        })
+    end
+    state.open_external_tools = {}
+    state.open_external_tool_order = {}
+end
+
 ---仅在轮次切换（新 ask）或会话恢复末尾结算未终结/未通知的异步协作任务，严禁在同轮 response 中误标在途任务中断。
 local function settle_tasks(s, state)
     if type(state.task_order) ~= "table" or #state.task_order == 0 then
@@ -481,7 +508,11 @@ local function apply(s, state, kind, d)
         assert(type(d.user_message) == "string" and type(d.model_id) == "string")
         close_question(s, state)
         settle(s, state)
+        settle_external_tools(s, state)
         settle_tasks(s, state)
+        if type(d.kernel_type) == "string" and d.kernel_type ~= "" then
+            s.kernel_type = d.kernel_type
+        end
         s.model_id = d.model_id
         if type(d.reasoning_effort) == "string" then
             s.reasoning_effort = d.reasoning_effort
@@ -585,6 +616,7 @@ local function apply(s, state, kind, d)
         assert(d.run == msg.run_id)
         if kind == "response" then
             settle(s, state)
+            settle_external_tools(s, state)
             assert(type(d.items) == "table" and type(d.calls) == "table" and type(d.text) == "string")
             assert(#d.items > 0, "缺少模型上下文")
             local calls, has_question, has_output = {}, state.has_response, false
@@ -852,7 +884,62 @@ local function apply(s, state, kind, d)
                 steps[index] = { title = step.title, status = step.status }
             end
             s.plan = steps
+        elseif kind == "external_session" then
+            assert(type(d.external_session_id) == "string" and d.external_session_id ~= "", "无效的外部会话标识")
+            s.external_session_id = d.external_session_id
+            if type(d.kernel_type) == "string" and d.kernel_type ~= "" then
+                s.kernel_type = d.kernel_type
+            end
+            s.updated_at = math.tointeger(d.time) or s.updated_at
+        elseif kind == "external_tool_start" then
+            assert(type(d.id) == "string" and d.id ~= "" and type(d.tool) == "table", "无效的外部工具开始记录")
+            assert(not state.external_seen[d.id], "重复的外部工具开始记录")
+            local raw = d.tool
+            local name = type(raw.name) == "string" and raw.name ~= "" and raw.name or "tool"
+            local arguments = type(raw.arguments) == "string" and raw.arguments or "{}"
+            local position = message_position(state, math.tointeger(raw.position))
+            local tool = {
+                id = d.id,
+                name = name,
+                arguments = arguments,
+                status = "running",
+                run_id = d.run,
+                position = position,
+                output = type(raw.output) == "string" and raw.output or "",
+                working_directory = type(raw.working_directory) == "string" and raw.working_directory or nil,
+            }
+            table.insert(msg.tool_calls, tool)
+            state.external_seen[d.id] = tool
+            state.open_external_tools[d.id] = tool
+            state.open_external_tool_order[#state.open_external_tool_order + 1] = d.id
+            s.updated_at = math.tointeger(d.time) or s.updated_at
+        elseif kind == "external_tool_result" then
+            local tool = assert(state.external_seen[d.id], "缺少对应的外部工具开始记录")
+            assert(tool.run_id == d.run and not state.external_resolved[d.id], "外部工具结果归属或重复无效")
+            assert(type(d.result) == "table", "外部工具结果格式无效")
+            if type(d.tool) == "table" then
+                restore_tool(tool, d.tool)
+            end
+            if d.result.error ~= nil then
+                tool.error = tostring(d.result.error)
+            end
+            if tool.status == "running" or tool.status == "interrupted" or tool.status == nil then
+                tool.status = d.result.ok == false and "failed" or "completed"
+            end
+            if type(d.result.output) == "string" and (tool.output == nil or tool.output == "") then
+                tool.output = d.result.output
+            end
+            if d.result.exit_code ~= nil and tool.exit_code == nil then
+                tool.exit_code = d.result.exit_code
+            end
+            if type(d.result.changed_files) == "table" and tool.changed_files == nil then
+                tool.changed_files = d.result.changed_files
+            end
+            state.open_external_tools[d.id] = nil
+            state.external_resolved[d.id] = true
+            s.updated_at = math.tointeger(d.time) or s.updated_at
         elseif kind == "finish" then
+            settle_external_tools(s, state)
             assert(d.status == enum.message_status.completed or d.status == enum.message_status.cancelled or
                 d.status == enum.message_status.failed)
             assert(not d.content or type(d.content) == "string")
@@ -928,6 +1015,9 @@ local VALID_HISTORY_KINDS = {
     task_event = true,
     checkpoint = true,
     plan = true,
+    external_session = true,
+    external_tool_start = true,
+    external_tool_result = true,
     finish = true,
 }
 
@@ -947,6 +1037,10 @@ local function replay_effective_rows(app, id, effective_rows, physical_seq, phys
         results = {},
         resolved = {},
         seen = {},
+        external_seen = {},
+        external_resolved = {},
+        open_external_tools = {},
+        open_external_tool_order = {},
         tasks = {},
         task_cards = {},
         task_order = {},
@@ -1013,6 +1107,7 @@ local function replay_effective_rows(app, id, effective_rows, physical_seq, phys
         warn(s, "部分历史未能恢复", true)
     end
     settle(s, state)
+    settle_external_tools(s, state)
     settle_tasks(s, state)
     close_question(s, state)
     s.title = state.fallback_title or "会话"
@@ -1311,6 +1406,8 @@ function Store.restore(app)
                 and row.kernel_type or "native"
             local session = Session:new(app, model_id, id, row.cloud_project, reasoning_effort, kernel_type)
             session.project_id = type(row.project_id) == "string" and row.project_id or nil
+            session.external_session_id = type(row.external_session_id) == "string"
+                and row.external_session_id ~= "" and row.external_session_id or nil
             session.title = type(row.title) == "string" and row.title ~= "" and row.title or "会话"
             session.pinned = row.pinned == true
             session.title_locked = row.title_locked == true
@@ -1382,6 +1479,10 @@ function Store.reload(app, old)
         restored.forked_from = normalize_forked_from(meta_doc.forked_from)
         if type(meta_doc.kernel_type) == "string" and meta_doc.kernel_type ~= "" then
             restored.kernel_type = meta_doc.kernel_type
+        end
+        if not restored.external_session_id
+            and type(meta_doc.external_session_id) == "string" and meta_doc.external_session_id ~= "" then
+            restored.external_session_id = meta_doc.external_session_id
         end
         restored.has_session_meta = true
         restored.updated_at = math.max(tonumber(meta_doc.updated_at) or 0, restored.updated_at or 0)
@@ -1536,6 +1637,7 @@ local function scan_history_turns(user_id, session_id, opts)
                         finish_seq = nil,
                         finished = false,
                         pending_calls = {},
+                        open_external_calls = {},
                         unsettled_tools = false,
                     }
                     turns[#turns + 1] = current_turn
@@ -1548,10 +1650,12 @@ local function scan_history_turns(user_id, session_id, opts)
                     end
                 elseif kind == "response" then
                     if current_turn and d.run == current_turn.run_id then
-                        if next(current_turn.pending_calls) ~= nil then
+                        if next(current_turn.pending_calls) ~= nil
+                            or next(current_turn.open_external_calls) ~= nil then
                             current_turn.unsettled_tools = true
                         end
                         current_turn.pending_calls = {}
+                        current_turn.open_external_calls = {}
                         if type(d.calls) == "table" then
                             for _, call in ipairs(d.calls) do
                                 if type(call) == "table" and type(call.call_id) == "string" then
@@ -1564,6 +1668,14 @@ local function scan_history_turns(user_id, session_id, opts)
                     if current_turn and d.run == current_turn.run_id and type(d.id) == "string" then
                         current_turn.pending_calls[d.id] = nil
                     end
+                elseif kind == "external_tool_start" then
+                    if current_turn and d.run == current_turn.run_id and type(d.id) == "string" and d.id ~= "" then
+                        current_turn.open_external_calls[d.id] = true
+                    end
+                elseif kind == "external_tool_result" then
+                    if current_turn and d.run == current_turn.run_id and type(d.id) == "string" then
+                        current_turn.open_external_calls[d.id] = nil
+                    end
                 elseif kind == "compaction" or kind == "steer" or kind == "task_notification" then
                     if current_turn and d.run == current_turn.run_id then
                         if next(current_turn.pending_calls) ~= nil then
@@ -1573,9 +1685,11 @@ local function scan_history_turns(user_id, session_id, opts)
                     end
                 elseif kind == "finish" then
                     if current_turn and d.run == current_turn.run_id then
-                        if next(current_turn.pending_calls) ~= nil then
+                        if next(current_turn.pending_calls) ~= nil
+                            or next(current_turn.open_external_calls) ~= nil then
                             current_turn.unsettled_tools = true
                         end
+                        current_turn.open_external_calls = {}
                         current_turn.finished = true
                         current_turn.finish_seq = expected_seq
                         if target_index == current_turn.index and opts.stop_after_target_turn then
@@ -1808,6 +1922,11 @@ function Store.fork_session(app, src_session_id, dst_session_id, cutoff_seq, met
         restored.title_locked = false
         restored.title_auto_generated = true
         restored.forked_from = normalize_forked_from(meta.forked_from)
+        if type(meta.kernel_type) == "string" and meta.kernel_type ~= "" then
+            restored.kernel_type = meta.kernel_type
+        end
+        -- 分叉出的新外部会话必须独立新建外部线程，严禁复用父会话的 external_session_id。
+        restored.external_session_id = nil
         restored.updated_at = math.max(math.tointeger(meta.updated_at) or 0, restored.updated_at or 0)
         restored.has_session_meta = true
         -- 最后写入 sessions 元数据，保证分叉过程原子对外可见。

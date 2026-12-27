@@ -89,6 +89,7 @@ describe("Agent 项目文件管理与增量 .tar.gz 导出", function()
             },
             ["agent.tools.runtime"] = {
                 release = function() end,
+                release_all = function() end,
             },
             ["agent.prompts"] = {
                 load_templates = function() return Prompts.load_templates() end,

@@ -14,6 +14,7 @@
                       "type": "string"
                     },
                     "cloud_project": { "id": 7, "type": "string" },
+                    "kernel_type": { "id": 11, "type": "string" },
                     "model_id": { "id": 5, "type": "string" },
                     "project_id": { "id": 8, "type": "string" },
                     "reasoning_effort": { "id": 10, "type": "string" },
@@ -486,6 +487,11 @@
                     "default_context_window": { "id": 13, "type": "uint32" },
                     "default_model_id": { "id": 5, "type": "string" },
                     "default_reasoning_effort": { "id": 12, "type": "string" },
+                    "kernels": {
+                      "id": 15,
+                      "rule": "repeated",
+                      "type": "KernelInfo"
+                    },
                     "max_message_length": { "id": 11, "type": "uint32" },
                     "models": {
                       "id": 4,
@@ -773,9 +779,15 @@
                     "context_compaction_tokens": { "id": 11, "type": "uint32" },
                     "context_tokens": { "id": 10, "type": "uint32" },
                     "context_window": { "id": 12, "type": "uint32" },
+                    "kernel_capabilities": {
+                      "id": 16,
+                      "type": "KernelCapabilities"
+                    },
+                    "kernel_type": { "id": 15, "type": "string" },
                     "model_id": { "id": 2, "type": "string" },
                     "needs_workspace": { "id": 7, "type": "bool" },
                     "permission_model_id": { "id": 3, "type": "string" },
+                    "project_id": { "id": 14, "type": "string" },
                     "read_only": { "id": 6, "type": "bool" },
                     "reasoning_effort": { "id": 9, "type": "string" },
                     "recovery_notice": { "id": 5, "type": "string" },
@@ -855,6 +867,37 @@
                     "message_id": { "id": 3, "type": "string" },
                     "session_id": { "id": 1, "type": "string" },
                     "title": { "id": 2, "type": "string" }
+                  }
+                },
+                "KernelCapabilities": {
+                  "fields": {
+                    "supports_ask_user": { "id": 4, "type": "bool" },
+                    "supports_fork": { "id": 2, "type": "bool" },
+                    "supports_image_input": { "id": 6, "type": "bool" },
+                    "supports_model_switch": { "id": 7, "type": "bool" },
+                    "supports_rewind": { "id": 3, "type": "bool" },
+                    "supports_steer": { "id": 1, "type": "bool" },
+                    "supports_structured_output": { "id": 5, "type": "bool" }
+                  }
+                },
+                "KernelInfo": {
+                  "fields": {
+                    "account_label": { "id": 5, "type": "string" },
+                    "auth_mode": { "id": 4, "type": "string" },
+                    "authorized": { "id": 3, "type": "bool" },
+                    "busy": { "id": 11, "type": "bool" },
+                    "capabilities": { "id": 8, "type": "KernelCapabilities" },
+                    "default_model_id": { "id": 10, "type": "string" },
+                    "display_name": { "id": 2, "type": "string" },
+                    "message": { "id": 7, "type": "string" },
+                    "models": {
+                      "id": 9,
+                      "rule": "repeated",
+                      "type": "ModelOption"
+                    },
+                    "quota_summary": { "id": 12, "type": "string" },
+                    "status": { "id": 6, "type": "string" },
+                    "type": { "id": 1, "type": "string" }
                   }
                 },
                 "MessageRole": {

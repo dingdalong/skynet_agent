@@ -221,7 +221,7 @@ describe("Token 用量统计（单次无重发写入、7 类用途、管理员�
                 create = function() return "/tmp/ws" end,
                 binding = function(_, u, item) return { directory = u, project_id = item.id } end,
             },
-            ["agent.tools.runtime"] = { release = function() end },
+            ["agent.tools.runtime"] = { release = function() end, release_all = function() end },
             ["skynet.crypt"] = {
                 randomkey = function()
                     random_id = random_id + 1

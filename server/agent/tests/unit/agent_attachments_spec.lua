@@ -119,6 +119,7 @@ describe("Agent 统一文件 HTTP 接口与锁外配额", function()
             },
             ["agent.tools.runtime"] = {
                 release = function() end,
+                release_all = function() end,
             },
             ["agent.prompts"] = {
                 load_templates = function() return Prompts.load_templates() end,

@@ -8,6 +8,8 @@ local Run = require("agent.run")
 local Provider = require("agent.model_provider")
 local Tools = require("agent.tools")
 local KernelRegistry = require("agent.kernel.registry")
+local CliAuth = require("agent.cli_auth")
+local Usage = require("agent.usage")
 local crypt = require("skynet.crypt")
 local log = require("log")
 local config = require("etc.cfg").agent
@@ -318,6 +320,7 @@ function AgentSession:ctor(owner, model_id, existing_id, cloud_project, reasonin
     self.kernel_type = KernelRegistry.normalize(kernel_type)
     self.kernel = nil
     self.kernel_state = nil
+    self.external_session_id = nil
     self.model_id = model_id
     self.reasoning_effort = reasoning_effort or ""
     self.context_tokens = 0
@@ -330,6 +333,9 @@ end
 
 ---@return string
 function AgentSession:effective_reasoning_effort()
+    if self.kernel_type ~= KernelRegistry.DEFAULT then
+        return self.reasoning_effort or ""
+    end
     local provider = self.owner.model_provider
     if provider and Provider.contains(provider, self.model_id) then
         return Provider.resolve_reasoning_effort(provider, self.model_id, self.reasoning_effort)
@@ -361,8 +367,15 @@ end
 
 ---@return integer, integer, integer
 function AgentSession:context_metrics()
-    local provider = self.owner.model_provider
     local window = config.llm.default_context_window
+    if self.kernel_type ~= KernelRegistry.DEFAULT then
+        local ext_model = CliAuth.find_model(self.owner, self.kernel_type, self.model_id)
+        if ext_model and type(ext_model.context_window) == "number" and ext_model.context_window > 0 then
+            window = ext_model.context_window
+        end
+        return self:current_context_tokens(), Compaction.trigger_tokens(window), window
+    end
+    local provider = self.owner.model_provider
     if self.agent and self.agent.llm and self.agent.llm.config and self.agent.llm.config.context_window then
         window = self.agent.llm.config.context_window
     elseif provider and Provider.contains(provider, self.model_id) then
@@ -434,6 +447,17 @@ function AgentSession:open_agent()
     local project_root, item = require("agent.projects").cloud(owner, self.cloud_project, self.project_id)
     self.project_id = item.id
     local project = require("agent.workspace").binding(config.tools.workspace_root, owner.identity.user_id, item)
+    if self.kernel_type ~= KernelRegistry.DEFAULT then
+        self.kernel = KernelRegistry.create(self.kernel_type, {
+            app = owner,
+            session = self,
+            binding = project,
+            model_id = model_id,
+            reasoning_effort = self.reasoning_effort or "",
+            external_session_id = self.external_session_id,
+        })
+        return
+    end
     local effort = self:effective_reasoning_effort()
     self.reasoning_effort = effort
     local Skills = require("agent.skills")
@@ -546,8 +570,22 @@ end
 ---@return table
 function AgentSession:_build_snapshot(start, messages)
     local notice = self.recovery_notice
-    if not notice and not self.unloaded and not Provider.contains(self.owner.model_provider, self.model_id) then
-        notice = "原模型不可用，请重新选择"
+    if not notice and not self.unloaded then
+        if self.kernel_type == KernelRegistry.DEFAULT then
+            if not Provider.contains(self.owner.model_provider, self.model_id) then
+                notice = "原模型不可用，请重新选择"
+            end
+        else
+            local ext_view = CliAuth.view_kernel(self.owner, self.kernel_type)
+            if ext_view.status == "locked_unconfirmed" then
+                notice = ext_view.message
+            elseif not ext_view.authorized then
+                notice = "外部内核尚未授权或已过期，请在设置中重新授权"
+            elseif type(ext_view.models) == "table" and #ext_view.models > 0
+                and not CliAuth.find_model(self.owner, self.kernel_type, self.model_id) then
+                notice = "原模型不可用，请重新选择"
+            end
+        end
     end
     if not notice and self.needs_workspace then notice = "原项目目录不可用，请恢复原目录或新建会话" end
     local context_tokens, context_compaction_tokens, context_window = self:context_metrics()
@@ -589,9 +627,13 @@ function AgentSession:_build_snapshot(start, messages)
         recovery_notice = notice,
         read_only = self.read_only or self.storage_failed,
         cloud_project = self.cloud_project,
+        project_id = self.project_id or "",
+        kernel_type = self.kernel_type or KernelRegistry.DEFAULT,
+        kernel_capabilities = KernelRegistry.capabilities(self.kernel_type),
         model_id = self.model_id,
-        permission_model_id = self:permission_model_id(self.model_id),
-        subagent_model_id = self:subagent_model_id(self.model_id),
+        permission_model_id = self.kernel_type == KernelRegistry.DEFAULT and self:permission_model_id(self.model_id) or
+        "",
+        subagent_model_id = self.kernel_type == KernelRegistry.DEFAULT and self:subagent_model_id(self.model_id) or "",
         reasoning_effort = self:effective_reasoning_effort(),
         context_tokens = context_tokens,
         context_compaction_tokens = context_compaction_tokens,
@@ -837,12 +879,59 @@ end
 ---@param reasoning_effort string?
 ---@return table
 function AgentSession:set_model(model_id, reasoning_effort)
+    if self.read_only or self.storage_failed then return failure(error_code.fail, "会话仅可阅读") end
+    if self.kernel_type ~= KernelRegistry.DEFAULT then
+        local ext_view = CliAuth.view_kernel(self.owner, self.kernel_type)
+        if ext_view.status == "locked_unconfirmed" then
+            return failure(error_code.fail, ext_view.message)
+        end
+        if not ext_view.authorized then
+            return failure(error_code.fail, "请先在设置中完成该外部内核授权")
+        end
+        local target_model_id = (type(model_id) == "string" and model_id ~= "") and model_id or self.model_id
+        local ext_model = nil
+        if type(ext_view.models) == "table" and #ext_view.models > 0 then
+            ext_model = CliAuth.find_model(self.owner, self.kernel_type, target_model_id)
+            if not ext_model then
+                return failure(error_code.invalid_param, "模型不在可选清单中")
+            end
+        end
+        local requested_effort = type(reasoning_effort) == "string" and reasoning_effort or ""
+        if requested_effort ~= "" then
+            if not (Provider.is_valid_reasoning_effort(requested_effort) or requested_effort == "xhigh") then
+                return failure(error_code.invalid_param, "无效的思考深度")
+            end
+            if ext_model and type(ext_model.reasoning_efforts) == "table" and #ext_model.reasoning_efforts > 0 then
+                local supported = false
+                for _, eff in ipairs(ext_model.reasoning_efforts) do
+                    if eff == requested_effort then
+                        supported = true; break
+                    end
+                end
+                if not supported then
+                    return failure(error_code.invalid_param, "当前模型不支持该思考深度")
+                end
+            end
+        end
+        local target_effort = requested_effort ~= "" and requested_effort or (self.reasoning_effort or "")
+        local model_changed = target_model_id ~= self.model_id
+        self:record("model", { model_id = target_model_id, reasoning_effort = target_effort })
+        if self.kernel and type(self.kernel.set_model) == "function" then
+            self.kernel:set_model(target_model_id, target_effort)
+        end
+        self.model_id = target_model_id
+        self.reasoning_effort = target_effort
+        if model_changed then
+            self.context_tokens = 0
+        end
+        self:_publish()
+        return { ret = error_code.succ, chat_session = self:snapshot() }
+    end
     local provider = self.owner.model_provider
     local target_model_id = (type(model_id) == "string" and model_id ~= "") and model_id or self.model_id
     if not Provider.contains(provider, target_model_id) then
         return failure(error_code.invalid_param, "模型不在可选清单中")
     end
-    if self.read_only or self.storage_failed then return failure(error_code.fail, "会话仅可阅读") end
     local requested_effort = type(reasoning_effort) == "string" and reasoning_effort or ""
     if requested_effort ~= "" and not Provider.is_valid_reasoning_effort(requested_effort) then
         return failure(error_code.invalid_param, "无效的思考深度")
@@ -1055,10 +1144,28 @@ end
 ---@return { text: string, attachments: table[]? }? prepared
 ---@return table? err_response
 function AgentSession:_prepare_turn(args)
+    local is_external = self.kernel_type ~= KernelRegistry.DEFAULT
     local provider = self.owner.model_provider
-    if not provider then return nil, failure(error_code.fail, "Agent 管理员尚未配置模型服务") end
-    if not Provider.contains(provider, self.model_id) then
-        return nil, failure(error_code.invalid_param, "原模型不可用，请重新选择")
+    local ext_model = nil
+    if is_external then
+        local ext_view = CliAuth.view_kernel(self.owner, self.kernel_type)
+        if ext_view.status == "locked_unconfirmed" then
+            return nil, failure(error_code.fail, ext_view.message)
+        end
+        if not ext_view.authorized then
+            return nil, failure(error_code.fail, "请先在设置中完成该外部内核授权")
+        end
+        if type(ext_view.models) == "table" and #ext_view.models > 0 then
+            ext_model = CliAuth.find_model(self.owner, self.kernel_type, self.model_id)
+            if not ext_model then
+                return nil, failure(error_code.invalid_param, "原模型不可用，请重新选择")
+            end
+        end
+    else
+        if not provider then return nil, failure(error_code.fail, "Agent 管理员尚未配置模型服务") end
+        if not Provider.contains(provider, self.model_id) then
+            return nil, failure(error_code.invalid_param, "原模型不可用，请重新选择")
+        end
     end
     local text = args.text or ""
     local attachment_paths = type(args.attachment_paths) == "table" and args.attachment_paths or {}
@@ -1066,7 +1173,7 @@ function AgentSession:_prepare_turn(args)
     if not self.valid_text(text, has_attachments) then
         return nil, failure(error_code.invalid_param, "消息格式无效或内容过长")
     end
-    if self.agent and self.provider_revision ~= provider.revision then
+    if not is_external and self.agent and self.provider_revision ~= provider.revision then
         local effort = self:effective_reasoning_effort()
         self.reasoning_effort = effort
         self.agent:set_llm(
@@ -1079,7 +1186,8 @@ function AgentSession:_prepare_turn(args)
         self.needs_workspace = not pcall(require("agent.projects").cloud, self.owner, self.cloud_project,
             self.project_id)
     end
-    if self.needs_workspace or (not self.agent and not pcall(self.open_agent, self)) then
+    local needs_open = is_external and (not self.kernel) or (not is_external and not self.agent)
+    if self.needs_workspace or (needs_open and not pcall(self.open_agent, self)) then
         return nil, failure(error_code.fail, "请检查模型、恢复原项目目录或新建会话")
     end
     local attachments = nil
@@ -1095,9 +1203,15 @@ function AgentSession:_prepare_turn(args)
             return nil, failure(error_code.invalid_param, tostring(count_or_err or "附件校验失败"))
         end
         if count_or_err > 0 then
-            local resolved = Provider.resolve(provider, self.model_id)
-            if resolved.image_input ~= true then
-                return nil, failure(error_code.invalid_param, "当前所选模型不支持图片输入，请切换支持识图的模型或移除图片附件")
+            if is_external then
+                if ext_model and ext_model.image_input == false then
+                    return nil, failure(error_code.invalid_param, "当前所选模型不支持图片输入，请切换支持识图的模型或移除图片附件")
+                end
+            else
+                local resolved = Provider.resolve(provider, self.model_id)
+                if resolved.image_input ~= true then
+                    return nil, failure(error_code.invalid_param, "当前所选模型不支持图片输入，请切换支持识图的模型或移除图片附件")
+                end
             end
         end
         attachments = inspected
@@ -1169,6 +1283,7 @@ function AgentSession:_persist_and_start_turn(prepared, opts)
         text = text,
         user_message = self.messages[#self.messages - 1].id,
         time = self.updated_at,
+        kernel_type = self.kernel_type,
         model_id = self.model_id,
         reasoning_effort = self:effective_reasoning_effort(),
         cloud_project = self.cloud_project,
@@ -1214,12 +1329,26 @@ function AgentSession:send_message(args)
         if not self.valid_text(text) then
             return failure(error_code.invalid_param, "消息格式无效或内容过长")
         end
-        local ok, err = self.run:enqueue_steer({
+        local steer_entry = {
             id = make_id("steer"),
             text = text,
             created_at = now_ms(),
             position = 0,
-        })
+        }
+        -- Codex 原生中途插话优先直发 `turn/steer`；若尚未就绪或 Agy 不支持则复用 `pending_steers` 排队续发。
+        if self.kernel_type ~= KernelRegistry.DEFAULT and self.kernel
+            and self.kernel:capabilities().supports_steer then
+            local ok_steer = self.kernel:steer(self.run, text)
+            if ok_steer then
+                steer_entry.position = self.run:next_position()
+                local ok_commit, commit_err = pcall(self.commit_steer, self, self.run, steer_entry)
+                if not ok_commit then
+                    log.failure("agent.session", "commit_external_steer session=" .. self.id, commit_err)
+                end
+                return { ret = error_code.succ, chat_session = self:snapshot() }
+            end
+        end
+        local ok, err = self.run:enqueue_steer(steer_entry)
         if not ok then
             return failure(error_code.server_busy, err or "排队插话已达上限，请等待当前步骤完成", true)
         end
@@ -1708,7 +1837,154 @@ function AgentSession:_run_request(run, text, attachments)
     end
 
     local ok, result, err
-    if self.kernel and (self.kernel.type ~= "native" or self.kernel.agent == self.agent) then
+    local is_external = self.kernel and self.kernel.type ~= KernelRegistry.DEFAULT
+    local external_tools_by_id = {}
+    if is_external then
+        -- 外部内核写轮次执行前必须先拍 `git-sandbox` 保护快照，防止无保护改写代码。
+        local cp_ok, cp_err = self:ensure_turn_checkpoint(run)
+        if not cp_ok then
+            run:mark_terminated("not_started")
+            ok, result, err = true, nil, Run.error("checkpoint_failed", cp_err or "建立代码保护快照失败，已阻止外部内核修改文件")
+        else
+            local outcome
+            ok, outcome = xpcall(function()
+                return self.kernel:run_turn({
+                    text = text,
+                    attachments = attachments,
+                    mode = "workspace_write",
+                }, run, {
+                    on_text = function(key, delta)
+                        on_text(delta, key)
+                    end,
+                    on_reasoning = function(key, delta, status)
+                        on_reasoning(delta, key, status == "completed")
+                    end,
+                    on_status_notice = function(notice)
+                        self:set_status_notice(run, notice)
+                    end,
+                    on_external_session = function(ext_id)
+                        if type(ext_id) == "string" and ext_id ~= "" and ext_id ~= self.external_session_id then
+                            self.external_session_id = ext_id
+                            pcall(self.record, self, "external_session", {
+                                run = run.id,
+                                external_session_id = ext_id,
+                                kernel_type = self.kernel_type,
+                                time = now_ms(),
+                            })
+                            pcall(require("agent.persistence").update_session_meta, self, {
+                                external_session_id = ext_id,
+                            }, { upsert = false })
+                        end
+                    end,
+                    on_tool_start = function(call_id, record)
+                        local card = table.copy(record)
+                        card.id = call_id
+                        card.run_id = run.id
+                        card.position = run:next_position()
+                        card.status = card.status or "running"
+                        run.assistant.tool_calls = run.assistant.tool_calls or {}
+                        run.assistant.tool_calls[#run.assistant.tool_calls + 1] = card
+                        external_tools_by_id[call_id] = card
+                        pcall(self.record, self, "external_tool_start", {
+                            run = run.id,
+                            id = call_id,
+                            tool = card,
+                            time = now_ms(),
+                        })
+                        self:_on_tool_update(run.message_id, card)
+                    end,
+                    on_tool_update = function(call_id, record)
+                        local card = external_tools_by_id[call_id]
+                        if not card then return end
+                        if record.output ~= nil then card.output = record.output end
+                        if record.status ~= nil then card.status = record.status end
+                        self:_on_tool_update(run.message_id, card)
+                    end,
+                    on_tool_complete = function(call_id, record, clean_result)
+                        local card = external_tools_by_id[call_id]
+                        if not card then
+                            card = table.copy(record)
+                            card.id = call_id
+                            card.run_id = run.id
+                            card.position = run:next_position()
+                            run.assistant.tool_calls = run.assistant.tool_calls or {}
+                            run.assistant.tool_calls[#run.assistant.tool_calls + 1] = card
+                            external_tools_by_id[call_id] = card
+                            pcall(self.record, self, "external_tool_start", {
+                                run = run.id,
+                                id = call_id,
+                                tool = card,
+                                time = now_ms(),
+                            })
+                        end
+                        card.status = record.status or
+                        (clean_result and clean_result.ok == false and "failed" or "completed")
+                        if record.output ~= nil then card.output = record.output end
+                        if record.exit_code ~= nil then card.exit_code = record.exit_code end
+                        if record.changed_files ~= nil then card.changed_files = record.changed_files end
+                        if record.error ~= nil then card.error = record.error end
+                        local res_payload = type(clean_result) == "table" and clean_result or {
+                            ok = card.status == "completed",
+                            status = card.status,
+                            output = card.output,
+                            exit_code = card.exit_code,
+                            changed_files = card.changed_files,
+                            error = card.error,
+                        }
+                        pcall(self.record, self, "external_tool_result", {
+                            run = run.id,
+                            id = call_id,
+                            tool = card,
+                            result = res_payload,
+                            time = now_ms(),
+                        })
+                        self:_on_tool_update(run.message_id, card)
+                    end,
+                    on_usage = function(usage)
+                        run.usage = Usage.add(run.usage, usage)
+                    end,
+                })
+            end, debug.traceback)
+            if ok and type(outcome) == "table" then
+                if outcome.ok then
+                    result, err = outcome.text or "", nil
+                    if not run.cancelled then
+                        local final_text = result
+                        local resp_items = {
+                            {
+                                role = "user",
+                                content = text,
+                                source = "user",
+                                attachments = attachments and table.deep_copy(attachments) or nil,
+                            },
+                            {
+                                role = "assistant",
+                                content = final_text,
+                                source = "assistant",
+                            },
+                        }
+                        local ok_resp, resp_err = pcall(self.record, self, "response", {
+                            run = run.id,
+                            text = final_text,
+                            calls = {},
+                            items = resp_items,
+                        })
+                        if ok_resp then
+                            for _, item in ipairs(resp_items) do
+                                self.saved_context[#self.saved_context + 1] = item
+                            end
+                        else
+                            result, err = nil, resp_err
+                        end
+                    end
+                else
+                    result, err = nil, outcome.error
+                end
+            else
+                result, err = outcome, nil
+            end
+        end
+    elseif self.kernel and (self.kernel.type ~= "native" or self.kernel.agent == self.agent) then
         local outcome
         ok, outcome = xpcall(function()
             return self.kernel:run_turn({
@@ -1807,6 +2083,11 @@ function AgentSession:_run_request(run, text, attachments)
         end
     end
 
+    local queued_external_steers = nil
+    if is_external and assistant.status == enum.message_status.completed
+        and type(run.pending_steers) == "table" and #run.pending_steers > 0 then
+        queued_external_steers = table.deep_copy(run.pending_steers)
+    end
     run.pending_question = nil
     run.pending_steers = {}
     run.pending_monitor_hints = {}
@@ -1849,6 +2130,24 @@ function AgentSession:_run_request(run, text, attachments)
         if not title_ok then
             log.failure("agent.session", "auto_title session=" .. tostring(self.id) .. " run=" .. tostring(run.id),
                 title_err)
+        end
+        -- 外部内核（如 Agy 或尚未就绪时的 Codex）排队中的 `pending_steers` 在本轮完成后自动续发。
+        if queued_external_steers and #queued_external_steers > 0
+            and not self.owner.closed and not self.storage_failed and not self.run then
+            local parts = {}
+            for _, item in ipairs(queued_external_steers) do
+                if type(item.text) == "string" and item.text:match("%S") then
+                    parts[#parts + 1] = item.text
+                end
+            end
+            if #parts > 0 then
+                local next_prompt = table.concat(parts, "\n\n")
+                skynet.fork(function()
+                    if not self.owner.closed and not self.run and self.owner.sessions[self.id] == self then
+                        pcall(self.send_message, self, { text = next_prompt })
+                    end
+                end)
+            end
         end
     end
 end
@@ -1926,6 +2225,9 @@ end
 ---@param args table
 ---@return table
 function AgentSession:rewind_and_resend(args)
+    if not KernelRegistry.capabilities(self.kernel_type).supports_rewind then
+        return failure(error_code.invalid_param, "当前外部内核会话不支持原地回退重发，请使用会话分叉")
+    end
     if self.read_only or self.storage_failed then
         return failure(error_code.fail, "历史不完整，请另开会话")
     end

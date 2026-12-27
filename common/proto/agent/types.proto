@@ -219,6 +219,32 @@ message SessionState {
   string waiting_summary = 17;
 }
 
+message KernelCapabilities {
+  bool supports_steer = 1;
+  bool supports_fork = 2;
+  bool supports_rewind = 3;
+  bool supports_ask_user = 4;
+  bool supports_structured_output = 5;
+  bool supports_image_input = 6;
+  bool supports_model_switch = 7;
+}
+
+message KernelInfo {
+  // "native" | "agy" | "codex"
+  string type = 1;
+  string display_name = 2;
+  bool authorized = 3;
+  string auth_mode = 4;
+  string account_label = 5;
+  string status = 6;
+  string message = 7;
+  KernelCapabilities capabilities = 8;
+  repeated ModelOption models = 9;
+  string default_model_id = 10;
+  bool busy = 11;
+  string quota_summary = 12;
+}
+
 message ChatSession {
   string cloud_project = 8;
   string recovery_notice = 5;
@@ -232,6 +258,9 @@ message ChatSession {
   uint32 context_compaction_tokens = 11;
   uint32 context_window = 12;
   string subagent_model_id = 13;
+  string project_id = 14;
+  string kernel_type = 15;
+  KernelCapabilities kernel_capabilities = 16;
 }
 
 message AgentProject {
@@ -257,4 +286,5 @@ message AgentSnapshot {
   uint32 default_context_window = 13;
   // Empty means subagent requests follow each session's selected model.
   string subagent_model_id = 14;
+  repeated KernelInfo kernels = 15;
 }

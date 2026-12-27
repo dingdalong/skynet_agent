@@ -289,7 +289,7 @@ describe("任务 2.3：AGENTS.md 主进程直读追加、克隆式会话分叉�
                         return { directory = u .. "/projects-by-id/" .. item.storage_key, project_id = item.id }
                     end,
                 },
-                ["agent.tools.runtime"] = { release = function() end },
+                ["agent.tools.runtime"] = { release = function() end, release_all = function() end },
                 ["skynet.crypt"] = {
                     randomkey = function()
                         random_id = random_id + 1

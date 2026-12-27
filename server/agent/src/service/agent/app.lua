@@ -76,6 +76,96 @@ function App:default_reasoning_effort_for(model_id)
     return Provider.resolve_reasoning_effort(self.model_provider, target, self.default_reasoning_effort)
 end
 
+local function build_snapshot_kernels(self)
+    local kernels = {}
+    local default_native_model = self:default_model_id()
+    kernels[#kernels + 1] = {
+        type = "native",
+        display_name = KernelRegistry.display_name("native"),
+        authorized = self.model_provider ~= nil,
+        auth_mode = self.model_provider and "provider" or "",
+        account_label = self.model_provider and "平台模型服务" or "",
+        status = self.model_provider and "authorized" or "unauthorized",
+        message = self.model_provider and "" or "Agent 管理员尚未配置模型服务",
+        capabilities = KernelRegistry.capabilities("native"),
+        models = Provider.public(self.model_provider),
+        default_model_id = default_native_model,
+        busy = false,
+        quota_summary = "",
+    }
+    for _, k in ipairs(CliAuth.KERNELS) do
+        local view = CliAuth.view_kernel(self, k)
+        local display = KernelRegistry.display_name(k)
+        local models = {}
+        for _, m in ipairs(view.models or {}) do
+            models[#models + 1] = {
+                id = m.id,
+                name = m.name or m.id,
+                image_input = m.image_input == true,
+                context_window = m.context_window or 0,
+                reasoning_efforts = m.reasoning_efforts or {},
+                provider_id = k,
+                provider_name = display,
+                model_id = m.id,
+                web_search = false,
+            }
+        end
+        kernels[#kernels + 1] = {
+            type = k,
+            display_name = display,
+            authorized = view.authorized == true,
+            auth_mode = view.auth_mode or "",
+            account_label = view.account_label or "",
+            status = view.status or "unauthorized",
+            message = view.message or "",
+            capabilities = KernelRegistry.capabilities(k),
+            models = models,
+            default_model_id = view.default_model_id or "",
+            busy = view.busy == true,
+            quota_summary = view.quota_summary or "",
+        }
+    end
+    return kernels
+end
+
+local function resolve_external_model_and_effort(self, kernel_type, requested_model_id, requested_effort)
+    local view = CliAuth.view_kernel(self, kernel_type)
+    if view.status == "locked_unconfirmed" then
+        return nil, nil, error_code.fail, view.message
+    end
+    if not view.authorized then
+        return nil, nil, error_code.fail, "请先在设置中完成该外部内核授权"
+    end
+    local model_id = (type(requested_model_id) == "string" and requested_model_id ~= "")
+        and requested_model_id or CliAuth.default_model_id(self, kernel_type)
+    local model_entry = nil
+    if type(view.models) == "table" and #view.models > 0 then
+        model_entry = CliAuth.find_model(self, kernel_type, model_id)
+        if not model_entry then
+            return nil, nil, error_code.invalid_param, "模型不在可选清单中"
+        end
+    end
+    local effort = type(requested_effort) == "string" and requested_effort or ""
+    if effort ~= "" then
+        local valid = Provider.is_valid_reasoning_effort(effort) or effort == "xhigh"
+        if not valid then
+            return nil, nil, error_code.invalid_param, "无效的思考深度"
+        end
+        if model_entry and type(model_entry.reasoning_efforts) == "table" and #model_entry.reasoning_efforts > 0 then
+            local supported = false
+            for _, item in ipairs(model_entry.reasoning_efforts) do
+                if item == effort then
+                    supported = true; break
+                end
+            end
+            if not supported then
+                return nil, nil, error_code.invalid_param, "当前模型不支持该思考深度"
+            end
+        end
+    end
+    return model_id, effort, nil, nil
+end
+
 function App:snapshot(cursor)
     cursor = cursor or ""
     local phase, after
@@ -118,6 +208,7 @@ function App:snapshot(cursor)
         max_message_length = is_first_page and config.max_message_length or 0,
         default_reasoning_effort = is_first_page and self:default_reasoning_effort_for(default_model_id) or "",
         default_context_window = is_first_page and config.llm.default_context_window or 0,
+        kernels = is_first_page and build_snapshot_kernels(self) or {},
     }
     local used = encoded_size("skynet.agent.v1.AgentSnapshot", result)
     local count = 0
@@ -187,24 +278,35 @@ function App:chat(args)
     if not AgentSession.valid_text(args.text, has_attachments) then
         return failure(error_code.invalid_param, "消息格式无效或内容过长")
     end
-    if not self.model_provider then return failure(error_code.fail, "Agent 管理员尚未配置模型服务") end
-    local model_id = args.model_id
-    if not model_id or model_id == "" then model_id = self:default_model_id() end
-    if not Provider.contains(self.model_provider, model_id) then
-        return failure(error_code.invalid_param, "模型不在可选清单中")
-    end
-    local requested_effort = type(args.reasoning_effort) == "string" and args.reasoning_effort or ""
-    if requested_effort ~= "" then
-        if not Provider.is_valid_reasoning_effort(requested_effort) then
-            return failure(error_code.invalid_param, "无效的思考深度")
+    local model_id, resolved_effort
+    if kernel_type == KernelRegistry.DEFAULT then
+        if not self.model_provider then return failure(error_code.fail, "Agent 管理员尚未配置模型服务") end
+        model_id = args.model_id
+        if not model_id or model_id == "" then model_id = self:default_model_id() end
+        if not Provider.contains(self.model_provider, model_id) then
+            return failure(error_code.invalid_param, "模型不在可选清单中")
         end
-        if not Provider.supports_reasoning_effort(self.model_provider, model_id, requested_effort) then
-            return failure(error_code.invalid_param, "当前模型不支持该思考深度")
+        local requested_effort = type(args.reasoning_effort) == "string" and args.reasoning_effort or ""
+        if requested_effort ~= "" then
+            if not Provider.is_valid_reasoning_effort(requested_effort) then
+                return failure(error_code.invalid_param, "无效的思考深度")
+            end
+            if not Provider.supports_reasoning_effort(self.model_provider, model_id, requested_effort) then
+                return failure(error_code.invalid_param, "当前模型不支持该思考深度")
+            end
+        end
+        resolved_effort = requested_effort ~= ""
+            and requested_effort
+            or Provider.resolve_reasoning_effort(self.model_provider, model_id, self.default_reasoning_effort)
+    else
+        local ext_code, ext_msg
+        model_id, resolved_effort, ext_code, ext_msg = resolve_external_model_and_effort(
+            self, kernel_type, args.model_id, args.reasoning_effort
+        )
+        if ext_code then
+            return failure(ext_code, ext_msg)
         end
     end
-    local resolved_effort = requested_effort ~= ""
-        and requested_effort
-        or Provider.resolve_reasoning_effort(self.model_provider, model_id, self.default_reasoning_effort)
     local project = args.cloud_project ~= "" and args.cloud_project or nil
     if not project then
         return failure(error_code.invalid_param, "请选择一个工作项目")
@@ -305,6 +407,10 @@ function App:fork_session(args)
     if parent.run then
         return failure(error_code.server_busy, "当前会话有任务正在执行，请等待完成或停止后再分叉", true)
     end
+    local parent_kernel = parent.kernel_type or KernelRegistry.DEFAULT
+    if not KernelRegistry.capabilities(parent_kernel).supports_fork then
+        return failure(error_code.invalid_param, "当前会话内核不支持分叉")
+    end
     local anchor_message_id = type(args.anchor_message_id) == "string" and args.anchor_message_id or ""
     if anchor_message_id == "" then
         return failure(error_code.invalid_param, "缺少分叉锚点消息标识")
@@ -335,9 +441,20 @@ function App:fork_session(args)
     local skynet = require("skynet")
     local dst_session_id = string.format("session-%s-%s", crypt.hexencode(crypt.randomkey()), tostring(skynet.genid()))
     local fork_time_ms = os.time() * 1000
-    local inherit_model_id = (self.model_provider and Provider.contains(self.model_provider, parent.model_id))
-        and parent.model_id or nil
-    local inherit_effort = inherit_model_id and parent:effective_reasoning_effort() or nil
+    local inherit_model_id
+    local inherit_effort
+    if parent_kernel == KernelRegistry.DEFAULT then
+        inherit_model_id = (self.model_provider and Provider.contains(self.model_provider, parent.model_id))
+            and parent.model_id or nil
+        inherit_effort = inherit_model_id and parent:effective_reasoning_effort() or nil
+    else
+        local view = CliAuth.view_kernel(self, parent_kernel)
+        local has_catalog = type(view.models) == "table" and #view.models > 0
+        if not has_catalog or CliAuth.find_model(self, parent_kernel, parent.model_id) then
+            inherit_model_id = parent.model_id ~= "" and parent.model_id or nil
+            inherit_effort = inherit_model_id and (parent.reasoning_effort or "") or nil
+        end
+    end
     if self.closed then
         return failure(error_code.server_busy, "应用服务已下线", true)
     end
@@ -349,6 +466,7 @@ function App:fork_session(args)
             message_id = anchor_message_id,
         },
         updated_at = fork_time_ms,
+        kernel_type = parent_kernel,
         model_id = inherit_model_id,
         reasoning_effort = inherit_effort,
     })

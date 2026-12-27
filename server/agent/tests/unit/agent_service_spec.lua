@@ -107,6 +107,7 @@ describe("Agent 应用服务、会话与持久化", function()
             },
             ["agent.tools.runtime"] = {
                 release = function() end,
+                release_all = function() end,
             },
             ["skynet.crypt"] = {
                 randomkey = function()

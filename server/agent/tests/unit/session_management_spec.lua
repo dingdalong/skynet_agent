@@ -136,7 +136,7 @@ describe("任务 1.2 会话管理、自动标题、锁外检索与流式导出",
                     return { directory = u .. "/projects-by-id/" .. item.storage_key, project_id = item.id }
                 end,
             },
-            ["agent.tools.runtime"] = { release = function() end },
+            ["agent.tools.runtime"] = { release = function() end, release_all = function() end },
             ["skynet.crypt"] = {
                 randomkey = function()
                     random_id = random_id + 1

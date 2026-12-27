@@ -73,6 +73,8 @@ describe("任务 1.4 可见的任务计划清单（update_plan）", function()
 
         function Runtime.release() end
 
+        function Runtime.release_all() end
+
         local fake_llm, s = FakeLlm.new({
             agent = false,
             ["agent.agent"] = false,
