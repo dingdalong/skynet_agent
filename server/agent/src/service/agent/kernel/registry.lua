@@ -12,8 +12,8 @@ local KERNEL_ORDER = { "native", "agy", "codex" }
 
 local KERNEL_NAMES = {
     native = "内置引擎",
-    agy = "Antigravity (Neon)",
-    codex = "Codex (GPT)",
+    agy = "Antigravity",
+    codex = "Codex",
 }
 
 local CAPABILITIES = {

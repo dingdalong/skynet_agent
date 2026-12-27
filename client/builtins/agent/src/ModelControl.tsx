@@ -493,7 +493,7 @@ export function ModelControl({
                                     />
                                     <SegmentedControlItem
                                         value="agy"
-                                        label="Neon"
+                                        label="Antigravity"
                                     />
                                     <SegmentedControlItem
                                         value="codex"

@@ -964,7 +964,7 @@ export function CliAuthSettings({
 
             <KernelAuthSection
                 kernelType="agy"
-                title="Antigravity (Neon)"
+                title="Antigravity"
                 infoText="通过官方未修改的 agy CLI 运行在隔离沙盒内，凭据保存在当前账号私有的 cli-state/agy 目录。注意：agy 当前由官方引擎按用户级维护会话历史，同账号项目间存在用户级状态共享边界；不建议在不受信任代码仓中运行。"
                 status={agyStatus}
                 flow={cliAuth?.flows?.agy}
@@ -977,7 +977,7 @@ export function CliAuthSettings({
 
             <KernelAuthSection
                 kernelType="codex"
-                title="Codex (GPT)"
+                title="Codex"
                 infoText="通过官方未修改的 codex app-server 运行在隔离沙盒内。授权凭据位于账号私有 cli-state/codex，项目级会话状态与 SQLite 独立挂载至 /proj-state（不与 /workspace 项目代码目录重叠）。ChatGPT OAuth 登录遵循单并发写锁保护；异常中断需先确认旧沙盒彻底销毁后方可解锁。"
                 status={codexStatus}
                 flow={cliAuth?.flows?.codex}

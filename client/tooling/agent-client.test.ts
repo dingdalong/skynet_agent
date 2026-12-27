@@ -4453,7 +4453,7 @@ describe("Multi-kernel sessions and CLI auth state machine", () => {
                 },
                 {
                     type: "agy",
-                    display_name: "Antigravity (Neon)",
+                    display_name: "Antigravity",
                     authorized: overrides.agyAuthorized ?? false,
                     auth_mode: overrides.agyAuthorized ? "oauth" : "",
                     account_label: overrides.agyAuthorized
@@ -4480,7 +4480,7 @@ describe("Multi-kernel sessions and CLI auth state machine", () => {
                                   image_input: true,
                                   reasoning_efforts: ["low", "medium", "high"],
                                   provider_id: "agy",
-                                  provider_name: "Antigravity (Neon)",
+                                  provider_name: "Antigravity",
                                   model_id: "gemini-2.5-pro",
                               },
                           ]
@@ -4493,7 +4493,7 @@ describe("Multi-kernel sessions and CLI auth state machine", () => {
                 },
                 {
                     type: "codex",
-                    display_name: "Codex (GPT)",
+                    display_name: "Codex",
                     authorized: overrides.codexAuthorized ?? true,
                     auth_mode: "oauth",
                     account_label: "alice@openai.com",
@@ -4523,7 +4523,7 @@ describe("Multi-kernel sessions and CLI auth state machine", () => {
                                 "xhigh",
                             ],
                             provider_id: "codex",
-                            provider_name: "Codex (GPT)",
+                            provider_name: "Codex",
                             model_id: "gpt-5.4",
                         },
                         {
@@ -4532,7 +4532,7 @@ describe("Multi-kernel sessions and CLI auth state machine", () => {
                             image_input: true,
                             reasoning_efforts: ["low", "medium", "high"],
                             provider_id: "codex",
-                            provider_name: "Codex (GPT)",
+                            provider_name: "Codex",
                             model_id: "gpt-5.3-codex",
                         },
                     ],

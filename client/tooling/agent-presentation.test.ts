@@ -4087,8 +4087,10 @@ describe("agent UI presentation helpers", () => {
                 send: async () => {},
             }),
         );
-        expect(html).toContain("Antigravity (Neon)");
-        expect(html).toContain("Codex (GPT)");
+        expect(html).toContain("Antigravity");
+        expect(html).toContain("Codex");
+        expect(html).not.toContain("Antigravity (Neon)");
+        expect(html).not.toContain("Codex (GPT)");
         expect(html).toContain("重新检查并销毁旧沙盒");
         expect(html).toContain("sbx-codex-99");
         expect(html).not.toContain("强制解锁");
@@ -4115,7 +4117,7 @@ describe("agent UI presentation helpers", () => {
             },
             {
                 type: "codex",
-                display_name: "Codex (GPT)",
+                display_name: "Codex",
                 authorized: true,
                 auth_mode: "oauth",
                 account_label: "alice@openai.com",

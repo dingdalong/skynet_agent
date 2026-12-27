@@ -58,14 +58,14 @@ export function kernelDisplayName(
     const normalized = normalizeKernelType(kernelType);
     const matched = kernels?.find((item) => item.type === normalized);
     if (matched?.display_name) return matched.display_name;
-    if (normalized === "agy") return "Antigravity (Neon)";
-    if (normalized === "codex") return "Codex (GPT)";
+    if (normalized === "agy") return "Antigravity";
+    if (normalized === "codex") return "Codex";
     return "内置引擎";
 }
 
 export function kernelShortLabel(kernelType?: string | null): string {
     const normalized = normalizeKernelType(kernelType);
-    if (normalized === "agy") return "Neon";
+    if (normalized === "agy") return "Antigravity";
     if (normalized === "codex") return "Codex";
     return "内置";
 }
