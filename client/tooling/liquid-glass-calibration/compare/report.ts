@@ -3,6 +3,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import zlib from "node:zlib";
 import type {
+    CandidateConsistencyAuditRecord,
     CaptureRecord,
     EngineSuiteResult,
     MeasuredElementGeometry,
@@ -313,7 +314,8 @@ export interface AnomalyRecord {
         | "SOFTWARE_RENDERER_IN_PERF"
         | "BLANK_OR_CORRUPT_IMAGE"
         | "MISSING_SAMPLE"
-        | "UNCOVERED_BG_MISMATCH";
+        | "UNCOVERED_BG_MISMATCH"
+        | "CANDIDATE_REGRESSION";
     readonly severity: "error" | "warn";
     readonly scope: string;
     readonly message: string;
@@ -323,10 +325,11 @@ export interface CaptureAnalysisResult {
     readonly engine: "wkwebview" | "chromium";
     readonly sceneId: string;
     readonly sceneKind: "wallpaper" | "stress";
+    readonly heldOut: boolean;
     readonly appearance: "light" | "dark";
     readonly viewportId: "wide" | "narrow";
     readonly sampleId: CaptureRecord["sampleId"];
-    readonly family: "A" | "B";
+    readonly family: "A" | "B" | "D";
     readonly variant: string;
     readonly webglActive: boolean;
     readonly comparable: boolean;
@@ -791,6 +794,7 @@ export interface ComparisonReportData {
         readonly perfEligible: boolean;
         readonly perfExclusionReason: string | null;
         readonly fallbackChecks: EngineSuiteResult["fallbackChecks"];
+        readonly candidateAudits: CandidateConsistencyAuditRecord[];
         readonly workerLifecycle: EngineSuiteResult["workerLifecycle"];
         readonly teardownZeroLeakVerified: boolean;
         readonly benchmarks: SamplePerfBenchmark[];
@@ -802,6 +806,18 @@ export interface ComparisonReportData {
         readonly formalA35WallpaperFailures: CaptureAnalysisResult[];
         readonly formalA35StressFailures: CaptureAnalysisResult[];
         readonly worstBySampleWallpaper: Record<
+            string,
+            {
+                readonly sceneId: string;
+                readonly viewportId: string;
+                readonly engine: string;
+                readonly element: string;
+                readonly contrast: number;
+                readonly threshold: number;
+                readonly pass: boolean;
+            }
+        >;
+        readonly worstBySampleHeldOut: Record<
             string,
             {
                 readonly sceneId: string;
@@ -826,6 +842,10 @@ export interface ComparisonReportData {
             }
         >;
         readonly candidateDRecommended: boolean;
+        readonly finalSelection:
+            | "keep-as-is"
+            | "adopt-local-enhancement-d"
+            | "open-new-render-verification";
         readonly recommendationReason: string;
     };
 }
@@ -896,12 +916,92 @@ export async function analyzeComparisonRun(
             }
         }
 
+        // Validate Candidate D consistency, accessibility, idle draws & perf parity against same-engine A-35
+        const candidateAudits = suite.candidateAudits ?? [];
+        for (const audit of candidateAudits) {
+            const aScope = `${suite.engine}/${audit.variant}/audit`;
+            if (!audit.desktopVsSettingsColorMatch) {
+                anomalies.push({
+                    code: "CANDIDATE_REGRESSION",
+                    severity: "error",
+                    scope: aScope,
+                    message: `桌面顶栏与设置预览 ⌘K 颜色不一致 (desktop=${audit.desktopKbdColorDark}, settings=${audit.settingsKbdColorDark})`,
+                });
+            }
+            if (
+                audit.variant === "d-scrim" &&
+                !audit.desktopVsSettingsSurfaceMatch
+            ) {
+                anomalies.push({
+                    code: "CANDIDATE_REGRESSION",
+                    severity: "error",
+                    scope: aScope,
+                    message: `桌面顶栏与设置预览局部衬底不一致 (desktop=${audit.desktopPillBgDark}, settings=${audit.settingsPillBgDark})`,
+                });
+            }
+            if (
+                !audit.settingsPreviewWebglActive ||
+                audit.settingsPreviewCanvasCount !== 1
+            ) {
+                anomalies.push({
+                    code: "CANDIDATE_REGRESSION",
+                    severity: "error",
+                    scope: aScope,
+                    message: `设置预览上下文异常 (webglActive=${audit.settingsPreviewWebglActive}, canvasCount=${audit.settingsPreviewCanvasCount})`,
+                });
+            }
+            if (
+                !audit.lightDarkSwitchVerified ||
+                !audit.reduceTransparencyFallbackVerified ||
+                !audit.highContrastFallbackVerified ||
+                !audit.reduceMotionZeroIdleDraws ||
+                !audit.noWebglFallbackVerified ||
+                !audit.teardownZeroLeak
+            ) {
+                anomalies.push({
+                    code: "CANDIDATE_REGRESSION",
+                    severity: "error",
+                    scope: aScope,
+                    message: `候选 ${audit.variant} 辅助功能或释放核验未全通`,
+                });
+            }
+        }
+
+        const benchA35 = suite.benchmarks.find((b) => b.sampleId === "a-35");
+        for (const b of suite.benchmarks) {
+            if (b.family !== "D") continue;
+            if (b.idle2sDraws > 0 || b.teardownRemainingCanvases > 0) {
+                anomalies.push({
+                    code: "CANDIDATE_REGRESSION",
+                    severity: "error",
+                    scope: `${suite.engine}/${b.sampleId}/perf`,
+                    message: `候选 ${b.sampleId} 出现静止重绘 (${b.idle2sDraws}) 或画布残留 (${b.teardownRemainingCanvases})`,
+                });
+            }
+            if (benchA35 && perfEligible) {
+                for (const t of b.tracks) {
+                    const refT = benchA35.tracks.find(
+                        (x) => x.track === t.track,
+                    );
+                    if (refT && t.rafP95Ms > refT.rafP95Ms + 2.5) {
+                        anomalies.push({
+                            code: "CANDIDATE_REGRESSION",
+                            severity: "error",
+                            scope: `${suite.engine}/${b.sampleId}/${t.track}`,
+                            message: `候选 ${b.sampleId} 热态 rAF P95 (${t.rafP95Ms}ms) 超出同机 A-35 (${refT.rafP95Ms}ms + 2.5ms)`,
+                        });
+                    }
+                }
+            }
+        }
+
         enginesOut.push({
             engine: suite.engine,
             env: suite.env,
             perfEligible,
             perfExclusionReason,
             fallbackChecks: suite.fallbackChecks,
+            candidateAudits,
             workerLifecycle: suite.workerLifecycle,
             teardownZeroLeakVerified: suite.teardownZeroLeakVerified,
             benchmarks: suite.benchmarks,
@@ -990,6 +1090,7 @@ export async function analyzeComparisonRun(
                     engine: suite.engine,
                     sceneId: cap.sceneId,
                     sceneKind: cap.sceneKind,
+                    heldOut: Boolean(cap.heldOut),
                     appearance: cap.appearance,
                     viewportId: cap.viewportId,
                     sampleId: cap.sampleId,
@@ -1135,6 +1236,7 @@ export async function analyzeComparisonRun(
                 engine: suite.engine,
                 sceneId: cap.sceneId,
                 sceneKind: cap.sceneKind,
+                heldOut: Boolean(cap.heldOut),
                 appearance: cap.appearance,
                 viewportId: cap.viewportId,
                 sampleId: cap.sampleId,
@@ -1364,15 +1466,13 @@ export async function analyzeComparisonRun(
             !a.allElementsPass,
     );
 
-    const buildWorstMap = (kind: "wallpaper" | "stress") => {
+    const buildWorstMap = (
+        predicate: (a: CaptureAnalysisResult) => boolean,
+    ) => {
         const out: ComparisonReportData["summary"]["worstBySampleWallpaper"] =
             {};
         for (const a of analyses) {
-            if (
-                a.sceneKind !== kind ||
-                !a.comparable ||
-                a.worstContrast === null
-            )
+            if (!predicate(a) || !a.comparable || a.worstContrast === null)
                 continue;
             const prev = out[a.sampleId];
             const ratioNorm = a.worstContrast / (a.worstThreshold ?? 4.5);
@@ -1392,8 +1492,33 @@ export async function analyzeComparisonRun(
         return out;
     };
 
-    const worstBySampleWallpaper = buildWorstMap("wallpaper");
-    const worstBySampleStress = buildWorstMap("stress");
+    const worstBySampleWallpaper = buildWorstMap(
+        (a) => a.sceneKind === "wallpaper",
+    );
+    const worstBySampleHeldOut = buildWorstMap(
+        (a) => a.sceneKind === "wallpaper" && a.heldOut,
+    );
+    const worstBySampleStress = buildWorstMap((a) => a.sceneKind === "stress");
+
+    // Check whether any Candidate D introduced a new failure where A-35 passed
+    for (const dCap of analyses) {
+        if (dCap.family !== "D" || !dCap.comparable) continue;
+        const aRef = analyses.find(
+            (x) =>
+                x.engine === dCap.engine &&
+                x.viewportId === dCap.viewportId &&
+                x.sceneId === dCap.sceneId &&
+                x.sampleId === "a-35",
+        );
+        if (aRef && aRef.allElementsPass && !dCap.allElementsPass) {
+            anomalies.push({
+                code: "CANDIDATE_REGRESSION",
+                severity: "error",
+                scope: `${dCap.engine}/${dCap.viewportId}/${dCap.sceneId}/${dCap.sampleId}`,
+                message: `候选 ${dCap.sampleId} 在原本 A-35 达标的场景引入新失败 (${dCap.worstElementLabel}=${dCap.worstContrast}:1)`,
+            });
+        }
+    }
 
     const hasMissingOrErrorBlockingTriParty = anomalies.some(
         (a) =>
@@ -1413,12 +1538,38 @@ export async function analyzeComparisonRun(
     const candidateDRecommended =
         formalA35WallpaperFailures.length > 0 ||
         formalA35StressFailures.length > 0;
-    const recommendationReason =
-        formalA35WallpaperFailures.length > 0
-            ? `正式 S1 (默认 35) 在 ${formalA35WallpaperFailures.length} 组正式壁纸记录中存在低于门槛的元素（最差 ${worstBySampleWallpaper["a-35"]?.element ?? "-"} ${worstBySampleWallpaper["a-35"]?.contrast ?? "-"}:1，且压力图失败 ${formalA35StressFailures.length} 组），触发任务 3 局部增强候选 D 验证。`
-            : formalA35StressFailures.length > 0
-              ? `正式 S1 (默认 35) 在全部 6 套正式壁纸上均达到对比度门槛，但在 ${formalA35StressFailures.length} 组压力图场景下存在低对比（最差 ${worstBySampleStress["a-35"]?.element ?? "-"} ${worstBySampleStress["a-35"]?.contrast ?? "-"}:1），建议评估最小改动候选 D 并区分真实壁纸与压力图结论。`
-              : "正式 S1 (默认 35) 在正式壁纸与压力图全部达标，无需制作候选 D。";
+    const dTokenPassesAllWallpapers = Boolean(
+        worstBySampleWallpaper["d-token"]?.pass &&
+        (!worstBySampleHeldOut["d-token"] ||
+            worstBySampleHeldOut["d-token"].pass),
+    );
+    const dHasRegression = anomalies.some(
+        (a) => a.code === "CANDIDATE_REGRESSION",
+    );
+
+    let finalSelection: ComparisonReportData["summary"]["finalSelection"] =
+        "keep-as-is";
+    let recommendationReason = "";
+    if (
+        formalA35WallpaperFailures.length === 0 &&
+        formalA35StressFailures.length === 0
+    ) {
+        finalSelection = "keep-as-is";
+        recommendationReason =
+            "正式 S1 (默认 35) 在正式壁纸与压力图全部达标，建议保留现状，无需制作候选 D。";
+    } else if (dTokenPassesAllWallpapers && !dHasRegression) {
+        finalSelection = "adopt-local-enhancement-d";
+        recommendationReason = `建议采纳局部增强 D（优先 D1 Astryx 前景令牌，按需叠加 D2 局部衬底）：正式 S1 (35) 在真实壁纸仅深色 ⌘K 失败（最差 ${worstBySampleWallpaper["a-35"]?.contrast ?? "-"}:1）；仅将 ⌘K 改为 Astryx 主前景令牌（D1）即可零渲染开销使全部 6 套真实壁纸（含留出壁纸 dusk，最差 ${worstBySampleHeldOut["d-token"]?.contrast ?? "-"}:1）100% 达标（最差 ${worstBySampleWallpaper["d-token"]?.contrast ?? "-"}:1）；若未来桌面顶栏会覆盖任意用户高对比/密集文字背景，则叠加 D2 顶栏局部衬底（压力图最差由 ${worstBySampleStress["a-35"]?.contrast ?? "-"}:1 提升至 ${worstBySampleStress["d-scrim"]?.contrast ?? "-"}:1），无需引入 LiquidUI 独立渲染管线与后台 Worker 架构。`;
+    } else if (
+        worstBySampleWallpaper["d-token"] ||
+        worstBySampleWallpaper["d-scrim"]
+    ) {
+        finalSelection = "open-new-render-verification";
+        recommendationReason = `局部增强候选 D 未完全消除差距或存在回归（d-token 真实壁纸最差 ${worstBySampleWallpaper["d-token"]?.contrast ?? "-"}:1，d-scrim 最差 ${worstBySampleWallpaper["d-scrim"]?.contrast ?? "-"}:1），建议另立专项渲染验证。`;
+    } else {
+        finalSelection = "adopt-local-enhancement-d";
+        recommendationReason = `正式 S1 (默认 35) 在 ${formalA35WallpaperFailures.length} 组正式壁纸记录（最差 ${worstBySampleWallpaper["a-35"]?.element ?? "-"} ${worstBySampleWallpaper["a-35"]?.contrast ?? "-"}:1）与 ${formalA35StressFailures.length} 组压力图记录存在不达标，触发任务 3 局部增强候选 D 验证。`;
+    }
 
     return {
         runId: input.manifest.runId,
@@ -1436,8 +1587,10 @@ export async function analyzeComparisonRun(
             formalA35WallpaperFailures,
             formalA35StressFailures,
             worstBySampleWallpaper,
+            worstBySampleHeldOut,
             worstBySampleStress,
             candidateDRecommended,
+            finalSelection,
             recommendationReason,
         },
     };
@@ -1460,6 +1613,8 @@ function renderHtmlReport(report: ComparisonReportData): string {
         "a-100",
         "b-regular",
         "b-clear",
+        "d-token",
+        "d-scrim",
     ] as const;
 
     const sampleLabel: Record<string, string> = {
@@ -1468,6 +1623,8 @@ function renderHtmlReport(report: ComparisonReportData): string {
         "a-100": "A 正式 S1 (100)",
         "b-regular": "B LiquidUI Regular",
         "b-clear": "B LiquidUI Clear",
+        "d-token": "D1 前景令牌增强 (Astryx)",
+        "d-scrim": "D2 顶栏局部衬底增强",
     };
 
     const renderWorstRows = (
@@ -1566,18 +1723,20 @@ function renderHtmlReport(report: ComparisonReportData): string {
                         <tr>
                             <th>区域</th>
                             <th>A 正式 S1 (35)</th>
-                            <th>A S1 (100)</th>
+                            <th>D1 前景令牌</th>
+                            <th>D2 局部衬底</th>
                             <th>B LiquidUI Regular</th>
                             <th>B LiquidUI Clear</th>
-                            <th>C 原生 Regular（无字底板）</th>
-                            <th>C 原生 Clear（无字底板）</th>
+                            <th>C 原生 Regular（底板）</th>
+                            <th>C 原生 Clear（底板）</th>
                         </tr>
                     </thead>
                     <tbody>
                         <tr>
                             <td><strong>顶栏左</strong></td>
                             ${pillCell(bySample.get("a-35"), "topbar-left")}
-                            ${pillCell(bySample.get("a-100"), "topbar-left")}
+                            ${pillCell(bySample.get("d-token"), "topbar-left")}
+                            ${pillCell(bySample.get("d-scrim"), "topbar-left")}
                             ${pillCell(bySample.get("b-regular"), "topbar-left")}
                             ${pillCell(bySample.get("b-clear"), "topbar-left")}
                             ${natCell(natReg, "topbar-left")}
@@ -1586,7 +1745,8 @@ function renderHtmlReport(report: ComparisonReportData): string {
                         <tr>
                             <td><strong>顶栏右</strong></td>
                             ${pillCell(bySample.get("a-35"), "topbar-right")}
-                            ${pillCell(bySample.get("a-100"), "topbar-right")}
+                            ${pillCell(bySample.get("d-token"), "topbar-right")}
+                            ${pillCell(bySample.get("d-scrim"), "topbar-right")}
                             ${pillCell(bySample.get("b-regular"), "topbar-right")}
                             ${pillCell(bySample.get("b-clear"), "topbar-right")}
                             ${natCell(natReg, "topbar-right")}
@@ -1595,7 +1755,8 @@ function renderHtmlReport(report: ComparisonReportData): string {
                         <tr>
                             <td><strong>Dock（单列）</strong></td>
                             ${pillCell(bySample.get("a-35"), "dock")}
-                            ${pillCell(bySample.get("a-100"), "dock")}
+                            ${pillCell(bySample.get("d-token"), "dock")}
+                            ${pillCell(bySample.get("d-scrim"), "dock")}
                             ${pillCell(bySample.get("b-regular"), "dock")}
                             ${pillCell(bySample.get("b-clear"), "dock")}
                             ${natCell(natReg, "dock")}
@@ -1722,27 +1883,57 @@ function renderHtmlReport(report: ComparisonReportData): string {
     <span class="muted">系统：${esc(report.system.osProduct)} ${esc(report.system.osVersion)} (${esc(report.system.osBuild)}) · LiquidUI 锁定：${esc(report.liquidUi.pin.repo)} @ ${esc(report.liquidUi.pin.commit?.slice(0, 12))} (${esc(report.liquidUi.pin.license)}，SHA-256 ${esc(report.liquidUi.verifiedSha256?.slice(0, 16))}…)</span>
   </div>
 
-  <h2>一、最差对比度汇总（真实 6 套壁纸 vs 3 张顶栏压力图分开列出）</h2>
-  <h3>1. 真实壁纸（森林 / 海岸 / 暮色 × 浅深色 × 宽窄屏）</h3>
+  <h2>一、最差对比度汇总（真实 6 套壁纸 / 留出壁纸 dusk / 3 张顶栏压力图分开列出）</h2>
+  <h3>1. 全部 6 套真实壁纸（森林 / 海岸 / 暮色 × 浅深色 × 宽窄屏）</h3>
   <table>
     <thead><tr><th>样本</th><th>引擎 · 视口</th><th>最差场景</th><th>最差元素</th><th>局部最差对比度 / 门槛</th><th>结果</th></tr></thead>
     <tbody>${renderWorstRows(report.summary.worstBySampleWallpaper)}</tbody>
   </table>
 
-  <h3>2. 压力图（黑白硬交界 / 高频网格 / 密集文字 × 浅深色 × 宽窄屏）</h3>
+  <h3>2. 未参与调优的留出复验壁纸（暮色 dusk-light / dusk-dark）</h3>
+  <table>
+    <thead><tr><th>样本</th><th>引擎 · 视口</th><th>最差场景</th><th>最差元素</th><th>局部最差对比度 / 门槛</th><th>结果</th></tr></thead>
+    <tbody>${renderWorstRows(report.summary.worstBySampleHeldOut)}</tbody>
+  </table>
+
+  <h3>3. 压力图（黑白硬交界 / 高频网格 / 密集文字 × 浅深色 × 宽窄屏）</h3>
   <table>
     <thead><tr><th>样本</th><th>引擎 · 视口</th><th>最差场景</th><th>最差元素</th><th>局部最差对比度 / 门槛</th><th>结果</th></tr></thead>
     <tbody>${renderWorstRows(report.summary.worstBySampleStress)}</tbody>
   </table>
 
-  <h2>二、双引擎渲染成本横评（WKWebView vs 本机硬件 Metal Chromium）</h2>
+  <h2>二、候选 D 桌面与设置预览一致性、无障碍回退及选型结论</h2>
+  <p class="muted">设置预览（<code>AppearanceSection</code>，76px 高度 + 480×270 缩略图）单独核验样式一致性与无障碍降级，不混入桌面顶栏同坐标像素排名。</p>
+  <table>
+    <thead><tr><th>引擎</th><th>候选</th><th>桌面 vs 设置 ⌘K 颜色一致</th><th>底板表面一致</th><th>设置预览单上下文</th><th>浅深切换</th><th>减少透明度 / 高对比</th><th>减少动效零重绘</th><th>无 WebGL 回退</th><th>零泄漏</th></tr></thead>
+    <tbody>${report.engines
+        .flatMap((eng) =>
+            eng.candidateAudits.map(
+                (a) => `<tr>
+                    <td>${esc(eng.engine)}</td>
+                    <td><strong>${esc(a.label)}</strong></td>
+                    <td class="${a.desktopVsSettingsColorMatch ? "pass" : "fail"}">${a.desktopVsSettingsColorMatch ? "一致" : "不一致"} (${esc(a.desktopKbdColorDark)})</td>
+                    <td class="${a.desktopVsSettingsSurfaceMatch ? "pass" : "fail"}">${a.desktopVsSettingsSurfaceMatch ? "一致" : "不一致"}</td>
+                    <td class="${a.settingsPreviewWebglActive && a.settingsPreviewCanvasCount === 1 ? "pass" : "fail"}">webgl=${a.settingsPreviewWebglActive}, canvas=${a.settingsPreviewCanvasCount}</td>
+                    <td class="${a.lightDarkSwitchVerified ? "pass" : "fail"}">${a.lightDarkSwitchVerified ? "通过" : "失败"}</td>
+                    <td class="${a.reduceTransparencyFallbackVerified && a.highContrastFallbackVerified ? "pass" : "fail"}">${a.reduceTransparencyFallbackVerified && a.highContrastFallbackVerified ? "通过" : "失败"}</td>
+                    <td class="${a.reduceMotionZeroIdleDraws ? "pass" : "fail"}">${a.reduceMotionZeroIdleDraws ? "通过" : "失败"}</td>
+                    <td class="${a.noWebglFallbackVerified ? "pass" : "fail"}">${a.noWebglFallbackVerified ? "通过" : "失败"}</td>
+                    <td class="${a.teardownZeroLeak ? "pass" : "fail"}">${a.teardownZeroLeak ? "通过" : "失败"}</td>
+                </tr>`,
+            ),
+        )
+        .join("")}</tbody>
+  </table>
+
+  <h2>三、双引擎渲染成本横评（WKWebView vs 本机硬件 Metal Chromium）</h2>
   <p class="muted">注：Worker 提交/呈现、主线程回调与 WebGL <code>drawArrays</code> 严格分列，不与历史 <code>calibrator.ts</code> 的批量绘制 + 同步 <code>readPixels</code> 耗时混算。</p>
   ${perfSections}
 
-  <h2>三、同位置局部并排对照（WKWebView 1:1 裁切 + macOS 原生 C 底板）</h2>
+  <h2>四、同位置局部并排对照（WKWebView 1:1 裁切 + macOS 原生 C 底板）</h2>
   ${visualRows}
 
-  <h2>四、完整性校验、无 WebGL 回退与异常门禁（共 ${report.anomalies.length} 条记录，展示前 80 条）</h2>
+  <h2>五、完整性校验、无 WebGL 回退与异常门禁（共 ${report.anomalies.length} 条记录，展示前 80 条）</h2>
   <table>
     <thead><tr><th>异常码</th><th>级别</th><th>位置</th><th>说明</th></tr></thead>
     <tbody>${anomalyRows}</tbody>

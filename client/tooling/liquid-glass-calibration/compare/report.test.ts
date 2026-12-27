@@ -320,6 +320,7 @@ describe("compare/report contrast engine & negative assertions", () => {
                         remainingCanvasesAfterTeardown: 0,
                     },
                 ],
+                candidateAudits: [],
                 benchmarks: [],
                 workerLifecycle: {
                     created: 0,
@@ -364,6 +365,235 @@ describe("compare/report contrast engine & negative assertions", () => {
             expect(codes.has("LOW_CONTRAST")).toBe(true);
             expect(codes.has("BLANK_OR_CORRUPT_IMAGE")).toBe(true);
             expect(codes.has("MISSING_SAMPLE")).toBe(true);
+        } finally {
+            await fsp.rm(tmpDir, { recursive: true, force: true });
+        }
+    });
+
+    it("detects Candidate D regressions (idle redraws, frame-time spike, settings mismatch) and isolates held-out wallpaper results", async () => {
+        const tmpDir = await fsp.mkdtemp(
+            path.join(os.tmpdir(), "compare-report-cand-"),
+        );
+        try {
+            const snapDir = path.join(tmpDir, "web", "snaps");
+            await fsp.mkdir(snapDir, { recursive: true });
+            const w = 240;
+            const h = 120;
+            const dpr = 2;
+
+            const maskImg = makeSolidImage(w, h, [255, 255, 255]);
+            fillRect(maskImg, 54, 42, 40, 18, [0, 0, 0]);
+            fs.writeFileSync(
+                path.join(snapDir, "mask.png"),
+                encodePng(maskImg),
+            );
+
+            const back = makeSolidImage(w, h, [40, 40, 40]);
+            fillRect(back, 0, 0, 10, 10, [60, 60, 60]);
+            const passFull = decodePng(encodePng(back));
+            fillRect(passFull, 54, 42, 40, 18, [245, 245, 245]); // High contrast PASS
+            fs.writeFileSync(path.join(snapDir, "back.png"), encodePng(back));
+            fs.writeFileSync(
+                path.join(snapDir, "pass.png"),
+                encodePng(passFull),
+            );
+
+            const engineRes: EngineSuiteResult = {
+                engine: "wkwebview",
+                timestamp: new Date().toISOString(),
+                env: {
+                    engine: "wkwebview",
+                    userAgent: "test",
+                    dpr,
+                    webgl1: true,
+                    webgl2: true,
+                    offscreenCanvas: true,
+                    vendor: "Apple",
+                    renderer: "Apple GPU",
+                    softwareRenderer: false,
+                    colorSpace: "sRGB",
+                },
+                liquidUiAvailable: true,
+                liquidUiError: null,
+                geometry: {
+                    wide: {
+                        viewportId: "wide",
+                        width: w / dpr,
+                        height: h / dpr,
+                        pills: [SAMPLE_PILL],
+                        elements: [SAMPLE_TEXT],
+                    },
+                    narrow: {
+                        viewportId: "narrow",
+                        width: w / dpr,
+                        height: h / dpr,
+                        pills: [SAMPLE_PILL],
+                        elements: [SAMPLE_TEXT],
+                    },
+                },
+                captures: [
+                    {
+                        sceneId: "dusk-dark",
+                        sceneKind: "wallpaper",
+                        heldOut: true,
+                        appearance: "dark",
+                        viewportId: "wide",
+                        width: w / dpr,
+                        height: h / dpr,
+                        sampleId: "d-token",
+                        family: "D",
+                        variant: "D1",
+                        fullImage: "pass.png",
+                        backdropImage: "back.png",
+                        maskImage: "mask.png",
+                        webglActive: true,
+                        fallbackReason: null,
+                        canvasCount: 2,
+                        geometryDeltaMaxPx: 0,
+                    },
+                ],
+                fallbackChecks: [],
+                candidateAudits: [
+                    {
+                        variant: "d-token",
+                        label: "D1",
+                        singleFactorDescription: "test",
+                        heldOutWallpaper: "dusk",
+                        desktopKbdColorDark: "rgb(255, 255, 255)",
+                        settingsKbdColorDark: "rgb(140, 140, 140)", // Mismatch!
+                        desktopVsSettingsColorMatch: false,
+                        desktopPillBgDark: "rgba(0, 0, 0, 0)",
+                        settingsPillBgDark: "rgba(0, 0, 0, 0)",
+                        desktopVsSettingsSurfaceMatch: true,
+                        settingsPreviewWebglActive: true,
+                        settingsPreviewCanvasCount: 2, // Extra context!
+                        lightDarkSwitchVerified: true,
+                        reduceTransparencyFallbackVerified: true,
+                        highContrastFallbackVerified: true,
+                        reduceMotionZeroIdleDraws: true,
+                        noWebglFallbackVerified: true,
+                        settingsSnapshotDark: "pass.png",
+                        settingsSnapshotReduceTransparency: "pass.png",
+                        teardownZeroLeak: true,
+                    },
+                ],
+                benchmarks: [
+                    {
+                        sampleId: "a-35",
+                        family: "A",
+                        variant: "A",
+                        initialColdBootMs: 50,
+                        initialColdFirstPresentMs: 50,
+                        initialColdMarks: [],
+                        coldStartTrials: [],
+                        coldStartMedianMs: 50,
+                        coldStartFirstPresentMedianMs: 50,
+                        tracks: [
+                            {
+                                track: "topbar-motion",
+                                rounds: 3,
+                                framesPerRound: 45,
+                                rafMedianMs: 16.7,
+                                rafP95Ms: 17.0,
+                                rafMaxMs: 18.0,
+                                jankOver20ms: 0,
+                                mainScriptMedianMs: 2.0,
+                                mainScriptP95Ms: 3.0,
+                                drawCallsTotal: 100,
+                                drawCpuMedianMs: 0.1,
+                                drawCpuP95Ms: 0.2,
+                                canvasReallocs: 0,
+                                texUploads: 0,
+                                workerPresentCount: null,
+                                workerPresentIntervalMedianMs: null,
+                                workerPresentIntervalP95Ms: null,
+                                telemetryTotals: null,
+                                workerTotals: null,
+                            },
+                        ],
+                        idle2sDraws: 0,
+                        idle2sWorkerPresents: null,
+                        idle2sFrameCallbacks: null,
+                        teardownRemainingCanvases: 0,
+                        teardownRetainedImages: 0,
+                    },
+                    {
+                        sampleId: "d-token",
+                        family: "D",
+                        variant: "D1",
+                        initialColdBootMs: 50,
+                        initialColdFirstPresentMs: 50,
+                        initialColdMarks: [],
+                        coldStartTrials: [],
+                        coldStartMedianMs: 50,
+                        coldStartFirstPresentMedianMs: 50,
+                        tracks: [
+                            {
+                                track: "topbar-motion",
+                                rounds: 3,
+                                framesPerRound: 45,
+                                rafMedianMs: 16.7,
+                                rafP95Ms: 24.0, // Spike > 17 + 2.5!
+                                rafMaxMs: 28.0,
+                                jankOver20ms: 5,
+                                mainScriptMedianMs: 2.0,
+                                mainScriptP95Ms: 3.0,
+                                drawCallsTotal: 100,
+                                drawCpuMedianMs: 0.1,
+                                drawCpuP95Ms: 0.2,
+                                canvasReallocs: 0,
+                                texUploads: 0,
+                                workerPresentCount: null,
+                                workerPresentIntervalMedianMs: null,
+                                workerPresentIntervalP95Ms: null,
+                                telemetryTotals: null,
+                                workerTotals: null,
+                            },
+                        ],
+                        idle2sDraws: 3, // Idle redraw regression!
+                        idle2sWorkerPresents: null,
+                        idle2sFrameCallbacks: null,
+                        teardownRemainingCanvases: 0,
+                        teardownRetainedImages: 0,
+                    },
+                ],
+                workerLifecycle: {
+                    created: 0,
+                    terminated: 0,
+                    activeAfterTeardown: 0,
+                    activeAfterPagehide: 0,
+                },
+                teardownZeroLeakVerified: true,
+            };
+
+            const report = await analyzeComparisonRun({
+                runDir: tmpDir,
+                manifest: {
+                    runId: "cand-test",
+                    createdAt: new Date().toISOString(),
+                    system: {},
+                    liquidUi: {
+                        available: true,
+                        pin: { repo: "test", commit: "abc", license: "MIT" },
+                        verifiedSha256: "abc",
+                    },
+                    engines: {},
+                    triPartyComplete: false,
+                },
+                engineResults: [engineRes],
+                generateCrops: false,
+            });
+
+            expect(
+                report.summary.worstBySampleHeldOut["d-token"]?.sceneId,
+            ).toBe("dusk-dark");
+            expect(report.summary.worstBySampleHeldOut["d-token"]?.pass).toBe(
+                true,
+            );
+            const candAnoms = report.anomalies.filter(
+                (a) => a.code === "CANDIDATE_REGRESSION",
+            );
+            expect(candAnoms.length).toBeGreaterThanOrEqual(4);
         } finally {
             await fsp.rm(tmpDir, { recursive: true, force: true });
         }

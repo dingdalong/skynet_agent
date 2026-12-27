@@ -139,6 +139,93 @@
                 visibility: hidden !important;
             }
 
+            /* Candidate D1 (d-token): single-factor Astryx primary foreground token for topbar & Settings preview ⌘K.
+               Maps secondary text token to primary inside topbar & preview capsules (zero !important, zero StyleX hashes,
+               zero shader changes, zero extra contexts, Dock untouched). */
+            [data-compare-candidate="d-token"]
+                [data-liquid-glass-region="bleed"]
+                [data-liquid-glass="true"],
+            [data-compare-candidate="d-token"]
+                [data-glass-preview="true"]
+                [data-liquid-glass="true"] {
+                --color-text-secondary: var(--color-text-primary);
+            }
+
+            /* Candidate D2 (d-scrim): single-factor localized semantic surface veil ONLY on active WebGL
+               topbar & Settings preview capsules (retains S1 bevel refraction, Dock untouched, yields to a11y solid). */
+            [data-compare-candidate="d-scrim"]
+                [data-liquid-glass-region="bleed"]
+                [data-liquid-glass="true"][data-glass-surface="webgl"],
+            [data-compare-candidate="d-scrim"]
+                [data-glass-preview="true"]
+                [data-liquid-glass="true"][data-glass-surface="webgl"] {
+                background-color: light-dark(
+                    color-mix(
+                        in oklab,
+                        var(--color-background-surface) 44%,
+                        transparent
+                    ),
+                    color-mix(
+                        in oklab,
+                        var(--color-background-surface) 52%,
+                        transparent
+                    )
+                );
+                box-shadow: inset 0 0 0 0.5px
+                    light-dark(
+                        color-mix(
+                            in oklab,
+                            var(--color-on-light) 10%,
+                            transparent
+                        ),
+                        color-mix(
+                            in oklab,
+                            var(--color-on-dark) 16%,
+                            transparent
+                        )
+                    );
+            }
+
+            :root[data-reduce-transparency="true"]
+                [data-compare-candidate="d-scrim"]
+                [data-liquid-glass="true"][data-glass-surface="webgl"] {
+                background-color: var(--color-background-surface);
+                box-shadow:
+                    0 0 0 0.5px
+                        color-mix(
+                            in oklab,
+                            var(--color-border) 90%,
+                            transparent
+                        ),
+                    var(--shadow-low);
+            }
+
+            @media (prefers-reduced-transparency: reduce) {
+                [data-compare-candidate="d-scrim"]
+                    [data-liquid-glass="true"][data-glass-surface="webgl"] {
+                    background-color: var(--color-background-surface);
+                    box-shadow:
+                        0 0 0 0.5px
+                            color-mix(
+                                in oklab,
+                                var(--color-border) 90%,
+                                transparent
+                            ),
+                        var(--shadow-low);
+                }
+            }
+
+            @media (prefers-contrast: more) {
+                [data-compare-candidate="d-scrim"]
+                    [data-liquid-glass="true"][data-glass-surface="webgl"] {
+                    background-color: var(--color-background-surface);
+                    box-shadow:
+                        inset 0 0 0 1px
+                            var(--color-border-emphasized, var(--color-border)),
+                        var(--shadow-low);
+                }
+            }
+
             /* Preview workbench styling */
             .cmp-shell {
                 max-width: 1440px;

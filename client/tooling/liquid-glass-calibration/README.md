@@ -87,6 +87,10 @@ bash client/tooling/liquid-glass-calibration/shared/run-shared-verify.sh \
     - 压缩包 SHA-256：`44341896c0ace1de6aad49a30ac1441bff4322b2ea3e65c0b71dbd4d7f98ac13`
     - 许可证：MIT（解包保留 `LICENSE` 至隔离运行目录，禁用任何安装与构建脚本）
 - **样本 C（macOS 原生）**：调用 `native-optical.swift --borderless` 按实测 DOM 几何 JSON 采集 `NSGlassEffectView`（`.regular` / `.clear`）无字光学底板并经 `normalize-srgb.swift` 归一化到 sRGB（仅作底板折射与同前景叠图参照，不含原生 vibrancy 自动变色）。
+- **样本 D（局部增强候选，`compare/candidate.tsx`）**：仅因任务 2 测出正式 S1 (35) 在深色壁纸 `⌘K`（`2.79~3.44:1`）及压力图（`1.0~2.3:1`）存在可复现差距而触发。保留 `dusk`（暮色）作为未参与调优的留出复验壁纸，单因素分列验证：
+    - `d-token`（D1）：仅将顶栏及设置预览胶囊内次要文字令牌重映射到 Astryx 主前景语义令牌 `--color-text-primary`，零着色器改动、零 Dock 改动；
+    - `d-scrim`（D2）：仅对顶栏及设置预览激活态 S1 胶囊叠加单层语义表面轻衬底（浅色 44% / 深色 52% `--color-background-surface`），保留边缘折射、不改全局默认强度 `35` 或 Dock 默认值。
+    - 同时复用正式 `<AppearanceSection />` 单独核验桌面与设置预览一致性、浅深切换、减少透明度、增强对比度、减少动效与无 WebGL 回退。
 
 ### 运行命令（仓库根目录）
 
