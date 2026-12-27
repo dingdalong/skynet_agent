@@ -12,6 +12,8 @@ import {
     projectChangesDiffCacheKey,
 } from "../builtins/agent/src/ProjectChanges";
 import {
+    hasUnconfirmedActiveExec,
+    isImplementEntered,
     legalRecoveryOptions,
     parseProposalPayload,
     taskKanbanColumnId,
@@ -4360,6 +4362,73 @@ describe("agent UI presentation helpers", () => {
                 blocked_reason: "final_review_rejected",
             }).map((opt) => opt.action),
         ).toEqual(["redraft", "rereview", "approve_plan"]);
+        // P0-1 回归：未进入编码阶段即便 blocked_reason=change_requested / plan_updated，也严禁提供 continue_implement
+        expect(
+            isImplementEntered({
+                ...baseTask,
+                stage: "review_loop",
+                base_checkpoint_id: "",
+                implement_dispatched: false,
+            }),
+        ).toBe(false);
+        expect(
+            legalRecoveryOptions({
+                ...baseTask,
+                stage: "review_loop",
+                base_checkpoint_id: "",
+                implement_dispatched: false,
+                blocked_reason: "change_requested",
+            }).map((opt) => opt.action),
+        ).toEqual(["redraft", "rereview", "approve_plan"]);
+        expect(
+            legalRecoveryOptions({
+                ...baseTask,
+                stage: "pending_approval",
+                base_checkpoint_id: "",
+                implement_dispatched: false,
+                blocked_reason: "change_requested",
+            }),
+        ).toEqual([]);
+        // P1-1 回归：正常编码运行中的 active_exec 不得判定为未确认异常沙盒；非 running 或 unconfirmed 才触发核查销毁
+        const runningExec = {
+            exec_id: "ex-live",
+            state: "running",
+            template_name: "codex-rw",
+            lease_key: "workflow:wp-1:t-1",
+            pod_name: "sb-live",
+            pod_uid: "uid-live",
+            started_at: 100,
+        };
+        expect(
+            hasUnconfirmedActiveExec({
+                ...baseTask,
+                status: "running",
+                active_exec: runningExec,
+            }),
+        ).toBe(false);
+        expect(
+            hasUnconfirmedActiveExec({
+                ...baseTask,
+                status: "running",
+                active_exec: { ...runningExec, state: "unconfirmed" },
+            }),
+        ).toBe(true);
+        expect(
+            hasUnconfirmedActiveExec({
+                ...baseTask,
+                status: "needs_human",
+                active_exec: runningExec,
+            }),
+        ).toBe(true);
+        const drawerSource = readFileSync(
+            new URL(
+                "../builtins/agent/src/workbench/TaskDetailDrawer.tsx",
+                import.meta.url,
+            ),
+            "utf8",
+        );
+        expect(drawerSource).toContain("hasUnconfirmedActiveExec(task)");
+        expect(drawerSource).toContain("isImplementEntered(task)");
         expect(
             parseProposalPayload({
                 id: "pr-1",
