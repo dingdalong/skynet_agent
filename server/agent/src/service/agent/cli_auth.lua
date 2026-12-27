@@ -1577,12 +1577,52 @@ local function probe_agy(app, auth_mode_hint, adc_container_path)
         end
     end
 
-    local models_res = run_auth_command(app, "agy", nil, {
-        argv = { AGY_BIN, "models" },
-        env = auth_env("agy", extra_env),
-        close_stdin_immediately = true,
-        timeout_ms = PROBE_TIMEOUT_MS,
-    })
+    -- 并发执行 `agy models` 与 `agy usage --json`（此时 `cli-auth` Pod 已预热），避免三次串行探测逼近网关 15s RPC 超时。
+    local models_res = nil
+    local usage_res = nil
+    local models_done = false
+    local usage_done = false
+    local caller_co = coroutine.running()
+    local models_err = nil
+    local function maybe_wake()
+        if models_done and usage_done and caller_co then
+            local co = caller_co
+            caller_co = nil
+            skynet.wakeup(co)
+        end
+    end
+    skynet.fork(function()
+        local ok_call, res = pcall(run_auth_command, app, "agy", nil, {
+            argv = { AGY_BIN, "models" },
+            env = auth_env("agy", extra_env),
+            close_stdin_immediately = true,
+            timeout_ms = PROBE_TIMEOUT_MS,
+        })
+        if ok_call then
+            models_res = res
+        else
+            models_err = res
+        end
+        models_done = true
+        maybe_wake()
+    end)
+    skynet.fork(function()
+        local ok_call, res = pcall(run_auth_command, app, "agy", nil, {
+            argv = { AGY_BIN, "usage", "--json" },
+            env = auth_env("agy", extra_env),
+            close_stdin_immediately = true,
+            timeout_ms = PROBE_TIMEOUT_MS,
+        })
+        if ok_call then
+            usage_res = res
+        end
+        usage_done = true
+        maybe_wake()
+    end)
+    while not (models_done and usage_done) do
+        skynet.wait(caller_co)
+    end
+    if models_err ~= nil then error(models_err) end
     if models_res.termination_state == "not_started" or models_res.termination_state == "unconfirmed" then
         return nil, models_res.error_kind or "runtime_unavailable", models_res.message
     end
@@ -1602,14 +1642,8 @@ local function probe_agy(app, auth_mode_hint, adc_container_path)
         }, nil, nil
     end
 
-    local usage_res = run_auth_command(app, "agy", nil, {
-        argv = { AGY_BIN, "usage", "--json" },
-        env = auth_env("agy", extra_env),
-        close_stdin_immediately = true,
-        timeout_ms = PROBE_TIMEOUT_MS,
-    })
     local models = parse_agy_models(models_res.stdout)
-    local quota_summary = usage_res.ok and parse_agy_usage(usage_res.stdout) or ""
+    local quota_summary = (usage_res and usage_res.ok) and parse_agy_usage(usage_res.stdout) or ""
     return {
         authorized = true,
         auth_mode = use_adc and "adc" or "oauth",

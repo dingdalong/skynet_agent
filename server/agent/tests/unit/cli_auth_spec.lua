@@ -762,11 +762,15 @@ describe("agent.database clear_field_if 与 agent.cli_auth 授权及 Codex 锁�
             if opts.on_stderr then opts.on_stderr("adcAuth failed: " .. secret .. "\n") end
             return env.make_fake_handle({ done = true, cli_exit_code = 1 }), nil
         end)
-        local r2 = env.CliAuth.start(app, {
-            kernel_type = "agy",
-            auth_mode = "adc",
-            adc_json = cjson.encode({ type = "authorized_user", client_secret = secret }),
-        })
+        local r2
+        env.skynet.fork(function()
+            r2 = env.CliAuth.start(app, {
+                kernel_type = "agy",
+                auth_mode = "adc",
+                adc_json = cjson.encode({ type = "authorized_user", client_secret = secret }),
+            })
+        end)
+        env.pump()
         assert.are.equal(error_code.fail, r2.ret)
         responses[#responses + 1] = r2
 
@@ -988,11 +992,15 @@ describe("agent.database clear_field_if 与 agent.cli_auth 授权及 Codex 锁�
             probed_env = opts.task.env
             return env.make_fake_handle({ done = true, cli_exit_code = 1 }), nil
         end)
-        local bad_adc = env.CliAuth.start(app, {
-            kernel_type = "agy",
-            auth_mode = "adc",
-            adc_json = cjson.encode({ type = "authorized_user", tag = "new-bad" }),
-        })
+        local bad_adc
+        env.skynet.fork(function()
+            bad_adc = env.CliAuth.start(app, {
+                kernel_type = "agy",
+                auth_mode = "adc",
+                adc_json = cjson.encode({ type = "authorized_user", tag = "new-bad" }),
+            })
+        end)
+        env.pump()
         assert.are.equal(error_code.fail, bad_adc.ret)
         local found_pending_env = false
         for _, item in ipairs(probed_env or {}) do

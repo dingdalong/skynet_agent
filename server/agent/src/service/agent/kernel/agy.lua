@@ -145,7 +145,6 @@ function AgyKernel:build_launch_spec(req, _mode)
         AGY_BIN,
         "acp",
         "--dangerously-skip-permissions",
-        "--settings", settings_json,
     }
     local init_msg = json.encode({
         jsonrpc = "2.0",

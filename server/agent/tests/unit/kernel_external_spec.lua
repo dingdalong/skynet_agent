@@ -1712,6 +1712,19 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
             model_id = "gemini-4-neon",
             reasoning_effort = "xhigh",
         })
+        -- 校验真实 CLI 参数契约：agy acp 不传 --settings（仅 headless -p 支持）；codex --log-dir 在 app-server 之后
+        local agy_acp_spec = k_neon:build_launch_spec({ text = "hi" }, "read_only")
+        for _, arg in ipairs(agy_acp_spec.argv) do
+            assert.are_not.equal("--settings", arg)
+        end
+        local agy_headless_spec = k_neon:build_launch_spec({ text = "hi", output_schema = { type = "object" } },
+            "read_only")
+        local saw_settings = false
+        for _, arg in ipairs(agy_headless_spec.argv) do
+            if arg == "--settings" then saw_settings = true end
+        end
+        assert.is_true(saw_settings)
+
         local out_neon
         h.skynet.fork(function()
             out_neon = k_neon:run_turn({ text = "hi", mode = "read_only" }, h.Run:new(), {})
@@ -1787,6 +1800,16 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
             reasoning_effort = "ultra",
             fast_mode = true,
         })
+        local codex_spec = k_fast:build_launch_spec({ text = "快跑" }, "read_only")
+        local app_server_idx, log_dir_idx = nil, nil
+        for idx, arg in ipairs(codex_spec.argv) do
+            if arg == "app-server" then app_server_idx = idx end
+            if arg == "--log-dir" then log_dir_idx = idx end
+        end
+        assert.is_not_nil(app_server_idx)
+        assert.is_not_nil(log_dir_idx)
+        assert.is_true(log_dir_idx > app_server_idx)
+
         local o_fast
         h.skynet.fork(function()
             o_fast = k_fast:run_turn({ text = "快跑", mode = "read_only" }, h.Run:new(), {})

@@ -42,9 +42,9 @@ function CodexKernel:build_launch_spec(req, _mode)
         argv[#argv + 1] = "-c"
         argv[#argv + 1] = 'model="' .. toml_escape_string(self.model_id) .. '"'
     end
+    argv[#argv + 1] = "app-server"
     argv[#argv + 1] = "--log-dir"
     argv[#argv + 1] = "/proj-state/logs"
-    argv[#argv + 1] = "app-server"
     argv[#argv + 1] = "--listen"
     argv[#argv + 1] = "stdio://"
 
