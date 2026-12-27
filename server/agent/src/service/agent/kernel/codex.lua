@@ -16,6 +16,10 @@ function CodexKernel:ctor(opts)
     ExternalBase.ctor(self, cfg)
 end
 
+local function json_present(val)
+    return val ~= nil and val ~= json.null
+end
+
 local function toml_escape_string(str)
     return (tostring(str):gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("[\r\n]", " "))
 end
@@ -51,31 +55,19 @@ function CodexKernel:build_launch_spec(req, _mode)
         "LANG=C.UTF-8",
     }
 
-    local init_lines = {
-        json.encode({
-            jsonrpc = "2.0",
-            id = 1,
-            method = "initialize",
-            params = { clientInfo = { name = "skynet-agent", version = "1.0.0" } },
-        }),
-        json.encode({
-            jsonrpc = "2.0",
-            method = "notifications/initialized",
-        }),
-        json.encode({
-            jsonrpc = "2.0",
-            id = 2,
-            method = "account/read",
-            params = {},
-        }),
-    }
+    local init_msg = json.encode({
+        jsonrpc = "2.0",
+        id = 1,
+        method = "initialize",
+        params = { clientInfo = { name = "skynet-agent", version = "1.0.0" } },
+    }) .. "\n"
 
     return {
         argv = argv,
         cwd = "/workspace",
         env = env,
         mkdirs = { "/proj-state/sqlite", "/proj-state/logs" },
-        initial_stdin = table.concat(init_lines, "\n") .. "\n",
+        initial_stdin = init_msg,
         close_stdin_immediately = false,
         timeout_ms = req.timeout_ms,
     }
@@ -160,7 +152,8 @@ function CodexKernel:drive_protocol(ctx)
 
     ctx.next_req_id = 10
     local rpc_ids = {
-        account_read = 2,
+        initialize = 1,
+        account_read = nil,
         thread_resume = nil,
         thread_start = nil,
         turn_start = nil,
@@ -236,8 +229,19 @@ function CodexKernel:drive_protocol(ctx)
         if ok_d and type(msg) == "table" then
             if msg.id ~= nil and msg.method == nil then
                 -- JSON-RPC 响应
-                if msg.id == rpc_ids.account_read then
-                    if msg.error then
+                if msg.id == rpc_ids.initialize then
+                    if json_present(msg.error) then
+                        fatal_error = EventMapper.classify_codex_error(msg.error)
+                        break
+                    end
+                    if is_cancelled() then break end
+                    handle:write_stdin(json.encode({
+                        jsonrpc = "2.0",
+                        method = "initialized",
+                    }) .. "\n")
+                    rpc_ids.account_read = send_rpc("account/read", {})
+                elseif msg.id == rpc_ids.account_read then
+                    if json_present(msg.error) then
                         fatal_error = EventMapper.classify_codex_error(msg.error)
                         break
                     end
@@ -264,7 +268,7 @@ function CodexKernel:drive_protocol(ctx)
                     end
                 elseif msg.id == rpc_ids.thread_resume then
                     if is_cancelled() then break end
-                    if msg.error then
+                    if json_present(msg.error) then
                         -- 外部会话丢失自愈：清除失效 threadId 并自动新建线程继续服务。
                         self.external_session_id = nil
                         if type(cb.on_status_notice) == "function" then
@@ -277,7 +281,7 @@ function CodexKernel:drive_protocol(ctx)
                         if not start_turn(tid) then break end
                     end
                 elseif msg.id == rpc_ids.thread_start then
-                    if msg.error then
+                    if json_present(msg.error) then
                         fatal_error = EventMapper.classify_codex_error(msg.error)
                         break
                     end
@@ -290,7 +294,7 @@ function CodexKernel:drive_protocol(ctx)
                     end
                     if not start_turn(tid) then break end
                 elseif msg.id == rpc_ids.turn_start then
-                    if msg.error then
+                    if json_present(msg.error) then
                         fatal_error = EventMapper.classify_codex_error(msg.error)
                         break
                     end
@@ -361,7 +365,7 @@ function CodexKernel:drive_protocol(ctx)
                         end
                     end
                 elseif m == "error" then
-                    local classified = EventMapper.classify_codex_error(p.error or p)
+                    local classified = EventMapper.classify_codex_error(json_present(p.error) and p.error or p)
                     -- 阶段 0 实证：WebSocket 401/403 会设 willRetry=true 自动重连 5 次，
                     -- 首次捕获即立刻 `turn/interrupt` 截断并判 `cli_auth_expired`！
                     if classified.immediate_interrupt then
@@ -374,12 +378,14 @@ function CodexKernel:drive_protocol(ctx)
                     end
                 elseif m == "turn/completed" then
                     local turn = type(p.turn) == "table" and p.turn or {}
-                    turn_status = tostring(turn.status or "completed")
+                    turn_status = type(turn.status) == "string" and turn.status or ""
                     if type(turn.items) == "table" and #turn.items > 0 then
                         completed_items = turn.items
                     end
-                    if turn.error and not fatal_error then
+                    if json_present(turn.error) and not fatal_error then
                         fatal_error = EventMapper.classify_codex_error(turn.error)
+                    elseif turn_status == "failed" and not fatal_error then
+                        fatal_error = { kind = "cli_failed", message = "Codex 轮次执行失败" }
                     end
                     break
                 end

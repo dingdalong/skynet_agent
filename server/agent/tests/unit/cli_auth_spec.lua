@@ -665,37 +665,65 @@ describe("agent.database clear_field_if 与 agent.cli_auth 授权及 Codex 锁�
                 -- codex login --with-api-key
                 return env.make_fake_handle({ done = true, cli_exit_code = 0 }), nil
             else
-                -- codex app-server probe
-                local h = env.make_fake_handle({ done = false, cli_exit_code = 0 })
-                h.on_started_cb = function()
-                    opts.on_stdout(cjson.encode({
-                        jsonrpc = "2.0",
-                        id = 2,
-                        result = { account = { type = "apiKey" } },
-                    }) .. "\n")
-                    opts.on_stdout(cjson.encode({
-                        jsonrpc = "2.0",
-                        id = 3,
-                        result = {
-                            data = {
-                                {
-                                    id = "gpt-5.4",
-                                    displayName = "GPT-5.4",
-                                    supportedReasoningEfforts = { "low", "medium", "high" },
-                                    inputModalities = { "text", "image" },
-                                    contextWindow = 272000,
-                                },
-                            },
-                        },
-                    }) .. "\n")
-                    opts.on_stdout(cjson.encode({
-                        jsonrpc = "2.0",
-                        id = 4,
-                        result = { rateLimits = { planType = "api" } },
-                    }) .. "\n")
-                    h:finish(0, true)
+                -- codex app-server probe（验证严格等待 initialize 响应后才发送 method="initialized" 与 account/read）
+                local seen_methods = {}
+                local h = env.make_fake_handle({
+                    done = false,
+                    cli_exit_code = 0,
+                    on_write_stdin = function(self, data)
+                        for line in data:gmatch("[^\n]+") do
+                            local msg = cjson.decode(line)
+                            seen_methods[#seen_methods + 1] = msg.method
+                            if msg.method == "account/read" then
+                                env.skynet.fork(function()
+                                    opts.on_stdout(cjson.encode({
+                                        jsonrpc = "2.0",
+                                        id = 2,
+                                        result = { account = { type = "apiKey" } },
+                                    }) .. "\n")
+                                end)
+                            elseif msg.method == "model/list" then
+                                env.skynet.fork(function()
+                                    opts.on_stdout(cjson.encode({
+                                        jsonrpc = "2.0",
+                                        id = 3,
+                                        result = {
+                                            data = {
+                                                {
+                                                    id = "gpt-5.4",
+                                                    displayName = "GPT-5.4",
+                                                    supportedReasoningEfforts = { "low", "medium", "high" },
+                                                    inputModalities = { "text", "image" },
+                                                    contextWindow = 272000,
+                                                },
+                                            },
+                                        },
+                                    }) .. "\n")
+                                    opts.on_stdout(cjson.encode({
+                                        jsonrpc = "2.0",
+                                        id = 4,
+                                        result = { rateLimits = { planType = "api" } },
+                                    }) .. "\n")
+                                    self:finish(0, true)
+                                end)
+                            end
+                        end
+                    end,
+                })
+                -- initial_stdin 只应发送 initialize，绝不提前发 notifications/initialized 或 account/read
+                local init_lines = {}
+                for line in opts.task.initial_stdin:gmatch("[^\n]+") do
+                    init_lines[#init_lines + 1] = cjson.decode(line).method
                 end
-                env.skynet.fork(function() h.on_started_cb() end)
+                assert.are.same({ "initialize" }, init_lines)
+                env.skynet.fork(function()
+                    opts.on_stdout(cjson.encode({
+                        jsonrpc = "2.0",
+                        id = 1,
+                        result = { userAgent = "codex/0.180.0" },
+                    }) .. "\n")
+                end)
+                h.seen_methods = seen_methods
                 return h, nil
             end
         end)

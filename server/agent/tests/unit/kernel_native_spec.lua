@@ -16,12 +16,12 @@ describe("Task 1.2 统一 Kernel 契约、NativeKernel 与 Run 四态优雅取�
 
         local cap_agy = KernelRegistry.capabilities("agy")
         assert.is_false(cap_agy.supports_steer)
-        assert.is_true(cap_agy.supports_fork)
+        assert.is_false(cap_agy.supports_fork)
         assert.is_true(cap_agy.supports_structured_output)
 
         local cap_codex = KernelRegistry.capabilities("codex")
         assert.is_true(cap_codex.supports_steer)
-        assert.is_true(cap_codex.supports_fork)
+        assert.is_false(cap_codex.supports_fork)
         assert.is_true(cap_codex.supports_structured_output)
     end)
 

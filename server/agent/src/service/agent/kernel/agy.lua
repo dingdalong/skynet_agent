@@ -6,6 +6,10 @@ local Run = require("agent.run")
 
 local AGY_BIN = "/usr/local/bin/agy"
 
+local function json_present(val)
+    return val ~= nil and val ~= json.null
+end
+
 ---@class agent.kernel.AgyKernel: agent.kernel.ExternalBase
 local AgyKernel = setmetatable(class(), { __index = ExternalBase })
 
@@ -222,7 +226,7 @@ function AgyKernel:_drive_stream_json(ctx)
                 result_event = ev
                 break
             elseif ev_type == "error" then
-                local classified = EventMapper.classify_agy_error(ev.error or ev)
+                local classified = EventMapper.classify_agy_error(json_present(ev.error) and ev.error or ev)
                 return {
                     ok = false,
                     error_kind = classified.kind,
@@ -277,6 +281,7 @@ function AgyKernel:_drive_acp(ctx)
     local latest_usage = nil
     local fatal_error = nil
     local stop_reason = nil
+    local prompt_sent = false
 
     local function send_rpc(method, params)
         next_id = next_id + 1
@@ -298,7 +303,7 @@ function AgyKernel:_drive_acp(ctx)
         if is_cancelled() then return false end
         rpc_ids.session_new = send_rpc("session/new", {
             cwd = "/workspace",
-            mcpServers = {},
+            mcpServers = json.empty_array,
         })
         return true
     end
@@ -321,6 +326,7 @@ function AgyKernel:_drive_acp(ctx)
             })
         end
         if is_cancelled() then return false end
+        prompt_sent = true
         rpc_ids.prompt = send_rpc("session/prompt", {
             sessionId = session_id,
             prompt = build_acp_prompt_blocks(req),
@@ -338,7 +344,7 @@ function AgyKernel:_drive_acp(ctx)
         if ok_d and type(msg) == "table" then
             if msg.id ~= nil and msg.method == nil then
                 if msg.id == rpc_ids.initialize then
-                    if msg.error then
+                    if json_present(msg.error) then
                         fatal_error = EventMapper.classify_agy_error(msg.error)
                         break
                     end
@@ -348,12 +354,13 @@ function AgyKernel:_drive_acp(ctx)
                         rpc_ids.session_load = send_rpc("session/load", {
                             sessionId = self.external_session_id,
                             cwd = "/workspace",
+                            mcpServers = json.empty_array,
                         })
                     else
                         if not create_session() then break end
                     end
                 elseif msg.id == rpc_ids.session_load then
-                    if msg.error then
+                    if json_present(msg.error) then
                         -- 外部会话丢失自愈：-32000 鉴权错直接终止，其余丢失错误重建新会话。
                         local classified = EventMapper.classify_agy_error(msg.error)
                         if classified.kind == "cli_auth_expired" then
@@ -372,7 +379,7 @@ function AgyKernel:_drive_acp(ctx)
                         if not send_prompt(sid) then break end
                     end
                 elseif msg.id == rpc_ids.session_new then
-                    if msg.error then
+                    if json_present(msg.error) then
                         fatal_error = EventMapper.classify_agy_error(msg.error)
                         break
                     end
@@ -384,17 +391,17 @@ function AgyKernel:_drive_acp(ctx)
                     end
                     if not send_prompt(sid) then break end
                 elseif msg.id == rpc_ids.set_model then
-                    if msg.error then
+                    if json_present(msg.error) then
                         fatal_error = EventMapper.classify_agy_error(msg.error)
                         break
                     end
                 elseif msg.id == rpc_ids.prompt then
-                    if msg.error then
+                    if json_present(msg.error) then
                         fatal_error = EventMapper.classify_agy_error(msg.error)
                         break
                     end
                     local res = type(msg.result) == "table" and msg.result or {}
-                    stop_reason = tostring(res.stopReason or "end_turn")
+                    stop_reason = type(res.stopReason) == "string" and res.stopReason or ""
                     if type(res.usage) == "table" then
                         latest_usage = EventMapper.normalize_usage(res.usage, "agy_acp")
                         if latest_usage and type(cb.on_usage) == "function" then
@@ -403,7 +410,7 @@ function AgyKernel:_drive_acp(ctx)
                     end
                     break
                 end
-            elseif msg.method == "session/update" and type(msg.params) == "table" then
+            elseif msg.method == "session/update" and type(msg.params) == "table" and prompt_sent then
                 local upd = type(msg.params.update) == "table" and msg.params.update or msg.params
                 local kind = upd.sessionUpdate or upd.type
                 if kind == "agent_message_chunk" then
@@ -466,11 +473,38 @@ function AgyKernel:_drive_acp(ctx)
         }
     end
 
-    if not stop_reason then
+    if stop_reason == nil then
         return {
             ok = false,
             error_kind = "cli_transient",
             message = "Agy ACP 通道异常中断，未收到完成响应",
+            usage = latest_usage,
+        }
+    end
+
+    if stop_reason == "refusal" then
+        return {
+            ok = false,
+            error_kind = "cli_failed",
+            message = "Agy 拒绝回答该请求（refusal）",
+            usage = latest_usage,
+        }
+    end
+
+    if stop_reason == "max_tokens" or stop_reason == "max_turn_requests" then
+        return {
+            ok = false,
+            error_kind = "cli_failed",
+            message = "Agy 输出达到长度或轮次上限，未完整结束（" .. stop_reason .. "）",
+            usage = latest_usage,
+        }
+    end
+
+    if stop_reason ~= "end_turn" then
+        return {
+            ok = false,
+            error_kind = "cli_failed",
+            message = "Agy 未返回有效完成终态（stopReason=" .. (stop_reason ~= "" and stop_reason or "missing") .. "）",
             usage = latest_usage,
         }
     end

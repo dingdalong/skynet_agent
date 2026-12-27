@@ -28,7 +28,7 @@ local CAPABILITIES = {
     },
     agy = {
         supports_steer = false,
-        supports_fork = true,
+        supports_fork = false,
         supports_rewind = false,
         supports_ask_user = false,
         supports_structured_output = true,
@@ -37,7 +37,7 @@ local CAPABILITIES = {
     },
     codex = {
         supports_steer = true,
-        supports_fork = true,
+        supports_fork = false,
         supports_rewind = false,
         supports_ask_user = false,
         supports_structured_output = true,

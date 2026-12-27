@@ -4465,7 +4465,7 @@ describe("Multi-kernel sessions and CLI auth state machine", () => {
                     message: "",
                     capabilities: {
                         supports_steer: false,
-                        supports_fork: true,
+                        supports_fork: false,
                         supports_rewind: false,
                         supports_ask_user: false,
                         supports_structured_output: true,
@@ -4504,7 +4504,7 @@ describe("Multi-kernel sessions and CLI auth state machine", () => {
                             : "",
                     capabilities: {
                         supports_steer: true,
-                        supports_fork: true,
+                        supports_fork: false,
                         supports_rewind: false,
                         supports_ask_user: false,
                         supports_structured_output: true,
@@ -4607,7 +4607,7 @@ describe("Multi-kernel sessions and CLI auth state machine", () => {
             kernel_type: "codex",
             kernel_capabilities: {
                 supports_steer: true,
-                supports_fork: true,
+                supports_fork: false,
                 supports_rewind: false,
                 supports_ask_user: false,
                 supports_structured_output: true,
@@ -4669,7 +4669,7 @@ describe("Multi-kernel sessions and CLI auth state machine", () => {
             ).supports_rewind,
         ).toBe(false);
 
-        // 外部内核会话禁止编辑重发与重新生成，但允许从此分叉
+        // 外部内核会话禁止编辑重发、重新生成与分叉
         client.command("message.edit_resend", {
             session_id: "s-codex",
             message_id: "u1",
@@ -4690,8 +4690,8 @@ describe("Multi-kernel sessions and CLI auth state machine", () => {
             anchor_message_id: "a1",
             mode: "after",
         });
-        expect(client.state.error).toBe("");
-        expect(client.pending("AgentSessionForkReq")).toBeTruthy();
+        expect(client.state.error).toContain("不支持会话分叉");
+        expect(client.pending("AgentSessionForkReq")).toBeUndefined();
     });
 
     it("manages CLI auth OAuth flow, API key non-persistence, busy rejection, and deterministic lock recovery", () => {

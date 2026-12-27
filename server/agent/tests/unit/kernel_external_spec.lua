@@ -524,7 +524,10 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
             return h.make_stream_handle(opts, {
                 on_stdin_line = function(handle, line, emit_out)
                     local msg = cjson.decode(line)
-                    if msg.method == "account/read" then
+                    if msg.method == "initialize" then
+                        emit_out(cjson.encode({ jsonrpc = "2.0", id = msg.id, result = { userAgent = "codex/0.180.0" } }) ..
+                            "\n")
+                    elseif msg.method == "account/read" then
                         emit_out(cjson.encode({
                             jsonrpc = "2.0",
                             id = msg.id,
@@ -668,7 +671,10 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
             return h.make_stream_handle(opts, {
                 on_stdin_line = function(handle, line, emit_out, emit_err)
                     local msg = cjson.decode(line)
-                    if msg.method == "account/read" then
+                    if msg.method == "initialize" then
+                        emit_out(cjson.encode({ jsonrpc = "2.0", id = msg.id, result = { userAgent = "codex/0.180.0" } }) ..
+                            "\n")
+                    elseif msg.method == "account/read" then
                         emit_out(cjson.encode({
                             jsonrpc = "2.0",
                             id = msg.id,
@@ -748,7 +754,10 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
                 on_stdin_line = function(handle, line, emit_out)
                     active_emit = emit_out
                     local msg = cjson.decode(line)
-                    if msg.method == "account/read" then
+                    if msg.method == "initialize" then
+                        emit_out(cjson.encode({ jsonrpc = "2.0", id = msg.id, result = { userAgent = "codex/0.180.0" } }) ..
+                            "\n")
+                    elseif msg.method == "account/read" then
                         emit_out(cjson.encode({
                             jsonrpc = "2.0",
                             id = msg.id,
@@ -834,7 +843,10 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
             return h.make_stream_handle(opts, {
                 on_stdin_line = function(_handle, line, emit_out)
                     local msg = cjson.decode(line)
-                    if msg.method == "account/read" then
+                    if msg.method == "initialize" then
+                        emit_out(cjson.encode({ jsonrpc = "2.0", id = msg.id, result = { userAgent = "codex/0.180.0" } }) ..
+                            "\n")
+                    elseif msg.method == "account/read" then
                         emit_out(cjson.encode({ jsonrpc = "2.0", id = msg.id, result = { account = { type = "chatgpt" } } }) ..
                             "\n")
                     elseif msg.method == "thread/start" then
@@ -868,7 +880,10 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
                 instance_meta = { lease_hash = "lh-impl", pod_name = "sb-impl-1", pod_uid = "uid-impl-1" },
                 on_stdin_line = function(_handle, line, emit_out)
                     local msg = cjson.decode(line)
-                    if msg.method == "account/read" then
+                    if msg.method == "initialize" then
+                        emit_out(cjson.encode({ jsonrpc = "2.0", id = msg.id, result = { userAgent = "codex/0.180.0" } }) ..
+                            "\n")
+                    elseif msg.method == "account/read" then
                         emit_out(cjson.encode({ jsonrpc = "2.0", id = msg.id, result = { account = { type = "chatgpt" } } }) ..
                             "\n")
                     elseif msg.method == "thread/start" then
@@ -1256,7 +1271,10 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
                 on_stdin_line = function(_handle, line, emit_out)
                     local msg = cjson.decode(line)
                     codex_methods[#codex_methods + 1] = msg.method
-                    if msg.method == "account/read" then
+                    if msg.method == "initialize" then
+                        emit_out(cjson.encode({ jsonrpc = "2.0", id = msg.id, result = { userAgent = "codex/0.180.0" } }) ..
+                            "\n")
+                    elseif msg.method == "account/read" then
                         acct_req_id = msg.id
                         pending_acct_emit = emit_out
                     end
@@ -1284,4 +1302,152 @@ describe("任务 1.4：外部内核（ExternalBase / CodexKernel / AgyKernel）�
             assert.is_not.equal("turn/start", m)
         end
     end)
+
+    it(
+        "P0-2 & 协议契约：Codex 识别原始 JSON error:null 为成功并先等 initialize 响应再发 initialized；Agy 续聊忽略回放历史、严格校验 stopReason 与 mcpServers:[]",
+        function()
+            -- 1. Codex: 验证严格握手顺序（initialize 响应后才发 initialized 与 account/read）+ 原始 JSON 含 "error":null 成功响应
+            local app_c = h.make_app("u-codex-null", {
+                codex = { authorized = true, auth_mode = "oauth", status = "authorized" },
+            })
+            local k_c = h.CodexKernel:new({
+                app = app_c,
+                binding = h.make_binding("u-codex-null"),
+                model_id = "gpt-5.4",
+            })
+            local codex_seq = {}
+            local init_replied = false
+            h.set_open_stream(function(_cfg, opts)
+                return h.make_stream_handle(opts, {
+                    on_stdin_line = function(_handle, line, emit_out)
+                        local msg = cjson.decode(line)
+                        codex_seq[#codex_seq + 1] = msg.method
+                        if msg.method == "initialize" then
+                            init_replied = true
+                            emit_out('{"jsonrpc":"2.0","id":' ..
+                                msg.id .. ',"error":null,"result":{"userAgent":"codex/0.180.0"}}\n')
+                        elseif msg.method == "initialized" then
+                            assert.is_true(init_replied)
+                        elseif msg.method == "account/read" then
+                            assert.is_true(init_replied)
+                            emit_out('{"jsonrpc":"2.0","id":' ..
+                                msg.id .. ',"error":null,"result":{"account":{"type":"chatgpt"}}}\n')
+                        elseif msg.method == "thread/start" then
+                            emit_out('{"jsonrpc":"2.0","id":' ..
+                                msg.id .. ',"error":null,"result":{"thread":{"id":"thr-null"}}}\n')
+                        elseif msg.method == "turn/start" then
+                            emit_out('{"jsonrpc":"2.0","id":' ..
+                                msg.id .. ',"error":null,"result":{"turn":{"id":"turn-null"}}}\n')
+                            emit_out(
+                                '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"turn-null","status":"completed","error":null,"items":[{"type":"agentMessage","phase":"final_answer","text":"OK-WITH-NULL-ERROR"}]}}}\n')
+                        end
+                    end,
+                })
+            end)
+            local oc
+            h.skynet.fork(function()
+                oc = k_c:run_turn({ text = "hi", mode = "read_only" }, h.Run:new(), {})
+            end)
+            h.pump()
+            assert.is_true(oc.ok)
+            assert.are.equal("OK-WITH-NULL-ERROR", oc.text)
+            assert.are.same({ "initialize", "initialized", "account/read", "thread/start", "turn/start" }, codex_seq)
+
+            -- 2. Agy: session/load 含 "mcpServers":[] 且忽略加载阶段回放的 OLD 文本/旧工具/旧思考，只保留本轮 NEW
+            local app_a = h.make_app("u-agy-proto", {
+                agy = { authorized = true, auth_mode = "oauth", status = "authorized" },
+            })
+            local k_a = h.AgyKernel:new({
+                app = app_a,
+                binding = h.make_binding("u-agy-proto"),
+                model_id = "gemini-2.5-pro",
+                external_session_id = "existing-acp-sess",
+            })
+            local raw_load_line = nil
+            local raw_new_line = nil
+            local seen_tools = {}
+            local seen_reasoning = {}
+            h.set_open_stream(function(_cfg, opts)
+                return h.make_stream_handle(opts, {
+                    on_stdin_line = function(_handle, line, emit_out)
+                        local msg = cjson.decode(line)
+                        if msg.method == "initialize" then
+                            emit_out('{"jsonrpc":"2.0","id":' ..
+                                msg.id .. ',"error":null,"result":{"protocolVersion":1}}\n')
+                        elseif msg.method == "session/load" then
+                            raw_load_line = line
+                            -- 回放历史回复 OLD、旧思考、旧工具卡片（均应在 session/load 返回前被彻底忽略！）
+                            emit_out(
+                                '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"OLD"}}}}\n')
+                            emit_out(
+                                '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"text":"OLD_THOUGHT"}}}}\n')
+                            emit_out(
+                                '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"old-tc","title":"old_tool","status":"completed"}}}\n')
+                            emit_out('{"jsonrpc":"2.0","id":' ..
+                                msg.id .. ',"result":{"sessionId":"existing-acp-sess"}}\n')
+                        elseif msg.method == "session/set_config_option" then
+                            emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{}}\n')
+                        elseif msg.method == "session/prompt" then
+                            emit_out(
+                                '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"text":"NEW_THOUGHT"}}}}\n')
+                            emit_out(
+                                '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"NEW"}}}}\n')
+                            emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"stopReason":"end_turn"}}\n')
+                        end
+                    end,
+                })
+            end)
+            local oa_resume
+            h.skynet.fork(function()
+                oa_resume = k_a:run_turn({ text = "继续", mode = "read_only" }, h.Run:new(), {
+                    on_tool_start = function(id) seen_tools[#seen_tools + 1] = id end,
+                    on_reasoning = function(_k, d) seen_reasoning[#seen_reasoning + 1] = d end,
+                })
+            end)
+            h.pump()
+            assert.is_true(oa_resume.ok)
+            assert.are.equal("NEW", oa_resume.text)
+            assert.are.same({}, seen_tools)
+            assert.are.same({ "NEW_THOUGHT" }, seen_reasoning)
+            assert.is_truthy(raw_load_line:find('"mcpServers":[]', 1, true))
+
+            -- 3. Agy: session/new 含 "mcpServers":[] 且 refusal / max_tokens / 缺失 stopReason 均严判失败
+            for _, bad_case in ipairs({
+                { label = "refusal", result_json = '{"stopReason":"refusal"}' },
+                { label = "max_tok", result_json = '{"stopReason":"max_tokens"}' },
+                { label = "missing", result_json = '{}' },
+            }) do
+                local k_bad = h.AgyKernel:new({
+                    app = app_a,
+                    binding = h.make_binding("u-agy-proto"),
+                    model_id = "gemini-2.5-pro",
+                })
+                h.set_open_stream(function(_cfg, opts)
+                    return h.make_stream_handle(opts, {
+                        on_stdin_line = function(_handle, line, emit_out)
+                            local msg = cjson.decode(line)
+                            if msg.method == "initialize" then
+                                emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"protocolVersion":1}}\n')
+                            elseif msg.method == "session/new" then
+                                raw_new_line = line
+                                emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{"sessionId":"new-s-1"}}\n')
+                            elseif msg.method == "session/set_config_option" then
+                                emit_out('{"jsonrpc":"2.0","id":' .. msg.id .. ',"result":{}}\n')
+                            elseif msg.method == "session/prompt" then
+                                emit_out('{"jsonrpc":"2.0","id":' ..
+                                    msg.id .. ',"result":' .. bad_case.result_json .. '}\n')
+                            end
+                        end,
+                    })
+                end)
+                local ob
+                h.skynet.fork(function()
+                    ob = k_bad:run_turn({ text = "test " .. bad_case.label, mode = "read_only" }, h.Run:new(), {})
+                end)
+                h.pump()
+                assert.is_false(ob.ok, "expected failure for " .. bad_case.label)
+                assert.are.equal("cli_failed", ob.error_kind)
+                assert.is_truthy(raw_new_line:find('"mcpServers":[]', 1, true))
+            end
+        end)
 end)

@@ -1227,10 +1227,28 @@ local function probe_codex_in_slot(app, slot)
     local account_res = nil
     local models_res = nil
     local quota_res = nil
+    local init_done = false
+    local init_failed = false
+    local sent_account_read = false
+    local pending_account_read = false
     local sent_followups = false
     local pending_followups = false
     local closed_stdin = false
     local active_handle = nil
+
+    local function json_present(v)
+        return v ~= nil and v ~= json.null
+    end
+
+    local function flush_after_init(h)
+        if not h or not pending_account_read or sent_account_read then return end
+        sent_account_read = true
+        pending_account_read = false
+        h:write_stdin(
+            json.encode({ jsonrpc = "2.0", method = "initialized" }) .. "\n"
+            .. json.encode({ jsonrpc = "2.0", id = 2, method = "account/read", params = {} }) .. "\n"
+        )
+    end
 
     local function flush_followups(h)
         if not h or not pending_followups or sent_followups then return end
@@ -1245,8 +1263,8 @@ local function probe_codex_in_slot(app, slot)
 
     local function maybe_close(h)
         if not h or closed_stdin then return end
-        if account_res ~= nil and ((not sent_followups and not pending_followups)
-                or (models_res ~= nil and quota_res ~= nil)) then
+        if init_failed or (account_res ~= nil and ((not sent_followups and not pending_followups)
+                or (models_res ~= nil and quota_res ~= nil))) then
             closed_stdin = true
             h:close_stdin()
         end
@@ -1256,8 +1274,22 @@ local function probe_codex_in_slot(app, slot)
         local ok_d, msg = pcall(json.decode, line)
         if not ok_d or type(msg) ~= "table" then return end
         local id = msg.id
-        if id == 2 then
-            account_res = msg.result or {}
+        if id == 1 and not init_done then
+            init_done = true
+            if json_present(msg.error) then
+                init_failed = true
+                maybe_close(active_handle)
+                return
+            end
+            pending_account_read = true
+            flush_after_init(active_handle)
+        elseif id == 2 then
+            if json_present(msg.error) then
+                init_failed = true
+                maybe_close(active_handle)
+                return
+            end
+            account_res = type(msg.result) == "table" and msg.result or {}
             local acct = type(account_res) == "table" and account_res.account or nil
             if type(acct) == "table" and next(acct) ~= nil then
                 pending_followups = true
@@ -1266,10 +1298,10 @@ local function probe_codex_in_slot(app, slot)
                 maybe_close(active_handle)
             end
         elseif id == 3 then
-            models_res = msg.result or {}
+            models_res = type(msg.result) == "table" and msg.result or {}
             maybe_close(active_handle)
         elseif id == 4 then
-            quota_res = msg.result or {}
+            quota_res = type(msg.result) == "table" and msg.result or {}
             maybe_close(active_handle)
         end
     end
@@ -1279,14 +1311,6 @@ local function probe_codex_in_slot(app, slot)
         id = 1,
         method = "initialize",
         params = { clientInfo = { name = "skynet-agent", version = "1.0.0" } },
-    }) .. "\n" .. json.encode({
-        jsonrpc = "2.0",
-        method = "notifications/initialized",
-    }) .. "\n" .. json.encode({
-        jsonrpc = "2.0",
-        id = 2,
-        method = "account/read",
-        params = {},
     }) .. "\n"
 
     local res = run_auth_command(app, "codex", slot, {
@@ -1303,6 +1327,7 @@ local function probe_codex_in_slot(app, slot)
         timeout_ms = PROBE_TIMEOUT_MS,
         on_started = function(h)
             active_handle = h
+            flush_after_init(h)
             flush_followups(h)
             maybe_close(h)
         end,

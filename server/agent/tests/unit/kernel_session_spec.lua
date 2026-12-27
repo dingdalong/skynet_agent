@@ -467,7 +467,7 @@ describe("任务 1.5：外部内核会话适配、并发外部工具四边界回
         assert.are.equal("completed", assistant_msg.tool_calls[2].status)
         assert.are.equal("out-B", assistant_msg.tool_calls[2].output)
 
-        -- 5. 外部会话不支持 rewind，但支持 fork（且分叉后不继承父 external_session_id）
+        -- 5. 外部会话同时禁止 rewind 与 fork（避免丢失外部线程上下文或重启接回父线程）
         local rw_res = reloaded:rewind_and_resend({ anchor_message_id = assistant_msg.id, mode = "regenerate" })
         assert.are.equal(error_code.invalid_param, rw_res.ret)
 
@@ -476,11 +476,13 @@ describe("任务 1.5：外部内核会话适配、并发外部工具四边界回
             anchor_message_id = assistant_msg.id,
             mode = "after",
         })
-        assert.are.equal(error_code.succ, fork_res.ret)
-        local forked = restarted.sessions[fork_res.chat_session.session.id]
-        assert.are.equal("agy", forked.kernel_type)
-        assert.is_nil(forked.external_session_id)
-        assert.is_false(forked.read_only)
+        assert.are.equal(error_code.invalid_param, fork_res.ret)
+        assert.are.equal(1, #restarted.session_order)
+
+        -- 仍验证底层分叉边界扫描器能正确识别已完成并发外部工具的截止点
+        local cutoff_ok, cutoff_err = h.Store.locate_fork_cutoff("u-ext-1", sid, assistant_msg.id, "after")
+        assert.is_nil(cutoff_err)
+        assert.is_number(cutoff_ok)
     end)
 
     it("四边界结算：取消/失败 finish 无终态 response、部分完成后崩溃与紧接新 ask 均保留已完成卡片且会话永不变只读", function()
@@ -526,7 +528,9 @@ describe("任务 1.5：外部内核会话适配、并发外部工具四边界回
         assert.are.equal("step1-ok", s2.messages[2].tool_calls[1].output)
         assert.are.equal("interrupted", s2.messages[2].tool_calls[2].status)
 
-        -- 分叉扫描：第 1 轮有未结算工具，禁止从第 1 轮之后分叉
+        -- 分叉扫描器直接校验：第 1 轮有未结算工具，locate_fork_cutoff 拒绝从第 1 轮之后分叉；App 层对外部会话同样拒绝
+        local cutoff_bad = h.Store.locate_fork_cutoff("u-ext-bound", sid, s2.messages[2].id, "after")
+        assert.is_nil(cutoff_bad)
         local fork_bad = app2:fork_session({
             session_id = sid,
             anchor_message_id = s2.messages[2].id,

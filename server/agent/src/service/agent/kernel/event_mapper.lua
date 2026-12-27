@@ -4,6 +4,10 @@ local EventMapper = {}
 
 local MAX_TOOL_OUTPUT_BYTES = 32768
 
+local function json_present(val)
+    return val ~= nil and val ~= json.null
+end
+
 ---@param text any
 ---@param max_bytes integer?
 ---@return string
@@ -375,10 +379,11 @@ function EventMapper.agy_acp_tool(update, prev)
         or (prev and prev.name)
         or "tool"
     local arguments = prev and prev.arguments or "{}"
-    if update.rawInput ~= nil then
+    if json_present(update.rawInput) then
         arguments = EventMapper.encode_arguments(update.rawInput)
     end
-    local raw_status = tostring(update.status or (prev and prev.status) or "running")
+    local raw_status = type(update.status) == "string" and update.status
+        or (prev and prev.status) or "running"
     local status = "running"
     local is_terminal = false
     if raw_status == "completed" or raw_status == "done" then
@@ -393,7 +398,7 @@ function EventMapper.agy_acp_tool(update, prev)
     end
 
     local output = prev and prev.output or ""
-    if update.rawOutput ~= nil then
+    if json_present(update.rawOutput) then
         if type(update.rawOutput) == "string" then
             output = EventMapper.truncate_output(update.rawOutput)
         elseif type(update.rawOutput) == "table" then
@@ -460,7 +465,9 @@ function EventMapper.validate_agy_stream_result(event, output_schema)
     end
     local status = type(event.status) == "string" and event.status:upper() or ""
     if status ~= "" and status ~= "SUCCESS" and status ~= "COMPLETED" then
-        local classified = EventMapper.classify_agy_error(event.error or event.message or status)
+        local err_payload = json_present(event.error) and event.error
+            or (json_present(event.message) and event.message or status)
+        local classified = EventMapper.classify_agy_error(err_payload)
         return {
             ok = false,
             error_kind = classified.kind,
