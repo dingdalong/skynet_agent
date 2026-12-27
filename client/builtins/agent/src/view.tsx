@@ -49,6 +49,8 @@ import {
 import { InfoPopover } from "@skynet/ui";
 import { app } from "@skynet/app-sdk";
 import {
+    activeKernelCapabilities,
+    activeKernelType,
     activeProjectId,
     canRetryUserMessage,
     cancellingTaskIds,
@@ -59,6 +61,7 @@ import {
     isRewindingSession,
     isRollingBackWorkspace,
     isSending,
+    kernelShortLabel,
     latestAssistant,
     pendingQuestion,
     resolveMaxMessageBytes,
@@ -70,7 +73,7 @@ import type {
     ChatMessage,
 } from "@skynet/agent-client/types";
 import { Composer, type ComposerHandle, type Send } from "./Composer";
-import { AgentSettings } from "./AgentSettings";
+import { AgentSettings, type SettingsTab } from "./AgentSettings";
 import { focusAfterModalClose } from "./AgentSurface";
 import { Connection } from "./Connection";
 import { FilePreviewDialog } from "./FilePreviewDialog";
@@ -138,6 +141,9 @@ function Agent() {
     const lastRollbackSeqRef = useRef(0);
     const [connectionOpen, setConnectionOpen] = useState(false);
     const [settingsOpen, setSettingsOpen] = useState(false);
+    const [settingsInitialTab, setSettingsInitialTab] = useState<
+        SettingsTab | undefined
+    >(undefined);
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
     const [drawerOpen, setDrawerOpen] = useState(false);
     const [filesDrawerOpen, setFilesDrawerOpen] = useState(false);
@@ -501,10 +507,17 @@ function Agent() {
     };
     const openSettings = useCallback(() => {
         captureChatScroll();
+        setSettingsInitialTab(undefined);
+        setSettingsOpen(true);
+    }, [captureChatScroll]);
+    const openCliAuthSettings = useCallback(() => {
+        captureChatScroll();
+        setSettingsInitialTab("cli_auth");
         setSettingsOpen(true);
     }, [captureChatScroll]);
     const closeSettings = useCallback(() => {
         setSettingsOpen(false);
+        setSettingsInitialTab(undefined);
         requestAnimationFrame(() => composerHandle.current?.focus());
     }, []);
     const closeProjectFiles = useCallback(() => {
@@ -675,6 +688,8 @@ function Agent() {
         online && !loading ? waitingSummary(session) : "";
     const answeringQuestion = isAnsweringQuestion(state, state.selectedId);
     const cancellingRun = isCancellingRun(state, state.selectedId);
+    const currentKernelType = activeKernelType(state, session);
+    const currentKernelCapabilities = activeKernelCapabilities(state, session);
     const currentProjectId = activeProjectId(state, session);
     const currentProject = currentProjectId
         ? state.projects?.find(
@@ -774,6 +789,7 @@ function Agent() {
             wide={wide}
             shortViewport={shortViewport}
             onOpenProjectFiles={toggleProjectFiles}
+            onOpenCliAuth={openCliAuthSettings}
             handleRef={composerHandle}
         />
     );
@@ -877,6 +893,15 @@ function Agent() {
                                                                 }
                                                             </Text>
                                                         </HStack>
+                                                        {currentKernelType !==
+                                                            "native" && (
+                                                            <Badge
+                                                                variant="info"
+                                                                label={kernelShortLabel(
+                                                                    currentKernelType,
+                                                                )}
+                                                            />
+                                                        )}
                                                         {online &&
                                                             (currentQuestion ||
                                                                 session?.session
@@ -1410,16 +1435,19 @@ function Agent() {
                                                         : undefined;
                                                 const canEditThis =
                                                     canOperateMessages &&
+                                                    currentKernelCapabilities.supports_rewind &&
                                                     message.role === 1 &&
                                                     message.status === 2;
                                                 const canRegenerateThis =
                                                     canOperateMessages &&
+                                                    currentKernelCapabilities.supports_rewind &&
                                                     message.role === 2 &&
                                                     message.status !== 1;
                                                 const hasFollowingMessages =
                                                     index < messages.length - 1;
                                                 const canForkThis =
                                                     canOperateMessages &&
+                                                    currentKernelCapabilities.supports_fork &&
                                                     message.role === 2 &&
                                                     (message.status === 2 ||
                                                         message.status === 3 ||
@@ -1544,6 +1572,7 @@ function Agent() {
                                 state={state}
                                 send={send}
                                 wide={wide}
+                                initialTab={settingsInitialTab}
                                 close={closeSettings}
                             />
                         </VStack>

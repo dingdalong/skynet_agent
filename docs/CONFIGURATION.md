@@ -101,7 +101,7 @@ WebSocket 传输上限以 [common/proto/wire.json](../common/proto/wire.json) �
 应用协议入口、资源能力、运行参数与沙盒模板统一由镜像内必填只读文件 `/opt/skynet/deploy.json` 按严格白名单声明：
 - **主容器与卷**：必填 `main.schema`（由 App Center 统一注入 `APP_SCHEMA`）、单主容器内存上限、是否出网（`egress`）、最多一个私有 PVC 挂载路径（正式槽 `vol-<app-hash>` / 测试槽 `vol-test-<app-hash>`）；
 - **运行参数（`settings`）**：纯字符串参数，支持 `title`、`default`、`secret`、`required`（审批时填齐缺失必填项，`secret` 永不回显明文；参数白名单拦截平台保留键与 `LD_` 前缀）；
-- **沙盒模板（`sandboxes`，仅限 `platform_apps` 声明）**：同生共死沙盒模板，含 `@sha256` 锁定镜像、非 root `65532:65532`、出网端口 `egressPorts`、逻辑内部目标 `internalTargets`（如 `["platform_web"]`，由 App Center 按自身配置单源解析并同时下发给沙盒 `NetworkPolicy` 与 `Sandbox Manager` 环境变量）与通道命令。
+- **沙盒模板（`sandboxes`，仅限 `platform_apps` 声明）**：同生共死沙盒模板，含 `@sha256` 锁定镜像、非 root `65532:65532`、同 PVC 多挂载声明 `mountAppVolumes`（如 `/workspace`、`/cli-state`、`/proj-state`，支持按挂载分别指定只读 `readOnly`）、出网端口 `egressPorts`、逻辑内部目标 `internalTargets`（如 `["platform_web"]`，由 App Center 按自身配置单源解析并同时下发给沙盒 `NetworkPolicy` 与 `Sandbox Manager` 环境变量）与通道命令。
 
 App Center 通过 `crane` 锁定主镜像与全部沙盒镜像的不可变 `@sha256` 摘要，在 `<project>-apps` Namespace（启用 `pod-security.kubernetes.io/enforce: baseline` 与默认拒绝兜底 `apps-default-deny`）编译 ClusterIP Service（`publishNotReadyAddresses: true`）、`Recreate` Deployment、单 PVC、不可变内容哈希 `Secret`（`app-<app-hash>-env-<sha256_10>`，`immutable: true`，统一注入 `APP_ID`、`APP_SCHEMA`、运行参数、按键排序的 `APP_DATABASE_CONFIG` 与 `APP_REGISTRATION_KEY`，测试槽额外注入 `APP_SLOT=test`）及全出网 `NetworkPolicy`（应用仅允许访问 Gateway 集群端口 `18082`，无法触达明文 HTTP/WS 端口；主 Pod 在 `egress: false` 时仍放行 DNS 与平台核心端口，声明 `internalTargets` 的沙盒额外放行对应内部目标如 `web-client`，开启 `egress` / `egressPorts` 时统一按 `isBlockedIp` 封禁内网与云元数据 `169.254.0.0/16`）。非平台独立业务应用（正式槽与测试槽）的主容器额外强制开启只读根文件系统（`readOnlyRootFilesystem: true`，阻断运行期篡改 `src/*.lua` 触发热修绕过代码审查）、挂载按需占用的 `/tmp` `emptyDir`（初始限额 `2Gi`）并设置 CPU 配额（`requests: 50m`、`limits: 1`）；平台内置应用（`platform_apps`）保持原样不受此限制。
 
@@ -132,6 +132,7 @@ Agent 模型、重试、异步任务调度与统一监控的配置项默认值�
 - **云端存储与会话基础（`agent.*`）**：`storage_limit_mib` 为全站账号默认云端项目存储上限（由 `AGENT_STORAGE_LIMIT_MIB` 覆盖，管理员调整值存于 Agent 专属库 `app_settings`）；`max_message_length` 为单条输入 UTF-8 字节上限（随快照下发客户端）；`session_title_length` 控制首句兜底标题长度；`project_instructions_max_bytes` 为根目录项目规则字节上限（`0` 关闭自动加载）。
 - **模型请求与分级重试（`agent.llm.*`）**：覆盖请求总超时（`request_timeout_ticks`）、SSE 200 空闲看门狗（`stream_idle_timeout_ms`，`0` 关闭）、退避延迟与 `Retry-After` 上限（`retry_base_delay_ms` / `retry_max_delay_ms` / `retry_after_max_ms` / `retry_max_elapsed_ms`）、「可能已花钱」阈值与重试上限（`paid_failure_threshold_ms` / `paid_max_retries`）、默认上下文窗口（`default_context_window`）以及全局并发默认上限（`max_concurrent_requests`，管理员覆盖值存于 `app_settings`）。
 - **异步协作任务与两层监控（`agent.tasks.*`）**：控制单轮并发任务与后台命令数上限（`max_active_tasks` / `max_background_commands`）、只读子智能体步数上限（`subagent_max_steps`，`0` 不限步数）以及四类任务（`main` / `subagent` / `command` / `tool`）监控开关与静默/周期巡检秒数（`monitor_*`）。
+- **外部 CLI 引擎（`agent.cli.*`）**：配置外部内核单轮与授权超时（`turn_timeout_ms` / `auth_timeout_ms`），以及 `agy_max_concurrent`、`codex_oauth_max_concurrent`（默认 `1`，按 OpenAI 官方防并发刷新冲突约束保护 ChatGPT OAuth 凭据）与 `codex_apikey_max_concurrent` 并发上限。
 
 #### 模型服务
 
@@ -154,7 +155,7 @@ Agent 管理员在「Agent 设置 → 模型服务」按供应商分类管理模
 所有 `_ticks` 字段单位为厘秒，工具执行的 `timeout_ms` 单位为毫秒。工具调用次数不设上限。
 权限检查按风险分级自动执行，不转交人工审批；具体免检范围、独立权限模型与安检单边界见[独立权限判断](architecture/PROMPTS.md#独立权限判断)。
 
-所有工具统一由平台 `Sandbox Manager` 调度在同生共死项目沙盒组（`runner` + `browser`）内执行：根文件系统只读，仅 `/workspace` 与 `/tmp` 可写，工作区基础镜像在 `server/env/Dockerfile` 预装 `git`/`ripgrep`/`ffmpeg`，出站 TCP 端口由 `deploy.json` 声明并由平台注入 `SKYNET_SANDBOX_TCP_PORTS` 统一约束（宿主机 Linux 内核需 ≥ 6.12 支持 Landlock ABI 6）。Agent 主容器在 `server/env/Dockerfile` 预装 `git` 并通过 Landlock `git-sandbox` 在 `<workspace_root>/<hex(user_id)>/checkpoints/<storage_key>.git` 执行影子快照与回滚，严禁工作区沙盒触碰影子库。
+所有工具与外部 CLI 引擎统一由平台 `Sandbox Manager` 调度在同生共死项目沙盒组（`workspace` 含 `runner` + `browser`，以及 `agy-rw`/`agy-ro`/`codex-rw`/`codex-ro`/`cli-auth` 外部引擎模板）内执行：根文件系统只读，按模板 `mountAppVolumes` 分别控制 `/workspace`（读写或只读 `EROFS`）、用户级 `/cli-state` 与独立于源码目录的 Codex 项目级 `/proj-state`（`<workspace_root>/<hex(user_id)>/project-cli-state/<storage_key>/codex`）及 `/tmp`，工作区基础镜像在 `server/env/Dockerfile` 预装 `git`/`ripgrep`/`ffmpeg` 与锁定版本未修改官方 `agy`/`codex` CLI，出站 TCP 端口由 `deploy.json` 声明并由平台注入 `SKYNET_SANDBOX_TCP_PORTS` 统一约束（宿主机 Linux 内核需 ≥ 6.12 支持 Landlock ABI 6）。Agent 主容器在 `server/env/Dockerfile` 预装 `git` 并通过 Landlock `git-sandbox` 在 `<workspace_root>/<hex(user_id)>/checkpoints/<storage_key>.git` 执行影子快照与回滚，严禁工作区沙盒触碰影子库。
 项目文件独立保留在磁盘卷，不随清空聊天历史或服务端重启自动删除。
 
 执行、取消和重试机制见[工具执行与权限](architecture/AGENT_GATEWAY.md#工具执行与权限)。

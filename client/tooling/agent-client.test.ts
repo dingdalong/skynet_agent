@@ -22,6 +22,11 @@ import type {
 import {
     DEFAULT_MAX_MESSAGE_BYTES,
     activeCloudProjects,
+    activeKernelCapabilities,
+    activeKernelModels,
+    activeKernelType,
+    activeModelId,
+    activeProjectId,
     activeTasks,
     clampUtf8Bytes,
     draftProject,
@@ -4400,5 +4405,651 @@ describe("Agent actor", () => {
         expect(client.state.lastRollbackError?.message).toContain(
             "当前项目有任务正在执行",
         );
+    });
+});
+
+describe("Multi-kernel sessions and CLI auth state machine", () => {
+    function externalKernelsSnapshot(
+        overrides: Partial<{
+            models: Array<{ id: string; name: string }>;
+            codexAuthorized: boolean;
+            codexStatus: string;
+            agyAuthorized: boolean;
+        }> = {},
+    ) {
+        return {
+            username: "alice",
+            user_id: "u1",
+            projects: [{ id: "project/demo", cloud_project: "演示" }],
+            chat_sessions: [],
+            models: overrides.models ?? [],
+            default_model_id: overrides.models?.[0]?.id ?? "",
+            kernels: [
+                {
+                    type: "native",
+                    display_name: "内置引擎",
+                    authorized: (overrides.models?.length ?? 0) > 0,
+                    auth_mode:
+                        (overrides.models?.length ?? 0) > 0 ? "provider" : "",
+                    account_label: "",
+                    status:
+                        (overrides.models?.length ?? 0) > 0
+                            ? "authorized"
+                            : "unauthorized",
+                    message: "",
+                    capabilities: {
+                        supports_steer: true,
+                        supports_fork: true,
+                        supports_rewind: true,
+                        supports_ask_user: true,
+                        supports_structured_output: true,
+                        supports_image_input: true,
+                        supports_model_switch: true,
+                    },
+                    models: overrides.models ?? [],
+                    default_model_id: overrides.models?.[0]?.id ?? "",
+                    busy: false,
+                    quota_summary: "",
+                },
+                {
+                    type: "agy",
+                    display_name: "Antigravity (Neon)",
+                    authorized: overrides.agyAuthorized ?? false,
+                    auth_mode: overrides.agyAuthorized ? "oauth" : "",
+                    account_label: overrides.agyAuthorized
+                        ? "alice@google.com"
+                        : "",
+                    status: overrides.agyAuthorized
+                        ? "authorized"
+                        : "unauthorized",
+                    message: "",
+                    capabilities: {
+                        supports_steer: false,
+                        supports_fork: true,
+                        supports_rewind: false,
+                        supports_ask_user: false,
+                        supports_structured_output: true,
+                        supports_image_input: true,
+                        supports_model_switch: true,
+                    },
+                    models: overrides.agyAuthorized
+                        ? [
+                              {
+                                  id: "gemini-2.5-pro",
+                                  name: "Gemini 2.5 Pro",
+                                  image_input: true,
+                                  reasoning_efforts: ["low", "medium", "high"],
+                                  provider_id: "agy",
+                                  provider_name: "Antigravity (Neon)",
+                                  model_id: "gemini-2.5-pro",
+                              },
+                          ]
+                        : [],
+                    default_model_id: overrides.agyAuthorized
+                        ? "gemini-2.5-pro"
+                        : "",
+                    busy: false,
+                    quota_summary: "",
+                },
+                {
+                    type: "codex",
+                    display_name: "Codex (GPT)",
+                    authorized: overrides.codexAuthorized ?? true,
+                    auth_mode: "oauth",
+                    account_label: "alice@openai.com",
+                    status: overrides.codexStatus ?? "authorized",
+                    message:
+                        overrides.codexStatus === "locked_unconfirmed"
+                            ? "旧沙盒状态未确认"
+                            : "",
+                    capabilities: {
+                        supports_steer: true,
+                        supports_fork: true,
+                        supports_rewind: false,
+                        supports_ask_user: false,
+                        supports_structured_output: true,
+                        supports_image_input: true,
+                        supports_model_switch: true,
+                    },
+                    models: [
+                        {
+                            id: "gpt-5.4",
+                            name: "GPT-5.4",
+                            image_input: true,
+                            reasoning_efforts: [
+                                "low",
+                                "medium",
+                                "high",
+                                "xhigh",
+                            ],
+                            provider_id: "codex",
+                            provider_name: "Codex (GPT)",
+                            model_id: "gpt-5.4",
+                        },
+                        {
+                            id: "gpt-5.3-codex",
+                            name: "GPT-5.3 Codex",
+                            image_input: true,
+                            reasoning_efforts: ["low", "medium", "high"],
+                            provider_id: "codex",
+                            provider_name: "Codex (GPT)",
+                            model_id: "gpt-5.3-codex",
+                        },
+                    ],
+                    default_model_id: "gpt-5.4",
+                    busy: false,
+                    quota_summary: "5h 90%",
+                },
+            ],
+        };
+    }
+
+    it("selects external kernels and sends chat without admin native models, and enforces rewind vs fork capabilities", () => {
+        const client = new Client();
+        client.connect();
+        // 管理员未配置 native 模型，但用户已授权 codex
+        client.resource(
+            "AgentSnapshotRes",
+            { ret: 1, snapshot: externalKernelsSnapshot({ models: [] }) },
+            client.pending("AgentSnapshotReq")!,
+        );
+        expect(client.state.kernels).toHaveLength(3);
+        expect(activeKernelType(client.state)).toBe("native");
+
+        client.command("project.select", { id: "演示" });
+        // 切换到 codex 外部内核并选择模型 + 思考深度
+        client.command("kernel.select", { kernel_type: "codex" });
+        expect(activeKernelType(client.state)).toBe("codex");
+        expect(activeKernelModels(client.state).map((m) => m.id)).toEqual([
+            "gpt-5.4",
+            "gpt-5.3-codex",
+        ]);
+        expect(activeModelId(client.state)).toBe("gpt-5.4");
+
+        client.command("model.select", {
+            id: "gpt-5.3-codex",
+            reasoningEffort: "high",
+        });
+        // 外部草稿选模型在本地生效，不发 AgentPreferenceSetReq
+        expect(client.pending("AgentPreferenceSetReq")).toBeUndefined();
+        expect(activeModelId(client.state)).toBe("gpt-5.3-codex");
+
+        // 无 native 模型时依然可以正常发送外部内核对话，且携带 kernel_type
+        const sent = client.command("chat.send", {
+            target: "",
+            text: "帮我检查代码",
+        });
+        expect(client.state.error).toBe("");
+        const chatEffect = sent.effects?.find(
+            (e) => e.kind === "gateway.request",
+        );
+        expect(chatEffect).toBeTruthy();
+        expect((chatEffect!.input as { data: string }).data).toBe(
+            encodeBody(
+                "AgentChatReq",
+                {
+                    session_id: "",
+                    text: "帮我检查代码",
+                    model_id: "gpt-5.3-codex",
+                    reasoning_effort: "high",
+                    cloud_project: "演示",
+                    project_id: "project/demo",
+                    kernel_type: "codex",
+                },
+                "agent",
+            ),
+        );
+
+        // 服务端返回新建的 codex 会话（带不可变 project_id 与 kernel_capabilities）
+        const codexSession: ChatSession = {
+            cloud_project: "演示",
+            project_id: "project/demo",
+            kernel_type: "codex",
+            kernel_capabilities: {
+                supports_steer: true,
+                supports_fork: true,
+                supports_rewind: false,
+                supports_ask_user: false,
+                supports_structured_output: true,
+                supports_image_input: true,
+                supports_model_switch: true,
+            },
+            model_id: "gpt-5.3-codex",
+            permission_model_id: "",
+            session: {
+                id: "s-codex",
+                title: "Codex 会话",
+                revision: 2,
+                updated_at: 2000,
+                run_id: "",
+                cancelling: false,
+                messages: [
+                    {
+                        id: "u1",
+                        role: 1,
+                        content: "帮我检查代码",
+                        created_at: 1000,
+                        status: 2,
+                        run_id: "r1",
+                        error: null,
+                        ret: 1,
+                        tool_calls: [],
+                        reasoning: [],
+                        replies: [],
+                    },
+                    {
+                        id: "a1",
+                        role: 2,
+                        content: "检查完成",
+                        created_at: 2000,
+                        status: 2,
+                        run_id: "r1",
+                        error: null,
+                        ret: 1,
+                        tool_calls: [],
+                        reasoning: [],
+                        replies: [{ position: 1, text: "检查完成" }],
+                    },
+                ],
+            },
+        };
+        client.resource(
+            "AgentChatRes",
+            { ret: 1, chat_session: codexSession },
+            client.pending("AgentChatReq")!,
+        );
+        client.history(codexSession);
+        expect(
+            activeProjectId(client.state, client.state.sessions["s-codex"]),
+        ).toBe("project/demo");
+        expect(
+            activeKernelCapabilities(
+                client.state,
+                client.state.sessions["s-codex"],
+            ).supports_rewind,
+        ).toBe(false);
+
+        // 外部内核会话禁止编辑重发与重新生成，但允许从此分叉
+        client.command("message.edit_resend", {
+            session_id: "s-codex",
+            message_id: "u1",
+            text: "修改后重试",
+        });
+        expect(client.state.error).toContain("不支持回溯重发");
+        expect(client.pending("AgentSessionRewindReq")).toBeUndefined();
+
+        client.command("message.regenerate", {
+            session_id: "s-codex",
+            message_id: "a1",
+        });
+        expect(client.state.error).toContain("不支持重新生成");
+        expect(client.pending("AgentSessionRewindReq")).toBeUndefined();
+
+        client.command("session.fork", {
+            session_id: "s-codex",
+            anchor_message_id: "a1",
+            mode: "after",
+        });
+        expect(client.state.error).toBe("");
+        expect(client.pending("AgentSessionForkReq")).toBeTruthy();
+    });
+
+    it("manages CLI auth OAuth flow, API key non-persistence, busy rejection, and deterministic lock recovery", () => {
+        const client = new Client();
+        client.connect();
+        client.resource(
+            "AgentSnapshotRes",
+            {
+                ret: 1,
+                snapshot: externalKernelsSnapshot({
+                    codexAuthorized: false,
+                    codexStatus: "locked_unconfirmed",
+                    agyAuthorized: false,
+                }),
+            },
+            client.pending("AgentSnapshotReq")!,
+        );
+
+        // 1. 被锁定的 Codex 禁止发起新会话
+        client.command("project.select", { id: "演示" });
+        client.command("kernel.select", { kernel_type: "codex" });
+        client.command("chat.send", { target: "", text: "hello" });
+        expect(client.state.error).toContain("旧沙盒状态未确认");
+        expect(client.pending("AgentChatReq")).toBeUndefined();
+
+        // 2. 加载授权状态
+        client.command("cli_auth.load");
+        const statusReqId = client.pending("AgentCliAuthStatusReq")!;
+        expect(statusReqId).toBeTruthy();
+        client.resource(
+            "AgentCliAuthStatusRes",
+            {
+                ret: 1,
+                kernels: [
+                    {
+                        kernel_type: "agy",
+                        authorized: false,
+                        auth_mode: "",
+                        account_label: "",
+                        status: "unauthorized",
+                        message: "",
+                        updated_at: 0,
+                        models: [],
+                        default_model_id: "",
+                        busy: false,
+                        quota_summary: "",
+                    },
+                    {
+                        kernel_type: "codex",
+                        authorized: true,
+                        auth_mode: "oauth",
+                        account_label: "alice@openai.com",
+                        status: "locked_unconfirmed",
+                        message: "旧沙盒未确认销毁",
+                        updated_at: 1700000000000,
+                        models: [
+                            {
+                                id: "gpt-5.4",
+                                name: "GPT-5.4",
+                                reasoning_efforts: ["low", "medium", "high"],
+                                image_input: true,
+                                context_window: 200000,
+                            },
+                        ],
+                        default_model_id: "gpt-5.4",
+                        busy: false,
+                        active_exec: {
+                            exec_id: "exec-1",
+                            state: "unconfirmed",
+                            template_name: "codex-rw",
+                            lease_key: "wf-task-1",
+                            pod_name: "sbx-codex-01",
+                            pod_uid: "uid-1",
+                            started_at: 1700000000000,
+                        },
+                        quota_summary: "",
+                    },
+                ],
+            },
+            statusReqId,
+        );
+        expect(client.state.cliAuth?.status).toBe("ready");
+        expect(client.state.cliAuth?.kernels.codex.active_exec?.pod_name).toBe(
+            "sbx-codex-01",
+        );
+
+        // 3. Agy OAuth 向导：start -> submitCode -> AgentCliAuthUpdatedNtf(completed)
+        client.command("cli_auth.start", {
+            kernel_type: "agy",
+            auth_mode: "oauth",
+        });
+        const agyStartId = client.pending("AgentCliAuthStartReq")!;
+        client.resource(
+            "AgentCliAuthStartRes",
+            {
+                ret: 1,
+                flow_id: "flow-agy-1",
+                verification_url: "https://accounts.google.com/o/oauth2/auth",
+                user_code: "",
+                needs_callback_code: true,
+                status: {
+                    kernel_type: "agy",
+                    authorized: false,
+                    auth_mode: "oauth",
+                    account_label: "",
+                    status: "pending_login",
+                    message: "",
+                    updated_at: 0,
+                    models: [],
+                    default_model_id: "",
+                    busy: false,
+                    quota_summary: "",
+                },
+            },
+            agyStartId,
+        );
+        expect(client.state.cliAuth?.flows.agy?.flow_id).toBe("flow-agy-1");
+        expect(client.state.cliAuth?.flows.agy?.needs_callback_code).toBe(true);
+
+        client.command("cli_auth.submitCode", {
+            kernel_type: "agy",
+            flow_id: "flow-agy-1",
+            code: "4/FAKE_CALLBACK_CODE",
+        });
+        const submitId = client.pending("AgentCliAuthSubmitCodeReq")!;
+        // 严禁把回调码存入 pending.text 或状态快照
+        expect(client.state.connection.pending[submitId].text).toBe("");
+        expect(JSON.stringify(client.state)).not.toContain(
+            "FAKE_CALLBACK_CODE",
+        );
+        client.resource(
+            "AgentCliAuthSubmitCodeRes",
+            {
+                ret: 1,
+                status: {
+                    kernel_type: "agy",
+                    authorized: false,
+                    auth_mode: "oauth",
+                    account_label: "",
+                    status: "pending_login",
+                    message: "",
+                    updated_at: 0,
+                    models: [],
+                    default_model_id: "",
+                    busy: false,
+                    quota_summary: "",
+                },
+            },
+            submitId,
+        );
+
+        // 推送授权完成，同步刷新 state.kernels.agy
+        client.resource("AgentCliAuthUpdatedNtf", {
+            flow_id: "flow-agy-1",
+            flow_state: "completed",
+            message: "Google 授权成功",
+            status: {
+                kernel_type: "agy",
+                authorized: true,
+                auth_mode: "oauth",
+                account_label: "alice@google.com",
+                status: "authorized",
+                message: "",
+                updated_at: 1700000100000,
+                models: [
+                    {
+                        id: "gemini-2.5-pro",
+                        name: "Gemini 2.5 Pro",
+                        reasoning_efforts: ["low", "medium", "high"],
+                        image_input: true,
+                        context_window: 1000000,
+                    },
+                ],
+                default_model_id: "gemini-2.5-pro",
+                busy: false,
+                quota_summary: "Pro",
+            },
+        });
+        expect(client.state.cliAuth?.flows.agy).toBeUndefined();
+        expect(
+            client.state.kernels?.find((k) => k.type === "agy")?.authorized,
+        ).toBe(true);
+
+        // 4. Codex 确定性恢复锁：先 unconfirmed（保持锁定），再 confirmed_destroyed（解锁）
+        client.command("cli_auth.recoverLock", { kernel_type: "codex" });
+        const recover1 = client.pending("AgentCliAuthRecoverLockReq")!;
+        client.resource(
+            "AgentCliAuthRecoverLockRes",
+            {
+                ret: 2,
+                error: {
+                    message: "旧沙盒仍未确认销毁，已保持锁定",
+                    retryable: true,
+                },
+                state: "unconfirmed",
+                status: {
+                    kernel_type: "codex",
+                    authorized: true,
+                    auth_mode: "oauth",
+                    account_label: "alice@openai.com",
+                    status: "locked_unconfirmed",
+                    message: "旧沙盒仍未确认销毁",
+                    updated_at: 1700000000000,
+                    models: [],
+                    default_model_id: "gpt-5.4",
+                    busy: false,
+                    active_exec: {
+                        exec_id: "exec-1",
+                        state: "unconfirmed",
+                        template_name: "codex-rw",
+                        lease_key: "wf-task-1",
+                        pod_name: "sbx-codex-01",
+                        pod_uid: "uid-1",
+                        started_at: 1700000000000,
+                    },
+                    quota_summary: "",
+                },
+            },
+            recover1,
+        );
+        expect(client.state.cliAuth?.kernelErrors.codex).toContain(
+            "未确认销毁",
+        );
+        expect(client.state.cliAuth?.kernels.codex.status).toBe(
+            "locked_unconfirmed",
+        );
+
+        client.command("cli_auth.recoverLock", { kernel_type: "codex" });
+        const recover2 = client.pending("AgentCliAuthRecoverLockReq")!;
+        client.resource(
+            "AgentCliAuthRecoverLockRes",
+            {
+                ret: 1,
+                state: "confirmed_destroyed",
+                status: {
+                    kernel_type: "codex",
+                    authorized: true,
+                    auth_mode: "oauth",
+                    account_label: "alice@openai.com",
+                    status: "authorized",
+                    message: "",
+                    updated_at: 1700000200000,
+                    models: [
+                        {
+                            id: "gpt-5.4",
+                            name: "GPT-5.4",
+                            reasoning_efforts: ["low", "medium", "high"],
+                            image_input: true,
+                            context_window: 200000,
+                        },
+                    ],
+                    default_model_id: "gpt-5.4",
+                    busy: false,
+                    quota_summary: "",
+                },
+            },
+            recover2,
+        );
+        expect(client.state.cliAuth?.kernelErrors.codex).toBeUndefined();
+        expect(client.state.cliAuth?.kernels.codex.status).toBe("authorized");
+        expect(
+            client.state.kernels?.find((k) => k.type === "codex")?.status,
+        ).toBe("authorized");
+
+        // 5. 提交 API Key 严禁将密钥留在状态快照中
+        client.command("cli_auth.start", {
+            kernel_type: "codex",
+            auth_mode: "api_key",
+            api_key: "sk-FAKE_SECRET_KEY_12345",
+        });
+        expect(JSON.stringify(client.state)).not.toContain(
+            "FAKE_SECRET_KEY_12345",
+        );
+        const keyStartId = client.pending("AgentCliAuthStartReq")!;
+        client.resource(
+            "AgentCliAuthStartRes",
+            {
+                ret: 1,
+                flow_id: "",
+                status: {
+                    kernel_type: "codex",
+                    authorized: true,
+                    auth_mode: "api_key",
+                    account_label: "OpenAI API Key",
+                    status: "authorized",
+                    message: "",
+                    updated_at: 1700000300000,
+                    models: [],
+                    default_model_id: "gpt-5.4",
+                    busy: false,
+                    quota_summary: "",
+                },
+            },
+            keyStartId,
+        );
+        expect(client.state.cliAuth?.kernels.codex.auth_mode).toBe("api_key");
+
+        // 6. 占用期间刷新立即报错且不锁死
+        client.command("cli_auth.refresh", { kernel_type: "codex" });
+        const refreshId = client.pending("AgentCliAuthRefreshReq")!;
+        client.resource(
+            "AgentCliAuthRefreshRes",
+            {
+                ret: 2,
+                error: {
+                    message: "Codex 当前正在执行中，请稍后再试",
+                    retryable: false,
+                },
+                status: {
+                    kernel_type: "codex",
+                    authorized: true,
+                    auth_mode: "api_key",
+                    account_label: "OpenAI API Key",
+                    status: "authorized",
+                    message: "",
+                    updated_at: 1700000300000,
+                    models: [],
+                    default_model_id: "gpt-5.4",
+                    busy: true,
+                    quota_summary: "",
+                },
+            },
+            refreshId,
+        );
+        expect(client.state.cliAuth?.kernelErrors.codex).toContain(
+            "正在执行中",
+        );
+        expect(client.state.cliAuth?.kernels.codex.busy).toBe(true);
+
+        // 7. 退出登录清空授权态，startAgent 复位瞬态 cliAuth
+        client.command("cli_auth.logout", { kernel_type: "codex" });
+        const logoutId = client.pending("AgentCliAuthLogoutReq")!;
+        client.resource(
+            "AgentCliAuthLogoutRes",
+            {
+                ret: 1,
+                status: {
+                    kernel_type: "codex",
+                    authorized: false,
+                    auth_mode: "",
+                    account_label: "",
+                    status: "unauthorized",
+                    message: "",
+                    updated_at: 1700000400000,
+                    models: [],
+                    default_model_id: "",
+                    busy: false,
+                    quota_summary: "",
+                },
+            },
+            logoutId,
+        );
+        expect(
+            client.state.kernels?.find((k) => k.type === "codex")?.authorized,
+        ).toBe(false);
+
+        const restarted = startAgent(client.state);
+        expect(restarted.state.cliAuth?.status).toBe("idle");
+        expect(restarted.state.cliAuth?.flows).toEqual({});
     });
 });

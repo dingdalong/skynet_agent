@@ -9,6 +9,7 @@ import {
     type CSSProperties,
 } from "react";
 import {
+    Badge,
     Button,
     Center,
     Divider,
@@ -19,6 +20,8 @@ import {
     ListItem,
     Popover,
     ScrollableArea,
+    SegmentedControl,
+    SegmentedControlItem,
     Slider,
     Text,
     Tooltip,
@@ -30,13 +33,21 @@ import {
     ChevronRightIcon,
 } from "@heroicons/react/24/outline";
 import {
+    activeKernelInfo,
+    activeKernelModels,
+    activeKernelType,
+    activeModelId,
+    activeReasoningEffort,
     computeContextUsage,
+    kernelDisplayName,
+    kernelShortLabel,
     modelReasoningEfforts,
     resolveReasoningEffort,
 } from "@skynet/agent-client/selectors";
 import type {
     AgentState,
     ChatSession,
+    KernelType,
     ModelOption,
     ReasoningEffort,
 } from "@skynet/agent-client/types";
@@ -51,6 +62,7 @@ interface ModelControlProps {
     state: AgentState;
     session?: ChatSession;
     send: Send;
+    onOpenCliAuth?: () => void;
 }
 
 export function ContextUsageRing({
@@ -102,25 +114,38 @@ export function ContextUsageRing({
     );
 }
 
-export function ModelControl({ state, session, send }: ModelControlProps) {
+export function ModelControl({
+    state,
+    session,
+    send,
+    onOpenCliAuth,
+}: ModelControlProps) {
     const online = state.connection.status === "online";
+    const kernelType = activeKernelType(state, session);
+    const kernelInfo = activeKernelInfo(state, session);
+    const availableModels = activeKernelModels(state, session);
+    const isExternal = kernelType !== "native";
+    const externalLocked =
+        isExternal && kernelInfo?.status === "locked_unconfirmed";
+    const externalUnauthorized = isExternal && !kernelInfo?.authorized;
+    const canSwitchKernel = !session && (state.kernels?.length ?? 0) > 1;
     const pendingModelChange = Object.values(state.connection.pending).find(
         (item) =>
             session
                 ? item.name === "AgentSessionModelSetReq" &&
                   item.target === state.selectedId
-                : item.name === "AgentPreferenceSetReq",
+                : !isExternal && item.name === "AgentPreferenceSetReq",
     );
     const currentModelId =
-        pendingModelChange?.text || session?.model_id || state.defaultModelId;
-    const currentModel = state.models.find(
+        pendingModelChange?.text || activeModelId(state, session);
+    const currentModel = availableModels.find(
         (model) => model.id === currentModelId,
     );
     const supportedEfforts = modelReasoningEfforts(currentModel);
     const committedEffort = resolveReasoningEffort(
         currentModel,
         pendingModelChange?.reasoningEffort ||
-            (session ? session.reasoning_effort : state.defaultReasoningEffort),
+            activeReasoningEffort(state, session),
     );
     const busy = Boolean(pendingModelChange);
     const popoverDisabled = Boolean(session?.read_only) || !online;
@@ -184,8 +209,17 @@ export function ModelControl({ state, session, send }: ModelControlProps) {
     );
     const displayEffortLabel = formatReasoningEffort(activeEffort);
     const triggerEffortLabel = formatReasoningEffort(committedEffort);
-    const modelLabel =
-        currentModel?.name ?? (state.models.length ? "请选择模型" : "等待模型");
+    const kernelBadgeLabel = kernelShortLabel(kernelType);
+    const modelLabel = isExternal
+        ? externalLocked
+            ? `${kernelBadgeLabel} · 已锁定`
+            : externalUnauthorized
+              ? `${kernelBadgeLabel} · 未授权`
+              : currentModel?.name
+                ? `${kernelBadgeLabel} · ${currentModel.name}`
+                : kernelDisplayName(kernelType, state.kernels)
+        : (currentModel?.name ??
+          (availableModels.length ? "请选择模型" : "等待模型"));
 
     const handleSliderChange = useCallback(
         (value: number | [number, number]) => {
@@ -230,8 +264,23 @@ export function ModelControl({ state, session, send }: ModelControlProps) {
         [currentModelId, send],
     );
 
-    const showEffortView = view === "effort" && supportedEfforts.length > 0;
-    const showContextRing = Boolean(currentModel || session);
+    const handlePickKernel = useCallback(
+        (nextKernel: string) => {
+            if (session || nextKernel === kernelType) return;
+            void send("kernel.select", {
+                kernel_type: nextKernel as KernelType,
+            });
+            setView("models");
+        },
+        [kernelType, send, session],
+    );
+
+    const showEffortView =
+        view === "effort" &&
+        supportedEfforts.length > 0 &&
+        !externalUnauthorized &&
+        !externalLocked;
+    const showContextRing = Boolean(!isExternal && (currentModel || session));
     const modelGroups = useMemo(() => {
         const order: { key: string; name: string; models: ModelOption[] }[] =
             [];
@@ -239,7 +288,7 @@ export function ModelControl({ state, session, send }: ModelControlProps) {
             string,
             { key: string; name: string; models: ModelOption[] }
         >();
-        for (const model of state.models) {
+        for (const model of availableModels) {
             const key = model.provider_id || "";
             let group = byKey.get(key);
             if (!group) {
@@ -254,8 +303,9 @@ export function ModelControl({ state, session, send }: ModelControlProps) {
             group.models.push(model);
         }
         return order;
-    }, [state.models]);
-    const showProviderGroups = modelGroups.some((group) => group.name);
+    }, [availableModels]);
+    const showProviderGroups =
+        !isExternal && modelGroups.some((group) => group.name);
 
     return (
         <HStack
@@ -398,8 +448,16 @@ export function ModelControl({ state, session, send }: ModelControlProps) {
                                         weight="semibold"
                                         color="primary"
                                     >
-                                        选择模型
+                                        {canSwitchKernel
+                                            ? "引擎与模型"
+                                            : "选择模型"}
                                     </Text>
+                                    {session && isExternal && (
+                                        <Badge
+                                            variant="info"
+                                            label={kernelShortLabel(kernelType)}
+                                        />
+                                    )}
                                 </HStack>
                                 <IconButton
                                     label="刷新模型"
@@ -421,6 +479,28 @@ export function ModelControl({ state, session, send }: ModelControlProps) {
                                     onClick={() => void send("models.refresh")}
                                 />
                             </HStack>
+                            {canSwitchKernel && (
+                                <SegmentedControl
+                                    label="选择执行引擎"
+                                    size="sm"
+                                    layout="fill"
+                                    value={kernelType}
+                                    onChange={handlePickKernel}
+                                >
+                                    <SegmentedControlItem
+                                        value="native"
+                                        label="内置"
+                                    />
+                                    <SegmentedControlItem
+                                        value="agy"
+                                        label="Neon"
+                                    />
+                                    <SegmentedControlItem
+                                        value="codex"
+                                        label="Codex"
+                                    />
+                                </SegmentedControl>
+                            )}
                             <Divider variant="subtle" />
                             <ScrollableArea
                                 axis="block"
@@ -429,7 +509,41 @@ export function ModelControl({ state, session, send }: ModelControlProps) {
                                 width="100%"
                                 style={{ maxHeight: 260 }}
                             >
-                                {state.models.length ? (
+                                {externalLocked || externalUnauthorized ? (
+                                    <VStack
+                                        gap={2}
+                                        padding={1}
+                                        width="100%"
+                                        data-agent-kernel-auth-prompt={
+                                            kernelType
+                                        }
+                                    >
+                                        <Text
+                                            type="supporting"
+                                            color="secondary"
+                                        >
+                                            {externalLocked
+                                                ? kernelInfo?.message ||
+                                                  "Codex 旧沙盒未确认，需先检查并销毁后才能使用。"
+                                                : `尚未完成 ${kernelDisplayName(kernelType, state.kernels)} 授权。`}
+                                        </Text>
+                                        {onOpenCliAuth && (
+                                            <Button
+                                                label={
+                                                    externalLocked
+                                                        ? "前往检查并解锁"
+                                                        : "前往外部引擎授权"
+                                                }
+                                                size="sm"
+                                                variant="primary"
+                                                onClick={() => {
+                                                    setOpen(false);
+                                                    onOpenCliAuth();
+                                                }}
+                                            />
+                                        )}
+                                    </VStack>
+                                ) : availableModels.length ? (
                                     showProviderGroups ? (
                                         <VStack
                                             gap={2}
@@ -522,7 +636,7 @@ export function ModelControl({ state, session, send }: ModelControlProps) {
                                             edge="flush"
                                             data-agent-model-list="true"
                                         >
-                                            {state.models.map((model) => (
+                                            {availableModels.map((model) => (
                                                 <ListItem
                                                     key={model.id}
                                                     data-agent-model-option={
@@ -562,7 +676,11 @@ export function ModelControl({ state, session, send }: ModelControlProps) {
                                         data-agent-model-list="true"
                                     >
                                         <ListItem
-                                            label="暂无可用模型"
+                                            label={
+                                                isExternal
+                                                    ? "将使用引擎默认模型"
+                                                    : "暂无可用模型"
+                                            }
                                             isDisabled
                                         />
                                     </List>

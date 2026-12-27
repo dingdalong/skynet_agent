@@ -3,11 +3,166 @@ import type {
     AgentTask,
     ChatMessage,
     ChatSession,
+    KernelCapabilities,
+    KernelInfo,
+    KernelType,
     ModelOption,
     PendingQuestion,
     ReasoningEffort,
     SteerMessage,
 } from "./types";
+
+export const DEFAULT_NATIVE_CAPABILITIES: KernelCapabilities = {
+    supports_steer: true,
+    supports_fork: true,
+    supports_rewind: true,
+    supports_ask_user: true,
+    supports_structured_output: true,
+    supports_image_input: true,
+    supports_model_switch: true,
+};
+
+const DEFAULT_EXTERNAL_CAPABILITIES: Record<
+    Exclude<KernelType, "native">,
+    KernelCapabilities
+> = {
+    agy: {
+        supports_steer: false,
+        supports_fork: true,
+        supports_rewind: false,
+        supports_ask_user: false,
+        supports_structured_output: true,
+        supports_image_input: true,
+        supports_model_switch: true,
+    },
+    codex: {
+        supports_steer: true,
+        supports_fork: true,
+        supports_rewind: false,
+        supports_ask_user: false,
+        supports_structured_output: true,
+        supports_image_input: true,
+        supports_model_switch: true,
+    },
+};
+
+export function normalizeKernelType(raw?: string | null): KernelType {
+    if (raw === "agy" || raw === "codex") return raw;
+    return "native";
+}
+
+export function kernelDisplayName(
+    kernelType?: string | null,
+    kernels?: readonly KernelInfo[],
+): string {
+    const normalized = normalizeKernelType(kernelType);
+    const matched = kernels?.find((item) => item.type === normalized);
+    if (matched?.display_name) return matched.display_name;
+    if (normalized === "agy") return "Antigravity (Neon)";
+    if (normalized === "codex") return "Codex (GPT)";
+    return "内置引擎";
+}
+
+export function kernelShortLabel(kernelType?: string | null): string {
+    const normalized = normalizeKernelType(kernelType);
+    if (normalized === "agy") return "Neon";
+    if (normalized === "codex") return "Codex";
+    return "内置";
+}
+
+export function activeKernelType(
+    state: Pick<AgentState, "draftKernelType">,
+    session?: Pick<ChatSession, "kernel_type">,
+): KernelType {
+    if (session) return normalizeKernelType(session.kernel_type);
+    return normalizeKernelType(state.draftKernelType);
+}
+
+export function activeKernelInfo(
+    state: Pick<AgentState, "kernels" | "draftKernelType">,
+    session?: Pick<ChatSession, "kernel_type">,
+): KernelInfo | undefined {
+    const kernelType = activeKernelType(state, session);
+    return state.kernels?.find((item) => item.type === kernelType);
+}
+
+export function activeKernelCapabilities(
+    state: Pick<AgentState, "kernels" | "draftKernelType">,
+    session?: Pick<ChatSession, "kernel_type" | "kernel_capabilities">,
+): KernelCapabilities {
+    if (session?.kernel_capabilities) return session.kernel_capabilities;
+    const info = activeKernelInfo(state, session);
+    if (info?.capabilities) return info.capabilities;
+    const kernelType = activeKernelType(state, session);
+    if (kernelType === "native") return DEFAULT_NATIVE_CAPABILITIES;
+    return DEFAULT_EXTERNAL_CAPABILITIES[kernelType];
+}
+
+export function activeKernelModels(
+    state: Pick<AgentState, "models" | "kernels" | "draftKernelType">,
+    session?: Pick<ChatSession, "kernel_type">,
+): ModelOption[] {
+    const kernelType = activeKernelType(state, session);
+    if (kernelType === "native") {
+        if (state.models.length > 0) return state.models;
+        return activeKernelInfo(state, session)?.models ?? [];
+    }
+    return activeKernelInfo(state, session)?.models ?? [];
+}
+
+export function activeModelId(
+    state: Pick<
+        AgentState,
+        | "models"
+        | "defaultModelId"
+        | "kernels"
+        | "draftKernelType"
+        | "draftKernelModels"
+    >,
+    session?: Pick<ChatSession, "kernel_type" | "model_id">,
+): string {
+    const kernelType = activeKernelType(state, session);
+    if (session) {
+        if (session.model_id) return session.model_id;
+        if (kernelType === "native") return state.defaultModelId;
+        const info = activeKernelInfo(state, session);
+        return info?.default_model_id || info?.models?.[0]?.id || "";
+    }
+    if (kernelType === "native") return state.defaultModelId;
+    const models = activeKernelModels(state, session);
+    const saved = state.draftKernelModels?.[kernelType]?.modelId ?? "";
+    if (saved && (models.length === 0 || models.some((m) => m.id === saved))) {
+        return saved;
+    }
+    const info = activeKernelInfo(state, session);
+    return info?.default_model_id || models[0]?.id || "";
+}
+
+export function activeReasoningEffort(
+    state: Pick<
+        AgentState,
+        "defaultReasoningEffort" | "draftKernelType" | "draftKernelModels"
+    >,
+    session?: Pick<ChatSession, "kernel_type" | "reasoning_effort">,
+): string {
+    if (session) return session.reasoning_effort ?? "";
+    const kernelType = activeKernelType(state, session);
+    if (kernelType === "native") return state.defaultReasoningEffort;
+    return state.draftKernelModels?.[kernelType]?.reasoningEffort ?? "";
+}
+
+export function isCliAuthRequestPending(
+    state: Pick<AgentState, "connection">,
+    kernelType?: string,
+): boolean {
+    return Object.values(state.connection.pending).some(
+        (request) =>
+            request.name.startsWith("AgentCliAuth") &&
+            (!kernelType ||
+                request.name === "AgentCliAuthStatusReq" ||
+                request.target === kernelType),
+    );
+}
 
 export const DEFAULT_MAX_MESSAGE_BYTES = 20_000;
 export const DEFAULT_CONTEXT_WINDOW = 128_000;
@@ -159,6 +314,12 @@ export function activeProjectId(
     state: AgentState,
     session?: ChatSession,
 ): string {
+    if (session?.project_id) {
+        const direct = state.projects.find(
+            (item) => !item.removed && item.id === session.project_id,
+        );
+        if (direct) return direct.id;
+    }
     const cloudName = session ? session.cloud_project : draftProject(state);
     if (!cloudName) return "";
     return (

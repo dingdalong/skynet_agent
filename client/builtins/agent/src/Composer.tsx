@@ -54,12 +54,18 @@ import {
     MAX_MESSAGE_IMAGE_BYTES,
     MAX_PENDING_STEERS,
     MAX_UPLOAD_FILE_BYTES,
+    activeKernelCapabilities,
+    activeKernelInfo,
+    activeKernelModels,
+    activeKernelType,
+    activeModelId,
     clampUtf8Bytes,
     creatingProject,
     draftProject,
     isCancellingRun,
     isMutatingSteer,
     isSending,
+    kernelDisplayName,
     messageBytesWarningThreshold,
     pendingQuestion,
     pendingSteers,
@@ -118,11 +124,13 @@ export function Composer({
     wide = true,
     shortViewport = false,
     onOpenProjectFiles,
+    onOpenCliAuth,
     handleRef,
 }: Props & {
     wide?: boolean;
     shortViewport?: boolean;
     onOpenProjectFiles?: (projectId: string) => void;
+    onOpenCliAuth?: () => void;
     handleRef?: Ref<ComposerHandle>;
 }) {
     const saved = state.drafts[state.selectedId] ?? "";
@@ -261,26 +269,39 @@ export function Composer({
     const cancelling =
         (active && stoppingRun === session.session.run_id) ||
         isCancellingRun(state, state.selectedId);
+    const kernelType = activeKernelType(state, session);
+    const kernelInfo = activeKernelInfo(state, session);
+    const kernelCapabilities = activeKernelCapabilities(state, session);
+    const kernelModels = activeKernelModels(state, session);
+    const isExternalKernel = kernelType !== "native";
+    const supportsNativeSteer = kernelCapabilities.supports_steer;
+    const externalLocked =
+        isExternalKernel && kernelInfo?.status === "locked_unconfirmed";
+    const externalUnauthorized = isExternalKernel && !kernelInfo?.authorized;
+
     const changingModel = Object.values(state.connection.pending).find(
         (item) =>
             session
                 ? item.name === "AgentSessionModelSetReq" &&
                   item.target === state.selectedId
-                : item.name === "AgentPreferenceSetReq",
+                : !isExternalKernel && item.name === "AgentPreferenceSetReq",
     );
     const online = state.connection.status === "online";
     const coarsePointer = useMediaQuery("(pointer: coarse)");
     const maxMessageBytes = resolveMaxMessageBytes(state);
     const warningBytesThreshold = messageBytesWarningThreshold(maxMessageBytes);
     const draftBytes = utf8ByteLength(draft);
-    const currentModelId =
-        changingModel?.text || session?.model_id || state.defaultModelId;
-    const currentModel = state.models.find(
+    const currentModelId = changingModel?.text || activeModelId(state, session);
+    const currentModel = kernelModels.find(
         (model) => model.id === currentModelId,
     );
-    const modelAvailable = state.models.some(
-        (model) => model.id === (session?.model_id || state.defaultModelId),
-    );
+    const modelAvailable = isExternalKernel
+        ? !externalLocked &&
+          !externalUnauthorized &&
+          (kernelModels.length === 0 || Boolean(currentModel))
+        : kernelModels.some(
+              (model) => model.id === activeModelId(state, session),
+          );
 
     const hasUploadingAttachment = draftAttachments.some(
         (item) => item.status === "uploading",
@@ -369,87 +390,99 @@ export function Composer({
 
     const composerStatus = waitingQuestion
         ? undefined
-        : online && !state.models.length && !active
+        : online && externalLocked && !active
           ? {
-                type: "warning" as const,
-                message: "Agent 管理员尚未配置模型服务",
+                type: "error" as const,
+                message:
+                    "Codex 旧沙盒未确认，请前往「Agent 设置 → 外部引擎」检查并销毁",
             }
-          : session?.read_only
+          : online && externalUnauthorized && !active
             ? {
                   type: "warning" as const,
-                  message: "当前会话只读，请新建会话继续",
+                  message: `请先在「Agent 设置 → 外部引擎」完成 ${kernelDisplayName(kernelType, state.kernels)} 授权`,
               }
-            : session?.needs_workspace
+            : online && !isExternalKernel && !kernelModels.length && !active
               ? {
                     type: "warning" as const,
-                    message: "原项目目录不可用，请重建目录或新建会话",
+                    message: "Agent 管理员尚未配置模型服务",
                 }
-              : active && steerLimitReached
+              : session?.read_only
                 ? {
                       type: "warning" as const,
-                      message: `排队插话已满（${MAX_PENDING_STEERS} 条），请稍候`,
+                      message: "当前会话只读，请新建会话继续",
                   }
-                : active && hasAttachments
+                : session?.needs_workspace
                   ? {
                         type: "warning" as const,
-                        message: "运行中插话暂不支持附件，请先移除",
+                        message: "原项目目录不可用，请重建目录或新建会话",
                     }
-                  : imageUnsupportedByModel
+                  : active && steerLimitReached
                     ? {
                           type: "warning" as const,
-                          message: "当前模型不支持识图，请切换模型或移除图片",
+                          message: `排队插话已满（${MAX_PENDING_STEERS} 条），请稍候`,
                       }
-                    : imageBytesExceeded
+                    : active && hasAttachments
                       ? {
-                            type: "error" as const,
-                            message: "图片总大小不能超过 4 MiB",
+                            type: "warning" as const,
+                            message: "运行中插话暂不支持附件，请先移除",
                         }
-                      : hasErrorAttachment
+                      : imageUnsupportedByModel
                         ? {
-                              type: "error" as const,
-                              message: "请先移除上传失败的附件",
+                              type: "warning" as const,
+                              message:
+                                  "当前模型不支持识图，请切换模型或移除图片",
                           }
-                        : hasUploadingAttachment
+                        : imageBytesExceeded
                           ? {
-                                type: "warning" as const,
-                                message: "正在上传附件，请稍候…",
+                                type: "error" as const,
+                                message: "图片总大小不能超过 4 MiB",
                             }
-                          : attachmentNotice
-                            ? attachmentNotice
-                            : videoUnsupportedByModel
+                          : hasErrorAttachment
+                            ? {
+                                  type: "error" as const,
+                                  message: "请先移除上传失败的附件",
+                              }
+                            : hasUploadingAttachment
                               ? {
                                     type: "warning" as const,
-                                    message:
-                                        "当前模型不支持识图，仅可读取视频元信息",
+                                    message: "正在上传附件，请稍候…",
                                 }
-                              : missingProject && projectHint
-                                ? {
-                                      type: "warning" as const,
-                                      message: creating
-                                          ? "正在创建云端项目，请稍候…"
-                                          : "请先选择或新建云端项目",
-                                  }
-                                : draftBytes > maxMessageBytes
+                              : attachmentNotice
+                                ? attachmentNotice
+                                : videoUnsupportedByModel
                                   ? {
-                                        type: "error" as const,
-                                        message: `输入内容已超出上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                                        type: "warning" as const,
+                                        message:
+                                            "当前模型不支持识图，仅可读取视频元信息",
                                     }
-                                  : overflowNotice === "paste"
+                                  : missingProject && projectHint
                                     ? {
                                           type: "warning" as const,
-                                          message: `内容超出上限（${maxMessageBytes.toLocaleString("zh-CN")} 字节），未粘贴`,
+                                          message: creating
+                                              ? "正在创建云端项目，请稍候…"
+                                              : "请先选择或新建云端项目",
                                       }
-                                    : overflowNotice === "clipped"
+                                    : draftBytes > maxMessageBytes
                                       ? {
-                                            type: "warning" as const,
-                                            message: `输入内容超出上限，已自动截断至 ${maxMessageBytes.toLocaleString("zh-CN")} 字节`,
+                                            type: "error" as const,
+                                            message: `输入内容已超出上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
                                         }
-                                      : draftBytes >= warningBytesThreshold
+                                      : overflowNotice === "paste"
                                         ? {
                                               type: "warning" as const,
-                                              message: `输入内容已接近上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                                              message: `内容超出上限（${maxMessageBytes.toLocaleString("zh-CN")} 字节），未粘贴`,
                                           }
-                                        : undefined;
+                                        : overflowNotice === "clipped"
+                                          ? {
+                                                type: "warning" as const,
+                                                message: `输入内容超出上限，已自动截断至 ${maxMessageBytes.toLocaleString("zh-CN")} 字节`,
+                                            }
+                                          : draftBytes >= warningBytesThreshold
+                                            ? {
+                                                  type: "warning" as const,
+                                                  message: `输入内容已接近上限（${draftBytes.toLocaleString("zh-CN")} / ${maxMessageBytes.toLocaleString("zh-CN")} 字节）`,
+                                              }
+                                            : undefined;
 
     async function removeDraftAttachment(localId: string) {
         removedIdsRef.current.add(localId);
@@ -1022,13 +1055,19 @@ export function Composer({
                                         >
                                             <Badge
                                                 variant="info"
-                                                label={`待注入插话 ${queuedSteers.length}/${MAX_PENDING_STEERS}`}
+                                                label={
+                                                    supportsNativeSteer
+                                                        ? `待注入插话 ${queuedSteers.length}/${MAX_PENDING_STEERS}`
+                                                        : `待续发提示 ${queuedSteers.length}/${MAX_PENDING_STEERS}`
+                                                }
                                             />
                                             <Text
                                                 type="supporting"
                                                 color="secondary"
                                             >
-                                                当前步骤完成后自动并入任务
+                                                {supportsNativeSteer
+                                                    ? "当前步骤完成后自动并入任务"
+                                                    : "本轮完成后自动续发"}
                                             </Text>
                                         </HStack>
                                         <VStack gap={0.5} width="100%">
@@ -1177,7 +1216,9 @@ export function Composer({
                                       : active && steerLimitReached
                                         ? "插话队列已满，请稍候…"
                                         : active
-                                          ? "输入中途插话，当前步骤完成后注入…"
+                                          ? supportsNativeSteer
+                                              ? "输入中途插话，当前步骤完成后注入…"
+                                              : "输入排队提示词，本轮完成后自动续发…"
                                           : "描述任务，或粘贴/拖入图片与文件…"
                         }
                         onChange={changeDraft}
@@ -1278,11 +1319,17 @@ export function Composer({
                                 </Text>
                             ) : active ? (
                                 <Button
-                                    label="发送插话"
+                                    label={
+                                        supportsNativeSteer
+                                            ? "发送插话"
+                                            : "排队发送"
+                                    }
                                     tooltip={
                                         steerLimitReached
-                                            ? "排队插话已达上限"
-                                            : "当前步骤完成后注入任务（Enter 发送）"
+                                            ? "排队提示已达上限"
+                                            : supportsNativeSteer
+                                              ? "当前步骤完成后注入任务（Enter 发送）"
+                                              : "当前引擎将在本轮完成后自动续发（Enter 发送）"
                                     }
                                     size="sm"
                                     variant={canSend ? "primary" : "secondary"}
@@ -1300,6 +1347,7 @@ export function Composer({
                             state={state}
                             session={session}
                             send={send}
+                            onOpenCliAuth={onOpenCliAuth}
                         />
                     )
                 }

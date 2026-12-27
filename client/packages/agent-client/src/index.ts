@@ -14,11 +14,16 @@ import type {
     BuiltinSkillSummary,
     ChatAttachment,
     ChatSession,
+    CliAuthKernelStatus,
+    CliAuthModelInfo,
+    CliAuthState,
     CloudStorage,
     CloudStorageLimit,
     CloudStorageUsage,
     CustomSkill,
     CustomSkillsState,
+    KernelInfo,
+    ModelOption,
     PendingRequest,
     QuestionAnswer,
     ReasoningBlock,
@@ -41,6 +46,12 @@ import {
     MAX_PENDING_STEERS,
     MAX_QUESTION_OTHER_TEXT_BYTES,
     activeCloudProjects,
+    activeKernelCapabilities,
+    activeKernelInfo,
+    activeKernelModels,
+    activeKernelType,
+    activeModelId,
+    activeReasoningEffort,
     activeTasks,
     creatingProject,
     draftProject,
@@ -52,7 +63,9 @@ import {
     isRewindingSession,
     isRollingBackWorkspace,
     isSending,
+    kernelDisplayName,
     modelReasoningEfforts,
+    normalizeKernelType,
     pendingQuestion,
     pendingSteers,
     projectPreferenceKey,
@@ -111,6 +124,38 @@ function emptyCustomSkills(): CustomSkillsState {
     };
 }
 
+function emptyCliAuth(): CliAuthState {
+    return {
+        status: "idle",
+        kernels: {},
+        flows: {},
+        error: "",
+        notice: "",
+        kernelErrors: {},
+        kernelNotices: {},
+    };
+}
+
+function cliAuthModelsToOptions(
+    kernelType: string,
+    models?: readonly CliAuthModelInfo[],
+): ModelOption[] {
+    const providerName = kernelDisplayName(kernelType);
+    return (models ?? [])
+        .filter((item) => Boolean(item && item.id))
+        .map((item) => ({
+            id: item.id,
+            name: item.name || item.id,
+            image_input: Boolean(item.image_input),
+            context_window: item.context_window ?? 0,
+            reasoning_efforts: item.reasoning_efforts ?? [],
+            provider_id: kernelType,
+            provider_name: providerName,
+            model_id: item.id,
+            web_search: false,
+        }));
+}
+
 export function initialAgentState(): AgentState {
     return {
         version: 1,
@@ -129,6 +174,9 @@ export function initialAgentState(): AgentState {
         },
         sessions: {},
         models: [],
+        kernels: [],
+        draftKernelType: "native",
+        draftKernelModels: {},
         defaultModelId: "",
         subagentModelId: "",
         defaultReasoningEffort: "",
@@ -153,6 +201,7 @@ export function initialAgentState(): AgentState {
         sessionSearch: emptySessionSearch(),
         usageStats: emptyUsageStats(),
         customSkills: emptyCustomSkills(),
+        cliAuth: emptyCliAuth(),
         cloudStorage: emptyStorage(),
         modelProvider: emptyModelProvider(),
     };
@@ -201,6 +250,7 @@ class Turn {
         this.state.sessionSearch = emptySessionSearch();
         this.state.usageStats = emptyUsageStats();
         this.state.customSkills = emptyCustomSkills();
+        this.state.cliAuth = emptyCliAuth();
         this.state.cloudStorage = emptyStorage();
         this.state.modelProvider = emptyModelProvider();
         if (!configuration.enabled || !configuration.userId) {
@@ -247,6 +297,7 @@ class Turn {
         this.state.sessionSearch = emptySessionSearch();
         this.state.usageStats = emptyUsageStats();
         this.state.customSkills = emptyCustomSkills();
+        this.state.cliAuth = emptyCliAuth();
         this.state.cloudStorage = emptyStorage();
         this.state.modelProvider = emptyModelProvider();
         if (retry && this.state.configuration.enabled) {
@@ -580,6 +631,9 @@ class Turn {
             }
         }
         this.state.models = snapshot.models;
+        if (Array.isArray(snapshot.kernels)) {
+            this.state.kernels = snapshot.kernels;
+        }
         this.state.defaultModelId = snapshot.default_model_id;
         this.state.subagentModelId = snapshot.subagent_model_id ?? "";
         this.state.defaultReasoningEffort =
@@ -635,6 +689,7 @@ class Turn {
         this.state.sessions = {};
         this.state.sessionTailSignatures = {};
         this.state.selectedId = "";
+        this.state.kernels = [];
         this.state.subagentModelId = "";
         this.state.projects = [];
         this.state.buffered = [];
@@ -644,8 +699,45 @@ class Turn {
         this.state.sessionSearch = emptySessionSearch();
         this.state.usageStats = emptyUsageStats();
         this.state.customSkills = emptyCustomSkills();
+        this.state.cliAuth = emptyCliAuth();
         this.state.cloudStorage = emptyStorage();
         this.state.modelProvider = emptyModelProvider();
+    }
+    applyCliAuthStatus(status?: CliAuthKernelStatus | null) {
+        if (!status || !status.kernel_type) return;
+        const cliAuth = (this.state.cliAuth ??= emptyCliAuth());
+        cliAuth.kernels[status.kernel_type] = status;
+        const kernels = (this.state.kernels ??= []);
+        const idx = kernels.findIndex(
+            (item) => item.type === status.kernel_type,
+        );
+        const mappedModels = cliAuthModelsToOptions(
+            status.kernel_type,
+            status.models,
+        );
+        const existing = idx >= 0 ? kernels[idx] : undefined;
+        const nextKernelInfo: KernelInfo = {
+            type: status.kernel_type,
+            display_name:
+                existing?.display_name || kernelDisplayName(status.kernel_type),
+            authorized: Boolean(status.authorized),
+            auth_mode: status.auth_mode ?? "",
+            account_label: status.account_label ?? "",
+            status: status.status ?? "unauthorized",
+            message: status.message ?? "",
+            capabilities:
+                existing?.capabilities ??
+                activeKernelCapabilities(
+                    { kernels: [], draftKernelType: "native" },
+                    { kernel_type: status.kernel_type },
+                ),
+            models: mappedModels,
+            default_model_id: status.default_model_id ?? "",
+            busy: Boolean(status.busy),
+            quota_summary: status.quota_summary ?? "",
+        };
+        if (idx >= 0) kernels[idx] = nextKernelInfo;
+        else kernels.push(nextKernelInfo);
     }
     clearGlobalUsage() {
         const pending = this.state.connection.pending;
@@ -755,6 +847,50 @@ class Turn {
                 String(body.name ?? ""),
                 body.project as AgentProject | undefined,
             );
+            return;
+        }
+        if (packet.name === "AgentCliAuthUpdatedNtf") {
+            const status = body.status as CliAuthKernelStatus | undefined;
+            if (status?.kernel_type) {
+                this.applyCliAuthStatus(status);
+                const cliAuth = (this.state.cliAuth ??= emptyCliAuth());
+                const kernelKey = status.kernel_type;
+                const flowState = String(body.flow_state ?? "");
+                const message = String(body.message ?? "");
+                if (flowState === "pending") {
+                    cliAuth.flows[kernelKey] = {
+                        kernel_type: kernelKey,
+                        flow_id: String(body.flow_id ?? ""),
+                        flow_state: "pending",
+                        verification_url: String(body.verification_url ?? ""),
+                        user_code: String(body.user_code ?? ""),
+                        needs_callback_code: Boolean(body.needs_callback_code),
+                        message,
+                    };
+                    delete cliAuth.kernelErrors[kernelKey];
+                } else if (
+                    flowState === "completed" ||
+                    flowState === "failed" ||
+                    flowState === "cancelled"
+                ) {
+                    delete cliAuth.flows[kernelKey];
+                    if (flowState === "completed") {
+                        delete cliAuth.kernelErrors[kernelKey];
+                        cliAuth.kernelNotices[kernelKey] =
+                            message || "授权已完成";
+                    } else if (flowState === "failed") {
+                        delete cliAuth.kernelNotices[kernelKey];
+                        cliAuth.kernelErrors[kernelKey] =
+                            message || status.message || "授权失败";
+                    } else {
+                        delete cliAuth.kernelErrors[kernelKey];
+                        cliAuth.kernelNotices[kernelKey] =
+                            message || "已取消登录流程";
+                    }
+                } else if (message) {
+                    cliAuth.kernelNotices[kernelKey] = message;
+                }
+            }
             return;
         }
         const session = this.state.sessions[String(body.session_id)];
@@ -998,6 +1134,26 @@ class Turn {
             };
             return true;
         }
+        if (pending.name === "AgentCliAuthStatusReq") {
+            const cliAuth = (this.state.cliAuth ??= emptyCliAuth());
+            cliAuth.status = "error";
+            cliAuth.error = message;
+            return true;
+        }
+        if (
+            pending.name === "AgentCliAuthStartReq" ||
+            pending.name === "AgentCliAuthSubmitCodeReq" ||
+            pending.name === "AgentCliAuthCancelReq" ||
+            pending.name === "AgentCliAuthRefreshReq" ||
+            pending.name === "AgentCliAuthLogoutReq" ||
+            pending.name === "AgentCliAuthRecoverLockReq"
+        ) {
+            const cliAuth = (this.state.cliAuth ??= emptyCliAuth());
+            const kernelKey = pending.target || "codex";
+            cliAuth.kernelErrors[kernelKey] = message;
+            delete cliAuth.kernelNotices[kernelKey];
+            return true;
+        }
         if (pending.name === "AgentStorageUsageReq") {
             this.state.cloudStorage.usageError = message;
             return true;
@@ -1117,6 +1273,15 @@ class Turn {
         )
             throw Error("服务器响应类型与请求不匹配");
         if (packet.body.ret !== 1) {
+            if (
+                pending.name.startsWith("AgentCliAuth") &&
+                packet.body.status &&
+                typeof packet.body.status === "object"
+            ) {
+                this.applyCliAuthStatus(
+                    packet.body.status as CliAuthKernelStatus,
+                );
+            }
             const error = packet.body.error as { message?: string } | null;
             const message = error?.message || "服务器拒绝了请求";
             if (this.handleCommonRequestFailure(pending, message)) return;
@@ -1270,6 +1435,7 @@ class Turn {
                           default_reasoning_effort:
                               page.default_reasoning_effort ?? "",
                           default_context_window: page.default_context_window,
+                          kernels: page.kernels ?? [],
                           login: isLogin,
                       };
                 buffer.projects.push(...(page.projects ?? []));
@@ -1316,6 +1482,7 @@ class Turn {
                         default_reasoning_effort:
                             buffer.default_reasoning_effort,
                         default_context_window: buffer.default_context_window,
+                        kernels: buffer.kernels,
                     },
                     buffer.login,
                 );
@@ -1587,6 +1754,117 @@ class Turn {
             // Cancellation is acknowledged here, but the run stays active until its terminal update.
             case "AgentMessageCancelReq":
                 break;
+            case "AgentCliAuthStatusReq": {
+                const cliAuth = (this.state.cliAuth ??= emptyCliAuth());
+                const kernels =
+                    (packet.body.kernels as
+                        CliAuthKernelStatus[] | undefined) ?? [];
+                cliAuth.status = "ready";
+                cliAuth.error = "";
+                for (const item of kernels) {
+                    this.applyCliAuthStatus(item);
+                    if (item.status !== "pending_login") {
+                        delete cliAuth.flows[item.kernel_type];
+                    }
+                }
+                break;
+            }
+            case "AgentCliAuthStartReq": {
+                const cliAuth = (this.state.cliAuth ??= emptyCliAuth());
+                const kernelKey = pending.target;
+                const status = packet.body.status as
+                    CliAuthKernelStatus | undefined;
+                if (status) this.applyCliAuthStatus(status);
+                delete cliAuth.kernelErrors[kernelKey];
+                const flowId = String(packet.body.flow_id ?? "");
+                if (flowId) {
+                    cliAuth.flows[kernelKey] = {
+                        kernel_type: kernelKey,
+                        flow_id: flowId,
+                        flow_state: "pending",
+                        verification_url: String(
+                            packet.body.verification_url ?? "",
+                        ),
+                        user_code: String(packet.body.user_code ?? ""),
+                        needs_callback_code: Boolean(
+                            packet.body.needs_callback_code,
+                        ),
+                        message: "",
+                    };
+                    delete cliAuth.kernelNotices[kernelKey];
+                } else {
+                    delete cliAuth.flows[kernelKey];
+                    cliAuth.kernelNotices[kernelKey] = "授权已保存";
+                }
+                break;
+            }
+            case "AgentCliAuthSubmitCodeReq": {
+                const cliAuth = (this.state.cliAuth ??= emptyCliAuth());
+                const kernelKey = pending.target;
+                const status = packet.body.status as
+                    CliAuthKernelStatus | undefined;
+                if (status) this.applyCliAuthStatus(status);
+                delete cliAuth.kernelErrors[kernelKey];
+                cliAuth.kernelNotices[kernelKey] = "已提交授权码，正在校验…";
+                break;
+            }
+            case "AgentCliAuthCancelReq": {
+                const cliAuth = (this.state.cliAuth ??= emptyCliAuth());
+                const kernelKey = pending.target;
+                const status = packet.body.status as
+                    CliAuthKernelStatus | undefined;
+                if (status) this.applyCliAuthStatus(status);
+                delete cliAuth.flows[kernelKey];
+                delete cliAuth.kernelErrors[kernelKey];
+                cliAuth.kernelNotices[kernelKey] = "已取消登录流程";
+                break;
+            }
+            case "AgentCliAuthRefreshReq": {
+                const cliAuth = (this.state.cliAuth ??= emptyCliAuth());
+                const kernelKey = pending.target;
+                const status = packet.body.status as
+                    CliAuthKernelStatus | undefined;
+                if (status) this.applyCliAuthStatus(status);
+                delete cliAuth.kernelErrors[kernelKey];
+                cliAuth.kernelNotices[kernelKey] = "已刷新授权状态与模型清单";
+                break;
+            }
+            case "AgentCliAuthLogoutReq": {
+                const cliAuth = (this.state.cliAuth ??= emptyCliAuth());
+                const kernelKey = pending.target;
+                const status = packet.body.status as
+                    CliAuthKernelStatus | undefined;
+                if (status) this.applyCliAuthStatus(status);
+                delete cliAuth.flows[kernelKey];
+                delete cliAuth.kernelErrors[kernelKey];
+                cliAuth.kernelNotices[kernelKey] = "已退出登录并清理凭据";
+                break;
+            }
+            case "AgentCliAuthRecoverLockReq": {
+                const cliAuth = (this.state.cliAuth ??= emptyCliAuth());
+                const kernelKey = pending.target;
+                const status = packet.body.status as
+                    CliAuthKernelStatus | undefined;
+                if (status) this.applyCliAuthStatus(status);
+                const recoverState = String(packet.body.state ?? "");
+                if (
+                    recoverState === "confirmed_destroyed" ||
+                    recoverState === "cleared"
+                ) {
+                    delete cliAuth.kernelErrors[kernelKey];
+                    cliAuth.kernelNotices[kernelKey] =
+                        recoverState === "confirmed_destroyed"
+                            ? "已确认旧沙盒彻底销毁并解除锁定"
+                            : "已核实无残留执行并解除锁定";
+                } else {
+                    delete cliAuth.kernelNotices[kernelKey];
+                    cliAuth.kernelErrors[kernelKey] =
+                        recoverState === "busy"
+                            ? "当前存在运行中的 Codex 任务，请先停止后再检查"
+                            : "仍无法确认旧沙盒已销毁，已保持锁定保护凭据安全";
+                }
+                break;
+            }
         }
     }
     effect(payload: Record<string, unknown>) {
@@ -1692,6 +1970,7 @@ export function startAgent(previous: AgentState): Transition<AgentState> {
     turn.state.sessionSearch = emptySessionSearch();
     turn.state.usageStats = emptyUsageStats();
     turn.state.customSkills = emptyCustomSkills();
+    turn.state.cliAuth = emptyCliAuth();
     turn.state.cloudStorage = emptyStorage();
     turn.state.modelProvider = emptyModelProvider();
     return turn.finish();
@@ -1726,9 +2005,10 @@ function assertRewindModel(
     attachments: readonly ChatAttachment[],
     imageUnsupportedMessage: string,
 ) {
-    const modelId = session.model_id || state.defaultModelId;
-    const selectedModel = state.models.find((item) => item.id === modelId);
-    if (!state.models.length) throw Error("Agent 管理员尚未配置模型服务");
+    const models = activeKernelModels(state, session);
+    const modelId = activeModelId(state, session);
+    const selectedModel = models.find((item) => item.id === modelId);
+    if (!models.length) throw Error("Agent 管理员尚未配置模型服务");
     if (!selectedModel) throw Error("原模型不可用，请重新选择");
     if (
         attachments.some((item) => item.kind === "image") &&
@@ -1799,6 +2079,9 @@ export function reduceAgent(
                 if (changedUser) {
                     state.sessions = {};
                     state.models = [];
+                    state.kernels = [];
+                    state.draftKernelType = "native";
+                    state.draftKernelModels = {};
                     state.defaultModelId = "";
                     state.subagentModelId = "";
                     state.defaultReasoningEffort = "";
@@ -1812,6 +2095,7 @@ export function reduceAgent(
                     state.notice = "";
                     state.sessionSearch = emptySessionSearch();
                     state.usageStats = emptyUsageStats();
+                    state.cliAuth = emptyCliAuth();
                 }
                 if (state.connection.gatewayOnline) turn.restoreSnapshot();
                 break;
@@ -1868,6 +2152,8 @@ export function reduceAgent(
                 if (!sessionId || !state.sessions[sessionId])
                     throw Error("会话不存在");
                 const session = state.sessions[sessionId];
+                if (!activeKernelCapabilities(state, session).supports_fork)
+                    throw Error("当前引擎不支持会话分叉");
                 if (session.needs_workspace)
                     throw Error("原项目目录不可用，请先重建项目目录");
                 if (session.session.run_id)
@@ -1897,6 +2183,10 @@ export function reduceAgent(
                 const messageId = String(body.message_id ?? "").trim();
                 const text = typeof body.text === "string" ? body.text : "";
                 const session = assertEditableSession(state, sessionId);
+                if (!activeKernelCapabilities(state, session).supports_rewind)
+                    throw Error(
+                        "当前外部引擎不支持回溯重发，请使用「从此分叉」",
+                    );
                 const targetMsg = session.session.messages.find(
                     (item) => item.id === messageId,
                 );
@@ -1931,6 +2221,10 @@ export function reduceAgent(
                 const sessionId = String(body.session_id ?? "").trim();
                 const messageId = String(body.message_id ?? "").trim();
                 const session = assertEditableSession(state, sessionId);
+                if (!activeKernelCapabilities(state, session).supports_rewind)
+                    throw Error(
+                        "当前外部引擎不支持重新生成，请使用「从此分叉」",
+                    );
                 const messages = session.session.messages;
                 const msgIndex = messages.findIndex(
                     (item) => item.id === messageId,
@@ -2297,6 +2591,184 @@ export function reduceAgent(
                 turn.request("AgentCustomSkillDeleteReq", { name });
                 break;
             }
+            case "cli_auth.load": {
+                const cliAuth = (state.cliAuth ??= emptyCliAuth());
+                if (state.connection.status !== "online") {
+                    cliAuth.status = "idle";
+                    cliAuth.error = "";
+                    break;
+                }
+                const inFlight = Object.values(state.connection.pending).some(
+                    (request) => request.name === "AgentCliAuthStatusReq",
+                );
+                cliAuth.status = "loading";
+                cliAuth.error = "";
+                if (!inFlight) {
+                    turn.request("AgentCliAuthStatusReq", {});
+                }
+                break;
+            }
+            case "cli_auth.start": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const kernelType = String(body.kernel_type ?? "").trim();
+                const authMode = String(body.auth_mode ?? "").trim();
+                if (kernelType !== "agy" && kernelType !== "codex")
+                    throw Error("不支持的外部引擎类型");
+                if (
+                    authMode !== "oauth" &&
+                    authMode !== "api_key" &&
+                    authMode !== "adc"
+                )
+                    throw Error("不支持的授权方式");
+                const apiKey =
+                    typeof body.api_key === "string" ? body.api_key : "";
+                const adcJson =
+                    typeof body.adc_json === "string" ? body.adc_json : "";
+                const cliAuth = (state.cliAuth ??= emptyCliAuth());
+                delete cliAuth.kernelErrors[kernelType];
+                delete cliAuth.kernelNotices[kernelType];
+                // 严禁把 API Key / ADC JSON 写入 PendingRequest.text 或状态快照。
+                turn.request(
+                    "AgentCliAuthStartReq",
+                    {
+                        kernel_type: kernelType,
+                        auth_mode: authMode,
+                        ...(apiKey ? { api_key: apiKey } : {}),
+                        ...(adcJson ? { adc_json: adcJson } : {}),
+                    },
+                    kernelType,
+                );
+                break;
+            }
+            case "cli_auth.submitCode": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const kernelType = String(body.kernel_type ?? "").trim();
+                const flowId = String(body.flow_id ?? "").trim();
+                const code =
+                    typeof body.code === "string" ? body.code.trim() : "";
+                if (kernelType !== "agy" && kernelType !== "codex")
+                    throw Error("不支持的外部引擎类型");
+                if (!flowId) throw Error("当前没有进行中的登录流程");
+                if (!code) throw Error("请粘贴浏览器回调的授权码");
+                const cliAuth = (state.cliAuth ??= emptyCliAuth());
+                delete cliAuth.kernelErrors[kernelType];
+                delete cliAuth.kernelNotices[kernelType];
+                turn.request(
+                    "AgentCliAuthSubmitCodeReq",
+                    { kernel_type: kernelType, flow_id: flowId, code },
+                    kernelType,
+                );
+                break;
+            }
+            case "cli_auth.cancel": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const kernelType = String(body.kernel_type ?? "").trim();
+                const flowId = String(body.flow_id ?? "").trim();
+                if (kernelType !== "agy" && kernelType !== "codex")
+                    throw Error("不支持的外部引擎类型");
+                const cliAuth = (state.cliAuth ??= emptyCliAuth());
+                delete cliAuth.kernelErrors[kernelType];
+                turn.request(
+                    "AgentCliAuthCancelReq",
+                    { kernel_type: kernelType, flow_id: flowId },
+                    kernelType,
+                );
+                break;
+            }
+            case "cli_auth.refresh": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const kernelType = String(body.kernel_type ?? "").trim();
+                if (kernelType !== "agy" && kernelType !== "codex")
+                    throw Error("不支持的外部引擎类型");
+                const cliAuth = (state.cliAuth ??= emptyCliAuth());
+                delete cliAuth.kernelErrors[kernelType];
+                delete cliAuth.kernelNotices[kernelType];
+                turn.request(
+                    "AgentCliAuthRefreshReq",
+                    { kernel_type: kernelType },
+                    kernelType,
+                );
+                break;
+            }
+            case "cli_auth.logout": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const kernelType = String(body.kernel_type ?? "").trim();
+                if (kernelType !== "agy" && kernelType !== "codex")
+                    throw Error("不支持的外部引擎类型");
+                const cliAuth = (state.cliAuth ??= emptyCliAuth());
+                delete cliAuth.kernelErrors[kernelType];
+                delete cliAuth.kernelNotices[kernelType];
+                turn.request(
+                    "AgentCliAuthLogoutReq",
+                    { kernel_type: kernelType },
+                    kernelType,
+                );
+                break;
+            }
+            case "cli_auth.recoverLock": {
+                if (state.connection.status !== "online" || state.syncing)
+                    throw Error("请等待连接和会话恢复");
+                const kernelType = String(body.kernel_type ?? "codex").trim();
+                if (kernelType !== "codex")
+                    throw Error("仅 Codex 支持未确认旧沙盒锁定核查");
+                const cliAuth = (state.cliAuth ??= emptyCliAuth());
+                delete cliAuth.kernelErrors[kernelType];
+                delete cliAuth.kernelNotices[kernelType];
+                turn.request(
+                    "AgentCliAuthRecoverLockReq",
+                    { kernel_type: kernelType },
+                    kernelType,
+                );
+                break;
+            }
+            case "kernel.select": {
+                if (state.selectedId || isSending(state, ""))
+                    throw Error("已有会话的引擎已锁定，请新建会话切换");
+                const rawKernel = String(
+                    body.kernel_type ?? body.kernelType ?? "",
+                ).trim();
+                if (
+                    rawKernel !== "native" &&
+                    rawKernel !== "agy" &&
+                    rawKernel !== "codex"
+                )
+                    throw Error("不支持的引擎类型");
+                const kernelType = normalizeKernelType(rawKernel);
+                state.draftKernelType = kernelType;
+                if (kernelType !== "native") {
+                    const prefs = (state.draftKernelModels ??= {});
+                    const info = state.kernels?.find(
+                        (item) => item.type === kernelType,
+                    );
+                    const models = info?.models ?? [];
+                    const prev = prefs[kernelType];
+                    if (
+                        !prev ||
+                        (models.length > 0 &&
+                            !models.some((m) => m.id === prev.modelId))
+                    ) {
+                        const defaultId =
+                            info?.default_model_id || models[0]?.id || "";
+                        const defaultModel = models.find(
+                            (m) => m.id === defaultId,
+                        );
+                        prefs[kernelType] = {
+                            modelId: defaultId,
+                            reasoningEffort: resolveReasoningEffort(
+                                defaultModel,
+                                prev?.reasoningEffort,
+                            ),
+                        };
+                    }
+                }
+                state.error = "";
+                break;
+            }
             case "storage.limit.set": {
                 if (!state.cloudStorage.policy)
                     throw Error("需要 Agent 管理员权限");
@@ -2442,13 +2914,14 @@ export function reduceAgent(
                 const session = state.selectedId
                     ? state.sessions[state.selectedId]
                     : undefined;
-                const currentModelId =
-                    session?.model_id || state.defaultModelId;
+                const kernelType = activeKernelType(state, session);
+                const models = activeKernelModels(state, session);
+                const currentModelId = activeModelId(state, session);
                 const modelId =
                     typeof body.id === "string" && body.id
                         ? body.id
                         : currentModelId;
-                const model = state.models.find((item) => item.id === modelId);
+                const model = models.find((item) => item.id === modelId);
                 if (!model) throw Error("模型不存在");
                 const rawEffort =
                     typeof body.reasoningEffort === "string"
@@ -2458,18 +2931,13 @@ export function reduceAgent(
                     throw Error("无效的思考深度");
                 const requestedEffort =
                     rawEffort && isReasoningEffort(rawEffort) ? rawEffort : "";
-                const currentModel = state.models.find(
+                const currentModel = models.find(
                     (item) => item.id === currentModelId,
                 );
-                const currentEffort = session
-                    ? resolveReasoningEffort(
-                          currentModel,
-                          session.reasoning_effort,
-                      )
-                    : resolveReasoningEffort(
-                          currentModel,
-                          state.defaultReasoningEffort,
-                      );
+                const currentEffort = resolveReasoningEffort(
+                    currentModel,
+                    activeReasoningEffort(state, session),
+                );
                 if (
                     modelId === currentModelId &&
                     requestedEffort &&
@@ -2484,6 +2952,14 @@ export function reduceAgent(
                 if (state.connection.status !== "online")
                     throw Error("请先连接服务器");
                 if (!state.selectedId) {
+                    if (kernelType !== "native") {
+                        const prefs = (state.draftKernelModels ??= {});
+                        prefs[kernelType] = {
+                            modelId,
+                            reasoningEffort: targetEffort,
+                        };
+                        break;
+                    }
                     const changing = Object.values(
                         state.connection.pending,
                     ).find(
@@ -2632,14 +3108,35 @@ export function reduceAgent(
                 const limit = resolveMaxMessageBytes(state);
                 if (utf8ByteLength(text) > limit)
                     throw Error(`输入不能超过 ${limit} 字节`);
-                const modelId = session?.model_id || state.defaultModelId;
-                const selectedModel = state.models.find(
+                const kernelType = activeKernelType(state, session);
+                const kernelInfo = activeKernelInfo(state, session);
+                const kernelModels = activeKernelModels(state, session);
+                const modelId = activeModelId(state, session);
+                const selectedModel = kernelModels.find(
                     (model) => model.id === modelId,
                 );
                 if (!running) {
-                    if (!state.models.length)
-                        throw Error("Agent 管理员尚未配置模型服务");
-                    if (!selectedModel) throw Error("原模型不可用，请重新选择");
+                    if (kernelType === "native") {
+                        if (!kernelModels.length)
+                            throw Error("Agent 管理员尚未配置模型服务");
+                        if (!selectedModel)
+                            throw Error("原模型不可用，请重新选择");
+                    } else {
+                        if (kernelInfo?.status === "locked_unconfirmed") {
+                            throw Error(
+                                kernelInfo.message ||
+                                    "Codex 存在未确认的旧沙盒，请先在「Agent 设置 → 外部引擎」核查并销毁",
+                            );
+                        }
+                        if (!kernelInfo?.authorized) {
+                            throw Error(
+                                "请先在「Agent 设置 → 外部引擎」完成该引擎授权",
+                            );
+                        }
+                        if (kernelModels.length > 0 && !selectedModel) {
+                            throw Error("原模型不可用，请重新选择");
+                        }
+                    }
                 }
                 const last = session?.session.messages.at(-1);
                 const previousUser = session?.session.messages.at(-2);
@@ -2699,7 +3196,12 @@ export function reduceAgent(
                     effectiveAttachments.some(
                         (item) => item.kind === "image",
                     ) &&
-                    !selectedModel?.image_input
+                    (kernelType === "native"
+                        ? !selectedModel?.image_input
+                        : !activeKernelCapabilities(state, session)
+                              .supports_image_input ||
+                          (selectedModel !== undefined &&
+                              selectedModel.image_input === false))
                 )
                     throw Error(
                         "当前所选模型不支持图片输入，请切换支持识图的模型或移除图片附件",
@@ -2719,7 +3221,7 @@ export function reduceAgent(
                 const initialReasoningEffort = !session
                     ? resolveReasoningEffort(
                           selectedModel,
-                          state.defaultReasoningEffort,
+                          activeReasoningEffort(state, undefined),
                       )
                     : "";
                 turn.request(
@@ -2743,6 +3245,9 @@ export function reduceAgent(
                                           item.cloud_project ===
                                               selectedProject,
                                   )?.id,
+                                  ...(kernelType !== "native"
+                                      ? { kernel_type: kernelType }
+                                      : {}),
                               }
                             : {}),
                     },

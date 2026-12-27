@@ -38,7 +38,11 @@ import {
 } from "@heroicons/react/24/outline";
 import { ForkArrowIcon } from "./icons";
 import { app } from "@skynet/app-sdk";
-import { draftProject } from "@skynet/agent-client/selectors";
+import {
+    draftProject,
+    kernelShortLabel,
+    normalizeKernelType,
+} from "@skynet/agent-client/selectors";
 import type { AgentState, ChatSession } from "@skynet/agent-client/types";
 import {
     connectionStatusMeta,
@@ -89,21 +93,39 @@ interface SidebarSharedProps {
 
 function sessionEndIndicator(chat: ChatSession) {
     const status = sessionStatusKind(chat);
-    if (status === "running") {
-        return <StatusDot variant="accent" label="任务运行中" />;
-    }
-    if (status === "error") {
-        return <StatusDot variant="error" label="最近任务失败" />;
-    }
-    if (status === "warning") {
-        return (
+    const kernelType = normalizeKernelType(chat.kernel_type);
+    const kernelTag =
+        kernelType !== "native" ? (
+            <Text
+                type="supporting"
+                color="secondary"
+                data-agent-session-kernel={kernelType}
+                style={{ flexShrink: 0 }}
+            >
+                {kernelShortLabel(kernelType)}
+            </Text>
+        ) : null;
+    const dot =
+        status === "running" ? (
+            <StatusDot variant="accent" label="任务运行中" />
+        ) : status === "error" ? (
+            <StatusDot variant="error" label="最近任务失败" />
+        ) : status === "warning" ? (
             <StatusDot
                 variant="warning"
                 label={chat.read_only ? "只读会话" : "原目录不可用"}
             />
+        ) : null;
+    if (!kernelTag && !dot) return undefined;
+    if (kernelTag && dot) {
+        return (
+            <HStack gap={1} vAlign="center" style={{ flexShrink: 0 }}>
+                {kernelTag}
+                {dot}
+            </HStack>
         );
     }
-    return undefined;
+    return dot ?? kernelTag ?? undefined;
 }
 
 function projectGroupEndIndicator(sessions: ChatSession[]) {

@@ -983,6 +983,7 @@ export const USAGE_PURPOSE_LABELS: Record<string, string> = {
     ai_review: "AI 审查",
     subagent: "子智能体",
     monitor: "任务监控",
+    workflow: "工作台编排",
 };
 
 /**

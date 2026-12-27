@@ -1,4 +1,95 @@
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
+export type KernelType = "native" | "agy" | "codex";
+export type ExternalKernelType = "agy" | "codex";
+
+export interface KernelCapabilities {
+    supports_steer: boolean;
+    supports_fork: boolean;
+    supports_rewind: boolean;
+    supports_ask_user: boolean;
+    supports_structured_output: boolean;
+    supports_image_input: boolean;
+    supports_model_switch: boolean;
+}
+
+export interface KernelInfo {
+    type: KernelType | string;
+    display_name: string;
+    authorized: boolean;
+    auth_mode: string;
+    account_label: string;
+    status: string;
+    message: string;
+    capabilities?: KernelCapabilities;
+    models?: ModelOption[];
+    default_model_id: string;
+    busy: boolean;
+    quota_summary: string;
+}
+
+export interface CliAuthActiveExec {
+    exec_id: string;
+    state: "starting" | "running" | "unconfirmed" | string;
+    template_name: string;
+    lease_key: string;
+    pod_name: string;
+    pod_uid: string;
+    started_at: number;
+}
+
+export interface CliAuthModelInfo {
+    id: string;
+    name: string;
+    reasoning_efforts?: ReasoningEffort[];
+    image_input?: boolean;
+    context_window?: number;
+}
+
+export interface CliAuthKernelStatus {
+    kernel_type: ExternalKernelType | string;
+    authorized: boolean;
+    auth_mode: string;
+    account_label: string;
+    status:
+        | "unauthorized"
+        | "authorized"
+        | "expired"
+        | "pending_login"
+        | "locked_unconfirmed"
+        | string;
+    message: string;
+    updated_at: number;
+    models?: CliAuthModelInfo[];
+    default_model_id: string;
+    busy: boolean;
+    active_exec?: CliAuthActiveExec | null;
+    quota_summary: string;
+}
+
+export interface CliAuthFlowState {
+    kernel_type: ExternalKernelType | string;
+    flow_id: string;
+    flow_state: "" | "pending" | "completed" | "failed" | "cancelled" | string;
+    verification_url: string;
+    user_code: string;
+    needs_callback_code: boolean;
+    message: string;
+}
+
+export interface CliAuthState {
+    status: "idle" | "loading" | "ready" | "error";
+    kernels: Record<string, CliAuthKernelStatus>;
+    flows: Record<string, CliAuthFlowState>;
+    error: string;
+    notice: string;
+    kernelErrors: Record<string, string>;
+    kernelNotices: Record<string, string>;
+}
+
+export interface DraftKernelModelPreference {
+    modelId: string;
+    reasoningEffort: string;
+}
 
 export interface ErrorInfo {
     message: string;
@@ -213,6 +304,9 @@ export interface ChatSession {
     context_tokens?: number;
     context_compaction_tokens?: number;
     context_window?: number;
+    project_id?: string;
+    kernel_type?: KernelType | string;
+    kernel_capabilities?: KernelCapabilities;
 }
 export interface ModelOption {
     id: string;
@@ -290,6 +384,7 @@ export interface AgentSnapshot {
     max_message_length?: number;
     default_reasoning_effort?: string;
     default_context_window?: number;
+    kernels?: KernelInfo[];
 }
 export interface SnapshotBuffer {
     chain: number;
@@ -304,6 +399,7 @@ export interface SnapshotBuffer {
     max_message_length?: number;
     default_reasoning_effort?: string;
     default_context_window?: number;
+    kernels?: KernelInfo[];
     login: boolean;
 }
 export interface PendingRequest {
@@ -385,6 +481,9 @@ export interface AgentState {
     };
     sessions: Record<string, ChatSession>;
     models: ModelOption[];
+    kernels?: KernelInfo[];
+    draftKernelType?: KernelType;
+    draftKernelModels?: Record<string, DraftKernelModelPreference>;
     defaultModelId: string;
     subagentModelId?: string;
     defaultReasoningEffort: string;
@@ -427,6 +526,7 @@ export interface AgentState {
     sessionSearch?: SessionSearchState;
     usageStats?: UsageStatsState;
     customSkills?: CustomSkillsState;
+    cliAuth?: CliAuthState;
     cloudStorage: CloudStorage;
     modelProvider: {
         settings: AgentModelProvider | null;

@@ -26,6 +26,7 @@ import { InfoPopover } from "@skynet/ui";
 import { AgentSectionGroup, focusAfterModalClose } from "./AgentSurface";
 import type { Send } from "./Composer";
 import { formatStorageBytes } from "./format";
+import { CliAuthSettings } from "./CliAuthSettings";
 import { CustomSkillsSettings } from "./CustomSkillsSettings";
 import { ModelProviderSettings } from "./ModelProviderSettings";
 import { StorageLimitSettings } from "./StorageLimitSettings";
@@ -33,17 +34,20 @@ import { UsageStatsSettings } from "./UsageStatsSettings";
 
 const PROJECT_PAGE_SIZE = 24;
 
-type SettingsTab = "models" | "skills" | "usage" | "storage";
+export type SettingsTab =
+    "models" | "cli_auth" | "skills" | "usage" | "storage";
 
 export function AgentSettings({
     state,
     send,
     wide,
+    initialTab,
     close,
 }: {
     state: AgentState;
     send: Send;
     wide: boolean;
+    initialTab?: SettingsTab;
     close: () => void;
 }) {
     const { usage, policy, usageError, adminError, notice } =
@@ -51,15 +55,22 @@ export function AgentSettings({
     const online = state.connection.status === "online";
     const hasModelConfig = Boolean(online && state.modelProvider.settings);
     const [tab, setTab] = useState<SettingsTab>(
-        hasModelConfig ? "models" : "usage",
+        initialTab ?? (hasModelConfig ? "models" : "cli_auth"),
     );
-    const [tabTouched, setTabTouched] = useState(false);
+    const [tabTouched, setTabTouched] = useState(Boolean(initialTab));
+
+    useEffect(() => {
+        if (initialTab) {
+            setTab(initialTab);
+            setTabTouched(true);
+        }
+    }, [initialTab]);
 
     useEffect(() => {
         if (!tabTouched && hasModelConfig) {
             setTab("models");
         } else if (!hasModelConfig && tab === "models") {
-            setTab("usage");
+            setTab("cli_auth");
         }
     }, [hasModelConfig, tab, tabTouched]);
 
@@ -78,6 +89,7 @@ export function AgentSettings({
         if (online) {
             void send("storage.load");
             void send("model_provider.load");
+            void send("cli_auth.load");
         }
     }, [online, send]);
 
@@ -102,7 +114,7 @@ export function AgentSettings({
 
     const limit = (usage?.limit_mib ?? 0) * 1024 * 1024;
     const activeTab: SettingsTab =
-        !hasModelConfig && tab === "models" ? "usage" : tab;
+        !hasModelConfig && tab === "models" ? "cli_auth" : tab;
     const backButtonRef = useRef<HTMLButtonElement>(null);
 
     useEffect(() => focusAfterModalClose(() => backButtonRef.current), []);
@@ -150,6 +162,10 @@ export function AgentSettings({
                                         label="模型服务"
                                     />
                                 )}
+                                <SegmentedControlItem
+                                    value="cli_auth"
+                                    label="外部引擎"
+                                />
                                 <SegmentedControlItem
                                     value="skills"
                                     label="技能管理"
@@ -213,6 +229,10 @@ export function AgentSettings({
                                     )}
                                 </VStack>
                             )}
+
+                        {activeTab === "cli_auth" && (
+                            <CliAuthSettings state={state} send={send} />
+                        )}
 
                         {activeTab === "skills" && (
                             <CustomSkillsSettings state={state} send={send} />

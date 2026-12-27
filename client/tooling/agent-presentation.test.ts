@@ -23,6 +23,15 @@ import { QuestionCard } from "../builtins/agent/src/QuestionCard";
 import { WelcomeView } from "../builtins/agent/src/WelcomeView";
 import { validateCustomSkillDraft } from "../builtins/agent/src/CustomSkillsSettings";
 import {
+    CliAuthSettings,
+    cliAuthStatusMeta,
+    formatCliAuthMode,
+    validateAdcJsonInput,
+    validateApiKeyInput,
+    validateCallbackCodeInput,
+} from "../builtins/agent/src/CliAuthSettings";
+import { initialAgentState } from "@skynet/agent-client";
+import {
     alignMonitorEffort,
     composeModelId,
     effortsForMonitorModel,
@@ -3993,5 +4002,143 @@ describe("agent UI presentation helpers", () => {
         const pushPres = presentToolCall(pushTool);
         expect(pushPres.node).toBe("应用仓库");
         expect(pushPres.target).toBe("推送应用仓库 notes (main)");
+    });
+
+    it("validates CLI auth inputs, formats workflow usage purpose, and renders deterministic lock recovery without force unlock", () => {
+        expect(formatUsagePurposeLabel({ key: "workflow", label: "" })).toBe(
+            "工作台编排",
+        );
+        expect(cliAuthStatusMeta("locked_unconfirmed")).toEqual({
+            label: "旧沙盒未确认",
+            variant: "error",
+        });
+        expect(formatCliAuthMode("adc")).toBe("GCP ADC 凭据");
+        expect(validateApiKeyInput("")).toContain("API Key");
+        expect(validateApiKeyInput("sk-abc\n123")).toContain("换行");
+        expect(validateApiKeyInput("sk-valid-key")).toBe("");
+        expect(validateAdcJsonInput("{bad")).toContain("格式无效");
+        expect(validateAdcJsonInput("[]")).toContain("JSON 对象");
+        expect(validateAdcJsonInput('{"type":"authorized_user"}')).toBe("");
+        expect(validateCallbackCodeInput("")).toContain("授权码");
+        expect(validateCallbackCodeInput("4/valid-code")).toBe("");
+
+        const state = initialAgentState();
+        state.connection.status = "online";
+        state.cliAuth = {
+            status: "ready",
+            error: "",
+            notice: "",
+            kernelErrors: {},
+            kernelNotices: {},
+            kernels: {
+                agy: {
+                    kernel_type: "agy",
+                    authorized: false,
+                    auth_mode: "oauth",
+                    account_label: "",
+                    status: "pending_login",
+                    message: "",
+                    updated_at: 0,
+                    models: [],
+                    default_model_id: "",
+                    busy: false,
+                    quota_summary: "",
+                },
+                codex: {
+                    kernel_type: "codex",
+                    authorized: true,
+                    auth_mode: "oauth",
+                    account_label: "alice@openai.com",
+                    status: "locked_unconfirmed",
+                    message: "旧沙盒未确认销毁",
+                    updated_at: 1700000000000,
+                    models: [],
+                    default_model_id: "gpt-5.4",
+                    busy: false,
+                    active_exec: {
+                        exec_id: "exec-99",
+                        state: "unconfirmed",
+                        template_name: "codex-rw",
+                        lease_key: "chat-demo",
+                        pod_name: "sbx-codex-99",
+                        pod_uid: "uid-99",
+                        started_at: 1700000000000,
+                    },
+                    quota_summary: "",
+                },
+            },
+            flows: {
+                agy: {
+                    kernel_type: "agy",
+                    flow_id: "f-agy",
+                    flow_state: "pending",
+                    verification_url:
+                        "https://accounts.google.com/o/oauth2/auth",
+                    user_code: "",
+                    needs_callback_code: true,
+                    message: "",
+                },
+            },
+        };
+
+        const html = renderToStaticMarkup(
+            createElement(CliAuthSettings, {
+                state,
+                send: async () => {},
+            }),
+        );
+        expect(html).toContain("Antigravity (Neon)");
+        expect(html).toContain("Codex (GPT)");
+        expect(html).toContain("重新检查并销毁旧沙盒");
+        expect(html).toContain("sbx-codex-99");
+        expect(html).not.toContain("强制解锁");
+        expect(html).toContain("https://accounts.google.com/o/oauth2/auth");
+        expect(html).toContain("提交授权码");
+
+        // ModelControl 在外部草稿内核下渲染内核简称与模型名
+        const draftState = initialAgentState();
+        draftState.connection.status = "online";
+        draftState.draftKernelType = "codex";
+        draftState.kernels = [
+            {
+                type: "native",
+                display_name: "内置引擎",
+                authorized: false,
+                auth_mode: "",
+                account_label: "",
+                status: "unauthorized",
+                message: "",
+                models: [],
+                default_model_id: "",
+                busy: false,
+                quota_summary: "",
+            },
+            {
+                type: "codex",
+                display_name: "Codex (GPT)",
+                authorized: true,
+                auth_mode: "oauth",
+                account_label: "alice@openai.com",
+                status: "authorized",
+                message: "",
+                models: [
+                    {
+                        id: "gpt-5.4",
+                        name: "GPT-5.4",
+                        reasoning_efforts: ["low", "medium", "high"],
+                    },
+                ],
+                default_model_id: "gpt-5.4",
+                busy: false,
+                quota_summary: "",
+            },
+        ];
+        const modelHtml = renderToStaticMarkup(
+            createElement(ModelControl, {
+                state: draftState,
+                send: async () => {},
+            }),
+        );
+        expect(modelHtml).toContain("Codex · GPT-5.4");
     });
 });
