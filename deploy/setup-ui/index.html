@@ -3,16 +3,18 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Skynet Agent 本地部署安装向导</title>
+  <title>Skynet Agent 安装向导</title>
   <style>
     :root {
-      --bg: #f6f7f9;
+      --bg: #f5f7fb;
       --surface: #ffffff;
-      --border: #dfe3ea;
-      --text: #161b26;
-      --muted: #5b6476;
+      --surface-subtle: #f8fafc;
+      --border: #dce3ee;
+      --text: #101828;
+      --muted: #475467;
       --primary: #175cd3;
       --primary-hover: #1849a9;
+      --primary-soft: #eff6ff;
       --ok-bg: #ecfdf3;
       --ok-border: #abefc6;
       --ok-text: #067647;
@@ -22,7 +24,7 @@
       --err-bg: #fef3f2;
       --err-border: #fecdca;
       --err-text: #b42318;
-      --radius: 10px;
+      --radius: 12px;
     }
     * { box-sizing: border-box; }
     body {
@@ -30,75 +32,269 @@
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       background: var(--bg);
       color: var(--text);
-      line-height: 1.5;
+      line-height: 1.55;
     }
-    .wrap { max-width: 860px; margin: 28px auto 64px; padding: 0 20px; }
-    header { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 20px; }
-    h1 { font-size: 22px; margin: 0; }
-    h2 { font-size: 16px; margin: 0 0 12px; }
-    .subtitle { color: var(--muted); font-size: 13px; margin-top: 4px; }
+    [hidden] { display: none !important; }
+    .wrap { max-width: 760px; margin: 28px auto 64px; padding: 0 18px; }
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .brand { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+    .brand-name { font-size: 19px; font-weight: 700; letter-spacing: -0.01em; }
+    .brand-tag { font-size: 13px; color: var(--muted); font-weight: 500; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: #eef2f6;
+      color: #344054;
+    }
+    .badge.rec { background: var(--primary-soft); color: var(--primary); }
+    .badge.env { background: #fef3c7; color: #92400e; }
+    .badge.file { background: #e0f2fe; color: #075985; }
+    .badge.readonly { background: #f2f4f7; color: #475467; }
+
+    /* Stepper */
+    .stepper { margin-bottom: 18px; }
+    .stepper-wide {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .stepper-wide li {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .stepper-wide li.step-sep {
+      flex: 1;
+      height: 1px;
+      background: var(--border);
+      min-width: 12px;
+    }
+    .step-num {
+      width: 24px;
+      height: 24px;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      font-weight: 700;
+      border: 1.5px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+    .stepper-wide li.active { color: var(--text); font-weight: 600; }
+    .stepper-wide li.active .step-num {
+      border-color: var(--primary);
+      background: var(--primary);
+      color: #fff;
+    }
+    .stepper-wide li.done { color: var(--ok-text); }
+    .stepper-wide li.done .step-num {
+      border-color: var(--ok-text);
+      background: var(--ok-bg);
+      color: var(--ok-text);
+    }
+    .stepper-narrow {
+      display: none;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 13px;
+      font-weight: 600;
+    }
+    @media (max-width: 640px) {
+      .stepper-wide { display: none; }
+      .stepper-narrow { display: flex; justify-content: space-between; align-items: center; }
+    }
+
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: var(--radius);
-      padding: 18px 20px;
-      margin-bottom: 16px;
+      padding: 22px 24px;
+      box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
     }
+    @media (max-width: 640px) {
+      .card { padding: 18px 16px; }
+    }
+    h2 {
+      font-size: 18px;
+      margin: 0 0 14px;
+      outline: none;
+    }
+    h2:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 4px;
+      border-radius: 6px;
+    }
+    h3 { font-size: 14px; margin: 16px 0 8px; }
+    .lead { font-size: 13px; color: var(--muted); margin: -6px 0 14px; }
+
+    /* Compact preflight strip */
+    .preflight-box {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      margin-bottom: 16px;
+      background: var(--surface-subtle);
+      font-size: 13px;
+    }
+    .preflight-box.ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-text); }
+    .preflight-box.warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-text); }
+    .preflight-box.err { background: var(--err-bg); border-color: var(--err-border); color: var(--err-text); }
+    .preflight-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    details.subtle-details { margin-top: 10px; }
+    details.subtle-details summary {
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--muted);
+      user-select: none;
+    }
+    details.subtle-details[open] summary { margin-bottom: 10px; }
+    .detail-list {
+      margin: 8px 0 0;
+      padding: 10px 12px;
+      background: rgba(255, 255, 255, 0.85);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: var(--text);
+      font-size: 12px;
+    }
+    .detail-list div { margin: 3px 0; word-break: break-word; }
+
+    /* Mode radios */
+    .mode-group { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
+    .mode-option {
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+      border: 2px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      cursor: pointer;
+      background: var(--surface);
+      transition: border-color .15s ease, background .15s ease;
+    }
+    .mode-option.selected { border-color: var(--primary); background: var(--primary-soft); }
+    .mode-option.disabled { opacity: 0.72; cursor: not-allowed; }
+    .mode-option input[type="radio"] { margin-top: 4px; accent-color: var(--primary); }
+    .mode-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .mode-title { font-weight: 700; font-size: 14px; }
+    .mode-desc { font-size: 13px; color: var(--muted); margin-top: 3px; }
+
+    /* Form grids */
     .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
     .grid-full { grid-column: 1 / -1; }
     @media (max-width: 640px) { .grid { grid-template-columns: 1fr; } }
-    label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 4px; }
+    .field label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 4px;
+    }
     input[type="text"], input[type="password"], input[type="number"], input[type="url"] {
       width: 100%;
       padding: 8px 10px;
       border: 1px solid var(--border);
-      border-radius: 7px;
+      border-radius: 8px;
       font-size: 14px;
       background: #fff;
       color: var(--text);
     }
+    input[readonly], input:disabled {
+      background: #f2f4f7;
+      color: #475467;
+    }
+    input.invalid {
+      border-color: var(--err-text);
+      box-shadow: 0 0 0 2px rgba(180, 35, 24, 0.12);
+    }
     .hint { font-size: 12px; color: var(--muted); margin-top: 4px; }
-    .modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-    @media (max-width: 640px) { .modes { grid-template-columns: 1fr; } }
-    .mode-card {
-      border: 2px solid var(--border);
-      border-radius: 9px;
-      padding: 14px;
-      cursor: pointer;
-      transition: border-color .15s ease;
-    }
-    .mode-card.active { border-color: var(--primary); background: #f5f9ff; }
-    .mode-title { font-weight: 700; font-size: 14px; }
-    .mode-desc { font-size: 12px; color: var(--muted); margin-top: 4px; }
-    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-    .row-end { justify-content: flex-end; }
-    button {
-      border: 1px solid var(--border);
-      background: #fff;
-      color: var(--text);
-      padding: 8px 14px;
-      border-radius: 7px;
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    button.primary { background: var(--primary); color: #fff; border-color: var(--primary); }
-    button.primary:hover:not(:disabled) { background: var(--primary-hover); }
-    button:disabled { opacity: 0.55; cursor: not-allowed; }
-    .banner {
-      padding: 10px 12px;
-      border-radius: 8px;
+    .checkbox-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
       font-size: 13px;
       margin-top: 10px;
+    }
+    .checkbox-row input { margin-top: 3px; }
+    .checkbox-row label { font-weight: 500; margin: 0; cursor: pointer; }
+
+    .banner {
+      padding: 11px 14px;
+      border-radius: 9px;
+      font-size: 13px;
+      margin-top: 12px;
       border: 1px solid var(--border);
+      outline: none;
     }
     .banner.ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-text); }
     .banner.warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-text); }
     .banner.err { background: var(--err-bg); border-color: var(--err-border); color: var(--err-text); }
-    .hidden { display: none; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
-    th, td { border-bottom: 1px solid var(--border); text-align: left; padding: 6px 8px; }
-    th { color: var(--muted); font-weight: 600; }
+    .banner.info { background: var(--primary-soft); border-color: #bfdbfe; color: #1d4ed8; }
+
+    .summary-table, .diff-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      margin-top: 8px;
+    }
+    .summary-table th, .summary-table td,
+    .diff-table th, .diff-table td {
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      padding: 7px 8px;
+      vertical-align: top;
+      word-break: break-word;
+    }
+    .summary-table th { width: 34%; color: var(--muted); font-weight: 600; }
+    .diff-table th { color: var(--muted); font-weight: 600; }
+
+    /* Phases list */
+    .phase-list { list-style: none; margin: 12px 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+    .phase-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      font-size: 13px;
+    }
+    .phase-item.running { border-color: var(--primary); background: var(--primary-soft); font-weight: 600; }
+    .phase-item.done { border-color: var(--ok-border); background: var(--ok-bg); color: var(--ok-text); }
+    .phase-item.error { border-color: var(--err-border); background: var(--err-bg); color: var(--err-text); }
+    .phase-dot { font-weight: 700; width: 18px; text-align: center; flex-shrink: 0; }
+
     pre {
       background: #0f172a;
       color: #e2e8f0;
@@ -107,230 +303,470 @@
       font-size: 12px;
       overflow: auto;
       max-height: 280px;
-      margin: 10px 0 0;
+      margin: 8px 0 0;
       white-space: pre-wrap;
       word-break: break-all;
     }
-    .checkbox-row { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; margin-top: 10px; }
-    .checkbox-row input { margin-top: 3px; }
+
+    .actions {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 20px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+    }
+    .actions-group { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    button, a.btn-link {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--text);
+      padding: 9px 16px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    button.primary, a.btn-link.primary {
+      background: var(--primary);
+      color: #fff;
+      border-color: var(--primary);
+    }
+    button.primary:hover:not(:disabled), a.btn-link.primary:hover { background: var(--primary-hover); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    button:focus-visible, a.btn-link:focus-visible, input:focus-visible, summary:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
+    }
   </style>
 </head>
 <body>
   <div class="wrap">
-    <header>
-      <div>
-        <h1>Skynet Agent 本地部署安装向导</h1>
-        <div class="subtitle">仅监听 127.0.0.1 一次性配置入口；机密凭据仅写入 K8s Secret，不落盘明文文件。</div>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-name">Skynet Agent</span>
+        <span class="brand-tag">安装向导</span>
       </div>
-      <div class="row">
-        <button id="btnRefresh" type="button">刷新状态</button>
-        <button id="btnShutdown" type="button">完成并退出</button>
+      <div class="actions-group">
+        <span id="projectBadge" class="badge hidden"></span>
+        <button id="btnShutdown" type="button">关闭向导</button>
       </div>
     </header>
 
-    <section class="card">
-      <h2>1. 集群环境与现存部署检测</h2>
-      <div id="envSummary" class="hint">正在检测节点与现存部署状态…</div>
-      <div id="envBanner"></div>
-    </section>
+    <nav class="stepper" aria-label="安装步骤">
+      <ol id="stepperWide" class="stepper-wide"></ol>
+      <div id="stepperNarrow" class="stepper-narrow" aria-live="polite"></div>
+    </nav>
 
-    <section class="card">
-      <h2>2. 选择部署模式</h2>
-      <div class="modes">
-        <div class="mode-card active" data-mode="local" id="modeLocal">
-          <div class="mode-title">全套内置模式（local）</div>
-          <div class="mode-desc">自动部署内置 MongoDB 8.0 与内置 Gitea 28.5（含私有 OCI 镜像仓），开箱即用。</div>
-        </div>
-        <div class="mode-card" data-mode="external-local" id="modeExternal">
-          <div class="mode-title">外部依赖模式（external-local）</div>
-          <div class="mode-desc">对接外部 MongoDB 与外部 HTTPS Gitea；集群零内置数据库与 Gitea 容器及 PVC。</div>
-        </div>
-      </div>
-      <div class="grid" style="margin-top: 14px;">
-        <div>
-          <label for="gatewayPort">Gateway 端口</label>
-          <input id="gatewayPort" type="number" value="18787" min="1" max="65535" />
-        </div>
-        <div>
-          <label for="webClientPort">Web 客户端入口端口</label>
-          <input id="webClientPort" type="number" value="18788" min="1" max="65535" />
-        </div>
-        <div id="giteaEntryPortWrap">
-          <label for="giteaRegistryEntryPort">内置 Gitea 镜像入口端口</label>
-          <input id="giteaRegistryEntryPort" type="number" value="18790" min="1" max="65535" />
-          <div class="hint">供本机 k3s containerd 经 registries.yaml 拉取内置 Gitea 镜像。</div>
-        </div>
-      </div>
-    </section>
+    <main>
+      <!-- 步骤 1：选择方式 -->
+      <section class="card step-panel" id="stepChoose" data-step="choose">
+        <h2 tabindex="-1">你想怎样安装？</h2>
 
-    <section class="card hidden" id="externalSection">
-      <h2>3. 外部基础设施配置与实测</h2>
-      <div class="grid">
-        <div class="grid-full"><strong style="font-size:14px;">外部 MongoDB（第一层暂不支持 mongodb+srv:// / 强制 TLS）</strong></div>
-        <div>
-          <label for="mongoHost">主机地址（IP 或域名）</label>
-          <input id="mongoHost" type="text" placeholder="例如 10.0.0.10" />
+        <div id="preflightBox" class="preflight-box" aria-live="polite">
+          <div class="preflight-head">
+            <span id="preflightSummary">正在检查本机与集群环境…</span>
+            <button id="btnRecheck" type="button" style="padding:4px 10px; font-size:12px;">重新检查</button>
+          </div>
+          <details id="envDetails" class="subtle-details">
+            <summary>查看详情</summary>
+            <div id="envDetailsBody" class="detail-list">正在加载环境信息…</div>
+          </details>
         </div>
-        <div>
-          <label for="mongoPort">端口</label>
-          <input id="mongoPort" type="number" value="27017" min="1" max="65535" />
-        </div>
-        <div>
-          <label for="mongoAuthdb">认证库（authdb）</label>
-          <input id="mongoAuthdb" type="text" value="admin" />
-        </div>
-        <div>
-          <label for="mongoName">平台数据库名</label>
-          <input id="mongoName" type="text" value="skynet_agent" />
-        </div>
-        <div>
-          <label for="mongoUser">管理员账号</label>
-          <input id="mongoUser" type="text" placeholder="具备 app_credentials 账号与建/删库权限" />
-        </div>
-        <div>
-          <label for="mongoPass">管理员密码</label>
-          <input id="mongoPass" type="password" autocomplete="new-password" />
-        </div>
-        <div class="grid-full">
-          <label for="mongoCidrs">外部 MongoDB 稳定 IP/CIDR（必填，单 IP 自动转 /32）</label>
-          <input id="mongoCidrs" type="text" placeholder="例如 10.0.0.10 或 10.0.0.0/24（多个逗号分隔）" />
-        </div>
-        <div class="grid-full row">
-          <button id="btnTestMongo" type="button">临时 Pod 真实权限探测</button>
-          <span class="hint">在核心区起一次性 mongo:8.0 Pod，执行随机探测账号创建/改密/建表/清理，测完立即删 Pod。</span>
-        </div>
-        <div class="grid-full" id="mongoProbeBox"></div>
 
-        <div class="grid-full" style="margin-top: 12px;"><strong style="font-size:14px;">外部 Gitea（含源码仓库与私有 OCI 镜像仓）</strong></div>
-        <div>
-          <label for="giteaUrl">Gitea 服务地址（默认 HTTPS）</label>
-          <input id="giteaUrl" type="url" placeholder="https://git.corp.example:3000" />
-        </div>
-        <div>
-          <label for="giteaOrg">专属私有组织名（必须 visibility=private）</label>
-          <input id="giteaOrg" type="text" value="skynet-apps" />
-        </div>
-        <div>
-          <label for="giteaReg">OCI 镜像仓逻辑地址（含端口）</label>
-          <input id="giteaReg" type="text" placeholder="git.corp.example:3000" />
-        </div>
-        <div>
-          <label for="giteaCidrs">外部 Gitea 稳定 IP/CIDR（必填，自动排除出沙盒公网）</label>
-          <input id="giteaCidrs" type="text" placeholder="例如 10.0.0.20 或 203.0.113.10/32" />
-        </div>
-        <div>
-          <label for="giteaUser">管理员本地用户名（推荐，用于核验 Basic Auth）</label>
-          <input id="giteaUser" type="text" />
-        </div>
-        <div>
-          <label for="giteaPass">管理员密码</label>
-          <input id="giteaPass" type="password" autocomplete="new-password" />
-        </div>
-        <div class="grid-full">
-          <label for="giteaToken">或管理员个人访问令牌（可选）</label>
-          <input id="giteaToken" type="password" autocomplete="new-password" />
-        </div>
-        <div class="grid-full checkbox-row">
-          <input id="allowInsecureHttp" type="checkbox" />
-          <label for="allowInsecureHttp" style="font-weight:400; margin:0;">允许内网 HTTP Gitea（仅本地测试环境，HTTPS 地址始终强制校验证书）</label>
-        </div>
-        <div class="grid-full row">
-          <button id="btnTestGitea" type="button">实测外部 Gitea 与 OCI 镜像仓</button>
-        </div>
-        <div class="grid-full" id="giteaProbeBox"></div>
-      </div>
-    </section>
+        <div id="chooseAlert" role="alert" tabindex="-1"></div>
 
-    <section class="card">
-      <h2>4. 核对差异并执行部署</h2>
-      <div class="checkbox-row">
-        <input id="skipBuild" type="checkbox" />
-        <label for="skipBuild" style="font-weight:400; margin:0;">跳过本地镜像构建（SKIP_BUILD=1，仅在本地镜像仓已备齐最新镜像时勾选）</label>
-      </div>
-      <div id="diffBox" class="hidden"></div>
-      <div class="checkbox-row hidden" id="confirmMigrationWrap">
-        <input id="confirmManualMigration" type="checkbox" />
-        <label for="confirmManualMigration" style="margin:0; color: var(--warn-text);">我已核对上述新旧配置差异，并确认历史数据已由管理员自行完成迁移（本平台不自动迁移旧库或旧仓库数据）</label>
-      </div>
-      <div class="row row-end" style="margin-top: 14px;">
-        <button id="btnPreviewDiff" type="button">预览配置差异</button>
-        <button id="btnApply" class="primary" type="button">保存配置并启动部署</button>
-      </div>
-      <div id="applyStatus"></div>
-      <pre id="deployLog" class="hidden"></pre>
-    </section>
+        <div class="mode-group" role="radiogroup" aria-label="安装方式">
+          <label class="mode-option selected" id="optLocal">
+            <input type="radio" name="deployMode" id="radioLocal" value="local" checked />
+            <div>
+              <div class="mode-title-row">
+                <span class="mode-title">使用内置服务</span>
+                <span class="badge rec">推荐</span>
+                <span id="modeEnvBadge" class="badge env" hidden>环境变量（只读）</span>
+              </div>
+              <div class="mode-desc">自动安装数据库和代码仓库，无需准备账号。</div>
+            </div>
+          </label>
+          <label class="mode-option" id="optExternal">
+            <input type="radio" name="deployMode" id="radioExternal" value="external-local" />
+            <div>
+              <div class="mode-title-row">
+                <span class="mode-title">连接已有服务</span>
+              </div>
+              <div class="mode-desc">需要准备 MongoDB 和 Gitea 的管理员凭据。</div>
+            </div>
+          </label>
+        </div>
 
-    <section class="card" id="localMirrorSection">
-      <h2>5. 内置模式 k3s 镜像转发核查与拉镜自检</h2>
-      <div id="mirrorInfo" class="hint">正在核查 /etc/rancher/k3s/registries.yaml…</div>
-      <div class="row" style="margin-top: 10px;">
-        <button id="btnTestLocalPull" type="button">带鉴权拉镜自检</button>
-      </div>
-      <div id="localPullBox"></div>
-    </section>
+        <details id="advancedSettings" class="subtle-details">
+          <summary>高级设置</summary>
+          <div class="grid">
+            <div class="field">
+              <label for="webClientPort">
+                <span>Web 入口端口</span>
+                <span id="webPortBadge" class="badge readonly">本进程端口（只读）</span>
+              </label>
+              <input id="webClientPort" type="number" value="18788" min="1" max="65535" readonly />
+              <div class="hint">如需调整，请使用 <code>WEB_CLIENT_PORT=&lt;端口&gt; ./server/setup-ui.sh</code> 重启向导。</div>
+            </div>
+            <div class="field">
+              <label for="gatewayPort">
+                <span>Gateway 端口</span>
+                <span id="gatewayPortBadge" class="badge">默认值</span>
+              </label>
+              <input id="gatewayPort" type="number" value="18787" min="1" max="65535" />
+            </div>
+            <div class="field grid-full">
+              <label for="giteaRegistryEntryPort">
+                <span>镜像入口端口</span>
+                <span id="giteaPortBadge" class="badge">默认值</span>
+              </label>
+              <input id="giteaRegistryEntryPort" type="number" value="18790" min="1" max="65535" />
+              <div id="giteaPortHint" class="hint">供本机 k3s containerd 经 registries.yaml 拉取内置 Gitea 镜像。</div>
+            </div>
+            <div class="grid-full checkbox-row">
+              <input id="skipBuild" type="checkbox" />
+              <label for="skipBuild">跳过镜像构建（<code>SKIP_BUILD=1</code>）——仅适用于本地镜像仓已备齐当前版本镜像的环境。</label>
+            </div>
+          </div>
+        </details>
+
+        <div class="actions">
+          <div class="actions-group"></div>
+          <div class="actions-group">
+            <button id="btnChooseNext" class="primary" type="button">下一步</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 步骤 2（仅外部）：数据库 -->
+      <section class="card step-panel" id="stepMongo" data-step="mongo" hidden>
+        <h2 tabindex="-1">验证 MongoDB</h2>
+        <p class="lead">填写外部 MongoDB 管理员凭据与固定网段。第一层暂不支持 <code>mongodb+srv://</code> 或强制 TLS。</p>
+        <div class="banner info" style="margin-top:0; margin-bottom:14px;">
+          点击「验证并继续」后，向导会在核心区创建一次性 <code>mongo:8.0</code> Pod 与随机探测账号/库验证真实权限，完成后自动清理；若清理失败会在结果中明确列出残留资源。
+        </div>
+        <div id="mongoAlert" role="alert" tabindex="-1"></div>
+        <div class="grid">
+          <div class="field">
+            <label for="mongoHost"><span>主机地址（IP 或域名）</span></label>
+            <input id="mongoHost" type="text" placeholder="例如 10.0.0.10" />
+          </div>
+          <div class="field">
+            <label for="mongoPort"><span>端口</span></label>
+            <input id="mongoPort" type="number" value="27017" min="1" max="65535" />
+          </div>
+          <div class="field">
+            <label for="mongoAuthdb"><span>认证库（authdb）</span></label>
+            <input id="mongoAuthdb" type="text" value="admin" />
+          </div>
+          <div class="field">
+            <label for="mongoName"><span>平台数据库名</span></label>
+            <input id="mongoName" type="text" value="skynet_agent" />
+          </div>
+          <div class="field">
+            <label for="mongoUser"><span>管理员账号</span></label>
+            <input id="mongoUser" type="text" placeholder="具备 app_credentials 账号与建/删库权限" />
+          </div>
+          <div class="field">
+            <label for="mongoPass"><span>管理员密码</span></label>
+            <input id="mongoPass" type="password" autocomplete="new-password" />
+          </div>
+          <div class="field grid-full">
+            <label for="mongoCidrs"><span>允许访问的固定 IP 或网段</span></label>
+            <input id="mongoCidrs" type="text" placeholder="例如 10.0.0.10 或 10.0.0.0/24（多个逗号分隔，单 IP 自动转 /32）" />
+          </div>
+        </div>
+        <div class="actions">
+          <button id="btnMongoBack" type="button">上一步</button>
+          <button id="btnMongoNext" class="primary" type="button">验证并继续</button>
+        </div>
+      </section>
+
+      <!-- 步骤 3（仅外部）：代码和镜像仓 -->
+      <section class="card step-panel" id="stepGitea" data-step="gitea" hidden>
+        <h2 tabindex="-1">验证 Gitea 与镜像仓</h2>
+        <p class="lead">填写外部 Gitea 站点管理员凭据、专属私有组织及固定网段。HTTPS 地址始终严格校验证书。</p>
+        <div id="giteaAlert" role="alert" tabindex="-1"></div>
+        <div class="grid">
+          <div class="field">
+            <label for="giteaUrl"><span>Gitea 服务地址</span></label>
+            <input id="giteaUrl" type="url" placeholder="https://git.corp.example:3000" />
+          </div>
+          <div class="field">
+            <label for="giteaOrg"><span>专属私有组织名</span></label>
+            <input id="giteaOrg" type="text" value="skynet-apps" />
+          </div>
+          <div class="field">
+            <label for="giteaReg"><span>OCI 镜像仓逻辑地址（含端口）</span></label>
+            <input id="giteaReg" type="text" placeholder="默认随 Gitea 地址填充，可按需修改" />
+          </div>
+          <div class="field">
+            <label for="giteaCidrs"><span>固定 IP 或网段</span></label>
+            <input id="giteaCidrs" type="text" placeholder="例如 10.0.0.20 或 203.0.113.10/32" />
+            <div class="hint">自动放行给平台构建器与主容器，并从沙盒公网白名单排除。</div>
+          </div>
+          <div class="field">
+            <label for="giteaUser"><span>管理员本地用户名（推荐）</span></label>
+            <input id="giteaUser" type="text" />
+          </div>
+          <div class="field">
+            <label for="giteaPass"><span>管理员密码</span></label>
+            <input id="giteaPass" type="password" autocomplete="new-password" />
+          </div>
+          <div class="field grid-full">
+            <label for="giteaToken"><span>或管理员个人访问令牌（可选）</span></label>
+            <input id="giteaToken" type="password" autocomplete="new-password" />
+          </div>
+          <div class="grid-full checkbox-row">
+            <input id="allowInsecureHttp" type="checkbox" />
+            <label for="allowInsecureHttp">允许内网明文 HTTP（仅本地测试环境；HTTPS 仍强制校验证书）</label>
+          </div>
+        </div>
+        <div class="actions">
+          <button id="btnGiteaBack" type="button">上一步</button>
+          <button id="btnGiteaNext" class="primary" type="button">验证并继续</button>
+        </div>
+      </section>
+
+      <!-- 步骤 4（内置第 2 步 / 外部第 4 步）：确认安装 -->
+      <section class="card step-panel" id="stepConfirm" data-step="confirm" hidden>
+        <h2 tabindex="-1">核对安装信息</h2>
+        <div id="confirmAlert" role="alert" tabindex="-1"></div>
+        <div id="confirmSummaryBox">正在汇总目标配置…</div>
+        <div id="firstRunNoticeBox"></div>
+        <div id="portDiffBox"></div>
+        <div id="infraDiffBox"></div>
+        <div id="confirmMigrationWrap" class="checkbox-row" hidden>
+          <input id="confirmManualMigration" type="checkbox" />
+          <label for="confirmManualMigration" style="color: var(--warn-text);">
+            我已核对上述新旧基础设施差异，并确认历史数据已由管理员自行迁移（本平台不自动迁移旧库或旧仓库数据）
+          </label>
+        </div>
+        <div id="localPullOptionWrap" class="checkbox-row" hidden>
+          <input id="runLocalPullSelfTest" type="checkbox" />
+          <label for="runLocalPullSelfTest">
+            安装后顺便执行一次内置 Gitea 带鉴权拉镜自检（可选诊断，用于验证 k3s 节点镜像转发）
+          </label>
+        </div>
+        <div id="confirmCleanupBox"></div>
+        <div class="actions">
+          <div class="actions-group">
+            <button id="btnConfirmBack" type="button">上一步</button>
+            <button id="btnConfirmRefresh" type="button" hidden>刷新确认信息</button>
+          </div>
+          <div class="actions-group">
+            <button id="btnStartInstall" class="primary" type="button" disabled>开始安装</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 步骤 5（内置第 3 步 / 外部第 5 步）：正在安装 -->
+      <section class="card step-panel" id="stepInstalling" data-step="installing" hidden>
+        <h2 tabindex="-1">正在安装</h2>
+        <ul id="phaseList" class="phase-list" aria-live="polite">
+          <li class="phase-item" data-phase="write"><span class="phase-dot">○</span><span>复核配置并写入凭据与部署文件</span></li>
+          <li class="phase-item" data-phase="deploy"><span class="phase-dot">○</span><span>准备镜像、应用清单并启动集群服务</span></li>
+          <li class="phase-item" data-phase="verify"><span class="phase-dot">○</span><span>核查正式入口与可选诊断</span></li>
+        </ul>
+        <div id="installResultBox" role="alert" tabindex="-1"></div>
+        <div id="installWarningsBox"></div>
+        <details id="deployLogWrap" class="subtle-details">
+          <summary>查看详细部署日志</summary>
+          <pre id="deployLog"></pre>
+        </details>
+        <div class="actions" id="installActions" hidden>
+          <div class="actions-group">
+            <button id="btnInstallBack" type="button" hidden>返回修改</button>
+          </div>
+          <div class="actions-group">
+            <a id="linkOpenWeb" class="btn-link primary" href="#" hidden>进入正式页面</a>
+          </div>
+        </div>
+      </section>
+    </main>
   </div>
 
   <script>
     const TOKEN = "__SKYNET_SETUP_TOKEN__";
-    let currentMode = "local";
-    let lastMongoProbe = null;
-    let statusData = null;
-
     const $ = (id) => document.getElementById(id);
+
+    const state = {
+      step: "choose",
+      mode: "local",
+      statusData: null,
+      statusLoading: false,
+      statusError: "",
+      statusSeq: 0,
+      mongoSeq: 0,
+      giteaSeq: 0,
+      previewSeq: 0,
+      mongoVerified: false,
+      mongoProbe: null,
+      giteaVerified: false,
+      giteaProbe: null,
+      giteaRegManual: false,
+      previewData: null,
+      previewLoading: false,
+      submitted: false,
+      applying: false,
+      mustRestartWizard: false,
+    };
+
+    const STEP_DEFS = {
+      local: [
+        { id: "choose", label: "选择方式" },
+        { id: "confirm", label: "确认安装" },
+        { id: "installing", label: "正在安装" },
+      ],
+      "external-local": [
+        { id: "choose", label: "选择方式" },
+        { id: "mongo", label: "数据库" },
+        { id: "gitea", label: "代码和镜像仓" },
+        { id: "confirm", label: "确认安装" },
+        { id: "installing", label: "正在安装" },
+      ],
+    };
 
     function esc(s) {
       return String(s ?? "")
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;");
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
     }
 
-    function setBanner(el, kind, html) {
-      if (!html) { el.innerHTML = ""; return; }
-      el.innerHTML = '<div class="banner ' + kind + '">' + html + '</div>';
+    function sourceBadgeText(src) {
+      if (src === "env") return { text: "环境变量（只读）", cls: "badge env" };
+      if (src === "file") return { text: "部署文件", cls: "badge file" };
+      return { text: "默认值", cls: "badge" };
     }
 
-    async function apiGet(url) {
-      const res = await fetch(url, { cache: "no-store" });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "请求失败");
-      return data;
+    function renderCleanupWarningsHtml(warnings) {
+      if (!Array.isArray(warnings) || warnings.length === 0) return "";
+      const rows = warnings.map((w) =>
+        "<li><code>" + esc(w.kind) + "</code> " +
+        (w.namespace ? esc(w.namespace) + "/" : "") +
+        (w.db ? esc(w.db) + "." : "") +
+        "<code>" + esc(w.name) + "</code>：" + esc(w.error) + "</li>"
+      ).join("");
+      return '<div class="banner warn"><strong>临时资源清理告警（请手动核查以下残留资源）：</strong><ul style="margin:6px 0 0; padding-left:18px;">' + rows + "</ul></div>";
     }
 
-    async function apiPost(url, payload) {
-      const res = await fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Setup-Token": TOKEN,
-        },
-        body: JSON.stringify(payload || {}),
-      });
-      const data = await res.json();
-      return { ok: res.ok, status: res.status, data };
+    function setAlert(el, kind, html, focusFieldId) {
+      document.querySelectorAll("input.invalid").forEach((inp) => inp.classList.remove("invalid"));
+      if (!html) {
+        el.innerHTML = "";
+        return;
+      }
+      el.innerHTML = '<div class="banner ' + kind + '">' + html + "</div>";
+      if (focusFieldId && $(focusFieldId)) {
+        const field = $(focusFieldId);
+        if (field.closest("details")) field.closest("details").open = true;
+        field.classList.add("invalid");
+        field.focus();
+      } else {
+        el.focus();
+      }
     }
 
-    function setMode(mode) {
-      currentMode = mode;
-      $("modeLocal").classList.toggle("active", mode === "local");
-      $("modeExternal").classList.toggle("active", mode === "external-local");
-      $("externalSection").classList.toggle("hidden", mode !== "external-local");
-      $("giteaEntryPortWrap").classList.toggle("hidden", mode !== "local");
-      $("localMirrorSection").classList.toggle("hidden", mode !== "local");
+    function renderStepper() {
+      const steps = STEP_DEFS[state.mode] || STEP_DEFS.local;
+      const idx = Math.max(0, steps.findIndex((s) => s.id === state.step));
+      const wide = $("stepperWide");
+      wide.innerHTML = steps.map((s, i) => {
+        const cls = i < idx ? "done" : i === idx ? "active" : "";
+        const num = i < idx ? "✓" : String(i + 1);
+        const sep = i < steps.length - 1 ? '<li class="step-sep" aria-hidden="true"></li>' : "";
+        return '<li class="' + cls + '" ' + (i === idx ? 'aria-current="step"' : "") + '>' +
+          '<span class="step-num">' + num + '</span><span>' + esc(s.label) + "</span></li>" + sep;
+      }).join("");
+      const cur = steps[idx] || steps[0];
+      $("stepperNarrow").innerHTML =
+        '<span>第 ' + (idx + 1) + " / " + steps.length + " 步</span><span>" + esc(cur.label) + "</span>";
+    }
+
+    function goToStep(nextStep, opts = {}) {
+      state.step = nextStep;
+      const panels = [
+        ["choose", $("stepChoose")],
+        ["mongo", $("stepMongo")],
+        ["gitea", $("stepGitea")],
+        ["confirm", $("stepConfirm")],
+        ["installing", $("stepInstalling")],
+      ];
+      for (const [id, el] of panels) {
+        el.hidden = id !== nextStep;
+      }
+      renderStepper();
+      const activePanel = panels.find(([id]) => id === nextStep)?.[1];
+      const heading = activePanel?.querySelector("h2");
+      if (heading) heading.focus();
+      if (nextStep === "confirm" && !opts.skipAutoPreview) {
+        void runAutoPreview();
+      }
+    }
+
+    function invalidatePreview() {
+      state.previewSeq += 1;
+      state.previewData = null;
+      state.previewLoading = false;
+      $("confirmManualMigration").checked = false;
+      $("confirmMigrationWrap").hidden = true;
+      $("btnStartInstall").disabled = true;
+    }
+
+    function invalidateMongo() {
+      state.mongoSeq += 1;
+      state.mongoVerified = false;
+      state.mongoProbe = null;
+      $("btnMongoNext").disabled = false;
+      invalidatePreview();
+    }
+
+    function invalidateGitea() {
+      state.giteaSeq += 1;
+      state.giteaVerified = false;
+      state.giteaProbe = null;
+      $("btnGiteaNext").disabled = false;
+      invalidatePreview();
+    }
+
+    function updateModeUI(mode) {
+      state.mode = mode;
+      $("radioLocal").checked = mode === "local";
+      $("radioExternal").checked = mode === "external-local";
+      $("optLocal").classList.toggle("selected", mode === "local");
+      $("optExternal").classList.toggle("selected", mode === "external-local");
+      $("giteaPortHint").textContent =
+        mode === "external-local"
+          ? "外部模式下当前本机入口仍会占用该端口（与 Web / Gateway 端口不可重复）。"
+          : "供本机 k3s containerd 经 registries.yaml 拉取内置 Gitea 镜像。";
+      renderStepper();
     }
 
     function collectPayload() {
-      const base = {
-        deployMode: currentMode,
-        gatewayPort: Number($("gatewayPort").value || 18787),
-        webClientPort: Number($("webClientPort").value || 18788),
-        giteaRegistryEntryPort: Number($("giteaRegistryEntryPort").value || 18790),
+      const payload = {
+        deployMode: state.mode,
+        gatewayPort: Number($("gatewayPort").value),
+        webClientPort: Number($("webClientPort").value),
+        giteaRegistryEntryPort: Number($("giteaRegistryEntryPort").value),
         skipBuild: $("skipBuild").checked,
         confirmManualMigration: $("confirmManualMigration").checked,
-        mongoProbe: lastMongoProbe,
+        runLocalPullSelfTest: state.mode === "local" && $("runLocalPullSelfTest").checked,
       };
-      if (currentMode === "external-local") {
-        base.mongo = {
+      if (state.previewData?.reviewToken) {
+        payload.reviewToken = state.previewData.reviewToken;
+      }
+      if (state.mode === "external-local") {
+        payload.mongo = {
           host: $("mongoHost").value.trim(),
           port: Number($("mongoPort").value || 27017),
           authdb: $("mongoAuthdb").value.trim(),
@@ -339,7 +775,7 @@
           password: $("mongoPass").value,
           egressCidrs: $("mongoCidrs").value.trim(),
         };
-        base.gitea = {
+        payload.gitea = {
           url: $("giteaUrl").value.trim(),
           org: $("giteaOrg").value.trim(),
           registryHost: $("giteaReg").value.trim(),
@@ -350,196 +786,408 @@
           allowInsecureHttp: $("allowInsecureHttp").checked,
         };
       }
-      return base;
+      return payload;
     }
 
-    function renderDiff(diff) {
-      const box = $("diffBox");
-      const wrap = $("confirmMigrationWrap");
-      if (!diff || diff.length === 0) {
-        box.classList.add("hidden");
-        wrap.classList.add("hidden");
-        box.innerHTML = "";
-        return;
-      }
-      let rows = diff.map((d) =>
-        "<tr><td>" + esc(d.label) + "</td><td>" + esc(d.oldValue) + "</td><td>" + esc(d.newValue) + "</td></tr>"
-      ).join("");
-      box.innerHTML =
-        '<div class="banner warn"><strong>检测到新旧基础设施配置差异：</strong><table><thead><tr><th>配置项</th><th>当前配置</th><th>目标配置</th></tr></thead><tbody>' +
-        rows + "</tbody></table></div>";
-      box.classList.remove("hidden");
-      wrap.classList.remove("hidden");
+    async function apiGet(url) {
+      const res = await fetch(url, { cache: "no-store", credentials: "omit" });
+      const data = await res.json();
+      return { ok: res.ok, status: res.status, data };
     }
 
-    function renderMirror(mirror) {
-      if (!mirror) return;
-      if (mirror.configured) {
-        setBanner(
-          $("mirrorInfo"),
-          "ok",
-          "已检测到节点镜像转发：" + esc(mirror.registryHost) + " → 127.0.0.1:" + esc(mirror.entryPort)
-        );
-      } else {
-        $("mirrorInfo").innerHTML =
-          '<div class="banner warn">尚未检测到本机 k3s 配置 <code>' + esc(mirror.registryHost) +
-          '</code> 镜像转发。请在节点 <code>/etc/rancher/k3s/registries.yaml</code> 中添加后重启 k3s：<pre>' +
-          esc(mirror.snippet) + "</pre></div>";
-      }
+    async function apiPost(url, payload) {
+      const res = await fetch(url, {
+        method: "POST",
+        credentials: "omit",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Setup-Token": TOKEN,
+        },
+        body: JSON.stringify(payload || {}),
+      });
+      const data = await res.json();
+      return { ok: res.ok, status: res.status, data };
     }
 
-    async function loadStatus() {
-      try {
-        const s = await apiGet("/api/status");
-        statusData = s;
-        const ex = s.existing;
-        const initStatusText = ex.inspectFailed
-          ? "状态未知（无法核实旧库，已保守拦截）"
-          : (ex.initialized ? "已初始化" : "首次安装 / 未初始化");
-        $("envSummary").innerHTML =
-          "项目：<strong>" + esc(s.project) + "</strong>（核心区 <code>" + esc(s.coreNamespace) +
-          "</code> / 应用区 <code>" + esc(s.appsNamespace) + "</code>）· 配置文件：<code>" +
-          esc(s.deployEnvFile) + "</code> · 初始化状态：<strong>" +
-          initStatusText + "</strong>" +
-          (ex.businessAppCount > 0 ? "（含 " + ex.businessAppCount + " 个未下架业务应用）" : "");
-        if (!s.pids.ok) {
-          setBanner(
-            $("envBanner"),
-            "err",
-            "存在节点未启用 kubelet podPidsLimit：" +
-              esc(JSON.stringify(s.pids.nodes)) +
-              "。请先在 /etc/rancher/k3s/config.yaml 配置 pod-max-pids=2048 并重启 k3s。"
-          );
-        } else if (ex.inspectFailed) {
-          setBanner(
-            $("envBanner"),
-            "warn",
-            "检测到既有部署但无法确认旧库状态，向导已按已初始化且存在业务应用保守拦截：" +
-              esc(ex.inspectWarning || "请先排查旧库或集群连通性后刷新。")
-          );
-        } else {
-          const nodeDesc = s.pids.nodes.map((n) => n.name + " (podPidsLimit=" + n.podPidsLimit + ")").join("、");
-          setBanner($("envBanner"), "ok", "节点安全基线就绪：" + esc(nodeDesc));
-        }
-        setMode(ex.deployMode || "local");
-        $("gatewayPort").value = ex.gatewayPort || 18787;
-        $("webClientPort").value = ex.webClientPort || 18788;
-        $("giteaRegistryEntryPort").value = ex.giteaRegistryEntryPort || 18790;
-        if (ex.mongo && ex.deployMode === "external-local") {
+    function applyStatusToChooseStep(s, preserveUserInputs) {
+      const locked = new Set(s.lockedEnvKeys || []);
+      const sources = s.configSources || {};
+      const eff = s.effectiveConfig || {};
+      const ex = s.existing || {};
+
+      $("projectBadge").textContent = "项目：" + s.project;
+      $("projectBadge").classList.remove("hidden");
+
+      const modeLocked = locked.has("DEPLOY_MODE");
+      $("radioLocal").disabled = modeLocked;
+      $("radioExternal").disabled = modeLocked;
+      $("optLocal").classList.toggle("disabled", modeLocked);
+      $("optExternal").classList.toggle("disabled", modeLocked);
+      $("modeEnvBadge").hidden = !modeLocked;
+
+      if (!preserveUserInputs) {
+        updateModeUI(eff.deployMode || ex.deployMode || "local");
+        $("webClientPort").value = eff.webClientPort || ex.webClientPort || 18788;
+        $("gatewayPort").value = eff.gatewayPort || ex.gatewayPort || 18787;
+        $("giteaRegistryEntryPort").value = eff.giteaRegistryEntryPort || ex.giteaRegistryEntryPort || 18790;
+        if (ex.mongo && (eff.deployMode === "external-local" || ex.deployMode === "external-local")) {
           $("mongoHost").value = ex.mongo.host || "";
           $("mongoPort").value = ex.mongo.port || 27017;
           $("mongoAuthdb").value = ex.mongo.authdb || "admin";
           $("mongoName").value = ex.mongo.name || "skynet_agent";
           $("mongoCidrs").value = (ex.mongo.egressCidrs || []).join(",");
         }
-        if (ex.gitea && ex.deployMode === "external-local") {
+        if (ex.gitea && (eff.deployMode === "external-local" || ex.deployMode === "external-local")) {
           $("giteaUrl").value = ex.gitea.url || "";
           $("giteaOrg").value = ex.gitea.org || "skynet-apps";
           $("giteaReg").value = ex.gitea.registryHost || "";
           $("giteaCidrs").value = (ex.gitea.egressCidrs || []).join(",");
           $("allowInsecureHttp").checked = Boolean(ex.gitea.insecure);
+          state.giteaRegManual = Boolean(ex.gitea.registryHost);
         }
-        renderMirror(s.mirror);
-      } catch (err) {
-        setBanner($("envBanner"), "err", "加载集群状态失败：" + esc(err.message));
+      }
+
+      const setPortLock = (inputId, badgeId, envKey) => {
+        const isLocked = locked.has(envKey);
+        $(inputId).disabled = isLocked;
+        const b = sourceBadgeText(sources[envKey]);
+        $(badgeId).className = b.cls;
+        $(badgeId).textContent = b.text;
+      };
+      setPortLock("gatewayPort", "gatewayPortBadge", "GATEWAY_PORT");
+      setPortLock("giteaRegistryEntryPort", "giteaPortBadge", "GITEA_REGISTRY_ENTRY_PORT");
+
+      const initText = ex.k8sReadFailed
+        ? "集群读取失败（已保守阻断）"
+        : ex.inspectFailed
+          ? "既有部署旧库不可达（已按已初始化保守处理）"
+          : ex.initialized
+            ? "已初始化" + (ex.businessAppCount > 0 ? "（含 " + ex.businessAppCount + " 个业务应用）" : "")
+            : "首次安装 / 未初始化";
+
+      const nodeDesc = (s.pids?.nodes || [])
+        .map((n) => n.name + " (podPidsLimit=" + n.podPidsLimit + ")")
+        .join("、") || "无";
+      $("envDetailsBody").innerHTML =
+        "<div><strong>项目：</strong>" + esc(s.project) + " · <strong>原模式：</strong>" + esc(ex.deployMode || "无") + "</div>" +
+        "<div><strong>命名空间：</strong><code>" + esc(s.coreNamespace) + "</code> / <code>" + esc(s.appsNamespace) + "</code>" +
+        (s.kubeContext ? " · <strong>上下文：</strong><code>" + esc(s.kubeContext) + "</code>" : "") + "</div>" +
+        "<div><strong>配置文件：</strong><code>" + esc(s.deployEnvFile) + "</code>" +
+        (s.ignoreDeployEnv ? "（已忽略文件）" : "") + "</div>" +
+        "<div><strong>现状：</strong>" + esc(initText) + "</div>" +
+        "<div><strong>节点：</strong>" + esc(nodeDesc) + "</div>" +
+        (eff.publicOrigin ? "<div><strong>外网来源（自动保留）：</strong><code>" + esc(eff.publicOrigin) + "</code></div>" : "");
+
+      const box = $("preflightBox");
+      box.className = "preflight-box";
+      let blockedMsg = "";
+      if (s.ignoreDeployEnv) {
+        box.classList.add("err");
+        $("preflightSummary").textContent = "✗ 当前启用了 IGNORE_DEPLOY_ENV=1，无法保存部署配置";
+        blockedMsg = "请改用独立的 DEPLOY_ENV_FILE 路径或取消 IGNORE_DEPLOY_ENV 后重新启动安装向导。";
+      } else if (!s.pids?.ok) {
+        box.classList.add("err");
+        $("preflightSummary").textContent = "✗ 节点未启用 kubelet podPidsLimit";
+        blockedMsg = "请在节点的 /etc/rancher/k3s/config.yaml 中配置 pod-max-pids=2048 并重启 k3s，再点击「重新检查」。";
+      } else if (ex.k8sReadFailed) {
+        box.classList.add("err");
+        $("preflightSummary").textContent = "✗ 读取集群现有状态失败，无法安全继续";
+        blockedMsg = ex.inspectWarning || "请检查 kubectl 集群连接后点击「重新检查」。";
+      } else if (ex.inspectFailed) {
+        box.classList.add("warn");
+        $("preflightSummary").textContent = "⚠ 本机环境就绪，但旧库无法核实（将按已初始化保守校验）";
+      } else if (ex.hasAnyConfig) {
+        box.classList.add("ok");
+        $("preflightSummary").textContent = "✓ 本机环境检查通过（正在重配项目 " + s.project + "）";
+      } else {
+        box.classList.add("ok");
+        $("preflightSummary").textContent = "✓ 本机环境检查通过";
+      }
+
+      if (blockedMsg) {
+        setAlert($("chooseAlert"), "err", esc(blockedMsg));
+        $("btnChooseNext").disabled = true;
+      } else {
+        setAlert($("chooseAlert"), "", "");
+        $("btnChooseNext").disabled = false;
       }
     }
 
-    $("modeLocal").addEventListener("click", () => setMode("local"));
-    $("modeExternal").addEventListener("click", () => setMode("external-local"));
-    $("btnRefresh").addEventListener("click", () => void loadStatus());
-
-    $("btnTestMongo").addEventListener("click", async () => {
-      const btn = $("btnTestMongo");
-      btn.disabled = true;
-      setBanner($("mongoProbeBox"), "warn", "正在核心区拉起临时 mongo:8.0 Pod 执行真实建号/改密/建表/清理探测…");
-      try {
-        const { data } = await apiPost("/api/test-mongo", { mongo: collectPayload().mongo });
-        lastMongoProbe = data;
-        let warnHtml = "";
-        if (Array.isArray(data.cleanupWarnings) && data.cleanupWarnings.length > 0) {
-          warnHtml = "<br/><strong>残留清理告警（请手动核查）：</strong>" + esc(JSON.stringify(data.cleanupWarnings));
-        }
-        if (data.ok) {
-          setBanner(
-            $("mongoProbeBox"),
-            data.cleanupWarnings?.length ? "warn" : "ok",
-            "MongoDB 真实权限探测通过（耗时 " + esc(data.latencyMs) + " ms；初始化标记=" +
-              (data.hasBootstrap ? "有" : "无") + "，超管账号=" + (data.hasSuperAdmin ? "有" : "无") +
-              "；探测名 " + esc(data.probeName) + " 已清理）。" + warnHtml
-          );
-        } else {
-          setBanner($("mongoProbeBox"), "err", "MongoDB 探测失败：" + esc(data.error) + warnHtml);
-        }
-      } catch (err) {
-        setBanner($("mongoProbeBox"), "err", "MongoDB 探测异常：" + esc(err.message));
-      } finally {
-        btn.disabled = false;
+    async function loadStatus(forceRefresh = false) {
+      const seq = ++state.statusSeq;
+      state.statusLoading = true;
+      $("btnChooseNext").disabled = true;
+      $("btnRecheck").disabled = true;
+      if (forceRefresh) {
+        invalidatePreview();
+        $("preflightSummary").textContent = "正在重新检查本机与集群环境…";
       }
-    });
-
-    $("btnTestGitea").addEventListener("click", async () => {
-      const btn = $("btnTestGitea");
-      btn.disabled = true;
-      setBanner($("giteaProbeBox"), "warn", "正在实测外部 Gitea 权限、私有组织、令牌接口与 OCI 镜像仓…");
+      const hadStatusBefore = Boolean(state.statusData);
       try {
-        const { data } = await apiPost("/api/test-gitea", { gitea: collectPayload().gitea });
-        setBanner(
-          $("giteaProbeBox"),
-          data.ok ? "ok" : "err",
-          esc(data.message || data.error) + (data.latencyMs ? "（" + esc(data.latencyMs) + " ms）" : "")
-        );
+        const { ok, data } = await apiGet("/api/status" + (forceRefresh ? "?refresh=1" : ""));
+        if (seq !== state.statusSeq) return;
+        if (!ok) {
+          throw new Error(data.error || "加载集群状态失败");
+        }
+        state.statusData = data;
+        state.statusError = "";
+        applyStatusToChooseStep(data, forceRefresh && hadStatusBefore);
       } catch (err) {
-        setBanner($("giteaProbeBox"), "err", "外部 Gitea 校验异常：" + esc(err.message));
+        if (seq !== state.statusSeq) return;
+        state.statusError = err.message;
+        $("preflightBox").className = "preflight-box err";
+        $("preflightSummary").textContent = "✗ 环境检查失败";
+        setAlert($("chooseAlert"), "err", esc(err.message));
+        $("btnChooseNext").disabled = true;
       } finally {
-        btn.disabled = false;
+        if (seq === state.statusSeq) {
+          state.statusLoading = false;
+          $("btnRecheck").disabled = false;
+        }
       }
-    });
+    }
 
-    $("btnPreviewDiff").addEventListener("click", async () => {
+    function validateChooseStepLocal() {
+      const parseLocalPort = (id, label) => {
+        const raw = $(id).value.trim();
+        if (!/^[1-9][0-9]*$/.test(raw)) {
+          return { ok: false, field: id, error: label + " 必须是 1-65535 的十进制整数" };
+        }
+        const n = Number(raw);
+        if (!Number.isInteger(n) || n < 1 || n > 65535) {
+          return { ok: false, field: id, error: label + " 必须在 1-65535 之间" };
+        }
+        return { ok: true, value: n };
+      };
+      const w = parseLocalPort("webClientPort", "Web 入口端口");
+      if (!w.ok) return w;
+      const g = parseLocalPort("gatewayPort", "Gateway 端口");
+      if (!g.ok) return g;
+      const r = parseLocalPort("giteaRegistryEntryPort", "镜像入口端口");
+      if (!r.ok) return r;
+      if (g.value === w.value) {
+        return { ok: false, field: "gatewayPort", error: "Gateway 端口不能与 Web 入口端口同为 " + w.value };
+      }
+      if (r.value === w.value) {
+        return { ok: false, field: "giteaRegistryEntryPort", error: "镜像入口端口不能与 Web 入口端口同为 " + w.value };
+      }
+      if (g.value === r.value) {
+        return { ok: false, field: "giteaRegistryEntryPort", error: "Gateway 端口与镜像入口端口不能同为 " + g.value };
+      }
+      return { ok: true };
+    }
+
+    function syncConfirmSubmitButton() {
+      const p = state.previewData;
+      if (!p || state.previewLoading || state.submitted || state.mustRestartWizard) {
+        $("btnStartInstall").disabled = true;
+        return;
+      }
+      if (p.ignoreDeployEnv) {
+        $("btnStartInstall").disabled = true;
+        return;
+      }
+      if (p.requiresManualMigrationConfirm) {
+        $("btnStartInstall").disabled = !$("confirmManualMigration").checked;
+        return;
+      }
+      $("btnStartInstall").disabled = !p.guard?.allowed;
+    }
+
+    function renderConfirmPreview(data) {
+      const t = data.target;
+      const eff = data.effectiveConfig || {};
+      const modeText = t.deployMode === "local" ? "使用内置服务（local）" : "连接已有服务（external-local）";
+      let summaryRows =
+        "<tr><th>目标项目</th><td><code>" + esc(data.targetIdentity?.project) + "</code>（<code>" +
+        esc(data.targetIdentity?.coreNs) + "</code> / <code>" + esc(data.targetIdentity?.appsNs) + "</code>）</td></tr>" +
+        "<tr><th>安装方式</th><td>" + esc(modeText) + "</td></tr>" +
+        "<tr><th>正式访问网址</th><td><code>" + esc(data.webUrl) + "</code></td></tr>" +
+        "<tr><th>生效端口</th><td>Web <code>" + esc(t.webClientPort) + "</code> · Gateway <code>" + esc(t.gatewayPort) +
+        "</code> · 镜像入口 <code>" + esc(t.giteaRegistryEntryPort) + "</code></td></tr>";
+      if (eff.publicOrigin) {
+        summaryRows += "<tr><th>外网域名（自动保留）</th><td><code>" + esc(eff.publicOrigin) + "</code></td></tr>";
+      }
+      if (t.deployMode === "external-local" && t.mongo && t.gitea) {
+        summaryRows +=
+          "<tr><th>外部 MongoDB</th><td><code>" + esc(t.mongo.host) + ":" + esc(t.mongo.port) + "/" + esc(t.mongo.name) +
+          "</code>（网段：" + esc((t.mongo.egressCidrs || []).join(", ")) + "）</td></tr>" +
+          "<tr><th>外部 Gitea / 镜像仓</th><td><code>" + esc(t.gitea.url) + "</code> · 组织 <code>" + esc(t.gitea.org) +
+          "</code> · 镜像仓 <code>" + esc(t.gitea.registryHost) + "</code></td></tr>";
+      }
+      if ($("skipBuild").checked) {
+        summaryRows += '<tr><th>镜像构建</th><td style="color:var(--warn-text);">已勾选跳过构建（SKIP_BUILD=1），请确认本地仓库已备齐当前版本镜像</td></tr>';
+      }
+      $("confirmSummaryBox").innerHTML = '<table class="summary-table"><tbody>' + summaryRows + "</tbody></table>";
+
+      if (data.firstRunNotice) {
+        $("firstRunNoticeBox").innerHTML =
+          '<div class="banner info"><strong>首次安装提示：</strong>安装完成后将在正式页面注册首个超级管理员，届时请回到启动向导的终端查看获取「首次超管注册 key」的命令。</div>';
+      } else {
+        $("firstRunNoticeBox").innerHTML = "";
+      }
+
+      if (Array.isArray(data.portDiff) && data.portDiff.length > 0) {
+        const rows = data.portDiff.map((d) =>
+          "<tr><td>" + esc(d.label) + "</td><td>" + esc(d.oldValue) + "</td><td>" + esc(d.newValue) + "</td><td>" + esc(d.hint) + "</td></tr>"
+        ).join("");
+        $("portDiffBox").innerHTML =
+          '<div class="banner warn"><strong>检测到端口变更（仅调整端口不涉及迁库）：</strong>' +
+          '<table class="diff-table"><thead><tr><th>端口项</th><th>当前</th><th>目标</th><th>影响说明</th></tr></thead><tbody>' +
+          rows + "</tbody></table></div>";
+      } else {
+        $("portDiffBox").innerHTML = "";
+      }
+
+      const diff = data.guard?.diff || [];
+      if (diff.length > 0) {
+        const rows = diff.map((d) =>
+          "<tr><td>" + esc(d.label) + "</td><td>" + esc(d.oldValue) + "</td><td>" + esc(d.newValue) + "</td></tr>"
+        ).join("");
+        $("infraDiffBox").innerHTML =
+          '<div class="banner warn"><strong>检测到基础设施配置变更：</strong>' +
+          '<table class="diff-table"><thead><tr><th>配置项</th><th>当前配置</th><th>目标配置</th></tr></thead><tbody>' +
+          rows + "</tbody></table></div>";
+      } else {
+        $("infraDiffBox").innerHTML = "";
+      }
+
+      $("confirmMigrationWrap").hidden = !data.requiresManualMigrationConfirm;
+      if (!data.requiresManualMigrationConfirm) {
+        $("confirmManualMigration").checked = false;
+      }
+
+      $("localPullOptionWrap").hidden = t.deployMode !== "local";
+      $("confirmCleanupBox").innerHTML = renderCleanupWarningsHtml(data.cleanupWarnings);
+
+      if (!data.guard?.allowed && !data.requiresManualMigrationConfirm) {
+        setAlert($("confirmAlert"), "err", esc(data.guard?.error || "当前配置无法安装，请返回修改。"));
+      } else if (data.requiresManualMigrationConfirm && !$("confirmManualMigration").checked) {
+        setAlert($("confirmAlert"), "warn", "检测到基础设施变更，请核对上方差异并勾选确认后再开始安装。");
+      } else {
+        setAlert($("confirmAlert"), "", "");
+      }
+      $("btnConfirmRefresh").hidden = true;
+      syncConfirmSubmitButton();
+    }
+
+    async function runAutoPreview() {
+      const seq = ++state.previewSeq;
+      state.previewLoading = true;
+      state.previewData = null;
+      $("btnStartInstall").disabled = true;
+      $("confirmSummaryBox").textContent = "正在汇总配置与差异…";
+      setAlert($("confirmAlert"), "", "");
       try {
         const { ok, data } = await apiPost("/api/check-apply", collectPayload());
+        if (seq !== state.previewSeq) return;
+        state.previewLoading = false;
         if (!ok) {
-          setBanner($("applyStatus"), "err", esc(data.error));
+          setAlert($("confirmAlert"), "err", esc(data.error || "预览失败"));
+          $("confirmSummaryBox").textContent = "";
           return;
         }
-        renderDiff(data.guard.diff);
-        if (data.guard.allowed) {
-          setBanner($("applyStatus"), "ok", "前置校验通过，可以启动部署。");
-        } else {
-          setBanner($("applyStatus"), data.guard.needsConfirmation ? "warn" : "err", esc(data.guard.error));
-        }
+        state.previewData = data;
+        renderConfirmPreview(data);
       } catch (err) {
-        setBanner($("applyStatus"), "err", esc(err.message));
+        if (seq !== state.previewSeq) return;
+        state.previewLoading = false;
+        setAlert($("confirmAlert"), "err", "生成确认信息失败：" + esc(err.message));
+      } finally {
+        if (seq === state.previewSeq) {
+          syncConfirmSubmitButton();
+        }
       }
-    });
+    }
 
-    $("btnApply").addEventListener("click", async () => {
-      const btn = $("btnApply");
-      btn.disabled = true;
-      const logEl = $("deployLog");
-      logEl.textContent = "";
-      logEl.classList.remove("hidden");
-      setBanner($("applyStatus"), "warn", "正在校验并执行部署…");
+    function setPhaseState(phaseName, status, message) {
+      const order = ["write", "deploy", "verify"];
+      const idx = order.indexOf(phaseName);
+      document.querySelectorAll("#phaseList .phase-item").forEach((li, i) => {
+        const dot = li.querySelector(".phase-dot");
+        const span = li.querySelectorAll("span")[1];
+        if (i < idx) {
+          li.className = "phase-item done";
+          dot.textContent = "✓";
+        } else if (i === idx) {
+          li.className = "phase-item " + status;
+          dot.textContent = status === "done" ? "✓" : status === "error" ? "✗" : "●";
+          if (message) span.textContent = message;
+        }
+      });
+    }
+
+    async function startInstall() {
+      if (state.submitted || state.applying) return;
+      if (!state.previewData || $("btnStartInstall").disabled) return;
+      state.submitted = true;
+      state.applying = true;
+      $("btnStartInstall").disabled = true;
+      $("btnConfirmBack").disabled = true;
+
+      const payload = collectPayload();
+      goToStep("installing");
+      $("deployLog").textContent = "";
+      $("deployLogWrap").open = false;
+      $("installResultBox").innerHTML = "";
+      $("installWarningsBox").innerHTML = "";
+      $("installActions").hidden = true;
+      $("btnInstallBack").hidden = true;
+      $("linkOpenWeb").hidden = true;
+      document.querySelectorAll("#phaseList .phase-item").forEach((li) => {
+        li.className = "phase-item";
+        li.querySelector(".phase-dot").textContent = "○";
+      });
+      setPhaseState("write", "running", "正在提交前最终复核并写入配置…");
+
       try {
         const res = await fetch("/api/apply", {
           method: "POST",
+          credentials: "omit",
           headers: {
             "Content-Type": "application/json",
             "X-Setup-Token": TOKEN,
           },
-          body: JSON.stringify(collectPayload()),
+          body: JSON.stringify(payload),
         });
         const ct = res.headers.get("content-type") || "";
         if (!ct.includes("application/x-ndjson")) {
           const data = await res.json();
-          if (data.diff) renderDiff(data.diff);
-          setBanner($("applyStatus"), data.needsConfirmation ? "warn" : "err", esc(data.error || "部署前校验失败"));
+          state.submitted = false;
+          state.applying = false;
+          $("btnConfirmBack").disabled = false;
+          if (data.mustRestartWizard) {
+            state.mustRestartWizard = true;
+          }
+          goToStep("confirm", { skipAutoPreview: true });
+          if (data.mustRefreshPreview) {
+            $("btnConfirmRefresh").hidden = false;
+          }
+          if (Array.isArray(data.diff) && data.diff.length > 0) {
+            const rows = data.diff.map((d) =>
+              "<tr><td>" + esc(d.label) + "</td><td>" + esc(d.oldValue) + "</td><td>" + esc(d.newValue) + "</td></tr>"
+            ).join("");
+            $("infraDiffBox").innerHTML =
+              '<div class="banner warn"><strong>检测到基础设施配置变更：</strong>' +
+              '<table class="diff-table"><thead><tr><th>配置项</th><th>当前配置</th><th>目标配置</th></tr></thead><tbody>' +
+              rows + "</tbody></table></div>";
+          }
+          $("btnStartInstall").disabled = true;
+          setAlert(
+            $("confirmAlert"),
+            data.needsConfirmation ? "warn" : "err",
+            esc(data.error || "部署前复核未通过"),
+          );
+          if (data.cleanupWarnings?.length) {
+            $("confirmCleanupBox").innerHTML = renderCleanupWarningsHtml(data.cleanupWarnings);
+          }
           return;
         }
+
         const reader = res.body.getReader();
         const dec = new TextDecoder();
         let buf = "";
+        let sawDone = false;
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -549,54 +1197,255 @@
           for (const line of lines) {
             if (!line.trim()) continue;
             const ev = JSON.parse(line);
-            if (ev.type === "log") {
-              logEl.textContent += ev.line + "\n";
-              logEl.scrollTop = logEl.scrollHeight;
+            if (ev.type === "phase") {
+              setPhaseState(ev.phase, ev.status, ev.message);
+            } else if (ev.type === "log") {
+              $("deployLog").textContent += ev.line + "\n";
+              $("deployLog").scrollTop = $("deployLog").scrollHeight;
             } else if (ev.type === "done") {
-              if (ev.mirror) renderMirror(ev.mirror);
+              sawDone = true;
+              const warnParts = [];
+              if (ev.mirror && !ev.mirror.configured) {
+                warnParts.push(
+                  '<div class="banner warn"><strong>未检测到 k3s 内置镜像转发配置：</strong>当前平台可正常启动，但后续部署子应用前需在节点 <code>/etc/rancher/k3s/registries.yaml</code> 添加以下配置并重启 k3s：<pre>' +
+                  esc(ev.mirror.snippet) + "</pre></div>"
+                );
+              }
+              if (ev.pullSelfTest) {
+                warnParts.push(
+                  '<div class="banner ' + (ev.pullSelfTest.ok ? "ok" : "warn") + '">' +
+                  esc(ev.pullSelfTest.message) + "</div>"
+                );
+              }
+              if (ev.cleanupWarnings?.length) {
+                warnParts.push(renderCleanupWarningsHtml(ev.cleanupWarnings));
+              }
+              $("installWarningsBox").innerHTML = warnParts.join("");
+
               if (ev.ok) {
-                setBanner($("applyStatus"), "ok", esc(ev.message));
-                void loadStatus();
+                setPhaseState("verify", "done", "安装与核查完成");
+                setAlert($("installResultBox"), "ok", esc(ev.message || "安装完成"));
+                if (ev.webUrl) {
+                  $("linkOpenWeb").href = ev.webUrl;
+                  $("linkOpenWeb").hidden = false;
+                }
+                $("installActions").hidden = false;
               } else {
-                setBanner($("applyStatus"), "err", "部署失败：" + esc(ev.error));
+                setPhaseState(ev.phase || "deploy", "error", "安装失败（阶段：" + (ev.phase || "deploy") + "）");
+                setAlert(
+                  $("installResultBox"),
+                  "err",
+                  "安装失败：" + esc(ev.error || "未知错误") +
+                    "<br/><span class='hint'>已写入的配置不会自动回滚；请按日志排查后核实配置再重试。</span>",
+                );
+                $("deployLogWrap").open = true;
+                state.submitted = false;
+                $("btnConfirmBack").disabled = false;
+                $("btnInstallBack").hidden = false;
+                $("installActions").hidden = false;
               }
             }
           }
         }
+        if (!sawDone) {
+          setAlert(
+            $("installResultBox"),
+            "warn",
+            "与安装向导的进度连接已断开，未收到最终结果；请勿重复安装，请直接查看启动向导的终端输出确认结果。",
+          );
+          $("installActions").hidden = false;
+        }
       } catch (err) {
-        setBanner($("applyStatus"), "err", "部署过程异常：" + esc(err.message));
+        setAlert(
+          $("installResultBox"),
+          "err",
+          "安装连接中断：" + esc(err.message) + "（请查看终端确认实际进度，勿重复安装）",
+        );
+        $("installActions").hidden = false;
       } finally {
-        btn.disabled = false;
+        state.applying = false;
+      }
+    }
+
+    // Events: Step 1 (Choose)
+    document.querySelectorAll('input[name="deployMode"]').forEach((radio) => {
+      radio.addEventListener("change", () => {
+        if (radio.checked) {
+          updateModeUI(radio.value);
+          invalidatePreview();
+        }
+      });
+    });
+    for (const id of ["gatewayPort", "giteaRegistryEntryPort", "skipBuild"]) {
+      $(id).addEventListener("input", () => invalidatePreview());
+      $(id).addEventListener("change", () => invalidatePreview());
+    }
+    $("btnRecheck").addEventListener("click", () => void loadStatus(true));
+    $("btnChooseNext").addEventListener("click", () => {
+      if (state.statusLoading || !state.statusData) return;
+      const check = validateChooseStepLocal();
+      if (!check.ok) {
+        setAlert($("chooseAlert"), "err", esc(check.error), check.field);
+        return;
+      }
+      setAlert($("chooseAlert"), "", "");
+      if (state.mode === "external-local") {
+        goToStep("mongo");
+      } else {
+        goToStep("confirm");
       }
     });
 
-    $("btnTestLocalPull").addEventListener("click", async () => {
-      const btn = $("btnTestLocalPull");
+    // Events: Step 2 (Mongo)
+    for (const id of ["mongoHost", "mongoPort", "mongoAuthdb", "mongoName", "mongoUser", "mongoPass", "mongoCidrs"]) {
+      $(id).addEventListener("input", () => invalidateMongo());
+    }
+    $("btnMongoBack").addEventListener("click", () => goToStep("choose"));
+    $("btnMongoNext").addEventListener("click", async () => {
+      const seq = ++state.mongoSeq;
+      const btn = $("btnMongoNext");
       btn.disabled = true;
-      setBanner($("localPullBox"), "warn", "正在执行内置 Gitea 带鉴权拉镜自检…");
+      setAlert($("mongoAlert"), "info", "正在核心区拉起临时 mongo:8.0 Pod 执行真实权限探测…");
       try {
-        const { data } = await apiPost("/api/test-local-pull", {
-          giteaRegistryEntryPort: Number($("giteaRegistryEntryPort").value || 18790),
-        });
-        if (data.mirror) renderMirror(data.mirror);
-        setBanner($("localPullBox"), data.ok ? "ok" : "err", esc(data.message));
+        const { ok, data } = await apiPost("/api/test-mongo", { mongo: collectPayload().mongo });
+        if (seq !== state.mongoSeq) return;
+        if (!ok || !data.ok) {
+          state.mongoVerified = false;
+          setAlert(
+            $("mongoAlert"),
+            "err",
+            esc(data.error || "MongoDB 权限探测失败") + renderCleanupWarningsHtml(data.cleanupWarnings),
+            data.field,
+          );
+          return;
+        }
+        state.mongoVerified = true;
+        state.mongoProbe = data;
+        setAlert($("mongoAlert"), "", "");
+        goToStep("gitea");
       } catch (err) {
-        setBanner($("localPullBox"), "err", "拉镜自检失败：" + esc(err.message));
+        if (seq !== state.mongoSeq) return;
+        setAlert($("mongoAlert"), "err", "MongoDB 探测异常：" + esc(err.message));
       } finally {
-        btn.disabled = false;
+        if (seq === state.mongoSeq) btn.disabled = false;
       }
+    });
+
+    // Events: Step 3 (Gitea)
+    $("giteaUrl").addEventListener("input", () => {
+      invalidateGitea();
+      if (!state.giteaRegManual) {
+        try {
+          const u = new URL($("giteaUrl").value.trim());
+          if (u.host) $("giteaReg").value = u.host;
+        } catch {
+          // ignore while typing
+        }
+      }
+    });
+    $("giteaReg").addEventListener("input", () => {
+      state.giteaRegManual = $("giteaReg").value.trim().length > 0;
+      invalidateGitea();
+    });
+    for (const id of ["giteaOrg", "giteaCidrs", "giteaUser", "giteaPass", "giteaToken", "allowInsecureHttp"]) {
+      $(id).addEventListener("input", () => invalidateGitea());
+      $(id).addEventListener("change", () => invalidateGitea());
+    }
+    $("btnGiteaBack").addEventListener("click", () => goToStep("mongo"));
+    $("btnGiteaNext").addEventListener("click", async () => {
+      const seq = ++state.giteaSeq;
+      const btn = $("btnGiteaNext");
+      btn.disabled = true;
+      setAlert($("giteaAlert"), "info", "正在实测外部 Gitea 管理员权限、私有组织与 OCI 镜像仓…");
+      try {
+        const { ok, data } = await apiPost("/api/test-gitea", { gitea: collectPayload().gitea });
+        if (seq !== state.giteaSeq) return;
+        if (!ok || !data.ok) {
+          state.giteaVerified = false;
+          setAlert($("giteaAlert"), "err", esc(data.message || data.error || "外部 Gitea 校验失败"), data.field);
+          return;
+        }
+        state.giteaVerified = true;
+        state.giteaProbe = data;
+        setAlert($("giteaAlert"), "", "");
+        goToStep("confirm");
+      } catch (err) {
+        if (seq !== state.giteaSeq) return;
+        setAlert($("giteaAlert"), "err", "外部 Gitea 校验异常：" + esc(err.message));
+      } finally {
+        if (seq === state.giteaSeq) btn.disabled = false;
+      }
+    });
+
+    // Events: Step 4 (Confirm)
+    $("confirmManualMigration").addEventListener("change", () => {
+      if (state.previewData?.requiresManualMigrationConfirm) {
+        if ($("confirmManualMigration").checked) {
+          setAlert($("confirmAlert"), "", "");
+        } else {
+          setAlert($("confirmAlert"), "warn", "检测到基础设施变更，请核对上方差异并勾选确认后再开始安装。");
+        }
+      }
+      syncConfirmSubmitButton();
+    });
+    $("runLocalPullSelfTest").addEventListener("change", () => {
+      if (state.step === "confirm") {
+        void runAutoPreview();
+      }
+    });
+    $("btnConfirmBack").addEventListener("click", () => {
+      if (state.submitted || state.applying) return;
+      goToStep(state.mode === "external-local" ? "gitea" : "choose");
+    });
+    $("btnConfirmRefresh").addEventListener("click", async () => {
+      await loadStatus(true);
+      await runAutoPreview();
+    });
+    $("btnStartInstall").addEventListener("click", () => void startInstall());
+
+    // Prevent Enter key double-submit across steps
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      if (event.target && event.target.tagName === "BUTTON") return;
+      if (event.target && event.target.tagName === "SUMMARY") return;
+      if (state.submitted || state.applying) {
+        event.preventDefault();
+        return;
+      }
+      if (state.step === "choose" && !$("btnChooseNext").disabled) {
+        event.preventDefault();
+        $("btnChooseNext").click();
+      } else if (state.step === "mongo" && !$("btnMongoNext").disabled) {
+        event.preventDefault();
+        $("btnMongoNext").click();
+      } else if (state.step === "gitea" && !$("btnGiteaNext").disabled) {
+        event.preventDefault();
+        $("btnGiteaNext").click();
+      } else if (state.step === "confirm" && !$("btnStartInstall").disabled) {
+        event.preventDefault();
+        $("btnStartInstall").click();
+      }
+    });
+
+    // Events: Step 5 (Installing)
+    $("btnInstallBack").addEventListener("click", () => {
+      if (state.applying) return;
+      goToStep("choose");
+      void loadStatus(true);
     });
 
     $("btnShutdown").addEventListener("click", async () => {
       try {
         await apiPost("/api/shutdown", {});
-        setBanner($("applyStatus"), "ok", "安装向导已关闭，您现在可以关闭此浏览器标签页。");
+        document.querySelector("main").innerHTML =
+          '<section class="card"><div class="banner ok">安装向导已关闭，您可以关闭此浏览器标签页。</div></section>';
       } catch (err) {
-        setBanner($("applyStatus"), "err", esc(err.message));
+        setAlert($("chooseAlert"), "err", esc(err.message));
       }
     });
 
-    void loadStatus();
+    renderStepper();
+    void loadStatus(false);
   </script>
 </body>
 </html>

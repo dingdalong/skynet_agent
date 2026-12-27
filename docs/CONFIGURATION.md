@@ -13,7 +13,8 @@ Kubernetes 部署清单位于 `deploy/k8s/`（`base`、`components/{builtin-mong
 推荐使用宿主机本地向导 `./server/setup-ui.sh` 选择模式、实测外部 MongoDB 权限与外部 Gitea/OCI 连通性、原子更新 gitignored 部署配置文件（`DEPLOY_ENV_FILE`，默认 `server/.deploy.env`）与 K8s Secret 并执行 `./server/start.sh`。`./server/start.sh`、`./server/control.sh` 与 `./server/setup-ui.sh` 共用 `server/deploy/deploy-env.sh` 与 `server/deploy/project-name.sh` 解析配置：
 
 - **来源优先级**：显式环境变量 > 启用的部署文件 > 默认值；部署文件按纯数据解析（禁用任意 shell 执行），存在格式错误或重复键时立即中止并指出文件与行号。
-- **端口与只读规则**：`GATEWAY_PORT`（默认 `18787`）、`WEB_CLIENT_PORT`（默认 `18788`）与 `GITEA_REGISTRY_ENTRY_PORT`（默认 `18790`）在两种模式下均须为 1–65535 的合法十进制端口且互不相同，仅在省略时取默认值（显式空串或非法值立即报错并指出来源）；清单渲染按资源与字段一次性精确映射，Gateway 宿主机入口端口可变而集群内部仍固定 18787。显式环境变量固定的项在向导中只读拒绝页面改写；向导持久化仅更新受管非机密项，按模式清理失效专属项，保留文件中已有的项目、命名空间、上下文、镜像仓、外网及其他未托管非机密配置。若设置 `IGNORE_DEPLOY_ENV=1`，部署文件不参与取值也不被覆盖（直接启动仍可忽略已有文件，向导提示改用独立 `DEPLOY_ENV_FILE` 或取消忽略）。
+- **分步引导与提交复核**：向导按模式分步展示（内置模式 3 步：`选择方式 → 确认安装 → 正在安装`；外部模式 5 步：`选择方式 → 数据库 → 代码和镜像仓 → 确认安装 → 正在安装`）。确认页自动复用本次首屏与外部实测的内存结果纯计算预览，不重复创建探测 Pod，且仅允许针对已核对的目标身份与差异提交；正式提交时同步占用互斥状态，按服务端实时集群状态复核目标身份、旧库与外部权限、迁移条件与镜像仓锁定，并汇总脱敏后的临时资源清理告警，不信任客户端自报的探测结果。数据库业务应用存在性判定由数据库直接计数，不向向导或浏览器传输全量应用 ID 列表。
+- **端口与只读规则**：`GATEWAY_PORT`（默认 `18787`）、`WEB_CLIENT_PORT`（默认 `18788`）与 `GITEA_REGISTRY_ENTRY_PORT`（默认 `18790`）在两种模式下均须为 1–65535 的合法十进制端口且互不相同，仅在省略时取默认值（显式空串或非法值立即报错并指出来源）；清单渲染按资源与字段一次性精确映射，Gateway 宿主机入口端口可变而集群内部仍固定 18787。向导中 Web 入口端口固定只读，显式环境变量固定的项只读拒绝页面改写；向导持久化仅更新受管非机密项，按模式清理失效专属项，保留文件中已有的项目、命名空间、上下文、镜像仓、外网及其他未托管非机密配置。若设置 `IGNORE_DEPLOY_ENV=1`，部署文件不参与取值也不被覆盖（直接启动仍可忽略已有文件，向导提示改用独立 `DEPLOY_ENV_FILE` 或取消忽略）。
 
 直接运行 `./server/start.sh` 时，脚本先校验所有节点已启用 kubelet `podPidsLimit`，在 `local` 模式下于 `<project>-core` 按“已存在不覆盖”原则自动创建 `skynet-cluster-key`、`skynet-mongo-config` 与 `skynet-gitea-admin` Secret，MongoDB、Gateway 与 App Center 统一以只读挂载读取 `/mongo-config/`，App Center 读取 `/gitea-admin/`；从 `local` 切至 `external-local` 时自动有序停清旧内置工作负载并保留旧 PVC。以下部署变量可通过同名环境变量或部署文件覆盖。
 

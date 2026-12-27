@@ -8,14 +8,23 @@ import {
     buildMongoProbeScript,
     buildSyncGiteaCredsScript,
     checkK3sRegistryMirror,
+    computeGiteaTargetFingerprint,
+    computeMongoTargetFingerprint,
     computePortDiff,
+    computeReviewedStateDigest,
+    computeSubmittedInputDigest,
+    computeTargetIdentity,
     evaluateRerunGuard,
     generateMongoProbeName,
     parseDeployEnvStrict,
     parseMongoProbeOutput,
     renderDeployEnv,
     resolveEffectiveDeployConfig,
+    sanitizeCleanupWarnings,
+    sanitizeDiagnosticText,
     testExternalGitea,
+    validateGiteaStepInput,
+    validateMongoStepInput,
     validateSetupInput,
 } from "./wizard-core.mjs";
 
@@ -94,17 +103,21 @@ export function createK8sAdapter(options = {}) {
             throw new Error(`部署配置路径不是普通文件：${rawEnvFile}`);
         }
         const fileText = exists ? fs.readFileSync(envFilePath, "utf8") : "";
+        const fileHash = exists
+            ? crypto.createHash("sha256").update(fileText).digest("hex")
+            : "missing";
         const overrideEnv = { ...baseEnv };
         if (options.appProject !== undefined) overrideEnv.APP_PROJECT = options.appProject;
         if (options.coreNamespace !== undefined) overrideEnv.CORE_NAMESPACE = options.coreNamespace;
         if (options.appsNamespace !== undefined) overrideEnv.APPS_NAMESPACE = options.appsNamespace;
         if (options.kubeContext !== undefined) overrideEnv.KUBE_CONTEXT = options.kubeContext;
-        return resolveEffectiveDeployConfig({
+        const resolved = resolveEffectiveDeployConfig({
             env: overrideEnv,
             filePath: rawEnvFile,
             fileText,
             fileExists: exists,
         });
+        return { ...resolved, fileHash };
     };
 
     const getKubeContext = () => {
@@ -446,16 +459,20 @@ export function createK8sAdapter(options = {}) {
         const deployEnv = eff.fileValues || {};
         let mongoSec = null;
         let giteaSec = null;
+        let builtinMongoBackup = null;
         let hasMongoPvc = false;
         let k8sReadFailed = false;
         let k8sReadError = "";
         try {
             mongoSec = await readSecret(coreNs, "skynet-mongo-config");
             giteaSec = await readSecret(coreNs, "skynet-gitea-admin");
+            builtinMongoBackup = await readSecret(coreNs, "skynet-mongo-config-builtin-backup");
             hasMongoPvc = await hasBuiltinMongoPvc(coreNs);
         } catch (err) {
             k8sReadFailed = true;
-            k8sReadError = err instanceof Error ? err.message : String(err);
+            k8sReadError = sanitizeDiagnosticText(
+                err instanceof Error ? err.message : String(err),
+            );
         }
         // 仅依据集群真实存在的 Secret/PVC（或读取失败时的保守假设）判断是否存在既有部署；
         // 若集群确认无 Secret 且无内置 MongoDB 数据卷，即使上次首次安装中途失败遗留了 .deploy.env，仍按首次安装放行。
@@ -463,20 +480,21 @@ export function createK8sAdapter(options = {}) {
 
         // 现状判定仅依据集群真实 Secret 与已有文件，不让环境变量指定的目标模式或端口冒充现状。
         const deployMode =
-            (mongoSec && mongoSec.host !== `mongodb.${coreNs}.svc`
+            mongoSec && mongoSec.host !== `mongodb.${coreNs}.svc`
                 ? "external-local"
                 : mongoSec
                   ? "local"
-                  : deployEnv.DEPLOY_MODE || "local");
+                  : deployEnv.DEPLOY_MODE || "local";
         const existingGatewayPort = Number(deployEnv.GATEWAY_PORT || 18787);
         const existingWebPort = Number(deployEnv.WEB_CLIENT_PORT || 18788);
         const existingGiteaPort = Number(deployEnv.GITEA_REGISTRY_ENTRY_PORT || 18790);
 
         let initialized = false;
+        let hasBusinessApps = false;
         let businessAppCount = 0;
-        let businessAppIds = [];
         let inspectWarning = "";
         let inspectFailed = false;
+        let cleanupWarnings = [];
 
         if (k8sReadFailed) {
             inspectFailed = true;
@@ -496,19 +514,22 @@ export function createK8sAdapter(options = {}) {
                     },
                     mode: "inspect",
                 });
+                cleanupWarnings = sanitizeCleanupWarnings(probe.cleanupWarnings);
                 if (probe.ok) {
                     initialized = Boolean(probe.hasBootstrap);
                     businessAppCount = Number(probe.businessAppCount || 0);
-                    businessAppIds = Array.isArray(probe.businessAppIds)
-                        ? probe.businessAppIds
-                        : [];
+                    hasBusinessApps = Boolean(probe.hasBusinessApps || businessAppCount > 0);
                 } else {
                     inspectFailed = true;
-                    inspectWarning = probe.error || "未能探测现存数据库状态";
+                    inspectWarning = sanitizeDiagnosticText(
+                        probe.error || "未能探测现存数据库状态",
+                    );
                 }
             } catch (err) {
                 inspectFailed = true;
-                inspectWarning = err instanceof Error ? err.message : String(err);
+                inspectWarning = sanitizeDiagnosticText(
+                    err instanceof Error ? err.message : String(err),
+                );
             }
         } else if (hasAnyConfig) {
             inspectFailed = true;
@@ -530,9 +551,13 @@ export function createK8sAdapter(options = {}) {
             giteaRegistryEntryPort: existingGiteaPort,
             initialized,
             inspectFailed,
+            hasBusinessApps,
             businessAppCount,
-            businessAppIds,
+            hasBuiltinMongoPvc: hasMongoPvc,
+            builtinBackupAvailable: Boolean(builtinMongoBackup),
+            builtinBackupInitialized: builtinMongoBackup?.was_initialized === "1",
             inspectWarning,
+            cleanupWarnings,
             mongo: mongoSec
                 ? {
                       host: mongoSec.host || "",
@@ -594,6 +619,7 @@ export function createK8sAdapter(options = {}) {
         const podName = `skynet-pull-check-${crypto.randomBytes(4).toString("hex")}`;
 
         let pushed = false;
+        const cleanupWarnings = [];
         try {
             const { stdout: acPod } = await kctl([
                 "-n",
@@ -687,12 +713,14 @@ DOCKER_CONFIG="$AUTH_DIR" crane append --insecure --oci-empty-base --new_tag "${
                 ok: true,
                 mirror,
                 message: `带鉴权拉镜自检通过：k3s 节点已成功凭只读拉镜 Secret 从 ${probeImage} 拉取私有 OCI 镜像`,
+                cleanupWarnings,
             };
         } catch (err) {
             return {
                 ok: false,
                 mirror,
-                message: `带鉴权拉镜自检失败：${err instanceof Error ? err.message : String(err)}`,
+                message: `带鉴权拉镜自检失败：${sanitizeDiagnosticText(err instanceof Error ? err.message : String(err))}`,
+                cleanupWarnings,
             };
         } finally {
             await kctl([
@@ -703,16 +731,26 @@ DOCKER_CONFIG="$AUTH_DIR" crane append --insecure --oci-empty-base --new_tag "${
                 podName,
                 "--ignore-not-found",
                 "--wait=false",
-            ]).catch(() => {});
+            ]).catch((err) => {
+                cleanupWarnings.push({
+                    kind: "pod",
+                    namespace: appsNs,
+                    name: podName,
+                    error: sanitizeDiagnosticText(
+                        err instanceof Error ? err.message : String(err),
+                    ),
+                });
+            });
             if (pushed && giteaSec?.url && giteaSec?.username && giteaSec?.password) {
                 // 清理一次性探测 OCI 包，避免残留垃圾包。
                 const cleanScript = `
+set -eu
 AUTH_DIR=$(mktemp -d)
 trap 'rm -rf "$AUTH_DIR"' EXIT
 USER=$(cat /gitea-admin/username)
 PASS=$(cat /gitea-admin/password)
-DOCKER_CONFIG="$AUTH_DIR" crane auth login --insecure "${registryHost}" -u "$USER" -p "$PASS" >/dev/null 2>&1 || true
-DOCKER_CONFIG="$AUTH_DIR" crane delete --insecure "${probeImage}" >/dev/null 2>&1 || true
+DOCKER_CONFIG="$AUTH_DIR" crane auth login --insecure "${registryHost}" -u "$USER" -p "$PASS" >/dev/null
+DOCKER_CONFIG="$AUTH_DIR" crane delete --insecure "${probeImage}" >/dev/null
 `;
                 await kctl([
                     "-n",
@@ -721,9 +759,17 @@ DOCKER_CONFIG="$AUTH_DIR" crane delete --insecure "${probeImage}" >/dev/null 2>&
                     "deploy/app-center",
                     "--",
                     "sh",
-                    "-c",
+                    "-ec",
                     cleanScript,
-                ]).catch(() => {});
+                ]).catch((err) => {
+                    cleanupWarnings.push({
+                        kind: "oci-image",
+                        name: probeImage,
+                        error: sanitizeDiagnosticText(
+                            err instanceof Error ? err.message : String(err),
+                        ),
+                    });
+                });
             }
         }
     };
@@ -881,6 +927,237 @@ export function createWizardServer(options = {}) {
     const giteaTester = options.testGitea || testExternalGitea;
     const onShutdown = options.onShutdown || (() => {});
     let applying = false;
+    let activeProbes = 0;
+    const activeProbePromises = new Set();
+    let cachedStatus = null;
+    let inFlightStatus = null;
+    const verifiedMongoProbes = new Map();
+    const verifiedGiteaProbes = new Map();
+    const reviewedSnapshots = new Map();
+
+    const setBounded = (map, key, value, max = 16) => {
+        if (map.has(key)) map.delete(key);
+        map.set(key, value);
+        while (map.size > max) {
+            const firstKey = map.keys().next().value;
+            map.delete(firstKey);
+        }
+    };
+
+    const trackProbe = async (fn) => {
+        activeProbes += 1;
+        const p = (async () => fn())();
+        activeProbePromises.add(p);
+        try {
+            return await p;
+        } finally {
+            activeProbePromises.delete(p);
+            activeProbes -= 1;
+        }
+    };
+
+    const waitActiveProbes = async () => {
+        while (activeProbePromises.size > 0) {
+            await Promise.allSettled([...activeProbePromises]);
+        }
+    };
+
+    const buildEffectiveFallback = (existing) => ({
+        values: {
+            DEPLOY_MODE: existing?.deployMode || "local",
+            GATEWAY_PORT: String(existing?.gatewayPort || 18787),
+            WEB_CLIENT_PORT: String(existing?.webClientPort || 18788),
+            GITEA_REGISTRY_ENTRY_PORT: String(existing?.giteaRegistryEntryPort || 18790),
+            PUBLIC_ORIGIN: "",
+            REAL_IP_HEADER: "X-Forwarded-For",
+            LOCAL_ENTRY_CIDR: "10.42.0.1/32",
+        },
+        sources: {},
+        lockedEnv: {},
+        ignoreDeployEnv: false,
+        fileHash: "none",
+    });
+
+    const sanitizeExistingForClient = (existing) => {
+        if (!existing) return null;
+        const {
+            businessAppIds: _dropIds,
+            mongo,
+            gitea,
+            cleanupWarnings,
+            inspectWarning,
+            ...rest
+        } = existing;
+        const businessAppCount = Number(rest.businessAppCount || 0);
+        return {
+            ...rest,
+            hasBusinessApps: Boolean(rest.hasBusinessApps || businessAppCount > 0),
+            businessAppCount,
+            inspectWarning: sanitizeDiagnosticText(inspectWarning || ""),
+            cleanupWarnings: sanitizeCleanupWarnings(cleanupWarnings),
+            mongo: mongo
+                ? {
+                      host: mongo.host || "",
+                      port: Number(mongo.port || 27017),
+                      authdb: mongo.authdb || "admin",
+                      name: mongo.name || "skynet_agent",
+                      username: mongo.usernameMasked ?? maskUser(mongo.username),
+                      passwordConfigured: Boolean(mongo.passwordConfigured || mongo.password),
+                      egressCidrs: mongo.egressCidrs || [],
+                  }
+                : null,
+            gitea: gitea
+                ? {
+                      url: gitea.url || "",
+                      org: gitea.org || "skynet-apps",
+                      registryHost: gitea.registryHost || "",
+                      insecure: Boolean(gitea.insecure),
+                      username: gitea.usernameMasked ?? maskUser(gitea.username),
+                      passwordConfigured: Boolean(gitea.passwordConfigured || gitea.password),
+                      tokenConfigured: Boolean(gitea.tokenConfigured || gitea.token),
+                      egressCidrs: gitea.egressCidrs || [],
+                  }
+                : null,
+        };
+    };
+
+    const sanitizeTargetForClient = (target) => ({
+        ...target,
+        mongo: target.mongo ? { ...target.mongo, password: "***" } : null,
+        gitea: target.gitea
+            ? {
+                  ...target.gitea,
+                  password: target.gitea.password ? "***" : "",
+                  token: target.gitea.token ? "***" : "",
+              }
+            : null,
+    });
+
+    const buildStatusPayload = (entry) => {
+        const { info, eff, pids, existing, mirror, targetIdentity } = entry;
+        return {
+            project: info.project,
+            coreNamespace: info.coreNs,
+            appsNamespace: info.appsNs,
+            kubeContext: info.kubeContext || "",
+            deployEnvFile: path.relative(REPO_ROOT, adapter.envFilePath),
+            ignoreDeployEnv: Boolean(eff.ignoreDeployEnv),
+            targetIdentity,
+            webPortLocked: true,
+            effectiveConfig: {
+                deployMode: eff.values.DEPLOY_MODE,
+                gatewayPort: Number(eff.values.GATEWAY_PORT),
+                webClientPort: Number(eff.values.WEB_CLIENT_PORT),
+                giteaRegistryEntryPort: Number(eff.values.GITEA_REGISTRY_ENTRY_PORT),
+                publicOrigin: eff.values.PUBLIC_ORIGIN || "",
+                realIpHeader: eff.values.REAL_IP_HEADER || "X-Forwarded-For",
+                localEntryCidr: eff.values.LOCAL_ENTRY_CIDR || "10.42.0.1/32",
+            },
+            configSources: eff.sources,
+            lockedEnvKeys: Object.keys(eff.lockedEnv || {}),
+            pids,
+            existing: sanitizeExistingForClient(existing),
+            mirror,
+            cleanupWarnings: sanitizeCleanupWarnings(existing.cleanupWarnings),
+            applying,
+        };
+    };
+
+    const loadLiveStatus = async (forceRefresh = false) => {
+        if (!forceRefresh && cachedStatus) return cachedStatus;
+        if (inFlightStatus) return inFlightStatus;
+        const promise = trackProbe(async () => {
+            const info = await adapter.resolveProject();
+            const pids = await adapter.checkNodePidsLimit();
+            const existing = await adapter.inspectExisting(info);
+            const eff = info.effective || buildEffectiveFallback(existing);
+            const deployEnvFileRel = path.relative(REPO_ROOT, adapter.envFilePath);
+            const targetIdentity = computeTargetIdentity({
+                project: info.project,
+                coreNs: info.coreNs,
+                appsNs: info.appsNs,
+                kubeContext: info.kubeContext || "",
+                deployEnvFile: deployEnvFileRel,
+                lockedEnv: eff.lockedEnv || {},
+            });
+            const registryHost = `gitea.${info.coreNs}.svc:3000`;
+            const mirror = await adapter.readK3sMirrorConfig(
+                registryHost,
+                Number(eff.values.GITEA_REGISTRY_ENTRY_PORT || existing.giteaRegistryEntryPort || 18790),
+            );
+            const entry = {
+                info,
+                eff,
+                fileHash: eff.fileHash ?? "none",
+                pids,
+                existing,
+                mirror,
+                targetIdentity,
+                fetchedAt: Date.now(),
+            };
+            cachedStatus = entry;
+            if (forceRefresh) {
+                reviewedSnapshots.clear();
+            }
+            return entry;
+        });
+        inFlightStatus = promise;
+        try {
+            return await promise;
+        } finally {
+            if (inFlightStatus === promise) inFlightStatus = null;
+        }
+    };
+
+    const resolveBuiltinSwitchProbeLive = async (info, existing) => {
+        if (!(existing.initialized || existing.inspectFailed) || existing.deployMode === "local") {
+            return null;
+        }
+        const builtinBackup = await adapter.readSecret(
+            info.coreNs,
+            "skynet-mongo-config-builtin-backup",
+        );
+        const curMongo = await adapter.readSecret(info.coreNs, "skynet-mongo-config");
+        const localMongoSec =
+            builtinBackup ||
+            (curMongo && curMongo.host === `mongodb.${info.coreNs}.svc` ? curMongo : null);
+        if (!localMongoSec) return null;
+        const liveProbe = await adapter
+            .probeMongo({
+                project: info.project,
+                coreNs: info.coreNs,
+                mongo: {
+                    host: `mongodb.${info.coreNs}.svc`,
+                    port: 27017,
+                    authdb: "admin",
+                    name: "skynet_agent",
+                    username: localMongoSec.username || "root",
+                    password: localMongoSec.password || "",
+                },
+                mode: "inspect",
+            })
+            .catch((err) => ({
+                ok: false,
+                error: sanitizeDiagnosticText(err instanceof Error ? err.message : String(err)),
+                cleanupWarnings: [],
+            }));
+        if (liveProbe.ok) {
+            return liveProbe;
+        }
+        if (
+            builtinBackup?.was_initialized === "1" &&
+            (await adapter.hasBuiltinMongoPvc(info.coreNs))
+        ) {
+            return {
+                ok: true,
+                hasBootstrap: true,
+                hasSuperAdmin: true,
+                restoredFromBackup: true,
+                cleanupWarnings: sanitizeCleanupWarnings(liveProbe.cleanupWarnings),
+            };
+        }
+        return liveProbe;
+    };
 
     const server = http.createServer(async (req, res) => {
         try {
@@ -898,6 +1175,7 @@ export function createWizardServer(options = {}) {
                 res.writeHead(200, {
                     "Content-Type": "text/html; charset=utf-8",
                     "Cache-Control": "no-store",
+                    "Referrer-Policy": "no-referrer",
                     "X-Frame-Options": "DENY",
                     "X-Content-Type-Options": "nosniff",
                     "Content-Security-Policy":
@@ -928,444 +1206,737 @@ export function createWizardServer(options = {}) {
             }
 
             if (req.method === "GET" && pathname === "/api/status") {
-                const info = await adapter.resolveProject();
-                const pids = await adapter.checkNodePidsLimit();
-                const existing = await adapter.inspectExisting(info);
-                const eff = info.effective || {
-                    values: {
-                        DEPLOY_MODE: existing.deployMode || "local",
-                        GATEWAY_PORT: String(existing.gatewayPort || 18787),
-                        WEB_CLIENT_PORT: String(existing.webClientPort || 18788),
-                        GITEA_REGISTRY_ENTRY_PORT: String(existing.giteaRegistryEntryPort || 18790),
-                    },
-                    sources: {},
-                    lockedEnv: {},
-                    ignoreDeployEnv: false,
-                };
-                const registryHost = `gitea.${info.coreNs}.svc:3000`;
-                const mirror = await adapter.readK3sMirrorConfig(
-                    registryHost,
-                    Number(eff.values.GITEA_REGISTRY_ENTRY_PORT || existing.giteaRegistryEntryPort || 18790),
-                );
-                // 仅返回脱敏摘要，绝不泄露旧密码或 Token
-                sendJson(res, 200, {
-                    project: info.project,
-                    coreNamespace: info.coreNs,
-                    appsNamespace: info.appsNs,
-                    kubeContext: info.kubeContext || "",
-                    deployEnvFile: path.relative(REPO_ROOT, adapter.envFilePath),
-                    ignoreDeployEnv: Boolean(eff.ignoreDeployEnv),
-                    effectiveConfig: {
-                        deployMode: eff.values.DEPLOY_MODE,
-                        gatewayPort: Number(eff.values.GATEWAY_PORT),
-                        webClientPort: Number(eff.values.WEB_CLIENT_PORT),
-                        giteaRegistryEntryPort: Number(eff.values.GITEA_REGISTRY_ENTRY_PORT),
-                        publicOrigin: eff.values.PUBLIC_ORIGIN || "",
-                        realIpHeader: eff.values.REAL_IP_HEADER || "X-Forwarded-For",
-                        localEntryCidr: eff.values.LOCAL_ENTRY_CIDR || "10.42.0.1/32",
-                    },
-                    configSources: eff.sources,
-                    lockedEnvKeys: Object.keys(eff.lockedEnv || {}),
-                    pids,
-                    existing: {
-                        ...existing,
-                        mongo: existing.mongo
-                            ? {
-                                  ...existing.mongo,
-                                  username: existing.mongo.usernameMasked,
-                              }
-                            : null,
-                        gitea: existing.gitea
-                            ? {
-                                  ...existing.gitea,
-                                  username: existing.gitea.usernameMasked,
-                              }
-                            : null,
-                    },
-                    mirror,
-                    applying,
-                });
+                const forceRefresh = parsedUrl.searchParams.get("refresh") === "1";
+                if (forceRefresh && applying) {
+                    sendJson(res, 409, { error: "正在执行部署，暂不允许刷新检查" });
+                    return;
+                }
+                const entry = await loadLiveStatus(forceRefresh);
+                sendJson(res, 200, buildStatusPayload(entry));
                 return;
             }
 
             if (req.method === "POST" && pathname === "/api/test-mongo") {
                 const body = await readJsonBody(req);
-                const m = body.mongo ?? body;
-                const host = String(m.host ?? "").trim();
-                if (!host || /^mongodb\+srv:\/\//i.test(host)) {
-                    sendJson(res, 400, {
+                if (applying) {
+                    sendJson(res, 409, {
                         ok: false,
-                        error: "请填写有效的外部 MongoDB 主机地址（暂不支持 mongodb+srv://）",
+                        error: "已有部署任务正在运行，请等待完成",
                     });
                     return;
                 }
-                const info = await adapter.resolveProject();
-                const probe = await adapter.probeMongo({
-                    project: info.project,
-                    coreNs: info.coreNs,
-                    mongo: {
-                        host,
-                        port: Number(m.port || 27017),
-                        authdb: String(m.authdb || "admin").trim(),
-                        name: String(m.name || "skynet_agent").trim(),
-                        username: String(m.username || "").trim(),
-                        password: String(m.password || ""),
-                    },
-                    mode: "full",
+                let mongo;
+                try {
+                    mongo = validateMongoStepInput(body.mongo ?? body);
+                } catch (err) {
+                    sendJson(res, 400, {
+                        ok: false,
+                        error: err instanceof Error ? err.message : String(err),
+                        field: err?.field || "mongoHost",
+                    });
+                    return;
+                }
+                const probe = await trackProbe(async () => {
+                    const info = cachedStatus?.info || (await adapter.resolveProject());
+                    return adapter.probeMongo({
+                        project: info.project,
+                        coreNs: info.coreNs,
+                        mongo,
+                        mode: "full",
+                    });
                 });
-                sendJson(res, 200, probe);
+                const cleanWarnings = sanitizeCleanupWarnings(probe.cleanupWarnings);
+                const cleanProbe = {
+                    ok: Boolean(probe.ok),
+                    latencyMs: Number(probe.latencyMs || 0),
+                    probeName: String(probe.probeName || ""),
+                    hasBootstrap: Boolean(probe.hasBootstrap),
+                    hasSuperAdmin: Boolean(probe.hasSuperAdmin),
+                    hasBusinessApps: Boolean(
+                        probe.hasBusinessApps || Number(probe.businessAppCount || 0) > 0,
+                    ),
+                    businessAppCount: Number(probe.businessAppCount || 0),
+                    steps: Array.isArray(probe.steps) ? probe.steps : [],
+                    cleanupWarnings: cleanWarnings,
+                    error: probe.ok
+                        ? ""
+                        : sanitizeDiagnosticText(probe.error || "MongoDB 探测失败"),
+                };
+                if (cleanProbe.ok) {
+                    setBounded(
+                        verifiedMongoProbes,
+                        computeMongoTargetFingerprint(mongo),
+                        { probe: cleanProbe, at: Date.now() },
+                        8,
+                    );
+                }
+                sendJson(res, 200, cleanProbe);
                 return;
             }
 
             if (req.method === "POST" && pathname === "/api/test-gitea") {
                 const body = await readJsonBody(req);
-                const g = body.gitea ?? body;
-                const result = await giteaTester({
-                    url: g.url,
-                    org: g.org,
-                    registryHost: g.registryHost,
-                    username: g.username,
-                    password: g.password,
-                    token: g.token,
-                });
-                sendJson(res, 200, result);
+                if (applying) {
+                    sendJson(res, 409, {
+                        ok: false,
+                        error: "已有部署任务正在运行，请等待完成",
+                    });
+                    return;
+                }
+                let gitea;
+                try {
+                    gitea = validateGiteaStepInput(body.gitea ?? body);
+                } catch (err) {
+                    sendJson(res, 400, {
+                        ok: false,
+                        error: err instanceof Error ? err.message : String(err),
+                        field: err?.field || "giteaUrl",
+                    });
+                    return;
+                }
+                const result = await trackProbe(async () => giteaTester(gitea));
+                const cleanResult = {
+                    ok: Boolean(result.ok),
+                    latencyMs: Number(result.latencyMs || 0),
+                    basicChecked: Boolean(result.basicChecked),
+                    orgExists: Boolean(result.orgExists),
+                    message: sanitizeDiagnosticText(result.message || result.error || ""),
+                };
+                if (cleanResult.ok) {
+                    setBounded(
+                        verifiedGiteaProbes,
+                        computeGiteaTargetFingerprint(gitea),
+                        { result: cleanResult, at: Date.now() },
+                        8,
+                    );
+                }
+                sendJson(res, 200, cleanResult);
                 return;
             }
 
             if (req.method === "POST" && pathname === "/api/check-apply") {
                 const body = await readJsonBody(req);
-                const info = await adapter.resolveProject();
+                if (applying) {
+                    sendJson(res, 409, { error: "已有部署任务正在运行，请等待完成" });
+                    return;
+                }
+                // 自动预览严格复用首屏缓存状态，纯计算、绝不新增探测 Pod。
+                const statusEntry = await loadLiveStatus(false);
+                const { info, eff, existing, mirror, targetIdentity, fileHash } = statusEntry;
                 const target = validateSetupInput(body, {
-                    lockedEnv: info.effective?.lockedEnv,
+                    lockedEnv: eff.lockedEnv,
                 });
-                const existing = await adapter.inspectExisting(info);
-                const guard = evaluateRerunGuard({
-                    existing,
-                    target,
-                    coreNs: info.coreNs,
-                    mongoProbe: body.mongoProbe ?? null,
-                    confirmManualMigration: Boolean(body.confirmManualMigration),
-                });
+                const skipBuild = Boolean(body.skipBuild);
+                const runLocalPullSelfTest =
+                    target.deployMode === "local" && Boolean(body.runLocalPullSelfTest);
+
+                let previewMongoProbe = null;
+                let missingStep = null;
+                const previewWarnings = [...sanitizeCleanupWarnings(existing.cleanupWarnings)];
+
+                if (target.deployMode === "external-local") {
+                    const mongoFp = computeMongoTargetFingerprint(target.mongo);
+                    const giteaFp = computeGiteaTargetFingerprint(target.gitea);
+                    const cachedMongo = verifiedMongoProbes.get(mongoFp);
+                    const cachedGitea = verifiedGiteaProbes.get(giteaFp);
+                    if (!cachedMongo) {
+                        missingStep = {
+                            step: "mongo",
+                            code: "MONGO_PROBE_REQUIRED",
+                            error: "请先完成当前外部 MongoDB 连接与权限实测后再进入确认页",
+                        };
+                    } else {
+                        previewMongoProbe = cachedMongo.probe;
+                        previewWarnings.push(...sanitizeCleanupWarnings(cachedMongo.probe.cleanupWarnings));
+                        if (!cachedGitea) {
+                            missingStep = {
+                                step: "gitea",
+                                code: "GITEA_PROBE_REQUIRED",
+                                error: "请先完成当前外部 Gitea 与 OCI 镜像仓实测后再进入确认页",
+                            };
+                        }
+                    }
+                } else if (
+                    (existing.initialized || existing.inspectFailed) &&
+                    existing.deployMode !== "local"
+                ) {
+                    // 外部切回内置预览纯计算：复用首屏已读到的内置备份与 PVC 判定，绝不新增探测 Pod。
+                    if (existing.builtinBackupInitialized && existing.hasBuiltinMongoPvc) {
+                        previewMongoProbe = {
+                            ok: true,
+                            hasBootstrap: true,
+                            hasSuperAdmin: true,
+                            restoredFromBackup: true,
+                            cleanupWarnings: [],
+                        };
+                    }
+                }
+
+                // 预览中按未勾选迁移确认计算 guard，以获取稳定的 needsConfirmation 与差异清单；
+                // 返回给前端的 guard 则结合本次 body.confirmManualMigration 给出 allowed 状态。
+                const baseGuard = missingStep
+                    ? {
+                          allowed: false,
+                          needsConfirmation: false,
+                          code: missingStep.code,
+                          step: missingStep.step,
+                          diff: evaluateRerunGuard({
+                              existing,
+                              target,
+                              coreNs: info.coreNs,
+                              mongoProbe: previewMongoProbe,
+                              confirmManualMigration: false,
+                          }).diff,
+                          error: missingStep.error,
+                      }
+                    : evaluateRerunGuard({
+                          existing,
+                          target,
+                          coreNs: info.coreNs,
+                          mongoProbe: previewMongoProbe,
+                          confirmManualMigration: false,
+                      });
+                const guard = missingStep
+                    ? baseGuard
+                    : evaluateRerunGuard({
+                          existing,
+                          target,
+                          coreNs: info.coreNs,
+                          mongoProbe: previewMongoProbe,
+                          confirmManualMigration: Boolean(body.confirmManualMigration),
+                      });
                 const portDiff = computePortDiff(existing, target);
-                sendJson(res, 200, {
-                    target: {
-                        ...target,
-                        mongo: target.mongo ? { ...target.mongo, password: "***" } : null,
-                        gitea: target.gitea
-                            ? {
-                                  ...target.gitea,
-                                  password: target.gitea.password ? "***" : "",
-                                  token: target.gitea.token ? "***" : "",
-                              }
-                            : null,
-                    },
-                    guard,
+                const reviewToken = crypto.randomBytes(16).toString("hex");
+                const inputDigest = computeSubmittedInputDigest({
+                    target,
+                    skipBuild,
+                    runLocalPullSelfTest,
+                });
+                const stateDigest = computeReviewedStateDigest({
+                    existing,
+                    guard: baseGuard,
                     portDiff,
+                });
+                setBounded(
+                    reviewedSnapshots,
+                    reviewToken,
+                    {
+                        reviewToken,
+                        targetIdentity,
+                        fileHash,
+                        inputDigest,
+                        stateDigest,
+                        baseGuard,
+                        portDiff,
+                        createdAt: Date.now(),
+                    },
+                    16,
+                );
+
+                sendJson(res, 200, {
+                    reviewToken,
+                    target: sanitizeTargetForClient(target),
+                    targetIdentity,
+                    webUrl: `http://localhost:${target.webClientPort}/`,
+                    firstRunNotice: !existing.initialized && !existing.inspectFailed,
+                    ignoreDeployEnv: Boolean(eff.ignoreDeployEnv),
+                    effectiveConfig: buildStatusPayload(statusEntry).effectiveConfig,
+                    mirror: target.deployMode === "local" ? mirror : null,
+                    guard,
+                    requiresManualMigrationConfirm: Boolean(baseGuard.needsConfirmation),
+                    portDiff,
+                    cleanupWarnings: sanitizeCleanupWarnings(previewWarnings),
                 });
                 return;
             }
 
             if (req.method === "POST" && pathname === "/api/apply") {
-                if (applying) {
-                    sendJson(res, 409, { error: "已有部署任务正在运行，请等待完成" });
-                    return;
-                }
                 const body = await readJsonBody(req);
-                const info = await adapter.resolveProject();
-                if (info.effective?.ignoreDeployEnv) {
-                    sendJson(res, 400, {
-                        error: "已设置 IGNORE_DEPLOY_ENV=1，向导不会覆盖已有部署文件；请改用独立 DEPLOY_ENV_FILE 路径或取消 IGNORE_DEPLOY_ENV 后重开",
-                    });
-                    return;
-                }
-                const target = validateSetupInput(body, {
-                    lockedEnv: info.effective?.lockedEnv,
-                });
-                const pids = await adapter.checkNodePidsLimit();
-                if (!pids.ok) {
-                    sendJson(res, 400, {
-                        error: "集群节点尚未启用 kubelet podPidsLimit，请先按提示配置节点后再部署",
-                        pids,
-                    });
-                    return;
-                }
-                const existing = await adapter.inspectExisting(info);
-
-                let mongoProbe = null;
-                let giteaProbe = null;
-                if (target.deployMode === "external-local") {
-                    mongoProbe = await adapter.probeMongo({
-                        project: info.project,
-                        coreNs: info.coreNs,
-                        mongo: target.mongo,
-                        mode: "full",
-                    });
-                    if (!mongoProbe.ok) {
-                        sendJson(res, 400, {
-                            error: `外部 MongoDB 实测校验失败：${mongoProbe.error}`,
-                            mongoProbe,
-                        });
-                        return;
-                    }
-                    giteaProbe = await giteaTester(target.gitea);
-                    if (!giteaProbe.ok) {
-                        sendJson(res, 400, {
-                            error: `外部 Gitea 实测校验失败：${giteaProbe.message}`,
-                            giteaProbe,
-                        });
-                        return;
-                    }
-                } else if ((existing.initialized || existing.inspectFailed) && existing.deployMode !== "local") {
-                    // 从外部切回内置：优先使用备份的内置 MongoDB Secret；若内置 StatefulSet 此前已停但保留了原初始化 PVC 与备份密钥，直接认作有效初始化目标。
-                    const builtinBackup = await adapter.readSecret(
-                        info.coreNs,
-                        "skynet-mongo-config-builtin-backup",
-                    );
-                    const curMongo = await adapter.readSecret(
-                        info.coreNs,
-                        "skynet-mongo-config",
-                    );
-                    const localMongoSec =
-                        builtinBackup ||
-                        (curMongo && curMongo.host === `mongodb.${info.coreNs}.svc`
-                            ? curMongo
-                            : null);
-                    if (localMongoSec) {
-                        const liveProbe = await adapter
-                            .probeMongo({
-                                project: info.project,
-                                coreNs: info.coreNs,
-                                mongo: {
-                                    host: `mongodb.${info.coreNs}.svc`,
-                                    port: 27017,
-                                    authdb: "admin",
-                                    name: "skynet_agent",
-                                    username: localMongoSec.username || "root",
-                                    password: localMongoSec.password || "",
-                                },
-                                mode: "inspect",
-                            })
-                            .catch((err) => ({
-                                ok: false,
-                                error: err instanceof Error ? err.message : String(err),
-                            }));
-                        if (liveProbe.ok) {
-                            mongoProbe = liveProbe;
-                        } else if (
-                            builtinBackup?.was_initialized === "1" &&
-                            (await adapter.hasBuiltinMongoPvc(info.coreNs))
-                        ) {
-                            // 此前从已初始化 local 切出时保留了内置 MongoDB PVC 与匹配备份密码，允许在管理员勾选确认后恢复内置模式。
-                            mongoProbe = {
-                                ok: true,
-                                hasBootstrap: true,
-                                hasSuperAdmin: true,
-                                restoredFromBackup: true,
-                                cleanupWarnings: [],
-                            };
-                        } else {
-                            mongoProbe = liveProbe;
-                        }
-                    }
-                }
-
-                const guard = evaluateRerunGuard({
-                    existing,
-                    target,
-                    coreNs: info.coreNs,
-                    mongoProbe,
-                    confirmManualMigration: Boolean(body.confirmManualMigration),
-                });
-                if (!guard.allowed) {
+                // 在读取有界请求体后、任何异步提交操作前同步检查并占位，彻底杜绝并发重复提交与探测重叠。
+                if (applying) {
                     sendJson(res, 409, {
-                        error: guard.error,
-                        code: guard.code,
-                        needsConfirmation: Boolean(guard.needsConfirmation),
-                        diff: guard.diff,
+                        error: "已有部署任务正在运行，请等待完成",
+                        code: "ALREADY_APPLYING",
                     });
                     return;
                 }
-
+                if (activeProbes > 0) {
+                    sendJson(res, 409, {
+                        error: "仍有环境或外部服务探测在进行中，请等待探测完成后再开始安装",
+                        code: "PROBE_IN_PROGRESS",
+                    });
+                    return;
+                }
                 applying = true;
-                res.writeHead(200, {
-                    "Content-Type": "application/x-ndjson; charset=utf-8",
-                    "Cache-Control": "no-store",
-                    "X-Content-Type-Options": "nosniff",
-                });
-                const emit = (event) => {
-                    if (!res.writableEnded) {
-                        res.write(`${JSON.stringify(event)}\n`);
+
+                let streamStarted = false;
+                const allCleanupWarnings = [];
+                const pushWarnings = (list) => {
+                    for (const w of sanitizeCleanupWarnings(list)) {
+                        allCleanupWarnings.push(w);
                     }
                 };
+                const getCleanWarnings = () => sanitizeCleanupWarnings(allCleanupWarnings);
 
                 try {
-                    emit({ type: "log", line: `开始写入配置（模式=${target.deployMode}，项目=${info.project}）…` });
-                    await adapter.ensureCoreNamespace(info.project, info.coreNs);
-                    const builtinMongoHost = `mongodb.${info.coreNs}.svc`;
-                    const builtinGiteaUrl = `http://gitea.${info.coreNs}.svc:3000`;
+                    const reviewToken = String(body.reviewToken ?? "").trim();
+                    const reviewed = reviewToken ? reviewedSnapshots.get(reviewToken) : null;
+                    if (!reviewed) {
+                        sendJson(res, 409, {
+                            error: "请先在确认安装页核对目标配置与差异后再开始安装",
+                            code: "REVIEW_REQUIRED",
+                            mustRefreshPreview: true,
+                        });
+                        return;
+                    }
+
+                    const liveInfo = await adapter.resolveProject();
+                    const liveEff = liveInfo.effective || buildEffectiveFallback(null);
+                    const liveFileHash = liveEff.fileHash ?? "none";
+                    const liveDeployEnvRel = path.relative(REPO_ROOT, adapter.envFilePath);
+                    const liveTargetIdentity = computeTargetIdentity({
+                        project: liveInfo.project,
+                        coreNs: liveInfo.coreNs,
+                        appsNs: liveInfo.appsNs,
+                        kubeContext: liveInfo.kubeContext || "",
+                        deployEnvFile: liveDeployEnvRel,
+                        lockedEnv: liveEff.lockedEnv || {},
+                    });
+
+                    if (liveTargetIdentity.idHash !== reviewed.targetIdentity.idHash) {
+                        reviewedSnapshots.delete(reviewToken);
+                        sendJson(res, 409, {
+                            error: "目标项目、集群上下文、命名空间或环境变量锁定项已变化，请重启安装向导后再操作",
+                            code: "TARGET_IDENTITY_CHANGED",
+                            mustRestartWizard: true,
+                        });
+                        return;
+                    }
+
+                    if (liveEff.ignoreDeployEnv) {
+                        sendJson(res, 400, {
+                            error: "已设置 IGNORE_DEPLOY_ENV=1，向导不会覆盖已有部署文件；请改用独立 DEPLOY_ENV_FILE 路径或取消 IGNORE_DEPLOY_ENV 后重开",
+                            code: "IGNORE_DEPLOY_ENV",
+                        });
+                        return;
+                    }
+
+                    const target = validateSetupInput(body, {
+                        lockedEnv: liveEff.lockedEnv,
+                    });
+                    const skipBuild = Boolean(body.skipBuild);
+                    const runLocalPullSelfTest =
+                        target.deployMode === "local" && Boolean(body.runLocalPullSelfTest);
+
+                    const submittedInputDigest = computeSubmittedInputDigest({
+                        target,
+                        skipBuild,
+                        runLocalPullSelfTest,
+                    });
+                    if (submittedInputDigest !== reviewed.inputDigest) {
+                        sendJson(res, 409, {
+                            error: "提交参数与确认页核对的内容不一致，请返回确认页重新核对后再安装",
+                            code: "CONFIG_CHANGED_REPREVIEW",
+                            mustRefreshPreview: true,
+                        });
+                        return;
+                    }
+
+                    if (liveFileHash !== reviewed.fileHash) {
+                        reviewedSnapshots.delete(reviewToken);
+                        cachedStatus = null;
+                        sendJson(res, 409, {
+                            error: "部署配置文件在确认页预览后发生外部变更，请刷新状态并重新核对",
+                            code: "DEPLOY_FILE_CHANGED",
+                            mustRefreshPreview: true,
+                        });
+                        return;
+                    }
+
+                    // 正式提交按服务端真实状态复核旧库、目标权限、迁移条件与镜像仓身份（节点 podPidsLimit 复用 start.sh 检查，不重复跑一遍）。
+                    const existing = await adapter.inspectExisting(liveInfo);
+                    pushWarnings(existing.cleanupWarnings);
+                    if (cachedStatus) {
+                        cachedStatus = { ...cachedStatus, info: liveInfo, eff: liveEff, fileHash: liveFileHash, existing };
+                    }
+
+                    let mongoProbe = null;
+                    let giteaProbe = null;
                     if (target.deployMode === "external-local") {
-                        // 覆盖内置 Secret 前先备份，确保切回 local 模式时仍匹配保留下来的内置 PVC 数据卷密码。
-                        const curMongo = await adapter.readSecret(info.coreNs, "skynet-mongo-config");
-                        if (curMongo && curMongo.host === builtinMongoHost) {
-                            await adapter.applySecret(
-                                info.coreNs,
-                                "skynet-mongo-config-builtin-backup",
-                                info.project,
-                                {
-                                    ...curMongo,
-                                    was_initialized: existing.initialized ? "1" : "0",
-                                },
-                            );
-                            emit({ type: "log", line: "已备份原内置 MongoDB Secret（skynet-mongo-config-builtin-backup）" });
-                        }
-                        const curGitea = await adapter.readSecret(info.coreNs, "skynet-gitea-admin");
-                        if (curGitea && curGitea.url === builtinGiteaUrl) {
-                            await adapter.applySecret(
-                                info.coreNs,
-                                "skynet-gitea-admin-builtin-backup",
-                                info.project,
-                                curGitea,
-                            );
-                            emit({ type: "log", line: "已备份原内置 Gitea Secret（skynet-gitea-admin-builtin-backup）" });
-                        }
-                        await adapter.applySecret(
-                            info.coreNs,
-                            "skynet-mongo-config",
-                            info.project,
-                            {
-                                host: target.mongo.host,
-                                port: String(target.mongo.port),
-                                username: target.mongo.username,
-                                password: target.mongo.password,
-                                authdb: target.mongo.authdb,
-                                name: target.mongo.name,
-                                egress_cidrs: target.mongo.egressCidrs.join(","),
-                            },
-                        );
-                        const giteaSecretData = {
-                            url: target.gitea.url,
-                            org: target.gitea.org,
-                            registry_host: target.gitea.registryHost,
-                            insecure: target.gitea.insecure ? "1" : "0",
-                            egress_cidrs: target.gitea.egressCidrs.join(","),
-                        };
-                        if (target.gitea.username) giteaSecretData.username = target.gitea.username;
-                        if (target.gitea.password) giteaSecretData.password = target.gitea.password;
-                        if (target.gitea.token) giteaSecretData.token = target.gitea.token;
-                        await adapter.applySecret(
-                            info.coreNs,
-                            "skynet-gitea-admin",
-                            info.project,
-                            giteaSecretData,
-                        );
-                        emit({ type: "log", line: "已更新 K8s Secret：skynet-mongo-config 与 skynet-gitea-admin" });
-                        if (mongoProbe?.hasBootstrap) {
-                            emit({ type: "log", line: "正在将新外部 Gitea 管理员凭据同步写入 platform_settings…" });
-                            await adapter.syncGiteaCredsToMongo({
-                                project: info.project,
-                                coreNs: info.coreNs,
-                                mongo: target.mongo,
-                                gitea: target.gitea,
+                        mongoProbe = await adapter.probeMongo({
+                            project: liveInfo.project,
+                            coreNs: liveInfo.coreNs,
+                            mongo: target.mongo,
+                            mode: "full",
+                        });
+                        pushWarnings(mongoProbe.cleanupWarnings);
+                        if (!mongoProbe.ok) {
+                            sendJson(res, 400, {
+                                error: `外部 MongoDB 提交复核失败：${sanitizeDiagnosticText(mongoProbe.error)}`,
+                                code: "MONGO_PROBE_FAILED",
+                                cleanupWarnings: getCleanWarnings(),
                             });
-                            emit({ type: "log", line: "已同步 platform_settings 外部 Gitea 凭据" });
+                            return;
                         }
-                    } else {
-                        // 切回 local 模式：有内置 Secret 备份则精确恢复；若当前仍指向外部地址且无备份，则删除以交由 start.sh 重新生成内置 Secret。
-                        const mongoBackup = await adapter.readSecret(info.coreNs, "skynet-mongo-config-builtin-backup");
-                        const curMongo = await adapter.readSecret(info.coreNs, "skynet-mongo-config");
-                        if (mongoBackup) {
-                            const restoredMongo = { ...mongoBackup };
-                            delete restoredMongo.was_initialized;
-                            await adapter.applySecret(info.coreNs, "skynet-mongo-config", info.project, restoredMongo);
-                            emit({ type: "log", line: "已从备份恢复内置 MongoDB Secret（skynet-mongo-config）" });
-                        } else if (curMongo && curMongo.host !== builtinMongoHost) {
-                            await adapter.deleteSecret(info.coreNs, "skynet-mongo-config");
-                            emit({ type: "log", line: "已清理旧外部 MongoDB Secret，将由 start.sh 生成内置配置" });
+                        giteaProbe = await giteaTester(target.gitea);
+                        if (!giteaProbe.ok) {
+                            sendJson(res, 400, {
+                                error: `外部 Gitea 提交复核失败：${sanitizeDiagnosticText(giteaProbe.message)}`,
+                                code: "GITEA_PROBE_FAILED",
+                                cleanupWarnings: getCleanWarnings(),
+                            });
+                            return;
                         }
-                        const giteaBackup = await adapter.readSecret(info.coreNs, "skynet-gitea-admin-builtin-backup");
-                        const curGitea = await adapter.readSecret(info.coreNs, "skynet-gitea-admin");
-                        if (giteaBackup) {
-                            await adapter.applySecret(info.coreNs, "skynet-gitea-admin", info.project, giteaBackup);
-                            emit({ type: "log", line: "已从备份恢复内置 Gitea Secret（skynet-gitea-admin）" });
-                        } else if (curGitea && curGitea.url !== builtinGiteaUrl) {
-                            await adapter.deleteSecret(info.coreNs, "skynet-gitea-admin");
-                            emit({ type: "log", line: "已清理旧外部 Gitea Secret，将由 start.sh 生成内置配置" });
+                    } else if (
+                        (existing.initialized || existing.inspectFailed) &&
+                        existing.deployMode !== "local"
+                    ) {
+                        mongoProbe = await resolveBuiltinSwitchProbeLive(liveInfo, existing);
+                        if (mongoProbe?.cleanupWarnings) {
+                            pushWarnings(mongoProbe.cleanupWarnings);
                         }
                     }
 
-                    const writtenPath = adapter.writeDeployEnv(target);
-                    emit({
-                        type: "log",
-                        line: `已写入部署配置：${path.relative(REPO_ROOT, writtenPath)}`,
+                    const liveBaseGuard = evaluateRerunGuard({
+                        existing,
+                        target,
+                        coreNs: liveInfo.coreNs,
+                        mongoProbe,
+                        confirmManualMigration: false,
+                    });
+                    const livePortDiff = computePortDiff(existing, target);
+                    const liveStateDigest = computeReviewedStateDigest({
+                        existing,
+                        guard: liveBaseGuard,
+                        portDiff: livePortDiff,
                     });
 
-                    if (body.dryRunStart === true) {
+                    const guard = evaluateRerunGuard({
+                        existing,
+                        target,
+                        coreNs: liveInfo.coreNs,
+                        mongoProbe,
+                        confirmManualMigration: Boolean(body.confirmManualMigration),
+                    });
+                    if (!guard.allowed) {
+                        reviewedSnapshots.delete(reviewToken);
+                        sendJson(res, 409, {
+                            error: guard.error,
+                            code: guard.code,
+                            needsConfirmation: Boolean(guard.needsConfirmation),
+                            diff: guard.diff,
+                            portDiff: livePortDiff,
+                            mustRefreshPreview: true,
+                            cleanupWarnings: getCleanWarnings(),
+                        });
+                        return;
+                    }
+                    if (liveStateDigest !== reviewed.stateDigest) {
+                        reviewedSnapshots.delete(reviewToken);
+                        sendJson(res, 409, {
+                            error: "集群现状或待确认差异在确认页之后发生变化，请刷新确认页重新核对后再安装",
+                            code: "PREVIEW_STALE",
+                            diff: liveBaseGuard.diff,
+                            portDiff: livePortDiff,
+                            needsConfirmation: Boolean(liveBaseGuard.needsConfirmation),
+                            mustRefreshPreview: true,
+                            cleanupWarnings: getCleanWarnings(),
+                        });
+                        return;
+                    }
+
+                    // 消耗本次 reviewToken，进入正式流式部署阶段。
+                    reviewedSnapshots.delete(reviewToken);
+                    streamStarted = true;
+                    res.writeHead(200, {
+                        "Content-Type": "application/x-ndjson; charset=utf-8",
+                        "Cache-Control": "no-store",
+                        "X-Content-Type-Options": "nosniff",
+                        Connection: "close",
+                    });
+                    const emit = (event) => {
+                        if (!res.writableEnded) {
+                            res.write(`${JSON.stringify(event)}\n`);
+                        }
+                    };
+
+                    let currentPhase = "write";
+                    try {
+                        emit({
+                            type: "phase",
+                            phase: "write",
+                            status: "running",
+                            message: `复核通过，正在写入配置与凭据（模式=${target.deployMode}，项目=${liveInfo.project}）…`,
+                        });
+                        emit({
+                            type: "log",
+                            line: `开始写入配置（模式=${target.deployMode}，项目=${liveInfo.project}）…`,
+                        });
+                        await adapter.ensureCoreNamespace(liveInfo.project, liveInfo.coreNs);
+                        const builtinMongoHost = `mongodb.${liveInfo.coreNs}.svc`;
+                        const builtinGiteaUrl = `http://gitea.${liveInfo.coreNs}.svc:3000`;
+                        if (target.deployMode === "external-local") {
+                            const curMongo = await adapter.readSecret(liveInfo.coreNs, "skynet-mongo-config");
+                            if (curMongo && curMongo.host === builtinMongoHost) {
+                                await adapter.applySecret(
+                                    liveInfo.coreNs,
+                                    "skynet-mongo-config-builtin-backup",
+                                    liveInfo.project,
+                                    {
+                                        ...curMongo,
+                                        was_initialized: existing.initialized ? "1" : "0",
+                                    },
+                                );
+                                emit({
+                                    type: "log",
+                                    line: "已备份原内置 MongoDB Secret（skynet-mongo-config-builtin-backup）",
+                                });
+                            }
+                            const curGitea = await adapter.readSecret(liveInfo.coreNs, "skynet-gitea-admin");
+                            if (curGitea && curGitea.url === builtinGiteaUrl) {
+                                await adapter.applySecret(
+                                    liveInfo.coreNs,
+                                    "skynet-gitea-admin-builtin-backup",
+                                    liveInfo.project,
+                                    curGitea,
+                                );
+                                emit({
+                                    type: "log",
+                                    line: "已备份原内置 Gitea Secret（skynet-gitea-admin-builtin-backup）",
+                                });
+                            }
+                            await adapter.applySecret(
+                                liveInfo.coreNs,
+                                "skynet-mongo-config",
+                                liveInfo.project,
+                                {
+                                    host: target.mongo.host,
+                                    port: String(target.mongo.port),
+                                    username: target.mongo.username,
+                                    password: target.mongo.password,
+                                    authdb: target.mongo.authdb,
+                                    name: target.mongo.name,
+                                    egress_cidrs: target.mongo.egressCidrs.join(","),
+                                },
+                            );
+                            const giteaSecretData = {
+                                url: target.gitea.url,
+                                org: target.gitea.org,
+                                registry_host: target.gitea.registryHost,
+                                insecure: target.gitea.insecure ? "1" : "0",
+                                egress_cidrs: target.gitea.egressCidrs.join(","),
+                            };
+                            if (target.gitea.username) giteaSecretData.username = target.gitea.username;
+                            if (target.gitea.password) giteaSecretData.password = target.gitea.password;
+                            if (target.gitea.token) giteaSecretData.token = target.gitea.token;
+                            await adapter.applySecret(
+                                liveInfo.coreNs,
+                                "skynet-gitea-admin",
+                                liveInfo.project,
+                                giteaSecretData,
+                            );
+                            emit({
+                                type: "log",
+                                line: "已更新 K8s Secret：skynet-mongo-config 与 skynet-gitea-admin",
+                            });
+                            if (mongoProbe?.hasBootstrap) {
+                                emit({
+                                    type: "log",
+                                    line: "正在将新外部 Gitea 管理员凭据同步写入 platform_settings…",
+                                });
+                                const syncRes = await adapter.syncGiteaCredsToMongo({
+                                    project: liveInfo.project,
+                                    coreNs: liveInfo.coreNs,
+                                    mongo: target.mongo,
+                                    gitea: target.gitea,
+                                });
+                                pushWarnings(syncRes?.cleanupWarnings);
+                                emit({
+                                    type: "log",
+                                    line: "已同步 platform_settings 外部 Gitea 凭据",
+                                });
+                            }
+                        } else {
+                            const mongoBackup = await adapter.readSecret(
+                                liveInfo.coreNs,
+                                "skynet-mongo-config-builtin-backup",
+                            );
+                            const curMongo = await adapter.readSecret(liveInfo.coreNs, "skynet-mongo-config");
+                            if (mongoBackup) {
+                                const restoredMongo = { ...mongoBackup };
+                                delete restoredMongo.was_initialized;
+                                await adapter.applySecret(
+                                    liveInfo.coreNs,
+                                    "skynet-mongo-config",
+                                    liveInfo.project,
+                                    restoredMongo,
+                                );
+                                emit({
+                                    type: "log",
+                                    line: "已从备份恢复内置 MongoDB Secret（skynet-mongo-config）",
+                                });
+                            } else if (curMongo && curMongo.host !== builtinMongoHost) {
+                                await adapter.deleteSecret(liveInfo.coreNs, "skynet-mongo-config");
+                                emit({
+                                    type: "log",
+                                    line: "已清理旧外部 MongoDB Secret，将由 start.sh 生成内置配置",
+                                });
+                            }
+                            const giteaBackup = await adapter.readSecret(
+                                liveInfo.coreNs,
+                                "skynet-gitea-admin-builtin-backup",
+                            );
+                            const curGitea = await adapter.readSecret(liveInfo.coreNs, "skynet-gitea-admin");
+                            if (giteaBackup) {
+                                await adapter.applySecret(
+                                    liveInfo.coreNs,
+                                    "skynet-gitea-admin",
+                                    liveInfo.project,
+                                    giteaBackup,
+                                );
+                                emit({
+                                    type: "log",
+                                    line: "已从备份恢复内置 Gitea Secret（skynet-gitea-admin）",
+                                });
+                            } else if (curGitea && curGitea.url !== builtinGiteaUrl) {
+                                await adapter.deleteSecret(liveInfo.coreNs, "skynet-gitea-admin");
+                                emit({
+                                    type: "log",
+                                    line: "已清理旧外部 Gitea Secret，将由 start.sh 生成内置配置",
+                                });
+                            }
+                        }
+
+                        const writtenPath = adapter.writeDeployEnv(target);
+                        emit({
+                            type: "log",
+                            line: `已写入部署配置：${path.relative(REPO_ROOT, writtenPath)}`,
+                        });
+                        emit({
+                            type: "phase",
+                            phase: "write",
+                            status: "done",
+                            message: "配置与凭据写入完成",
+                        });
+
+                        currentPhase = "deploy";
+                        emit({
+                            type: "phase",
+                            phase: "deploy",
+                            status: "running",
+                            message: skipBuild
+                                ? "正在应用集群清单并启动服务（已跳过镜像构建）…"
+                                : "正在准备镜像、应用清单并启动服务…",
+                        });
+                        emit({ type: "log", line: "正在执行 ./server/start.sh 部署与就绪检查…" });
+                        await new Promise((resolve, reject) => {
+                            const child = adapter.spawnStartScript({
+                                project: liveInfo.project,
+                                coreNs: liveInfo.coreNs,
+                                appsNs: liveInfo.appsNs,
+                                skipBuild,
+                                target,
+                                effective: liveEff,
+                            });
+                            const pump = (stream) => {
+                                if (!stream) return;
+                                let buf = "";
+                                stream.on("data", (chunk) => {
+                                    buf += chunk.toString("utf8");
+                                    const lines = buf.split(/\r?\n/);
+                                    buf = lines.pop() ?? "";
+                                    for (const line of lines) {
+                                        emit({ type: "log", line });
+                                    }
+                                });
+                                stream.on("end", () => {
+                                    if (buf) emit({ type: "log", line: buf });
+                                });
+                            };
+                            pump(child.stdout);
+                            pump(child.stderr);
+                            child.on("error", reject);
+                            child.on("close", (code) => {
+                                if (code === 0) resolve();
+                                else reject(new Error(`./server/start.sh 退出码 ${code}`));
+                            });
+                        });
+                        emit({
+                            type: "phase",
+                            phase: "deploy",
+                            status: "done",
+                            message: "集群服务部署完成",
+                        });
+
+                        currentPhase = "verify";
+                        emit({
+                            type: "phase",
+                            phase: "verify",
+                            status: "running",
+                            message: runLocalPullSelfTest
+                                ? "正在核查镜像转发并执行可选内置拉镜自检…"
+                                : "正在完成部署后核查…",
+                        });
+                        const mirror =
+                            target.deployMode === "local"
+                                ? await adapter.readK3sMirrorConfig(
+                                      `gitea.${liveInfo.coreNs}.svc:3000`,
+                                      target.giteaRegistryEntryPort,
+                                  )
+                                : null;
+                        let pullSelfTest = null;
+                        if (runLocalPullSelfTest && typeof adapter.runLocalPullSelfTest === "function") {
+                            pullSelfTest = await adapter.runLocalPullSelfTest({
+                                project: liveInfo.project,
+                                coreNs: liveInfo.coreNs,
+                                appsNs: liveInfo.appsNs,
+                                entryPort: target.giteaRegistryEntryPort,
+                            });
+                            pushWarnings(pullSelfTest?.cleanupWarnings);
+                        }
+                        emit({
+                            type: "phase",
+                            phase: "verify",
+                            status: "done",
+                            message: "核查完成",
+                        });
+                        cachedStatus = null;
                         emit({
                             type: "done",
                             ok: true,
-                            message: "配置已写入（跳过 start.sh 执行）",
-                            cleanupWarnings: mongoProbe?.cleanupWarnings ?? [],
+                            phase: "done",
+                            message: "部署与就绪检查全部完成",
+                            webUrl: `http://localhost:${target.webClientPort}/`,
+                            mirror,
+                            pullSelfTest,
+                            cleanupWarnings: getCleanWarnings(),
                         });
                         res.end();
-                        return;
+                    } catch (err) {
+                        cachedStatus = null;
+                        emit({
+                            type: "done",
+                            ok: false,
+                            phase: currentPhase,
+                            error: sanitizeDiagnosticText(
+                                err instanceof Error ? err.message : String(err),
+                            ),
+                            cleanupWarnings: getCleanWarnings(),
+                        });
+                        res.end();
                     }
-
-                    emit({ type: "log", line: "正在执行 ./server/start.sh 部署与就绪检查…" });
-                    await new Promise((resolve, reject) => {
-                        const child = adapter.spawnStartScript({
-                            project: info.project,
-                            coreNs: info.coreNs,
-                            appsNs: info.appsNs,
-                            skipBuild: Boolean(body.skipBuild),
-                            target,
-                            effective: info.effective,
-                        });
-                        const pump = (stream) => {
-                            let buf = "";
-                            stream.on("data", (chunk) => {
-                                buf += chunk.toString("utf8");
-                                const lines = buf.split(/\r?\n/);
-                                buf = lines.pop() ?? "";
-                                for (const line of lines) {
-                                    emit({ type: "log", line });
-                                }
-                            });
-                            stream.on("end", () => {
-                                if (buf) emit({ type: "log", line: buf });
-                            });
-                        };
-                        pump(child.stdout);
-                        pump(child.stderr);
-                        child.on("error", reject);
-                        child.on("close", (code) => {
-                            if (code === 0) resolve();
-                            else reject(new Error(`./server/start.sh 退出码 ${code}`));
-                        });
-                    });
-
-                    const mirror =
-                        target.deployMode === "local"
-                            ? await adapter.readK3sMirrorConfig(
-                                  `gitea.${info.coreNs}.svc:3000`,
-                                  target.giteaRegistryEntryPort,
-                              )
-                            : null;
-                    emit({
-                        type: "done",
-                        ok: true,
-                        message: "部署与就绪检查全部完成",
-                        mirror,
-                        cleanupWarnings: mongoProbe?.cleanupWarnings ?? [],
-                    });
-                    res.end();
                 } catch (err) {
-                    emit({
-                        type: "done",
-                        ok: false,
-                        error: err instanceof Error ? err.message : String(err),
-                        cleanupWarnings: mongoProbe?.cleanupWarnings ?? [],
-                    });
-                    res.end();
+                    if (!streamStarted && !res.headersSent) {
+                        sendJson(res, 400, {
+                            error: sanitizeDiagnosticText(
+                                err instanceof Error ? err.message : String(err),
+                            ),
+                            field: err?.field,
+                            cleanupWarnings: getCleanWarnings(),
+                        });
+                    } else if (!res.writableEnded) {
+                        res.end();
+                    }
                 } finally {
                     applying = false;
                 }
@@ -1382,11 +1953,15 @@ export function createWizardServer(options = {}) {
                     appsNs: info.appsNs,
                     entryPort,
                 });
-                sendJson(res, 200, result);
+                sendJson(res, 200, {
+                    ...result,
+                    cleanupWarnings: sanitizeCleanupWarnings(result?.cleanupWarnings),
+                });
                 return;
             }
 
             if (req.method === "POST" && pathname === "/api/shutdown") {
+                await waitActiveProbes();
                 sendJson(res, 200, { ok: true, message: "安装向导即将关闭" });
                 setTimeout(() => {
                     server.close(() => onShutdown());
@@ -1398,7 +1973,10 @@ export function createWizardServer(options = {}) {
         } catch (err) {
             if (!res.headersSent) {
                 sendJson(res, 400, {
-                    error: err instanceof Error ? err.message : String(err),
+                    error: sanitizeDiagnosticText(
+                        err instanceof Error ? err.message : String(err),
+                    ),
+                    field: err?.field,
                 });
             } else if (!res.writableEnded) {
                 res.end();
@@ -1406,7 +1984,7 @@ export function createWizardServer(options = {}) {
         }
     });
 
-    return { server, token };
+    return { server, token, waitActiveProbes };
 }
 
 const isMain =

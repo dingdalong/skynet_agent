@@ -178,6 +178,253 @@ export function assertDistinctPorts(
     }
 }
 
+export function sanitizeDiagnosticText(raw) {
+    return String(raw ?? "")
+        .replace(/mongodb:\/\/[^@\s/]+@/gi, "mongodb://***@")
+        .replace(/https?:\/\/[^@\s/]+@/gi, (m) =>
+            m.toLowerCase().startsWith("https://") ? "https://***@" : "http://***@",
+        )
+        .replace(/\bBasic\s+[A-Za-z0-9+/=]+/gi, "Basic ***")
+        .replace(/\bBearer\s+\S+/gi, "Bearer ***")
+        .replace(/\btoken\s+[A-Za-z0-9._-]+/gi, "token ***")
+        .replace(/(password|passwd|pwd|token|secret)\s*[:=]\s*[^\s,;'"}\]]+/gi, "$1=***");
+}
+
+export function sanitizeCleanupWarnings(list) {
+    if (!Array.isArray(list)) return [];
+    const out = [];
+    const seen = new Set();
+    for (const item of list) {
+        if (!item || typeof item !== "object") continue;
+        const kind = String(item.kind ?? "resource").trim() || "resource";
+        const name = String(item.name ?? "").trim();
+        const db = item.db ? String(item.db).trim() : undefined;
+        const namespace = item.namespace ? String(item.namespace).trim() : undefined;
+        const error = sanitizeDiagnosticText(item.error ?? "清理失败");
+        const key = `${kind}|${namespace ?? ""}|${db ?? ""}|${name}|${error}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const clean = { kind, name, error };
+        if (db) clean.db = db;
+        if (namespace) clean.namespace = namespace;
+        out.push(clean);
+    }
+    return out;
+}
+
+function makeFieldError(field, message) {
+    const err = new Error(message);
+    err.field = field;
+    return err;
+}
+
+export function validateMongoStepInput(rawMongo) {
+    const m = rawMongo && typeof rawMongo === "object" ? rawMongo : {};
+    const mongoHost = String(m.host ?? "").trim();
+    if (!mongoHost) throw makeFieldError("mongoHost", "请填写外部 MongoDB 主机地址");
+    if (/^mongodb\+srv:\/\//i.test(mongoHost) || /[\s\r\n]/.test(mongoHost)) {
+        throw makeFieldError(
+            "mongoHost",
+            "第一层暂不支持 mongodb+srv:// 或含空白的连接串，请填写外部 MongoDB 主机名或 IP",
+        );
+    }
+    let mongoPort;
+    try {
+        mongoPort = parsePort(m.port, "MongoDB 端口", 27017);
+    } catch (err) {
+        throw makeFieldError("mongoPort", err.message);
+    }
+    const mongoAuthdb = String(m.authdb ?? "admin").trim() || "admin";
+    const mongoName = String(m.name ?? "skynet_agent").trim() || "skynet_agent";
+    const mongoUser = String(m.username ?? "").trim();
+    const mongoPass = typeof m.password === "string" ? m.password : "";
+    if (!mongoUser) {
+        throw makeFieldError("mongoUser", "外部 MongoDB 管理员用户名与密码均不能为空");
+    }
+    if (!mongoPass) {
+        throw makeFieldError("mongoPass", "外部 MongoDB 管理员用户名与密码均不能为空");
+    }
+    let mongoEgressCidrs;
+    try {
+        mongoEgressCidrs = normalizeIpv4CidrList(
+            m.egressCidrs,
+            "外部 MongoDB 稳定 IP/CIDR",
+        );
+    } catch (err) {
+        throw makeFieldError("mongoCidrs", err.message);
+    }
+    return {
+        host: mongoHost,
+        port: mongoPort,
+        authdb: mongoAuthdb,
+        name: mongoName,
+        username: mongoUser,
+        password: mongoPass,
+        egressCidrs: mongoEgressCidrs,
+    };
+}
+
+export function validateGiteaStepInput(rawGitea) {
+    const g = rawGitea && typeof rawGitea === "object" ? rawGitea : {};
+    const giteaUrl = String(g.url ?? "")
+        .trim()
+        .replace(/\/+$/, "");
+    if (!/^https?:\/\/[^\s]+$/.test(giteaUrl)) {
+        throw makeFieldError("giteaUrl", "外部 Gitea 地址必须是合法的 https:// 或 http:// URL");
+    }
+    const isHttps = giteaUrl.startsWith("https://");
+    const allowInsecureHttp = Boolean(g.allowInsecureHttp);
+    if (!isHttps && !allowInsecureHttp) {
+        throw makeFieldError(
+            "allowInsecureHttp",
+            "外部 Gitea 默认要求使用 HTTPS；若确属本地测试环境使用 HTTP，请显式勾选允许内网 HTTP 选项",
+        );
+    }
+    const giteaInsecure = isHttps ? false : true;
+    const giteaOrg = String(g.org ?? "").trim();
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$/.test(giteaOrg)) {
+        throw makeFieldError("giteaOrg", "Gitea 专属私有组织名无效");
+    }
+    let parsedUrl;
+    try {
+        parsedUrl = new URL(giteaUrl);
+    } catch {
+        throw makeFieldError("giteaUrl", "外部 Gitea URL 解析失败");
+    }
+    const giteaRegistryHost = normalizeRegistryHost(
+        g.registryHost || parsedUrl.host,
+    );
+    if (!giteaRegistryHost || /[\s/]/.test(giteaRegistryHost)) {
+        throw makeFieldError("giteaReg", "Gitea OCI 镜像仓地址无效");
+    }
+    const giteaUser = String(g.username ?? "").trim();
+    const giteaPass = typeof g.password === "string" ? g.password : "";
+    const giteaToken = String(g.token ?? "").trim();
+    const hasBasic = giteaUser.length > 0 || giteaPass.length > 0;
+    if (hasBasic && (!giteaUser || !giteaPass)) {
+        throw makeFieldError(
+            giteaUser ? "giteaPass" : "giteaUser",
+            "外部 Gitea 使用账号密码时，用户名与密码必须同时填写",
+        );
+    }
+    if (!hasBasic && !giteaToken) {
+        throw makeFieldError("giteaUser", "请填写外部 Gitea 管理员账号密码或管理员 API 令牌");
+    }
+    let giteaEgressCidrs;
+    try {
+        giteaEgressCidrs = normalizeIpv4CidrList(
+            g.egressCidrs,
+            "外部 Gitea 稳定 IP/CIDR",
+        );
+    } catch (err) {
+        throw makeFieldError("giteaCidrs", err.message);
+    }
+    return {
+        url: giteaUrl,
+        org: giteaOrg,
+        registryHost: giteaRegistryHost,
+        insecure: giteaInsecure,
+        username: giteaUser,
+        password: giteaPass,
+        token: giteaToken,
+        egressCidrs: giteaEgressCidrs,
+    };
+}
+
+function sha256Json(obj) {
+    return crypto.createHash("sha256").update(JSON.stringify(obj)).digest("hex");
+}
+
+export function computeMongoTargetFingerprint(mongo) {
+    if (!mongo) return "";
+    return sha256Json({
+        host: mongo.host,
+        port: Number(mongo.port),
+        authdb: mongo.authdb,
+        name: mongo.name,
+        username: mongo.username,
+        password: mongo.password,
+        egressCidrs: [...(mongo.egressCidrs ?? [])].sort(),
+    });
+}
+
+export function computeGiteaTargetFingerprint(gitea) {
+    if (!gitea) return "";
+    return sha256Json({
+        url: gitea.url,
+        org: gitea.org,
+        registryHost: normalizeRegistryHost(gitea.registryHost),
+        insecure: Boolean(gitea.insecure),
+        username: gitea.username || "",
+        password: gitea.password || "",
+        token: gitea.token || "",
+        egressCidrs: [...(gitea.egressCidrs ?? [])].sort(),
+    });
+}
+
+export function computeTargetIdentity({
+    project,
+    coreNs,
+    appsNs,
+    kubeContext = "",
+    deployEnvFile = "",
+    lockedEnv = {},
+}) {
+    const sortedLocked = Object.keys(lockedEnv || {})
+        .sort()
+        .reduce((acc, k) => {
+            acc[k] = String(lockedEnv[k]);
+            return acc;
+        }, {});
+    const identity = {
+        project: String(project ?? ""),
+        coreNs: String(coreNs ?? ""),
+        appsNs: String(appsNs ?? ""),
+        kubeContext: String(kubeContext ?? ""),
+        deployEnvFile: String(deployEnvFile ?? ""),
+        lockedEnv: sortedLocked,
+    };
+    return {
+        ...identity,
+        idHash: sha256Json(identity),
+    };
+}
+
+export function computeSubmittedInputDigest({
+    target,
+    skipBuild = false,
+    runLocalPullSelfTest = false,
+}) {
+    return sha256Json({
+        deployMode: target.deployMode,
+        gatewayPort: target.gatewayPort,
+        webClientPort: target.webClientPort,
+        giteaRegistryEntryPort: target.giteaRegistryEntryPort,
+        skipBuild: Boolean(skipBuild),
+        runLocalPullSelfTest: Boolean(runLocalPullSelfTest),
+        mongoFp: target.mongo ? computeMongoTargetFingerprint(target.mongo) : "",
+        giteaFp: target.gitea ? computeGiteaTargetFingerprint(target.gitea) : "",
+    });
+}
+
+export function computeReviewedStateDigest({ existing, guard, portDiff }) {
+    return sha256Json({
+        hasAnyConfig: Boolean(existing?.hasAnyConfig),
+        k8sReadFailed: Boolean(existing?.k8sReadFailed),
+        deployMode: existing?.deployMode ?? "local",
+        initialized: Boolean(existing?.initialized),
+        inspectFailed: Boolean(existing?.inspectFailed),
+        hasBusinessApps: Boolean(existing?.hasBusinessApps || (existing?.businessAppCount ?? 0) > 0),
+        businessAppCount: Number(existing?.businessAppCount ?? 0),
+        mongoHost: existing?.mongo?.host ?? "",
+        giteaRegistryHost: normalizeRegistryHost(existing?.gitea?.registryHost),
+        giteaOrg: existing?.gitea?.org ?? "",
+        diff: (guard?.diff ?? []).map((d) => [d.field, d.oldValue, d.newValue]),
+        needsConfirmation: Boolean(guard?.needsConfirmation),
+        portDiff: (portDiff ?? []).map((d) => [d.field, d.oldValue, d.newValue]),
+    });
+}
+
 /**
  * 校验向导提交的部署配置。
  * @param {Record<string, any>} raw
@@ -189,32 +436,57 @@ export function validateSetupInput(raw, opts = {}) {
     }
     const deployMode = String(raw.deployMode ?? "local").trim();
     if (deployMode !== "local" && deployMode !== "external-local") {
-        throw new Error(`不支持的部署模式：${deployMode}`);
+        throw makeFieldError("deployMode", `不支持的部署模式：${deployMode}`);
     }
-    const gatewayPort = parsePort(raw.gatewayPort, "Gateway 端口", 18787);
-    const webClientPort = parsePort(raw.webClientPort, "Web 入口端口", 18788);
-    const giteaRegistryEntryPort = parsePort(
-        raw.giteaRegistryEntryPort,
-        "镜像入口端口",
-        18790,
-    );
-    assertDistinctPorts({ gatewayPort, webClientPort, giteaRegistryEntryPort });
+    let gatewayPort;
+    let webClientPort;
+    let giteaRegistryEntryPort;
+    try {
+        gatewayPort = parsePort(raw.gatewayPort, "Gateway 端口", 18787);
+    } catch (err) {
+        throw makeFieldError("gatewayPort", err.message);
+    }
+    try {
+        webClientPort = parsePort(raw.webClientPort, "Web 入口端口", 18788);
+    } catch (err) {
+        throw makeFieldError("webClientPort", err.message);
+    }
+    try {
+        giteaRegistryEntryPort = parsePort(
+            raw.giteaRegistryEntryPort,
+            "镜像入口端口",
+            18790,
+        );
+    } catch (err) {
+        throw makeFieldError("giteaRegistryEntryPort", err.message);
+    }
+    try {
+        assertDistinctPorts({ gatewayPort, webClientPort, giteaRegistryEntryPort });
+    } catch (err) {
+        throw makeFieldError("gatewayPort", err.message);
+    }
 
     const lockedEnv = opts?.lockedEnv;
     if (lockedEnv && typeof lockedEnv === "object") {
-        const checkLocked = (envKey, label, submitted) => {
+        const checkLocked = (envKey, field, label, submitted) => {
             if (Object.prototype.hasOwnProperty.call(lockedEnv, envKey)) {
                 if (String(submitted) !== String(lockedEnv[envKey])) {
-                    throw new Error(
+                    throw makeFieldError(
+                        field,
                         `${label}（${envKey}=${lockedEnv[envKey]}）已由环境变量固定，禁止页面改写为 ${submitted}`,
                     );
                 }
             }
         };
-        checkLocked("DEPLOY_MODE", "部署模式", deployMode);
-        checkLocked("GATEWAY_PORT", "Gateway 端口", gatewayPort);
-        checkLocked("WEB_CLIENT_PORT", "Web 入口端口", webClientPort);
-        checkLocked("GITEA_REGISTRY_ENTRY_PORT", "镜像入口端口", giteaRegistryEntryPort);
+        checkLocked("DEPLOY_MODE", "deployMode", "部署模式", deployMode);
+        checkLocked("GATEWAY_PORT", "gatewayPort", "Gateway 端口", gatewayPort);
+        checkLocked("WEB_CLIENT_PORT", "webClientPort", "Web 入口端口", webClientPort);
+        checkLocked(
+            "GITEA_REGISTRY_ENTRY_PORT",
+            "giteaRegistryEntryPort",
+            "镜像入口端口",
+            giteaRegistryEntryPort,
+        );
     }
 
     if (deployMode === "local") {
@@ -228,97 +500,16 @@ export function validateSetupInput(raw, opts = {}) {
         };
     }
 
-    const m = raw.mongo ?? {};
-    const mongoHost = String(m.host ?? "").trim();
-    if (!mongoHost) throw new Error("请填写外部 MongoDB 主机地址");
-    if (/^mongodb\+srv:\/\//i.test(mongoHost) || /[\s\r\n]/.test(mongoHost)) {
-        throw new Error(
-            "第一层暂不支持 mongodb+srv:// 或含空白的连接串，请填写外部 MongoDB 主机名或 IP",
-        );
-    }
-    const mongoPort = parsePort(m.port, "MongoDB 端口", 27017);
-    const mongoAuthdb = String(m.authdb ?? "admin").trim() || "admin";
-    const mongoName = String(m.name ?? "skynet_agent").trim() || "skynet_agent";
-    const mongoUser = String(m.username ?? "").trim();
-    const mongoPass = typeof m.password === "string" ? m.password : "";
-    if (!mongoUser || !mongoPass) {
-        throw new Error("外部 MongoDB 管理员用户名与密码均不能为空");
-    }
-    const mongoEgressCidrs = normalizeIpv4CidrList(
-        m.egressCidrs,
-        "外部 MongoDB 稳定 IP/CIDR",
-    );
-
-    const g = raw.gitea ?? {};
-    const giteaUrl = String(g.url ?? "")
-        .trim()
-        .replace(/\/+$/, "");
-    if (!/^https?:\/\/[^\s]+$/.test(giteaUrl)) {
-        throw new Error("外部 Gitea 地址必须是合法的 https:// 或 http:// URL");
-    }
-    const isHttps = giteaUrl.startsWith("https://");
-    const allowInsecureHttp = Boolean(g.allowInsecureHttp);
-    if (!isHttps && !allowInsecureHttp) {
-        throw new Error(
-            "外部 Gitea 默认要求使用 HTTPS；若确属本地测试环境使用 HTTP，请显式勾选允许内网 HTTP 选项",
-        );
-    }
-    const giteaInsecure = isHttps ? false : true;
-    const giteaOrg = String(g.org ?? "").trim();
-    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$/.test(giteaOrg)) {
-        throw new Error("Gitea 专属私有组织名无效");
-    }
-    let parsedUrl;
-    try {
-        parsedUrl = new URL(giteaUrl);
-    } catch {
-        throw new Error("外部 Gitea URL 解析失败");
-    }
-    const giteaRegistryHost = normalizeRegistryHost(
-        g.registryHost || parsedUrl.host,
-    );
-    if (!giteaRegistryHost || /[\s/]/.test(giteaRegistryHost)) {
-        throw new Error("Gitea OCI 镜像仓地址无效");
-    }
-    const giteaUser = String(g.username ?? "").trim();
-    const giteaPass = typeof g.password === "string" ? g.password : "";
-    const giteaToken = String(g.token ?? "").trim();
-    const hasBasic = giteaUser.length > 0 || giteaPass.length > 0;
-    if (hasBasic && (!giteaUser || !giteaPass)) {
-        throw new Error("外部 Gitea 使用账号密码时，用户名与密码必须同时填写");
-    }
-    if (!hasBasic && !giteaToken) {
-        throw new Error("请填写外部 Gitea 管理员账号密码或管理员 API 令牌");
-    }
-    const giteaEgressCidrs = normalizeIpv4CidrList(
-        g.egressCidrs,
-        "外部 Gitea 稳定 IP/CIDR",
-    );
+    const mongo = validateMongoStepInput(raw.mongo);
+    const gitea = validateGiteaStepInput(raw.gitea);
 
     return {
         deployMode,
         gatewayPort,
         webClientPort,
         giteaRegistryEntryPort,
-        mongo: {
-            host: mongoHost,
-            port: mongoPort,
-            authdb: mongoAuthdb,
-            name: mongoName,
-            username: mongoUser,
-            password: mongoPass,
-            egressCidrs: mongoEgressCidrs,
-        },
-        gitea: {
-            url: giteaUrl,
-            org: giteaOrg,
-            registryHost: giteaRegistryHost,
-            insecure: giteaInsecure,
-            username: giteaUser,
-            password: giteaPass,
-            token: giteaToken,
-            egressCidrs: giteaEgressCidrs,
-        },
+        mongo,
+        gitea,
     };
 }
 
@@ -361,8 +552,8 @@ const out = {
   probeName,
   hasBootstrap: false,
   hasSuperAdmin: false,
+  hasBusinessApps: false,
   businessAppCount: 0,
-  businessAppIds: [],
   steps: [],
   cleanupWarnings: [],
   error: "",
@@ -385,12 +576,9 @@ try {
   const superDoc = platDb.getCollection("user_accounts").findOne({ system_role: "super_admin" }, { _id: 1 });
   out.hasBootstrap = Boolean(bootDoc);
   out.hasSuperAdmin = Boolean(superDoc);
-  const appDocs = platDb.getCollection("app_center").find(
-    { removed: { $ne: true }, _id: { $ne: "agent" } },
-    { _id: 1 }
-  ).toArray();
-  out.businessAppIds = appDocs.map((d) => String(d._id));
-  out.businessAppCount = out.businessAppIds.length;
+  const appFilter = { removed: { $ne: true }, _id: { $ne: "agent" } };
+  out.businessAppCount = platDb.getCollection("app_center").countDocuments(appFilter);
+  out.hasBusinessApps = out.businessAppCount > 0;
   out.steps.push("inspect_state");
 
   if (mode === "inspect") {
@@ -647,7 +835,9 @@ export function evaluateRerunGuard({
     );
     const effectiveBusinessAppCount = inspectUncertain
         ? Math.max(1, Number(existing?.businessAppCount ?? 0))
-        : Number(existing?.businessAppCount ?? 0);
+        : existing?.hasBusinessApps && Number(existing?.businessAppCount ?? 0) === 0
+          ? 1
+          : Number(existing?.businessAppCount ?? 0);
 
     if (!existing || !effectiveInitialized) {
         return { allowed: true, needsConfirmation: false, diff };

@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import {
     PROBE_JSON_MARKER,
+    buildMongoProbeScript,
     checkK3sRegistryMirror,
     computePortDiff,
     evaluateRerunGuard,
@@ -14,10 +17,25 @@ import {
     parseMongoProbeOutput,
     renderDeployEnv,
     resolveEffectiveDeployConfig,
+    sanitizeCleanupWarnings,
+    sanitizeDiagnosticText,
     testExternalGitea,
     validateSetupInput,
 } from "./wizard-core.mjs";
 import { createK8sAdapter, createWizardServer } from "./server.mjs";
+
+function makeMockStartChild({ code = 0, delayMs = 10, lines = ["mock start ok"] } = {}) {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    setTimeout(() => {
+        for (const l of lines) child.stdout.write(`${l}\n`);
+        child.stdout.end();
+        child.stderr.end();
+        child.emit("close", code);
+    }, delayMs);
+    return child;
+}
 
 test("normalizeIpv4CidrList 自动将单 IP 转为 /32 并拒绝非法网段", () => {
     assert.deepEqual(
@@ -501,6 +519,7 @@ test("模式切换 local → external-local → local 备份并完整恢复内�
             return "/tmp/skynet-setup-switch-test.env";
         },
         readK3sMirrorConfig: async () => ({ configured: true }),
+        spawnStartScript: () => makeMockStartChild({ code: 0 }),
     };
 
     const { server, token } = createWizardServer({
@@ -509,14 +528,31 @@ test("模式切换 local → external-local → local 备份并完整恢复内�
     });
     await new Promise((r) => server.listen(0, "127.0.0.1", r));
     const port = server.address().port;
+    const postJson = async (p, payload) => {
+        const res = await fetch(`http://127.0.0.1:${port}${p}`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "X-Setup-Token": token,
+            },
+            body: JSON.stringify(payload),
+        });
+        return { status: res.status, data: await res.json() };
+    };
     const postApply = async (payload) => {
+        if (payload.deployMode === "external-local") {
+            assert.equal((await postJson("/api/test-mongo", { mongo: payload.mongo })).data.ok, true);
+            assert.equal((await postJson("/api/test-gitea", { gitea: payload.gitea })).data.ok, true);
+        }
+        const preview = await postJson("/api/check-apply", payload);
+        assert.equal(preview.status, 200);
         const res = await fetch(`http://127.0.0.1:${port}/api/apply`, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
                 "X-Setup-Token": token,
             },
-            body: JSON.stringify({ ...payload, dryRunStart: true }),
+            body: JSON.stringify({ ...payload, reviewToken: preview.data.reviewToken }),
         });
         assert.equal(res.status, 200);
         const lines = (await res.text()).trim().split("\n").map((l) => JSON.parse(l));
@@ -904,5 +940,360 @@ test("统一配置来源区分、三端口校验、external-local 保存镜像�
         }
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test("任务4：数据库业务应用计数精简、预览纯计算不增 Pod、提交复核/状态漂移/并发互斥与清理告警脱敏", async () => {
+    // 1. Mongo 探测脚本直接计数且不再传输全量 businessAppIds
+    const script = buildMongoProbeScript();
+    assert.ok(script.includes("countDocuments(appFilter)"));
+    assert.ok(script.includes("hasBusinessApps"));
+    assert.ok(!script.includes("businessAppIds"));
+
+    // 2. 脱敏清理告警与错误文案不泄露口令或连接串密码
+    assert.equal(
+        sanitizeDiagnosticText("mongodb://admin:s3cr3t@10.0.0.1:27017/admin Basic dXNlcjpwYXNz token ghp_abc123"),
+        "mongodb://***@10.0.0.1:27017/admin Basic *** token ***",
+    );
+    const cleanWarnings = sanitizeCleanupWarnings([
+        { kind: "pod", namespace: "ns", name: "p1", error: "mongodb://u:pw@host:27017 failed" },
+        { kind: "pod", namespace: "ns", name: "p1", error: "mongodb://u:pw@host:27017 failed" },
+    ]);
+    assert.equal(cleanWarnings.length, 1);
+    assert.ok(!cleanWarnings[0].error.includes("pw"));
+
+    // 3. 完整服务端流程校验：
+    //    - GET /api/status 仅调用一次 inspectExisting；自动预览 /api/check-apply 复用内存结果，不新增 Pod；
+    //    - 伪造客户端 mongoProbe 不被信任；
+    //    - 提交前改参 / 目标身份变更 / 集群状态漂移分别精确拒绝；
+    //    - 并发双击提交与探测重叠同步拦截 409；
+    //    - 移除 dryRunStart 后始终走 spawnStartScript，且汇总各阶段清理告警。
+    let inspectCalls = 0;
+    let pidsCalls = 0;
+    let mongoProbeCalls = 0;
+    let giteaProbeCalls = 0;
+    let spawnCalls = 0;
+    let liveKubeContext = "skynet-k3s";
+    let liveFileHash = "hash-v1";
+    let liveBusinessApps = 0;
+    let liveInitialized = false;
+    let liveDeployMode = "local";
+    let releaseMongoProbe = null;
+    let releaseStartScript = null;
+
+    const fakeAdapter = {
+        envFilePath: "/tmp/skynet-task4-test.env",
+        resolveProject: async () => ({
+            project: "skynet-task4",
+            coreNs: "skynet-task4-core",
+            appsNs: "skynet-task4-apps",
+            kubeContext: liveKubeContext,
+            effective: {
+                values: {
+                    DEPLOY_MODE: liveDeployMode,
+                    GATEWAY_PORT: "18787",
+                    WEB_CLIENT_PORT: "18788",
+                    GITEA_REGISTRY_ENTRY_PORT: "18790",
+                    PUBLIC_ORIGIN: "",
+                    REAL_IP_HEADER: "X-Forwarded-For",
+                    LOCAL_ENTRY_CIDR: "10.42.0.1/32",
+                },
+                sources: { DEPLOY_MODE: "default" },
+                lockedEnv: {},
+                ignoreDeployEnv: false,
+                fileHash: liveFileHash,
+            },
+        }),
+        checkNodePidsLimit: async () => {
+            pidsCalls += 1;
+            return { ok: true, nodes: [{ name: "n1", podPidsLimit: 2048, ok: true }] };
+        },
+        ensureCoreNamespace: async () => {},
+        readSecret: async () => null,
+        applySecret: async () => {},
+        deleteSecret: async () => {},
+        hasBuiltinMongoPvc: async () => true,
+        inspectExisting: async () => {
+            inspectCalls += 1;
+            return {
+                hasAnyConfig: liveInitialized,
+                k8sReadFailed: false,
+                deployMode: liveDeployMode,
+                gatewayPort: 18787,
+                webClientPort: 18788,
+                giteaRegistryEntryPort: 18790,
+                initialized: liveInitialized,
+                inspectFailed: false,
+                hasBusinessApps: liveBusinessApps > 0,
+                businessAppCount: liveBusinessApps,
+                hasBuiltinMongoPvc: true,
+                builtinBackupAvailable: true,
+                builtinBackupInitialized: liveInitialized,
+                cleanupWarnings: [
+                    { kind: "pod", namespace: "skynet-task4-core", name: "inspect-p", error: "token secret123 timeout" },
+                ],
+                mongo: liveInitialized
+                    ? { host: "mongodb.skynet-task4-core.svc", port: 27017, authdb: "admin", name: "skynet_agent", username: "root" }
+                    : null,
+                gitea: liveInitialized
+                    ? { url: "http://gitea.skynet-task4-core.svc:3000", org: "skynet-apps", registryHost: "gitea.skynet-task4-core.svc:3000" }
+                    : null,
+            };
+        },
+        probeMongo: async () => {
+            mongoProbeCalls += 1;
+            if (releaseMongoProbe) {
+                await new Promise((r) => {
+                    releaseMongoProbe.resolveStarted();
+                    releaseMongoProbe.finish = r;
+                });
+            }
+            return {
+                ok: true,
+                latencyMs: 12,
+                probeName: "app_probe_1234",
+                hasBootstrap: true,
+                hasSuperAdmin: true,
+                hasBusinessApps: false,
+                businessAppCount: 0,
+                steps: ["ping", "createUser"],
+                cleanupWarnings: [
+                    { kind: "user", db: "app_credentials", name: "app_probe_1234", error: "password=supersecret drop failed" },
+                ],
+            };
+        },
+        syncGiteaCredsToMongo: async () => ({
+            cleanupWarnings: [{ kind: "pod", namespace: "skynet-task4-core", name: "sync-p", error: "delete timeout" }],
+        }),
+        readK3sMirrorConfig: async () => ({
+            configured: true,
+            registryHost: "gitea.skynet-task4-core.svc:3000",
+            entryPort: 18790,
+            snippet: "mirrors:",
+        }),
+        runLocalPullSelfTest: async () => ({
+            ok: true,
+            message: "拉镜自检通过",
+            cleanupWarnings: [{ kind: "oci-image", name: "probe:1", error: "delete 500" }],
+        }),
+        writeDeployEnv: () => "/tmp/skynet-task4-test.env",
+        spawnStartScript: () => {
+            spawnCalls += 1;
+            const child = new EventEmitter();
+            child.stdout = new PassThrough();
+            child.stderr = new PassThrough();
+            const finish = () => {
+                child.stdout.write("start ok\n");
+                child.stdout.end();
+                child.stderr.end();
+                child.emit("close", 0);
+            };
+            if (releaseStartScript) {
+                releaseStartScript.resolveStarted();
+                releaseStartScript.finish = finish;
+            } else {
+                setTimeout(finish, 10);
+            }
+            return child;
+        },
+    };
+
+    const { server, token } = createWizardServer({
+        adapter: fakeAdapter,
+        testGitea: async () => {
+            giteaProbeCalls += 1;
+            return { ok: true, message: "gitea ok" };
+        },
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const port = server.address().port;
+    const reqJson = async (method, p, body) => {
+        const res = await fetch(`http://127.0.0.1:${port}${p}`, {
+            method,
+            headers: {
+                "Content-Type": "application/json",
+                ...(method === "POST" ? { "X-Setup-Token": token } : {}),
+            },
+            ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        });
+        const ct = res.headers.get("content-type") || "";
+        if (ct.includes("application/x-ndjson")) {
+            const text = await res.text();
+            return {
+                status: res.status,
+                events: text.trim().split("\n").map((l) => JSON.parse(l)),
+            };
+        }
+        return { status: res.status, data: await res.json() };
+    };
+
+    try {
+        // 首屏加载执行一次 inspect + pids，再次调用 /api/status 与自动预览 /api/check-apply 均不新增 inspect/Pod！
+        const st1 = await reqJson("GET", "/api/status");
+        assert.equal(st1.status, 200);
+        assert.equal("businessAppIds" in st1.data.existing, false);
+        assert.equal(inspectCalls, 1);
+        assert.equal(pidsCalls, 1);
+
+        await reqJson("GET", "/api/status");
+        assert.equal(inspectCalls, 1, "未带 refresh=1 的状态读取应复用内存缓存");
+
+        const prev1 = await reqJson("POST", "/api/check-apply", { deployMode: "local" });
+        assert.equal(prev1.status, 200);
+        assert.equal(prev1.data.guard.allowed, true);
+        assert.equal(prev1.data.firstRunNotice, true);
+        assert.ok(prev1.data.reviewToken);
+        assert.equal(inspectCalls, 1, "自动预览必须纯计算，不得新增 inspectExisting / 探测 Pod");
+
+        // 伪造客户端 mongoProbe 不得绕过外部服务实测
+        const extBody = {
+            deployMode: "external-local",
+            mongo: {
+                host: "10.0.0.10",
+                port: 27017,
+                authdb: "admin",
+                name: "skynet_agent",
+                username: "root",
+                password: "pw",
+                egressCidrs: "10.0.0.10",
+            },
+            gitea: {
+                url: "https://git.corp.example:3000",
+                org: "skynet-apps",
+                registryHost: "git.corp.example:3000",
+                username: "admin",
+                password: "pw",
+                egressCidrs: "10.0.0.20",
+            },
+            mongoProbe: { ok: true, hasBootstrap: true, hasSuperAdmin: true },
+        };
+        const forgedPreview = await reqJson("POST", "/api/check-apply", extBody);
+        assert.equal(forgedPreview.data.guard.allowed, false);
+        assert.equal(forgedPreview.data.guard.code, "MONGO_PROBE_REQUIRED");
+
+        // 缺少 reviewToken 或确认后篡改参数均被拒绝
+        const noTokenApply = await reqJson("POST", "/api/apply", { deployMode: "local" });
+        assert.equal(noTokenApply.status, 409);
+        assert.equal(noTokenApply.data.code, "REVIEW_REQUIRED");
+
+        const tamperedApply = await reqJson("POST", "/api/apply", {
+            deployMode: "local",
+            gatewayPort: 19787,
+            reviewToken: prev1.data.reviewToken,
+        });
+        assert.equal(tamperedApply.status, 409);
+        assert.equal(tamperedApply.data.code, "CONFIG_CHANGED_REPREVIEW");
+
+        // 目标身份（kubeContext）在确认后漂移 → 要求重启向导
+        liveKubeContext = "other-cluster";
+        const ctxDrift = await reqJson("POST", "/api/apply", {
+            deployMode: "local",
+            reviewToken: prev1.data.reviewToken,
+        });
+        assert.equal(ctxDrift.status, 409);
+        assert.equal(ctxDrift.data.code, "TARGET_IDENTITY_CHANGED");
+        assert.equal(ctxDrift.data.mustRestartWizard, true);
+        liveKubeContext = "skynet-k3s";
+
+        // 部署文件在确认后发生外部变更 → 要求刷新重确认
+        const prev2 = await reqJson("POST", "/api/check-apply", { deployMode: "local" });
+        liveFileHash = "hash-v2-external-edit";
+        const fileDrift = await reqJson("POST", "/api/apply", {
+            deployMode: "local",
+            reviewToken: prev2.data.reviewToken,
+        });
+        assert.equal(fileDrift.status, 409);
+        assert.equal(fileDrift.data.code, "DEPLOY_FILE_CHANGED");
+        liveFileHash = "hash-v1";
+
+        // 集群现状（例如突然变为已初始化）在确认后漂移 → 409 PREVIEW_STALE
+        const prev3 = await reqJson("POST", "/api/check-apply", { deployMode: "local" });
+        liveInitialized = true;
+        const stateDrift = await reqJson("POST", "/api/apply", {
+            deployMode: "local",
+            reviewToken: prev3.data.reviewToken,
+        });
+        assert.equal(stateDrift.status, 409);
+        assert.equal(stateDrift.data.code, "PREVIEW_STALE");
+        liveInitialized = false;
+        await reqJson("GET", "/api/status?refresh=1");
+        const pidsAfterRefresh = pidsCalls;
+
+        // 外部探测进行中时提交 → 同步拦截 409 PROBE_IN_PROGRESS
+        let startedProbe;
+        const probeStartedPromise = new Promise((r) => {
+            startedProbe = r;
+        });
+        releaseMongoProbe = { resolveStarted: startedProbe, finish: null };
+        const inFlightProbe = reqJson("POST", "/api/test-mongo", { mongo: extBody.mongo });
+        await probeStartedPromise;
+        const prevDuringProbe = await reqJson("POST", "/api/check-apply", { deployMode: "local" });
+        const applyDuringProbe = await reqJson("POST", "/api/apply", {
+            deployMode: "local",
+            reviewToken: prevDuringProbe.data.reviewToken,
+        });
+        assert.equal(applyDuringProbe.status, 409);
+        assert.equal(applyDuringProbe.data.code, "PROBE_IN_PROGRESS");
+        releaseMongoProbe.finish();
+        releaseMongoProbe = null;
+        assert.equal((await inFlightProbe).data.ok, true);
+
+        // 并发双击提交：即使传了 dryRunStart: true，也必须同步互斥只启动一次真实 spawnStartScript，且不重复调 checkNodePidsLimit
+        const prev4 = await reqJson("POST", "/api/check-apply", {
+            deployMode: "local",
+            runLocalPullSelfTest: true,
+        });
+        let startedScript;
+        const scriptStartedPromise = new Promise((r) => {
+            startedScript = r;
+        });
+        releaseStartScript = { resolveStarted: startedScript, finish: null };
+        const p1 = reqJson("POST", "/api/apply", {
+            deployMode: "local",
+            runLocalPullSelfTest: true,
+            dryRunStart: true,
+            reviewToken: prev4.data.reviewToken,
+        });
+        await scriptStartedPromise;
+        const res2 = await reqJson("POST", "/api/apply", {
+            deployMode: "local",
+            runLocalPullSelfTest: true,
+            dryRunStart: true,
+            reviewToken: prev4.data.reviewToken,
+        });
+        assert.equal(res2.status, 409);
+        assert.equal(res2.data.code, "ALREADY_APPLYING");
+        releaseStartScript.finish();
+        releaseStartScript = null;
+        const winner = await p1;
+        assert.equal(winner.status, 200);
+        const doneEv = winner.events.at(-1);
+        assert.equal(doneEv.type, "done");
+        assert.equal(doneEv.ok, true);
+        assert.equal(doneEv.pullSelfTest.ok, true);
+        assert.equal(spawnCalls, 1, "移除 dryRunStart 后必须走真实启动路径且并发提交仅执行一次");
+        assert.equal(pidsCalls, pidsAfterRefresh, "正式提交不重复执行 checkNodePidsLimit（复用 start.sh 检查）");
+        assert.equal(doneEv.cleanupWarnings.length, 2, "应归集 inspect 与拉镜自检两处脱敏清理告警");
+        assert.ok(
+            doneEv.cleanupWarnings.every((w) => !w.error.includes("secret123")),
+            "清理告警不得泄露敏感凭据",
+        );
+
+        // 外部切回内置：已初始化且有内置备份 + PVC 时，自动预览纯计算放行差异确认，不新增 Pod
+        liveInitialized = true;
+        liveDeployMode = "external-local";
+        await reqJson("GET", "/api/status?refresh=1");
+        const beforeBackupPreviewInspect = inspectCalls;
+        const beforeBackupPreviewProbe = mongoProbeCalls;
+        const backupPreview = await reqJson("POST", "/api/check-apply", {
+            deployMode: "local",
+        });
+        assert.equal(backupPreview.status, 200);
+        assert.equal(backupPreview.data.requiresManualMigrationConfirm, true);
+        assert.equal(backupPreview.data.guard.code, "MIGRATION_CONFIRM_REQUIRED");
+        assert.equal(inspectCalls, beforeBackupPreviewInspect, "外部切内置预览不增 inspect");
+        assert.equal(mongoProbeCalls, beforeBackupPreviewProbe, "外部切内置预览不增探测 Pod");
+    } finally {
+        await new Promise((r) => server.close(r));
     }
 });
