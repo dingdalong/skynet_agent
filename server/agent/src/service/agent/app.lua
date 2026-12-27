@@ -60,6 +60,7 @@ function App:ctor(identity, router, templates, tool_registry, skill_registry)
     self.prompt_templates = templates
     self.cli_auth_status = CliAuth.default_status()
     self.cli_auth_state = CliAuth.new_runtime_state()
+    self.workflow = require("agent.workflow"):new(self)
     self.closed = false
 end
 
@@ -192,12 +193,24 @@ function App:snapshot(cursor)
         if not phase then return nil, "快照分页游标无效" end
     end
     local all_projects = require("agent.projects").list(self)
-    local available = {}
+    local available_by_id = {}
+    local available_chat_by_name = {}
     for _, item in ipairs(all_projects) do
-        if not item.removed then available[item.cloud_project] = true end
+        if not item.removed then
+            if type(item.id) == "string" and item.id ~= "" then
+                available_by_id[item.id] = true
+            end
+            if (item.scope or "chat") == "chat" and item.cloud_project then
+                available_chat_by_name[item.cloud_project] = true
+            end
+        end
     end
     for _, session in pairs(self.sessions) do
-        if session.cloud_project then session.needs_workspace = not available[session.cloud_project] end
+        if type(session.project_id) == "string" and session.project_id ~= "" then
+            session.needs_workspace = not available_by_id[session.project_id]
+        elseif session.cloud_project then
+            session.needs_workspace = not available_chat_by_name[session.cloud_project]
+        end
     end
     table.sort(all_projects, function(a, b) return (a.id or "") < (b.id or "") end)
 
@@ -277,6 +290,9 @@ function App:chat(args)
     if args.session_id and args.session_id ~= "" then
         local session = self.sessions[args.session_id]
         if not session then return failure(error_code.fail, "会话不存在或已经失效") end
+        if session.scope == "workbench" and session.workflow_role ~= "planner" then
+            return failure(error_code.invalid_param, "工作台自动执行步骤会话不支持手动发送消息或插话")
+        end
         if (args.cloud_project or "") ~= "" or (args.project_id or "") ~= "" then
             return failure(error_code.invalid_param, "已有会话的项目已固定")
         end
@@ -324,21 +340,32 @@ function App:chat(args)
         end
     end
     local project = args.cloud_project ~= "" and args.cloud_project or nil
-    if not project then
+    local requested_project_id = type(args.project_id) == "string" and args.project_id ~= "" and args.project_id or nil
+    if not project and not requested_project_id then
         return failure(error_code.invalid_param, "请选择一个工作项目")
     end
-    local found = pcall(require("agent.projects").cloud, self, project, args.project_id)
-    if not found then return failure(error_code.invalid_param, "云端项目不可用，请重新选择") end
+    local Projects = require("agent.projects")
+    local found, _, project_item
+    if requested_project_id then
+        found, _, project_item = pcall(Projects.by_id, self, requested_project_id)
+    else
+        found, _, project_item = pcall(Projects.cloud, self, project, nil, "chat")
+    end
+    if not found or not project_item then return failure(error_code.invalid_param, "云端项目不可用，请重新选择") end
+    if (project_item.scope or "chat") == "workbench" then
+        return failure(error_code.invalid_param, "工作台项目不支持新建普通对话，请通过工作台入口发起规划或任务")
+    end
     local ok, session = pcall(
         AgentSession.new,
         AgentSession,
         self,
         model_id,
         nil,
-        project,
+        project_item.cloud_project,
         resolved_effort,
         kernel_type,
-        resolved_fast_mode
+        resolved_fast_mode,
+        { project_id = project_item.id, scope = "chat" }
     )
     if not ok then
         log.failure("agent.app", "chat 创建 Agent 失败", session)
@@ -362,6 +389,9 @@ end
 function App:cancel_message(args)
     local session = self.sessions[args.session_id]
     if not session then return failure(error_code.fail, "会话不存在或已经失效") end
+    if session.scope == "workbench" and session.workflow_role ~= "planner" then
+        return failure(error_code.invalid_param, "工作台自动执行任务请通过工作台暂停/取消接口停止")
+    end
     return session:cancel_run(args)
 end
 
@@ -370,6 +400,9 @@ end
 function App:cancel_task(args)
     local session = self.sessions[args.session_id]
     if not session then return failure(error_code.fail, "会话不存在或已经失效") end
+    if session.scope == "workbench" and session.workflow_role ~= "planner" then
+        return failure(error_code.invalid_param, "工作台自动执行任务请通过工作台暂停/取消接口停止")
+    end
     return session:cancel_task(args)
 end
 
@@ -378,6 +411,9 @@ end
 function App:answer_question(args)
     local session = self.sessions[args.session_id]
     if not session then return failure(error_code.fail, "会话不存在或已经失效") end
+    if session.scope == "workbench" and session.workflow_role ~= "planner" then
+        return failure(error_code.invalid_param, "工作台自动执行步骤不支持手动回答提问")
+    end
     return session:answer_question(args)
 end
 
@@ -386,6 +422,9 @@ end
 function App:set_session_model(args)
     local session = self.sessions[args.session_id]
     if not session then return failure(error_code.fail, "会话不存在或已经失效") end
+    if session.scope == "workbench" and session.workflow_role ~= "planner" then
+        return failure(error_code.invalid_param, "工作台自动执行步骤会话不支持手动切换模型")
+    end
     return session:set_model(args.model_id, args.reasoning_effort, args.fast_mode)
 end
 
@@ -432,6 +471,9 @@ function App:fork_session(args)
     end
     if parent.run then
         return failure(error_code.server_busy, "当前会话有任务正在执行，请等待完成或停止后再分叉", true)
+    end
+    if parent.scope == "workbench" then
+        return failure(error_code.invalid_param, "工作台会话不支持分叉")
     end
     local parent_kernel = parent.kernel_type or KernelRegistry.DEFAULT
     if not KernelRegistry.capabilities(parent_kernel).supports_fork then
@@ -521,6 +563,9 @@ end
 function App:cancel_steer(args)
     local session = self.sessions[args.session_id]
     if not session then return failure(error_code.fail, "会话不存在或已经失效") end
+    if session.scope == "workbench" and session.workflow_role ~= "planner" then
+        return failure(error_code.invalid_param, "工作台自动执行步骤会话不支持手动管理插话")
+    end
     return session:cancel_steer(args)
 end
 
@@ -529,6 +574,9 @@ end
 function App:edit_steer(args)
     local session = self.sessions[args.session_id]
     if not session then return failure(error_code.fail, "会话不存在或已经失效") end
+    if session.scope == "workbench" and session.workflow_role ~= "planner" then
+        return failure(error_code.invalid_param, "工作台自动执行步骤会话不支持手动管理插话")
+    end
     return session:edit_steer(args)
 end
 
@@ -537,6 +585,9 @@ end
 function App:rewind_session(args)
     local session = self.sessions[args.session_id]
     if not session then return failure(error_code.fail, "会话不存在或已经失效") end
+    if session.scope == "workbench" then
+        return failure(error_code.invalid_param, "工作台会话不支持原地回退重发")
+    end
     return session:rewind_and_resend(args)
 end
 
@@ -545,6 +596,9 @@ end
 function App:rollback_workspace(args)
     local session = self.sessions[args.session_id]
     if not session then return failure(error_code.fail, "会话不存在或已经失效") end
+    if session.scope == "workbench" then
+        return failure(error_code.invalid_param, "工作台项目禁止普通会话回滚，请通过工作台正式入口操作")
+    end
     return session:rollback_workspace(
         args.checkpoint_id,
         args.expected_tree_id,

@@ -1009,6 +1009,7 @@ describe("Agent 聊天多模态、16 MiB 压缩触发、缓存稳定与重启一
         local prev_projects = package.loaded["agent.projects"]
         package.loaded["agent.projects"] = {
             cloud = function() return project_root, { id = sess.project_id, storage_key = string.rep("b", 32) } end,
+            by_id = function() return project_root, { id = sess.project_id, storage_key = string.rep("b", 32) } end,
         }
         local ok_send, res_send = pcall(sess.send_message, sess, { text = "", attachment_paths = { p1 } })
         package.loaded["agent.projects"] = prev_projects

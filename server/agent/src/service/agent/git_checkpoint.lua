@@ -1086,6 +1086,12 @@ local function snapshot_worktree_to_tree(project_root, repo_dir, index_file, opt
     return tree_hash
 end
 
+---@param id string?
+---@return boolean
+local function is_workflow_base_checkpoint(id)
+    return type(id) == "string" and id:match("^wf%-.+%-base$") ~= nil
+end
+
 ---@param project_root string
 ---@param repo_dir string
 ---@param opts table?
@@ -1093,13 +1099,20 @@ end
 local function prune_old_checkpoints(project_root, repo_dir, opts, protected_id)
     local max_keep = (type(opts) == "table" and tonumber(opts.max_checkpoints)) or GitCheckpoint.MAX_CHECKPOINTS
     local items = list_checkpoint_refs(project_root, repo_dir, opts)
-    local excess = #items - max_keep
+    -- 计算 excess 前先剔除全部受保护的工作台任务基准快照 `wf-*-base`，确保绝不误删也不挤占普通检查点名额。
+    local prunable = {}
+    for i = 1, #items do
+        if not is_workflow_base_checkpoint(items[i].id) then
+            prunable[#prunable + 1] = items[i]
+        end
+    end
+    local excess = #prunable - max_keep
     if excess <= 0 then return end
     local removed = 0
-    for i = 1, #items do
+    for i = 1, #prunable do
         if removed >= excess then break end
-        if items[i].id ~= protected_id then
-            run_git(project_root, repo_dir, { "update-ref", "-d", "refs/checkpoints/" .. items[i].id }, {
+        if prunable[i].id ~= protected_id then
+            run_git(project_root, repo_dir, { "update-ref", "-d", "refs/checkpoints/" .. prunable[i].id }, {
                 with_work_tree = false,
                 git_sandbox = opts and opts.git_sandbox,
                 skynet = opts and opts.skynet,
@@ -1806,6 +1819,98 @@ function GitCheckpoint.rollback(project_root, repo_dir, checkpoint_id, opts)
             restored_count = restored_count,
             deleted_count = deleted_count,
             tree_id = backup_tree,
+            skipped_paths = snap.skipped_paths,
+            skipped_total = snap.skipped_total,
+            skipped_truncated = snap.skipped_truncated,
+        }
+    end)
+end
+
+---显式删除指定检查点引用（用于工作台任务终结后清理 `wf-<task_id>-base`；若已不存在则幂等成功）。
+---@param project_root string
+---@param repo_dir string
+---@param checkpoint_id string
+---@param opts table?
+---@return boolean
+function GitCheckpoint.delete_checkpoint(project_root, repo_dir, checkpoint_id, opts)
+    assert(GitCheckpoint.valid_id(checkpoint_id), "无效的检查点标识")
+    return with_repo_lock(repo_dir, function()
+        if not lfs.symlinkattributes(repo_dir .. "/HEAD") then
+            return true
+        end
+        cleanup_stale_locks(repo_dir)
+        local target_ref = "refs/checkpoints/" .. checkpoint_id
+        local existing = resolve_ref(project_root, repo_dir, target_ref, opts, "^{commit}")
+        if not existing then
+            return true
+        end
+        local ok_del, _, del_err, _, to_del = run_git(project_root, repo_dir, { "update-ref", "-d", target_ref }, {
+            with_work_tree = false,
+            timeout_ms = opts and opts.timeout_ms,
+            git_sandbox = opts and opts.git_sandbox,
+            skynet = opts and opts.skynet,
+            launcher = opts and opts.launcher,
+        })
+        check_git_ok(ok_del, to_del, "删除检查点引用失败", del_err)
+        return true
+    end)
+end
+
+---只读查询指定检查点引用对应的 40 位 Git 树 ID（用于工作台双树幂等回滚锁定目标基准树）。
+---@param project_root string
+---@param repo_dir string
+---@param checkpoint_id string
+---@param opts table?
+---@return string? tree_id
+---@return string? err_message
+function GitCheckpoint.read_tree_id(project_root, repo_dir, checkpoint_id, opts)
+    if not GitCheckpoint.valid_id(checkpoint_id) then
+        return nil, "无效的检查点标识"
+    end
+    return with_repo_lock(repo_dir, function()
+        if not lfs.symlinkattributes(repo_dir .. "/HEAD") then
+            return nil, "目标检查点不存在或已过期"
+        end
+        local target_ref = "refs/checkpoints/" .. checkpoint_id
+        local tree_id = resolve_ref(project_root, repo_dir, target_ref, opts, "^{tree}")
+        if not tree_id or not valid_oid(tree_id) then
+            return nil, "目标检查点不存在或已过期"
+        end
+        return tree_id, nil
+    end)
+end
+
+---只读按统一受控边界计算当前工作区 40 位树 ID（与 `rollback` 内部完全同源，用于工作台双树 4 态恢复核对）。
+---@param project_root string
+---@param repo_dir string
+---@param checkpoint_id string
+---@param opts table?
+---@return { ok: boolean, current_tree_id?: string, target_tree_id?: string, error?: string }
+function GitCheckpoint.inspect_trees(project_root, repo_dir, checkpoint_id, opts)
+    if not GitCheckpoint.valid_id(checkpoint_id) then
+        return { ok = false, error = "无效的检查点标识" }
+    end
+    return with_repo_lock(repo_dir, function()
+        if lfs.symlinkattributes(project_root, "mode") ~= "directory"
+            or not lfs.symlinkattributes(repo_dir .. "/HEAD") then
+            return { ok = false, error = "目标检查点不存在或已过期" }
+        end
+        cleanup_stale_locks(repo_dir)
+        ensure_attributes(repo_dir)
+        local target_ref = "refs/checkpoints/" .. checkpoint_id
+        local target_commit = resolve_ref(project_root, repo_dir, target_ref, opts, "^{commit}")
+        local target_tree = target_commit and resolve_ref(project_root, repo_dir, target_ref, opts, "^{tree}") or nil
+        if not target_commit or not target_tree then
+            return { ok = false, error = "目标检查点不存在或已过期" }
+        end
+        local temp_index = repo_dir .. "/tmp/inspect.index." .. GitCheckpoint.generate_id("idx")
+        local _idx_guard <close> = file_guard(temp_index, true)
+        local _ = _idx_guard
+        local snap = snapshot_against_target(project_root, repo_dir, target_commit, temp_index, opts)
+        return {
+            ok = true,
+            current_tree_id = snap.tree,
+            target_tree_id = target_tree,
             skipped_paths = snap.skipped_paths,
             skipped_total = snap.skipped_total,
             skipped_truncated = snap.skipped_truncated,

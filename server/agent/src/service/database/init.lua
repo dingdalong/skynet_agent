@@ -21,6 +21,7 @@ Database.commands = setmetatable({
     inc_usage = true,
     query_usage = true,
     clear_field_if = true,
+    scan_workflow_recovery_batch = true,
 }, { __index = Base.commands })
 
 local CURSOR_GUARD_MT = {
@@ -84,6 +85,10 @@ function Database:init()
             name = "user_session_rewind_seq",
             partialFilterExpression = { rewind_to = { ["$exists"] = true } },
         },
+        {
+            keys = { { "user_id", 1 }, { "scope", 1 }, { "created_at", -1 } },
+            name = "user_scope_created_at_desc",
+        },
     })
     self:ensure_collection(self.db, "settings")
     self:ensure_indexes("settings", {
@@ -93,6 +98,50 @@ function Database:init()
     self:ensure_indexes("usage_daily", {
         { keys = { { "date", 1 }, { "user_id", 1 } },  name = "date_user_id" },
         { keys = { { "user_id", 1 }, { "date", -1 } }, name = "user_date_desc" },
+    })
+    self:ensure_collection(self.db, "workflow_projects")
+    self:ensure_indexes("workflow_projects", {
+        { keys = { { "user_id", 1 }, { "updated_at", -1 } }, name = "user_updated_at_desc" },
+        {
+            keys = { { "user_id", 1 }, { "cloud_project_id", 1 } },
+            name = "user_cloud_project_id",
+            unique = true,
+        },
+        {
+            keys = { { "user_id", 1 }, { "_id", 1 } },
+            name = "user_pending_op",
+            partialFilterExpression = { pending_op = { ["$exists"] = true } },
+        },
+    })
+    self:ensure_collection(self.db, "workflow_milestones")
+    self:ensure_indexes("workflow_milestones", {
+        { keys = { { "user_id", 1 }, { "project_id", 1 }, { "order", 1 } }, name = "user_project_order" },
+    })
+    self:ensure_collection(self.db, "workflow_tasks")
+    self:ensure_indexes("workflow_tasks", {
+        { keys = { { "user_id", 1 }, { "project_id", 1 }, { "order", 1 } }, name = "user_project_order" },
+        { keys = { { "status", 1 }, { "cooldown_until", 1 } },              name = "status_cooldown_until" },
+        {
+            keys = { { "user_id", 1 }, { "_id", 1 } },
+            name = "user_pending_op",
+            partialFilterExpression = { pending_op = { ["$exists"] = true } },
+        },
+    })
+    self:ensure_collection(self.db, "workflow_proposals")
+    self:ensure_indexes("workflow_proposals", {
+        {
+            keys = { { "user_id", 1 }, { "project_id", 1 }, { "status", 1 }, { "created_at", 1 } },
+            name = "user_project_status_created_at",
+        },
+        {
+            keys = { { "user_id", 1 }, { "_id", 1 } },
+            name = "user_pending_op",
+            partialFilterExpression = { pending_op = { ["$exists"] = true } },
+        },
+    })
+    self:ensure_collection(self.db, "workflow_runs")
+    self:ensure_indexes("workflow_runs", {
+        { keys = { { "user_id", 1 }, { "task_id", 1 }, { "started_at", 1 } }, name = "user_task_started_at" },
     })
 end
 
@@ -201,6 +250,9 @@ function Database:clone_history(_, user_id, src_session_id, dst_session_id, from
         if row.rewind_to ~= nil then
             copy.rewind_to = row.rewind_to
         end
+        if row.scope ~= nil then
+            copy.scope = row.scope
+        end
         assert(self:append_once(nil, "history", copy) == 1, "复制历史事件写入未确认")
         expected = expected + 1
         copied = copied + 1
@@ -215,9 +267,15 @@ end
 ---@param user_id string
 ---@param query string
 ---@param limit integer?
+---@param scope string?
 ---@return table[]
-function Database:search_history(_, user_id, query, limit)
+function Database:search_history(_, user_id, query, limit, scope)
     assert(type(user_id) == "string" and user_id ~= "", "用户标识无效")
+    if scope ~= nil and scope ~= "" then
+        assert(scope == "chat" or scope == "workbench", "无效的搜索范围 scope")
+    else
+        scope = nil
+    end
     if type(query) ~= "string" then return {} end
     local trimmed = query:match("^%s*(.-)%s*$")
     if trimmed == "" or #trimmed > 256 or not utf8.len(trimmed) then return {} end
@@ -257,8 +315,11 @@ function Database:search_history(_, user_id, query, limit)
         user_id = user_id,
         search_text = { ["$regex"] = pattern, ["$options"] = "i" },
     }
+    if scope then
+        filter.scope = scope
+    end
     local projection = { session_id = 1, seq = 1, created_at = 1, search_text = 1, _id = 0 }
-    -- 只按 created_at 倒序排序，直接复用 user_created_at_desc 索引零排序流式读取；
+    -- 只按 created_at 倒序排序，直接复用 user_scope_created_at_desc / user_created_at_desc 索引零排序流式读取；
     -- limit(5000) 限制匹配文档返回上限（非全表扫描上限），低命中率冷门词仍可能扫描该用户全部历史。
     local cursor = history_col
         :find(filter, projection)
@@ -297,7 +358,7 @@ function Database:search_history(_, user_id, query, limit)
     local meta_rows = self.collect(self.get_collection(self.db, "sessions"):find({
         _id = { ["$in"] = matched_meta_ids },
         user_id = user_id,
-    }, { session_id = 1, title = 1, cloud_project = 1, _id = 0 }))
+    }, { session_id = 1, title = 1, cloud_project = 1, project_id = 1, scope = 1, _id = 0 }))
     local meta_by_id = {}
     for _, row in ipairs(meta_rows) do
         if type(row.session_id) == "string" then
@@ -307,17 +368,117 @@ function Database:search_history(_, user_id, query, limit)
     local hits = {}
     for _, hit in ipairs(raw_hits) do
         local meta = meta_by_id[hit.session_id]
-        if meta then
+        local meta_scope = meta and (type(meta.scope) == "string" and meta.scope ~= "" and meta.scope or "chat") or nil
+        if meta and (not scope or meta_scope == scope) then
             hits[#hits + 1] = {
                 session_id = hit.session_id,
                 title = type(meta.title) == "string" and meta.title ~= "" and meta.title or "会话",
                 cloud_project = type(meta.cloud_project) == "string" and meta.cloud_project or "",
+                project_id = type(meta.project_id) == "string" and meta.project_id or "",
                 snippet = hit.snippet,
                 matched_at = hit.matched_at,
             }
         end
     end
     return hits
+end
+
+local RECOVERY_SOURCES = {
+    {
+        collection = "workflow_tasks",
+        base_filter = function()
+            return { status = { ["$in"] = { "running", "cooling_down", "queued" } } }
+        end,
+    },
+    {
+        collection = "workflow_tasks",
+        base_filter = function()
+            return { pending_op = { ["$exists"] = true } }
+        end,
+    },
+    {
+        collection = "workflow_projects",
+        base_filter = function()
+            return { pending_op = { ["$exists"] = true } }
+        end,
+    },
+    {
+        collection = "workflow_proposals",
+        base_filter = function()
+            return { pending_op = { ["$exists"] = true } }
+        end,
+    },
+}
+
+---按 4 个带索引来源分批扫描开机需要恢复工作台编排或未完成 pending_op 的用户（按批去重、零全表加载）。
+---@param _ base.CommandContext
+---@param cursor table? { source: integer, after_id?: string }
+---@param batch_size integer?
+---@return { users: { user_id: string, username: string }[], next_cursor: table? }
+function Database:scan_workflow_recovery_batch(_, cursor, batch_size)
+    local cap = math.min(math.max(math.tointeger(batch_size) or 100, 1), 500)
+    local src_idx = (type(cursor) == "table" and math.tointeger(cursor.source)) or 1
+    local after_id = (type(cursor) == "table" and type(cursor.after_id) == "string" and cursor.after_id ~= "")
+        and cursor.after_id or nil
+    if src_idx < 1 then src_idx = 1 end
+
+    local users = {}
+    local seen_users = {}
+    local next_cursor = nil
+
+    while src_idx <= #RECOVERY_SOURCES and #users < cap do
+        local src = RECOVERY_SOURCES[src_idx]
+        local filter = src.base_filter()
+        if after_id then
+            filter._id = { ["$gt"] = after_id }
+        end
+        local col = self.get_collection(self.db, src.collection)
+        local doc_cursor = col
+            :find(filter, { _id = 1, user_id = 1, username = 1 })
+            :sort(bson.encode_order("_id", 1))
+            :limit(cap * 2)
+        local _guard <close> = setmetatable({ cursor = doc_cursor }, CURSOR_GUARD_MT)
+        local _ = _guard
+
+        local count_in_page = 0
+        local last_id = after_id
+        local hit_cap = false
+        while doc_cursor:hasNext() do
+            local row = doc_cursor:next()
+            count_in_page = count_in_page + 1
+            if type(row._id) == "string" then
+                last_id = row._id
+            end
+            local uid = type(row.user_id) == "string" and row.user_id or ""
+            local uname = type(row.username) == "string" and row.username or ""
+            if uid ~= "" and uname ~= "" and not seen_users[uid] then
+                seen_users[uid] = true
+                users[#users + 1] = { user_id = uid, username = uname }
+                if #users >= cap then
+                    hit_cap = true
+                    break
+                end
+            end
+        end
+
+        if hit_cap then
+            next_cursor = { source = src_idx, after_id = last_id }
+            break
+        elseif count_in_page >= cap * 2 and last_id and last_id ~= after_id then
+            after_id = last_id
+        else
+            src_idx = src_idx + 1
+            after_id = nil
+        end
+    end
+
+    if not next_cursor and src_idx <= #RECOVERY_SOURCES then
+        next_cursor = { source = src_idx, after_id = after_id }
+    end
+    return {
+        users = users,
+        next_cursor = next_cursor,
+    }
 end
 
 local VALID_PURPOSES = {

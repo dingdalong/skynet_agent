@@ -57,6 +57,13 @@ defaults.agent = {
         codex_oauth_max_concurrent = 1,
         codex_apikey_max_concurrent = 4,
     },
+    workflow = {
+        review_max_rounds = 3,
+        cooldown_min_seconds = 60,
+        cooldown_max_seconds = 1800,
+        step_auto_resume_max = 3,
+        recovery_batch_size = 100,
+    },
 }
 
 return defaults

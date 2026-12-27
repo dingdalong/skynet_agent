@@ -346,6 +346,24 @@ function FilesHttp.abort_all_streams(service, app)
     end
 end
 
+---校验工作台项目写/删门禁（fail-closed：工作台项目存在占用任务或无法核实时一律拒绝 HTTP 写与删）。
+---@param app agent.App
+---@param item table
+---@return table? err_response
+local function guard_workbench_write(app, item)
+    if type(item) ~= "table" or (item.scope or "chat") ~= "workbench" then
+        return nil
+    end
+    if not app or not app.workflow then
+        return json_error(409, "工作台写保护未就绪，已拒绝修改工作区")
+    end
+    local locked, reason = app.workflow:is_cloud_project_write_locked(item.id)
+    if locked then
+        return json_error(409, reason or "当前工作台项目存在进行中或待确认任务，已锁定工作区写入")
+    end
+    return nil
+end
+
 ---@param service agent.Service
 ---@param context base.CommandContext
 ---@param identity table
@@ -384,6 +402,10 @@ local function open_upload(service, context, identity, stream_id, meta, query)
         local ok_proj, _, item = pcall(Projects.by_id, app, project_id)
         if not ok_proj then
             return { err = json_error(404, "项目不存在或已删除") }
+        end
+        local wb_err = guard_workbench_write(app, item)
+        if wb_err then
+            return { err = wb_err }
         end
 
         local target_dir, target_name, display_name, create_only
@@ -446,6 +468,10 @@ local function open_upload(service, context, identity, stream_id, meta, query)
         local ok_proj, _, item = pcall(Projects.by_id, app, project_id)
         if not ok_proj or item.storage_key ~= prep.storage_key then
             return json_error(404, "项目已删除，上传已取消")
+        end
+        local wb_err = guard_workbench_write(app, item)
+        if wb_err then
+            return wb_err
         end
 
         local tmp_dir = Workspace.tmp_dir(config.tools.workspace_root)
@@ -637,9 +663,13 @@ local function handle_delete(service, context, identity, query)
         if not app then
             return json_error(err_status or 503, err_msg or "应用服务暂不可用")
         end
-        local ok_proj, project_root = pcall(Projects.by_id, app, project_id)
+        local ok_proj, project_root, item = pcall(Projects.by_id, app, project_id)
         if not ok_proj then
             return json_error(404, "项目不存在或已删除")
+        end
+        local wb_err = guard_workbench_write(app, item)
+        if wb_err then
+            return wb_err
         end
         local ok_rm, _, fs_code = filesystem.remove_in_root(project_root, rel_path)
         if not ok_rm then
@@ -740,6 +770,10 @@ local function open_mkdir(service, context, identity, stream_id, meta, query)
         local ok_proj, _, item = pcall(Projects.by_id, app, project_id)
         if not ok_proj then
             return json_error(404, "项目不存在或已删除")
+        end
+        local wb_err = guard_workbench_write(app, item)
+        if wb_err then
+            return wb_err
         end
         register_stream(service, app, {
             id = stream_id,
@@ -1312,6 +1346,10 @@ function FilesHttp.finish(service, stream_id)
             if not ok_proj or item.storage_key ~= stream.storage_key then
                 return json_error(404, "目标项目已删除")
             end
+            local wb_err = guard_workbench_write(stream.app, item)
+            if wb_err then
+                return wb_err
+            end
             local ok_mk, _, fs_code = filesystem.mkdir_in_root(project_root, rel_dir, name, { exist_ok = false })
             if not ok_mk then
                 if fs_code == "EEXIST" then
@@ -1345,6 +1383,11 @@ function FilesHttp.finish(service, stream_id)
         if not ok_proj or item.storage_key ~= stream.storage_key then
             abort_stream(service, stream)
             return json_error(404, "目标项目已删除，上传未提交")
+        end
+        local wb_err = guard_workbench_write(stream.app, item)
+        if wb_err then
+            abort_stream(service, stream)
+            return wb_err
         end
         local mime_type, kind = FilesHttp.sniff_head(stream.head)
         if stream.scope == "attachment" and kind == "image" and stream.bytes > FilesHttp.MAX_ATTACHMENT_IMAGE_BYTES then

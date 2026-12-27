@@ -440,6 +440,9 @@ describe("Agent 项目文件管理与增量 .tar.gz 导出", function()
                 cloud = function()
                     return "/tmp/ws/proj", { id = "p-rb", cloud_project = "demo", storage_key = string.rep("a", 32) }
                 end,
+                by_id = function()
+                    return "/tmp/ws/proj", { id = "p-rb", cloud_project = "demo", storage_key = string.rep("a", 32) }
+                end,
             },
             ["agent.git_checkpoint"] = {
                 valid_id = function() return true end,

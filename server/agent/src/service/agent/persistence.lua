@@ -76,6 +76,10 @@ local function session_meta_fields(session, overrides)
         updated_at = session.updated_at,
         cloud_project = session.cloud_project,
         project_id = session.project_id,
+        scope = session.scope or "chat",
+        workflow_role = session.workflow_role,
+        workflow_project_id = session.workflow_project_id,
+        workflow_task_id = session.workflow_task_id,
         kernel_type = session.kernel_type or "native",
         external_session_id = session.external_session_id or "",
         model_id = session.model_id,
@@ -110,10 +114,11 @@ end
 ---@param user_id string
 ---@param query string
 ---@param limit integer?
+---@param scope string?
 ---@return table[]? hits
 ---@return string? err_message
-function Store.search_history(user_id, query, limit)
-    local code, result = rpc.call_timeout(attempt_ticks * 2, ".database", "search_history", user_id, query, limit)
+function Store.search_history(user_id, query, limit, scope)
+    local code, result = rpc.call_timeout(attempt_ticks * 2, ".database", "search_history", user_id, query, limit, scope)
     if code ~= error_code.succ or type(result) ~= "table" then
         return nil, "搜索会话内容超时或失败，请稍后重试"
     end
@@ -260,6 +265,7 @@ function Store.append(session, kind, data, doc_opts)
         session_id = session.id,
         seq = seq,
         schema_version = 1,
+        scope = session.scope or "chat",
         kind = kind,
         created_at = created_at,
         payload = json.encode(stored_data),
@@ -527,6 +533,9 @@ local function apply(s, state, kind, d)
         assert(require("agent.workspace").valid_name(d.cloud_project))
         s.cloud_project = d.cloud_project
         s.project_id = d.project_id or s.project_id
+        if d.scope == "workbench" or d.scope == "chat" then
+            s.scope = d.scope
+        end
         s.updated_at = math.tointeger(d.time) or 0
         local attachments = validate_attachments(d.attachments)
         -- 仅记录首条 ask 作为 sessions 元数据缺失时的兜底标题；重放历史绝不覆盖 sessions 权威标题。
@@ -1122,8 +1131,13 @@ local function replay_effective_rows(app, id, effective_rows, physical_seq, phys
     s.title = state.fallback_title or "会话"
     s.project_loaded = (state.had_response == true) or (state.had_compaction == true)
     if not state.message then warn(s, "当前版本无法完整读取", true) end
-    if s.cloud_project then
-        s.needs_workspace = not pcall(require("agent.projects").cloud, app, s.cloud_project, s.project_id)
+    if s.project_id or s.cloud_project then
+        local Projects = require("agent.projects")
+        if type(s.project_id) == "string" and s.project_id ~= "" then
+            s.needs_workspace = not pcall(Projects.by_id, app, s.project_id)
+        else
+            s.needs_workspace = not pcall(Projects.cloud, app, s.cloud_project, s.project_id, s.scope)
+        end
     else
         warn(s, "当前版本无法完整读取", true)
     end
@@ -1387,7 +1401,7 @@ function Store.restore(app)
             and type(doc._id) == "string" and doc._id:sub(1, #user + 1) == user .. "/" then
             local key = doc._id:sub(#user + 2)
             if key == "projects" and type(doc.catalog) == "string" then
-                app.project_catalog = json.decode(doc.catalog)
+                app.project_catalog = require("agent.projects").normalize_catalog(json.decode(doc.catalog))
             elseif key == "model" and type(doc.model_id) == "string" then
                 app.default_model = doc.model_id
                 if type(doc.reasoning_effort) == "string" then
@@ -1420,9 +1434,15 @@ function Store.restore(app)
                 row.cloud_project,
                 reasoning_effort,
                 kernel_type,
-                row.fast_mode == true
+                row.fast_mode == true,
+                {
+                    project_id = type(row.project_id) == "string" and row.project_id or nil,
+                    scope = row.scope == "workbench" and "workbench" or "chat",
+                    workflow_role = type(row.workflow_role) == "string" and row.workflow_role or nil,
+                    workflow_project_id = type(row.workflow_project_id) == "string" and row.workflow_project_id or nil,
+                    workflow_task_id = type(row.workflow_task_id) == "string" and row.workflow_task_id or nil,
+                }
             )
-            session.project_id = type(row.project_id) == "string" and row.project_id or nil
             session.external_session_id = type(row.external_session_id) == "string"
                 and row.external_session_id ~= "" and row.external_session_id or nil
             session.title = type(row.title) == "string" and row.title ~= "" and row.title or "会话"
@@ -1497,6 +1517,21 @@ function Store.reload(app, old)
         if type(meta_doc.kernel_type) == "string" and meta_doc.kernel_type ~= "" then
             restored.kernel_type = meta_doc.kernel_type
         end
+        if meta_doc.scope == "workbench" or meta_doc.scope == "chat" then
+            restored.scope = meta_doc.scope
+        end
+        if type(meta_doc.workflow_role) == "string" and meta_doc.workflow_role ~= "" then
+            restored.workflow_role = meta_doc.workflow_role
+        end
+        if type(meta_doc.workflow_project_id) == "string" and meta_doc.workflow_project_id ~= "" then
+            restored.workflow_project_id = meta_doc.workflow_project_id
+        end
+        if type(meta_doc.workflow_task_id) == "string" and meta_doc.workflow_task_id ~= "" then
+            restored.workflow_task_id = meta_doc.workflow_task_id
+        end
+        if not restored.project_id and type(meta_doc.project_id) == "string" and meta_doc.project_id ~= "" then
+            restored.project_id = meta_doc.project_id
+        end
         if not restored.external_session_id
             and type(meta_doc.external_session_id) == "string" and meta_doc.external_session_id ~= "" then
             restored.external_session_id = meta_doc.external_session_id
@@ -1511,6 +1546,11 @@ function Store.reload(app, old)
         restored.title_locked = old.title_locked == true
         restored.title_auto_generated = old.title_auto_generated == true
         restored.forked_from = normalize_forked_from(old.forked_from)
+        restored.scope = old.scope or restored.scope
+        restored.workflow_role = old.workflow_role or restored.workflow_role
+        restored.workflow_project_id = old.workflow_project_id or restored.workflow_project_id
+        restored.workflow_task_id = old.workflow_task_id or restored.workflow_task_id
+        restored.project_id = restored.project_id or old.project_id
         restored.has_session_meta = true
         restored.updated_at = math.max(old.updated_at or 0, restored.updated_at or 0)
     end
@@ -1861,9 +1901,14 @@ function Store.fork_session(app, src_session_id, dst_session_id, cutoff_seq, met
         -- 复制分叉点前保留的任务报告/日志与宿主机上下文快照，确保删父会话后子会话独立可读可追问。
         local manifest = collect_task_clone_manifest(restored.messages)
         if #manifest > 0 then
-            local ok_proj, project_root = pcall(
-                require("agent.projects").cloud, app, restored.cloud_project, restored.project_id
-            )
+            local Projects = require("agent.projects")
+            local ok_proj, project_root
+            if type(restored.project_id) == "string" and restored.project_id ~= "" then
+                ok_proj, project_root = pcall(Projects.by_id, app, restored.project_id)
+            else
+                ok_proj, project_root = pcall(Projects.cloud, app, restored.cloud_project, restored.project_id,
+                    restored.scope)
+            end
             if ok_proj and type(project_root) == "string" and project_root ~= "" then
                 local ok_cfg, cfg = pcall(require, "etc.cfg")
                 local workspace_root = ok_cfg and type(cfg) == "table" and type(cfg.agent) == "table"
@@ -1886,6 +1931,7 @@ function Store.fork_session(app, src_session_id, dst_session_id, cutoff_seq, met
                         session_id = dst_session_id,
                         seq = fork_seq,
                         schema_version = 1,
+                        scope = restored.scope or "chat",
                         kind = "fork_tasks",
                         created_at = fork_time,
                         payload = json.encode({

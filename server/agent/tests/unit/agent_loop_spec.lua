@@ -693,6 +693,10 @@ describe("Agent 工具循环检查点", function()
                     if not project_ok then error("/secret/host/missing/dir") end
                     return "/secret/host/work/proj", { id = "p1", storage_key = string.rep("a", 32) }
                 end,
+                by_id = function()
+                    if not project_ok then error("/secret/host/missing/dir") end
+                    return "/secret/host/work/proj", { id = "p1", storage_key = string.rep("a", 32) }
+                end,
             },
             ["agent.git_checkpoint"] = {
                 create = function(_, _)

@@ -103,6 +103,15 @@ function AgentService:_ensure_app(context, identity)
             return nil, 503, "应用服务已下线", error_code.server_busy
         end
     end
+    if app.workflow and not app.workflow.recovered then
+        local rec_ok, rec_err = pcall(app.workflow.ensure_recovered, app.workflow)
+        if not rec_ok then
+            log.failure("agent", "workflow.ensure_recovered user=" .. tostring(identity.user_id), rec_err)
+        end
+        if not self.available then
+            return nil, 503, "应用服务已下线", error_code.server_busy
+        end
+    end
     return app
 end
 
@@ -144,7 +153,12 @@ function AgentService:_handle_search(identity, args)
         return { ret = error_code.invalid_param, error = { message = "搜索关键词无效或过长" } }
     end
     local limit = type(args) == "table" and math.tointeger(args.limit) or 20
-    local hits, err = Store.search_history(identity.user_id, query, limit)
+    local raw_scope = type(args) == "table" and type(args.scope) == "string" and args.scope or ""
+    if raw_scope ~= "" and raw_scope ~= "chat" and raw_scope ~= "workbench" then
+        return { ret = error_code.invalid_param, error = { message = "无效的搜索范围 scope" } }
+    end
+    local scope = raw_scope ~= "" and raw_scope or "chat"
+    local hits, err = Store.search_history(identity.user_id, query, limit, scope)
     if not hits then
         return { ret = error_code.call_fail, error = { message = err or "搜索失败，请重试", retryable = true } }
     end
@@ -207,6 +221,9 @@ function AgentService:close()
     end
     local runs = {}
     for _, app in pairs(self.users) do
+        if app.workflow then
+            pcall(app.workflow.begin_drain, app.workflow)
+        end
         app.closed = true
         for run in pairs(app.pending_runs) do runs[#runs + 1] = run end
     end
@@ -218,6 +235,13 @@ function AgentService:close()
     end
     for _, app in pairs(self.users) do
         while next(app.pending_runs) do skynet.sleep(1) end
+        if app.workflow then
+            local ok_dr, dr_err = pcall(app.workflow.await_drained, app.workflow)
+            if not ok_dr then
+                succeeded = false
+                log.failure("agent", "workflow.await_drained", dr_err)
+            end
+        end
         if not app:close() then succeeded = false end
     end
     for _, run in ipairs(runs) do

@@ -291,12 +291,20 @@ end
 ---@param reasoning_effort string?
 ---@param kernel_type string?
 ---@param fast_mode boolean?
-function AgentSession:ctor(owner, model_id, existing_id, cloud_project, reasoning_effort, kernel_type, fast_mode)
+---@param opts { project_id?: string, scope?: "chat"|"workbench", workflow_role?: string, workflow_project_id?: string, workflow_task_id?: string }?
+function AgentSession:ctor(owner, model_id, existing_id, cloud_project, reasoning_effort, kernel_type, fast_mode, opts)
+    opts = type(opts) == "table" and opts or {}
     self.owner = owner
     self.id = existing_id or make_id("session")
     self.sequence = 0
     self.cloud_project = cloud_project
-    self.project_id = nil
+    self.project_id = type(opts.project_id) == "string" and opts.project_id ~= "" and opts.project_id or nil
+    self.scope = opts.scope == "workbench" and "workbench" or "chat"
+    self.workflow_role = type(opts.workflow_role) == "string" and opts.workflow_role ~= "" and opts.workflow_role or nil
+    self.workflow_project_id = type(opts.workflow_project_id) == "string" and opts.workflow_project_id ~= ""
+        and opts.workflow_project_id or nil
+    self.workflow_task_id = type(opts.workflow_task_id) == "string" and opts.workflow_task_id ~= ""
+        and opts.workflow_task_id or nil
     self.needs_workspace = false
     self.write_lock = require("skynet.queue")()
     self.recovery_notice = nil
@@ -444,9 +452,19 @@ function AgentSession:find_task_state(task_id)
     return nil
 end
 
+---优先按不可变 `project_id` 定位项目目录与记录，杜绝同名跨 scope 串目录。
+---@return string, table
+function AgentSession:_resolve_project()
+    local Projects = require("agent.projects")
+    if type(self.project_id) == "string" and self.project_id ~= "" then
+        return Projects.by_id(self.owner, self.project_id)
+    end
+    return Projects.cloud(self.owner, self.cloud_project, self.project_id, self.scope)
+end
+
 function AgentSession:open_agent()
     local owner, model_id = self.owner, self.model_id
-    local project_root, item = require("agent.projects").cloud(owner, self.cloud_project, self.project_id)
+    local project_root, item = self:_resolve_project()
     self.project_id = item.id
     local project = require("agent.workspace").binding(config.tools.workspace_root, owner.identity.user_id, item)
     if self.kernel_type ~= KernelRegistry.DEFAULT then
@@ -626,6 +644,7 @@ function AgentSession:_build_snapshot(start, messages)
             forked_from = self.forked_from and table.deep_copy(self.forked_from) or nil,
             active_tasks = active_tasks,
             waiting_summary = self.run and self.run.waiting_summary or "",
+            scope = self.scope or "chat",
         },
         recovery_notice = notice,
         read_only = self.read_only or self.storage_failed,
@@ -1205,9 +1224,8 @@ function AgentSession:_prepare_turn(args)
         )
         self.provider_revision = provider.revision
     end
-    if self.sequence > 0 and self.cloud_project then
-        self.needs_workspace = not pcall(require("agent.projects").cloud, self.owner, self.cloud_project,
-            self.project_id)
+    if self.sequence > 0 and (self.project_id or self.cloud_project) then
+        self.needs_workspace = not pcall(self._resolve_project, self)
     end
     local needs_open = is_external and (not self.kernel) or (not is_external and not self.agent)
     if self.needs_workspace or (needs_open and not pcall(self.open_agent, self)) then
@@ -1215,8 +1233,7 @@ function AgentSession:_prepare_turn(args)
     end
     local attachments = nil
     if has_attachments then
-        local ok_proj, project_root = pcall(require("agent.projects").cloud, self.owner, self.cloud_project,
-            self.project_id)
+        local ok_proj, project_root = pcall(self._resolve_project, self)
         if not ok_proj then
             return nil, failure(error_code.fail, "原项目目录不可用，请恢复原目录或新建会话")
         end
@@ -1312,6 +1329,7 @@ function AgentSession:_persist_and_start_turn(prepared, opts)
         fast_mode = self.fast_mode == true,
         cloud_project = self.cloud_project,
         project_id = self.project_id,
+        scope = self.scope or "chat",
         attachments = attachments,
     }, doc_opts)
     if not saved then
@@ -1458,12 +1476,7 @@ function AgentSession:ensure_turn_checkpoint(run)
         return true, nil, false
     end
 
-    local ok_proj, project_root, item = pcall(
-        require("agent.projects").cloud,
-        self.owner,
-        self.cloud_project,
-        self.project_id
-    )
+    local ok_proj, project_root, item = pcall(self._resolve_project, self)
     if not ok_proj or not item or not item.storage_key then
         log.failure(
             "agent.git_checkpoint",
@@ -1559,18 +1572,19 @@ function AgentSession:rollback_workspace(checkpoint_id, expected_tree_id, rollba
             return failure(error_code.invalid_param, "预览凭据无效或缺失，请重新预览后再回滚")
         end
     end
-    local ok_proj, project_root, item = pcall(
-        require("agent.projects").cloud,
-        self.owner,
-        self.cloud_project,
-        self.project_id
-    )
+    local ok_proj, project_root, item = pcall(self._resolve_project, self)
     if not ok_proj or not item or not item.storage_key then
         return failure(error_code.fail, "原项目目录不可用，请先恢复项目目录")
     end
-    -- 同一项目下任意会话有任务在途时均拒绝回滚，避免并发写工作区造成状态撕裂。
+    -- 同一项目下任意会话有任务在途时均拒绝回滚，避免并发写工作区造成状态撕裂（按不可变 project_id 匹配，杜绝同名跨 scope 误拦）。
     for _, peer in pairs(self.owner.sessions) do
-        if peer.run and (peer.project_id == item.id or peer.cloud_project == item.cloud_project) then
+        local same_project = false
+        if type(peer.project_id) == "string" and peer.project_id ~= "" then
+            same_project = (peer.project_id == item.id)
+        elseif (peer.scope or "chat") == (item.scope or "chat") and peer.cloud_project == item.cloud_project then
+            same_project = true
+        end
+        if peer.run and same_project then
             return failure(error_code.server_busy, "当前项目有任务正在执行，请先停止或等待完成后再回滚代码", true)
         end
     end

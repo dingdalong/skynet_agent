@@ -89,6 +89,14 @@ function Schema.validate(config, loader)
     loader.integer_field(cli.agy_max_concurrent, "agent.cli.agy_max_concurrent", 1, 32)
     loader.integer_field(cli.codex_oauth_max_concurrent, "agent.cli.codex_oauth_max_concurrent", 1, 1)
     loader.integer_field(cli.codex_apikey_max_concurrent, "agent.cli.codex_apikey_max_concurrent", 1, 32)
+    local workflow = loader.table_field(agent.workflow, "agent.workflow")
+    loader.integer_field(workflow.review_max_rounds, "agent.workflow.review_max_rounds", 1, 10)
+    loader.integer_field(workflow.cooldown_min_seconds, "agent.workflow.cooldown_min_seconds", 1, 3600)
+    loader.integer_field(workflow.cooldown_max_seconds, "agent.workflow.cooldown_max_seconds", 1, 86400)
+    assert(workflow.cooldown_max_seconds >= workflow.cooldown_min_seconds,
+        "agent.workflow.cooldown_max_seconds 不能小于 agent.workflow.cooldown_min_seconds")
+    loader.integer_field(workflow.step_auto_resume_max, "agent.workflow.step_auto_resume_max", 0, 10)
+    loader.integer_field(workflow.recovery_batch_size, "agent.workflow.recovery_batch_size", 1, 1000)
 end
 
 return Schema
