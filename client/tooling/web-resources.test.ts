@@ -234,22 +234,22 @@ it("supports standard external WebSocket text and raw binary including leading 0
 it("blocks apps from opening sockets to the gateway or host origin even if declared in networkOrigins", async () => {
     const factory = fixtureSockets(true);
     const broker = new ResourceBroker(
-        "ws://skynet-18788.localhost:18788/agent",
+        "ws://localhost:18788/agent",
         factory.factory,
         () => {},
         [
-            "ws://skynet-18788.localhost:18788",
-            "wss://skynet-18788.localhost:18788",
-            "ws://skynet-18788.localhost:19999",
+            "ws://localhost:18788",
+            "wss://localhost:18788",
+            "ws://localhost:19999",
             "wss://host.example.test",
             "wss://partner.example.test",
         ],
         "https://host.example.test",
     );
     for (const blocked of [
-        "ws://skynet-18788.localhost:18788/agent",
-        "wss://skynet-18788.localhost:18788/agent",
-        "ws://skynet-18788.localhost:19999/other",
+        "ws://localhost:18788/agent",
+        "wss://localhost:18788/agent",
+        "ws://localhost:19999/other",
         "wss://host.example.test/agent",
         "wss://partner.example.test/ws#frag",
         "wss://user:pass@partner.example.test/ws",

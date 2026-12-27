@@ -383,7 +383,7 @@ try {
     const webStatusCheck = async () => {
         try {
             const res = await webHttpRequest(
-                `skynet-${webPort}.localhost:${webPort}`,
+                `localhost:${webPort}`,
                 "/auth/status",
             );
             return res.statusCode === 200 && res.json?.ok === true;
@@ -397,8 +397,8 @@ try {
     );
     await until(webStatusCheck, "Web 入口代理 /auth/status");
 
-    // 校验 Nginx 主域与测试子域端点放行边界：主域禁用 /auth/test-ticket，测试子域禁用 /auth/login 与 /auth/register，放行 status/resume。
-    const mainHost = `skynet-${webPort}.localhost:${webPort}`;
+    // 校验 Nginx 主站与测试子域端点放行边界：主站禁用 /auth/test-ticket，测试子域禁用 /auth/login 与 /auth/register，放行 status/resume。
+    const mainHost = `localhost:${webPort}`;
     const testProbeHost = `skynet-test-${appHash("echo")}-${webPort}.localhost:${webPort}`;
     assert.equal(
         (
@@ -3037,14 +3037,14 @@ io.write(table.concat(out))
     assert.equal(
         sbMainNav.ok,
         false,
-        `浏览器沙盒不应能访问主域: ${JSON.stringify(sbMainNav)}`,
+        `浏览器沙盒不应能访问旧主站域: ${JSON.stringify(sbMainNav)}`,
     );
     console.log(
-        "浏览器沙盒 internalTargets=platform_web 单源下发、放行测试子域并阻断主域验证通过",
+        "浏览器沙盒 internalTargets=platform_web 单源下发、放行测试子域并阻断非测试子域验证通过",
     );
 
     // 4.5c 校验 web-client Nginx 入口端访问矩阵：真实沙盒 Pod 绕过 proxy.mjs 直连 web-client Service 时，
-    // 必须拒绝本机主域（403），仅放行合法独立测试子域（200）。
+    // 必须拒绝本机主站 localhost、IP 别名 127.0.0.1 与旧主站域（403），仅放行合法独立测试子域（200）。
     const sbWebMatrix = JSON.parse(
         (
             await kctl(
@@ -3073,7 +3073,8 @@ print(json.dumps(out))
 `,
                 `web-client.${coreNs}.svc.cluster.local:${webPort}`,
                 JSON.stringify({
-                    mainLocalhost: `skynet-${webPort}.localhost:${webPort}`,
+                    mainLocalhost: `localhost:${webPort}`,
+                    legacyMainLocalhost: `skynet-${webPort}.localhost:${webPort}`,
                     mainLoopback: `127.0.0.1:${webPort}`,
                     testSubdomain: `skynet-test-${echoHash}-${webPort}.localhost:${webPort}`,
                 }),
@@ -3083,7 +3084,12 @@ print(json.dumps(out))
     assert.equal(
         sbWebMatrix.mainLocalhost,
         403,
-        `沙盒 Pod 直连 web-client 本机主域必须被拒绝: ${JSON.stringify(sbWebMatrix)}`,
+        `沙盒 Pod 直连 web-client 本机主站 localhost 必须被拒绝: ${JSON.stringify(sbWebMatrix)}`,
+    );
+    assert.equal(
+        sbWebMatrix.legacyMainLocalhost,
+        403,
+        `沙盒 Pod 直连 web-client 旧主站域必须被拒绝: ${JSON.stringify(sbWebMatrix)}`,
     );
     assert.equal(
         sbWebMatrix.mainLoopback,
@@ -3916,7 +3922,7 @@ rm -f /tmp/oldpass_probe.lua /tmp/oldpass.config
                 ? loginRes.headers["set-cookie"][0]
                 : (loginRes.headers["set-cookie"] ?? "");
             const webCookie = rawCookie.split(";", 1)[0];
-            assert.ok(webCookie.startsWith("skynet_session_v1="));
+            assert.ok(webCookie.startsWith(`skynet_session_v1_${webPort}=`));
             const webWs = new WebSocket(`ws://127.0.0.1:${webPort}/agent`, {
                 headers: {
                     Host: mainHost,

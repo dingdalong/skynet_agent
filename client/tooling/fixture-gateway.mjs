@@ -268,13 +268,40 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
         }
         return undefined;
     };
-    const buildCookie = (value, maxAge) => {
+    const resolveCookieName = (hostHeader) => {
+        if (typeof hostHeader !== "string" || !hostHeader.trim()) {
+            return { ok: true, name: "skynet_session_v1" };
+        }
+        const trimmed = hostHeader.trim().toLowerCase();
+        if (trimmed === "localhost") {
+            return { ok: true, name: "skynet_session_v1_80" };
+        }
+        if (trimmed.startsWith("localhost:")) {
+            const rawPort = trimmed.slice("localhost:".length);
+            if (!/^[1-9][0-9]{0,4}$/.test(rawPort)) {
+                return { ok: false, error: "请求 Host 端口无效" };
+            }
+            const portNum = Number(rawPort);
+            if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+                return { ok: false, error: "请求 Host 端口无效" };
+            }
+            return { ok: true, name: `skynet_session_v1_${portNum}` };
+        }
+        return { ok: true, name: "skynet_session_v1" };
+    };
+    const isHttpsRequest = (req) => {
+        const raw = req.headers["x-forwarded-proto"];
+        const value = Array.isArray(raw) ? raw.join(",") : String(raw ?? "");
+        return /(?:^|[,\s])https\s*$/i.test(value);
+    };
+    const buildCookie = (name, value, maxAge, secure) => {
         const parts = [
-            `skynet_session_v1=${value}`,
+            `${name}=${value}`,
             "Path=/",
             "HttpOnly",
             "SameSite=Strict",
         ];
+        if (secure) parts.push("Secure");
         if (maxAge !== undefined) parts.push(`Max-Age=${maxAge}`);
         return parts.join("; ");
     };
@@ -410,9 +437,18 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 typeof req.headers.authorization === "string"
                     ? req.headers.authorization.match(/^\s*Bearer\s+(\S+)\s*$/i)
                     : null;
-            const tokenValue =
-                bearerMatch?.[1] ??
-                parseCookie(req.headers.cookie, "skynet_session_v1");
+            let tokenValue = bearerMatch?.[1];
+            if (!bearerMatch) {
+                const resolvedCookie = resolveCookieName(req.headers.host);
+                if (!resolvedCookie.ok) {
+                    sendJson(res, 400, { error: resolvedCookie.error });
+                    return;
+                }
+                tokenValue = parseCookie(
+                    req.headers.cookie,
+                    resolvedCookie.name,
+                );
+            }
             if (
                 !tokenValue ||
                 !sessions.has(tokenValue) ||
@@ -814,9 +850,23 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
             sendJson(res, 200, { ok: true, status: "open" });
             return;
         }
+        let cookieName = "skynet_session_v1";
+        if (!isBearer) {
+            const resolvedCookie = resolveCookieName(req.headers.host);
+            if (!resolvedCookie.ok) {
+                sendJson(res, 400, {
+                    ok: false,
+                    state: "rejected",
+                    message: resolvedCookie.error,
+                });
+                return;
+            }
+            cookieName = resolvedCookie.name;
+        }
+        const secureCookie = isHttpsRequest(req);
         const tokenValue = isBearer
             ? bearerToken
-            : parseCookie(req.headers.cookie, "skynet_session_v1");
+            : parseCookie(req.headers.cookie, cookieName);
         if (path === "/auth/logout") {
             if (tokenValue) {
                 sessions.delete(tokenValue);
@@ -826,7 +876,9 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                 res,
                 200,
                 { ok: true },
-                isBearer ? undefined : buildCookie("", 0),
+                isBearer
+                    ? undefined
+                    : buildCookie(cookieName, "", 0, secureCookie),
             );
             return;
         }
@@ -845,7 +897,9 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                         state: "rejected",
                         message: "登录会话已过期，请重新登录",
                     },
-                    isBearer ? undefined : buildCookie("", 0),
+                    isBearer
+                        ? undefined
+                        : buildCookie(cookieName, "", 0, secureCookie),
                 );
                 return;
             }
@@ -903,7 +957,12 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
             payload,
             isBearer
                 ? undefined
-                : buildCookie(nextToken, persistent ? 604800 : undefined),
+                : buildCookie(
+                      cookieName,
+                      nextToken,
+                      persistent ? 604800 : undefined,
+                      secureCookie,
+                  ),
         );
     });
 
@@ -925,9 +984,21 @@ export async function fixtureGateway({ port = 0, persistChats = false } = {}) {
                           /^\s*Bearer\s+(\S+)\s*$/i,
                       )
                     : null;
-            const tokenValue =
-                bearerMatch?.[1] ??
-                parseCookie(request.headers.cookie, "skynet_session_v1");
+            let tokenValue = bearerMatch?.[1];
+            if (!bearerMatch) {
+                const resolvedCookie = resolveCookieName(request.headers.host);
+                if (!resolvedCookie.ok) {
+                    socket.write(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    socket.destroy();
+                    return;
+                }
+                tokenValue = parseCookie(
+                    request.headers.cookie,
+                    resolvedCookie.name,
+                );
+            }
             const session = tokenValue ? sessions.get(tokenValue) : undefined;
             if (!session) {
                 socket.write(

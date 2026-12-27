@@ -186,6 +186,32 @@ try {
     assert.equal(forwardedLogin.host, "skynet.example.com:8443");
     assert.equal(forwardedLogin.xForwardedProto, "https");
 
+    const homeIndex = await rawHttp({
+        port: xffPort,
+        path: "/index.html",
+        headers: {
+            Host: "skynet.example.com:8443",
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-For": "198.51.100.1",
+        },
+    });
+    assert.equal(
+        homeIndex.status,
+        200,
+        "公网访问 /index.html 必须 200 返回正式页面，禁止跳向本机",
+    );
+
+    const webLoginSetCookie = String(
+        (Array.isArray(webLogin.headers["set-cookie"])
+            ? webLogin.headers["set-cookie"][0]
+            : webLogin.headers["set-cookie"]) ?? "",
+    );
+    assert.ok(
+        webLoginSetCookie.startsWith("skynet_session_v1=") &&
+            webLoginSetCookie.includes("Secure"),
+        `公网 HTTPS 登录应签发 skynet_session_v1 + Secure，实际=${webLoginSetCookie}`,
+    );
+
     // 跨站 Origin 与外网 /auth/test-ticket 均 403。
     const badOrigin = await rawHttp({
         port: xffPort,
@@ -292,13 +318,40 @@ try {
         path: "/",
         localAddress: "127.0.0.2",
         headers: {
-            Host: `skynet-${xffPort}.localhost:${xffPort}`,
+            Host: `localhost:${xffPort}`,
         },
     });
     assert.equal(
         untrustedMain.status,
         403,
-        "非 LOCAL_ENTRY_CIDR 来源访问本机主域必须返 403",
+        "非 LOCAL_ENTRY_CIDR 来源访问本机主站必须返 403",
+    );
+
+    const untrustedIpAlias = await rawHttp({
+        port: xffPort,
+        path: "/",
+        localAddress: "127.0.0.2",
+        headers: {
+            Host: `127.0.0.1:${xffPort}`,
+        },
+    });
+    assert.equal(
+        untrustedIpAlias.status,
+        403,
+        "非 LOCAL_ENTRY_CIDR 来源访问回环 IP 别名必须返 403",
+    );
+
+    const legacyMainRejected = await rawHttp({
+        port: xffPort,
+        path: "/",
+        headers: {
+            Host: `skynet-${xffPort}.localhost:${xffPort}`,
+        },
+    });
+    assert.equal(
+        legacyMainRejected.status,
+        403,
+        "旧主站域名 skynet-<port>.localhost 即使来自可信入口也必须返 403",
     );
 
     const untrustedTestSub = await rawHttp({
@@ -315,13 +368,13 @@ try {
         "非 LOCAL_ENTRY_CIDR 来源（沙盒）访问合法测试子域应放行 200",
     );
 
-    // 1.4b 纵深防误配：即使来自可信 LOCAL_ENTRY_CIDR，只要携带反代转发头（X-Forwarded-* / CF-Connecting-IP）
-    // 却访问本机主域或测试子域（例如公网默认站点误把 Host: skynet-*.localhost 透传进来），一律 403 拒绝。
+    // 1.4b 纵深防误配：即使来自可信 LOCAL_ENTRY_CIDR，只要携带反代转发头（X-Forwarded-* / Forwarded / CF-Connecting-IP）
+    // 却访问本机主站、IP 别名或测试子域，一律 403 拒绝且绝不重定向到本机。
     const proxyToLocalMain = await rawHttp({
         port: xffPort,
         path: "/",
         headers: {
-            Host: `skynet-${xffPort}.localhost:${xffPort}`,
+            Host: `localhost:${xffPort}`,
             "X-Forwarded-Proto": "https",
             "X-Forwarded-For": "198.51.100.99",
         },
@@ -329,7 +382,35 @@ try {
     assert.equal(
         proxyToLocalMain.status,
         403,
-        "携带公网反代转发头访问本机主域必须返 403",
+        "携带公网反代转发头访问本机主站必须返 403",
+    );
+
+    const forwardedHostToLocal = await rawHttp({
+        port: xffPort,
+        path: "/",
+        headers: {
+            Host: `localhost:${xffPort}`,
+            "X-Forwarded-Host": "skynet.example.com:8443",
+        },
+    });
+    assert.equal(
+        forwardedHostToLocal.status,
+        403,
+        "携带 X-Forwarded-Host 访问本机主站必须返 403",
+    );
+
+    const rfcForwardedToLocal = await rawHttp({
+        port: xffPort,
+        path: "/",
+        headers: {
+            Host: `127.0.0.1:${xffPort}`,
+            Forwarded: "for=198.51.100.99;proto=https",
+        },
+    });
+    assert.equal(
+        rfcForwardedToLocal.status,
+        403,
+        "携带 Forwarded 访问本机 IP 别名必须返 403 且禁止 302",
     );
 
     const proxyToLocalTestSub = await rawHttp({
@@ -452,15 +533,15 @@ try {
     });
     assert.equal(statusNotBlocked.status, 200);
 
-    // 本机回环主域登录不受 12r/m 严限流误伤（连续 10 次均 200）。
+    // 本机回环主站登录与公网并存，且不受 12r/m 严限流误伤（连续 10 次均 200，签发按端口 Cookie 且不带 Secure）。
     for (let i = 1; i <= 10; i++) {
         const localLogin = await rawHttp({
             port: xffPort,
             path: "/auth/login",
             method: "POST",
             headers: {
-                Host: `skynet-${xffPort}.localhost:${xffPort}`,
-                Origin: `http://skynet-${xffPort}.localhost:${xffPort}`,
+                Host: `localhost:${xffPort}`,
+                Origin: `http://localhost:${xffPort}`,
                 "X-Skynet-Auth": "1",
                 "Content-Type": "application/json",
             },
@@ -470,6 +551,16 @@ try {
             localLogin.status,
             200,
             `本机模式第 ${i} 次登录不应触发 12r/m 限流`,
+        );
+        const localCookie = String(
+            (Array.isArray(localLogin.headers["set-cookie"])
+                ? localLogin.headers["set-cookie"][0]
+                : localLogin.headers["set-cookie"]) ?? "",
+        );
+        assert.ok(
+            localCookie.startsWith(`skynet_session_v1_${xffPort}=`) &&
+                !localCookie.includes("Secure"),
+            `本机登录应签发 skynet_session_v1_${xffPort} 且不带 Secure，实际=${localCookie}`,
         );
     }
 

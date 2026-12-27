@@ -162,6 +162,33 @@ assert.ok(setCookie.includes("SameSite=Strict"), `缺少 SameSite=Strict: ${setC
 assert.ok(setCookie.includes("Secure"), `外网 HTTPS 必须签发 Secure Cookie: ${setCookie}`);
 console.log("[PASS] 真实 Gateway 外网 HTTPS 登录签发 HttpOnly; SameSite=Strict; Secure Cookie");
 
+// (a2) 同一部署同时支持本机 localhost:<port> 登录（签发按端口后缀 Cookie 且不带 Secure）与 127.0.0.1 别名跳转。
+const localAlias = await req({
+    path: "/?k=1",
+    method: "GET",
+    headers: { Host: `127.0.0.1:${webPort}` },
+});
+assert.equal(localAlias.status, 302, `127.0.0.1 别名应 302，实际=${localAlias.status}`);
+assert.equal(localAlias.headers.location, `http://localhost:${webPort}/?k=1`);
+
+const localLogin = await req({
+    path: "/auth/login",
+    method: "POST",
+    headers: {
+        Host: `localhost:${webPort}`,
+        Origin: `http://localhost:${webPort}`,
+        "X-Skynet-Auth": "1",
+        "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ username: "ext-admin", password: adminPass, remember_me: false }),
+});
+assert.equal(localLogin.status, 200, `本机 localhost 登录失败: ${localLogin.text}`);
+assert.equal(localLogin.json?.ok, true, `本机 localhost 登录未通过: ${localLogin.text}`);
+const localSetCookie = String((Array.isArray(localLogin.headers["set-cookie"]) ? localLogin.headers["set-cookie"][0] : localLogin.headers["set-cookie"]) ?? "");
+assert.ok(localSetCookie.startsWith(`skynet_session_v1_${webPort}=`), `本机登录应签发按端口 Cookie: ${localSetCookie}`);
+assert.ok(!localSetCookie.includes("Secure"), `本机 HTTP 登录不应带 Secure: ${localSetCookie}`);
+console.log("[PASS] 同一部署并存本机 localhost 按端口 Cookie 登录与 127.0.0.1 别名跳转通过");
+
 // (b) 原生无 Origin Bearer 登录 + WS Upgrade 建连。
 const nativeLogin = await req({
     path: "/auth/login",
@@ -418,7 +445,11 @@ for (let i = 0; i < 60; i++) {
     try {
         const list = JSON.parse(kctlRun(["-n", appsNs, "get", "networkpolicy", "-o", "json"]));
         const match = (list.items ?? []).find(
-            (np) => np.spec?.podSelector?.matchLabels?.["skynet.io/role"] === "sandbox",
+            (np) =>
+                np.spec?.podSelector?.matchLabels?.["skynet.io/role"] === "sandbox" &&
+                (np.spec?.egress ?? []).some((rule) =>
+                    (rule.ports ?? []).some((p) => Number(p.port) === webPort),
+                ),
         );
         if (match?.spec?.podSelector?.matchLabels) {
             sbLabels = match.spec.podSelector.matchLabels;
@@ -489,12 +520,16 @@ try {
         return Number(out);
     };
     const publicStatus = probeStatus(publicHost, ["X-Forwarded-Proto: https", "CF-Connecting-IP: 198.51.100.9"]);
-    const mainStatus = probeStatus(`skynet-${webPort}.localhost:${webPort}`);
+    const localhostStatus = probeStatus(`localhost:${webPort}`);
+    const loopbackIpStatus = probeStatus(`127.0.0.1:${webPort}`);
+    const legacyMainStatus = probeStatus(`skynet-${webPort}.localhost:${webPort}`);
     const testStatus = probeStatus(`skynet-test-0123456789ab-${webPort}.localhost:${webPort}`);
     assert.equal(publicStatus, 403, `沙盒 Pod 冒充外网域必须返 403，实际=${publicStatus}`);
-    assert.equal(mainStatus, 403, `沙盒 Pod 访问本机主域必须返 403，实际=${mainStatus}`);
+    assert.equal(localhostStatus, 403, `沙盒 Pod 访问本机主站 localhost 必须返 403，实际=${localhostStatus}`);
+    assert.equal(loopbackIpStatus, 403, `沙盒 Pod 访问本机 IP 别名必须返 403，实际=${loopbackIpStatus}`);
+    assert.equal(legacyMainStatus, 403, `沙盒 Pod 访问旧主站域必须返 403，实际=${legacyMainStatus}`);
     assert.equal(testStatus, 200, `沙盒 Pod 访问测试子域应返 200，实际=${testStatus}`);
-    console.log("[PASS] 真实 K8s 沙盒 Pod 访问矩阵验证通过（外网域 403 / 主域 403 / 测试子域 200）");
+    console.log("[PASS] 真实 K8s 沙盒 Pod 访问矩阵验证通过（外网域/localhost/127.0.0.1/旧主站域均 403，测试子域 200）");
 } finally {
     try {
         kctlRun(["-n", appsNs, "delete", "pod", probePod, "--ignore-not-found", "--wait=false"]);

@@ -154,9 +154,14 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
         local: null,
         cookie: "",
     });
+    const currentOriginUrl = new URL(page.url());
+    const expectedSessionCookieName =
+        currentOriginUrl.hostname === "localhost"
+            ? `skynet_session_v1_${currentOriginUrl.port || "80"}`
+            : "skynet_session_v1";
     const sessionCookie = (
         await page.context().cookies(new URL("/auth/resume", page.url()).href)
-    ).find((item) => item.name === "skynet_session_v1");
+    ).find((item) => item.name === expectedSessionCookieName);
     assert.equal(sessionCookie?.httpOnly, true);
     assert.equal(sessionCookie?.sameSite, "Strict");
     await page.screenshot({ path: artifacts + "/live-resume.png" });
@@ -191,7 +196,7 @@ await browserTest(async ({ url, artifacts, browser, page }) => {
             await page
                 .context()
                 .cookies(new URL("/auth/resume", page.url()).href)
-        ).find((item) => item.name === "skynet_session_v1"),
+        ).find((item) => item.name === expectedSessionCookieName),
         undefined,
     );
     console.log(

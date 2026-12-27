@@ -307,7 +307,14 @@ test("proxy 仅将 skynet-test-<hash>-<port>.localhost 转发至平台 Web 目�
     await new Promise((resolve) => webServer.listen(0, "127.0.0.1", resolve));
     const webPort = webServer.address().port;
 
-    const target = { host: "127.0.0.1", port: webPort };
+    const previewServer = createHttpServer((req, res) => {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end(`sandbox-preview:${req.headers.host}:${req.url}`);
+    });
+    await new Promise((resolve) => previewServer.listen(0, "127.0.0.1", resolve));
+    const previewPort = previewServer.address().port;
+
+    const target = { host: "127.0.0.1", port: webPort, entryPort: webPort };
     const validTestUrl = `http://skynet-test-0123456789ab-${webPort}.localhost:${webPort}/#test-ticket=abc`;
     assert.equal(
         validateNavigationUrl(validTestUrl, {
@@ -315,6 +322,25 @@ test("proxy 仅将 skynet-test-<hash>-<port>.localhost 转发至平台 Web 目�
             platformWebTarget: target,
         }),
         validTestUrl,
+    );
+    assert.equal(
+        validateNavigationUrl(`http://localhost:${previewPort}/preview`, {
+            allowedPorts: parseAllowedPorts("80,443"),
+            platformWebTarget: target,
+        }),
+        `http://localhost:${previewPort}/preview`,
+    );
+    assert.deepEqual(
+        await resolveProxyTarget("localhost", previewPort, {
+            allowedPorts: parseAllowedPorts("80,443"),
+            platformWebTarget: { host: "web-client.core.svc.cluster.local", port: webPort, entryPort: previewPort },
+        }),
+        {
+            mode: "tcp",
+            host: "127.0.0.1",
+            port: previewPort,
+            label: "workspace-loopback",
+        },
     );
     assert.throws(
         () =>
@@ -373,6 +399,11 @@ test("proxy 仅将 skynet-test-<hash>-<port>.localhost 转发至平台 Web 目�
         assert.equal(okRes.status, 200);
         assert.equal(okRes.body, `web-host:skynet-test-0123456789ab-${webPort}.localhost:${webPort}:/index.html`);
 
+        // 沙盒内访问 localhost 必须命中沙盒自身预览服务，而不是平台 Web 主站。
+        const previewRes = await proxyGet(`http://localhost:${previewPort}/preview`);
+        assert.equal(previewRes.status, 200);
+        assert.equal(previewRes.body, `sandbox-preview:localhost:${previewPort}:/preview`);
+
         const mainDenied = await proxyGet(`http://skynet-${webPort}.localhost:${webPort}/auth/login`);
         assert.equal(mainDenied.status, 403);
 
@@ -383,6 +414,7 @@ test("proxy 仅将 skynet-test-<hash>-<port>.localhost 转发至平台 Web 目�
         assert.equal(arbitraryPort.status, 403);
     } finally {
         await proxy.close();
+        await new Promise((resolve) => previewServer.close(resolve));
         await new Promise((resolve) => webServer.close(resolve));
     }
 });

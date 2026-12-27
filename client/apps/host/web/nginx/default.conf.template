@@ -1,27 +1,57 @@
 include /etc/nginx/conf.d/skynet-access-http.inc;
 
-map $http_host $web_entry_port {
-    ~:(?<entry_port>[0-9]+)$ $entry_port;
-    default 80;
+map $http_host $strict_host_port {
+    default "INVALID";
+    "~^[^:]+$" "";
+    "~^[^:]+:(?<entry_port>[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$" $entry_port;
 }
 
-map $host $loopback_host {
-    default 0;
-    "~^skynet-[0-9]+\.localhost$" 1;
-    "~^skynet-test-[0-9a-f]{12}-[0-9]+\.localhost$" 1;
-    "127.0.0.1" 1;
-    "localhost" 1;
-    "[::1]" 1;
+map $strict_host_port $web_entry_port {
+    default $strict_host_port;
+    "" "80";
 }
 
-map $host $is_test_host {
-    default 0;
-    "~^skynet-test-[0-9a-f]{12}-[0-9]+\.localhost$" 1;
+map "$host:$strict_host_port" $local_main_authority {
+    default "";
+    "localhost:" "localhost";
+    "localhost:80" "localhost";
+    "~^localhost:(?<p>[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$" "localhost:$p";
+}
+
+map $local_main_authority $is_local_main {
+    default 1;
+    "" 0;
+}
+
+map "$host:$strict_host_port" $local_redirect_authority {
+    default "";
+    "127.0.0.1:" "localhost";
+    "127.0.0.1:80" "localhost";
+    "~^127\.0\.0\.1:(?<p>[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$" "localhost:$p";
+}
+
+map $local_redirect_authority $is_local_ip_alias {
+    default 1;
+    "" 0;
+}
+
+map "$is_local_ip_alias:$request_method" $ip_alias_page_action {
+    default "";
+    "1:GET" "redirect";
+    "1:HEAD" "redirect";
+    "~^1:" "method_not_allowed";
 }
 
 map "$host:$web_entry_port" $valid_test_host {
     default 0;
-    "~^skynet-test-[0-9a-f]{12}-([0-9]+)\.localhost:\1$" 1;
+    "~^skynet-test-[0-9a-f]{12}-([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])\.localhost:\1$" 1;
+}
+
+map "$valid_test_host:$strict_host_port" $test_authority {
+    default "";
+    "1:" "$host";
+    "1:80" "$host";
+    "~^1:(?<p>[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$" "$host:$p";
 }
 
 map "$valid_test_host:$uri" $test_auth_ok {
@@ -32,12 +62,13 @@ map "$valid_test_host:$uri" $test_auth_ok {
     "1:/auth/logout" 1;
 }
 
-# 入口访问矩阵：非 local-entry 来源（如集群内沙盒 Pod）仅允许独立测试子域，一律拒绝本机主域与外网域。
-map "$from_local_entry:$loopback_host:$valid_test_host:$is_public_host" $host_allowed {
+# 入口访问矩阵：非 local-entry 来源（如集群内沙盒 Pod）仅允许独立测试子域，一律拒绝本机主站、IP 别名与外网域。
+map "$from_local_entry:$is_local_main:$is_local_ip_alias:$valid_test_host:$is_public_host" $host_allowed {
     default 0;
-    "~^.:.:1:0$" 1;
-    "1:1:0:0" 1;
-    "1:0:0:1" 1;
+    "~^.:0:0:1:0$" 1;
+    "1:1:0:0:0" 1;
+    "1:0:1:0:0" 1;
+    "1:0:0:0:1" 1;
 }
 
 map "$is_public_host:$public_proto_ok" $public_https_bad {
@@ -45,12 +76,12 @@ map "$is_public_host:$public_proto_ok" $public_https_bad {
     "1:0" 1;
 }
 
-# 禁止携带公网反代转发头（X-Forwarded-Proto / X-Forwarded-For / CF-Connecting-IP）的请求访问本机回环或 .localhost 域，
-# 防止公网默认站点误配 Host 透传时将外部请求导入本机主域或本机测试子域。
-map "$is_public_host:$http_x_forwarded_proto:$http_x_forwarded_for:$http_cf_connecting_ip" $local_via_proxy_bad {
+# 禁止携带公网反代转发头的请求访问本机回环或 .localhost 域，
+# 防止公网默认站点误配 Host 透传时将外部请求导入本机主站、IP 别名或测试子域。
+map "$is_public_host:$http_x_forwarded_proto:$http_x_forwarded_for:$http_x_forwarded_host:$http_forwarded:$http_cf_connecting_ip" $local_via_proxy_bad {
     default 1;
     "~^1:" 0;
-    "0:::" 0;
+    "0:::::" 0;
 }
 
 map $http_upgrade $agent_connection {
@@ -105,6 +136,16 @@ server {
     set $upstream_host $http_host;
     set $upstream_proto $scheme;
     set $ws_connect_url "ws://$http_host";
+    if ($is_local_main = 1) {
+        set $expected_origin "$scheme://$local_main_authority";
+        set $upstream_host $local_main_authority;
+        set $ws_connect_url "ws://$local_main_authority";
+    }
+    if ($valid_test_host = 1) {
+        set $expected_origin "$scheme://$test_authority";
+        set $upstream_host $test_authority;
+        set $ws_connect_url "ws://$test_authority";
+    }
     if ($is_public_host = 1) {
         set $expected_origin $public_origin;
         set $upstream_host $public_authority;
@@ -128,22 +169,28 @@ server {
     add_header Content-Security-Policy $web_csp always;
 
     location = / {
-        if ($is_public_host = 1) {
-            rewrite ^ /index.html break;
+        if ($ip_alias_page_action = "redirect") {
+            return 302 $scheme://$local_redirect_authority/$is_args$args;
         }
-        if ($valid_test_host = 1) {
-            rewrite ^ /index.html break;
+        if ($ip_alias_page_action = "method_not_allowed") {
+            return 405;
         }
-        if ($is_test_host = 1) { return 403; }
-        if ($host != "skynet-${web_entry_port}.localhost") {
-            return 302 $scheme://skynet-${web_entry_port}.localhost:$web_entry_port/;
+        rewrite ^ /index.html break;
+    }
+
+    location = /index.html {
+        if ($ip_alias_page_action = "redirect") {
+            return 302 $scheme://$local_redirect_authority/$is_args$args;
+        }
+        if ($ip_alias_page_action = "method_not_allowed") {
+            return 405;
         }
         try_files /index.html =404;
     }
 
     location ^~ /auth/ {
         set $auth_ok 0;
-        if ($host = "skynet-${web_entry_port}.localhost") { set $auth_ok 1; }
+        if ($is_local_main = 1) { set $auth_ok 1; }
         if ($is_public_host = 1) { set $auth_ok 1; }
         if ($uri = "/auth/test-ticket") { set $auth_ok 0; }
         if ($test_auth_ok = 1) { set $auth_ok 1; }
@@ -167,7 +214,7 @@ server {
 
     location = /agent {
         set $ws_host_ok 0;
-        if ($host = "skynet-${web_entry_port}.localhost") { set $ws_host_ok 1; }
+        if ($is_local_main = 1) { set $ws_host_ok 1; }
         if ($valid_test_host = 1) { set $ws_host_ok 1; }
         if ($is_public_host = 1) { set $ws_host_ok 1; }
         if ($ws_host_ok = 0) { return 403; }
@@ -189,7 +236,7 @@ server {
 
     location ^~ /apps/ {
         set $apps_host_ok 0;
-        if ($host = "skynet-${web_entry_port}.localhost") { set $apps_host_ok 1; }
+        if ($is_local_main = 1) { set $apps_host_ok 1; }
         if ($valid_test_host = 1) { set $apps_host_ok 1; }
         if ($is_public_host = 1) { set $apps_host_ok 1; }
         if ($apps_host_ok = 0) { return 403; }

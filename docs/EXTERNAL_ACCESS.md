@@ -21,7 +21,8 @@ flowchart LR
 核心边界：
 
 - **单一上游入口**：外部反代只需转发到 `http://127.0.0.1:18788`（包含 Web 页面、`/auth/*`、`/agent` WebSocket 与 `/apps/*` 64 MiB 流式通道）。`127.0.0.1:18787`（原生直连口）与 `127.0.0.1:18790`（内置 Gitea OCI 拉镜口）仅保留本机回环，绝不对外暴露。
-- **入口访问矩阵强制隔离**：`web-client` 依据 `LOCAL_ENTRY_CIDR` 校验真实来源地址。`<project>-apps` 中的沙盒 Pod 即使绕过内置浏览器代理直连 `web-client` Service，访问本机主域与外网域名也会在 Nginx 入口被直接拒绝（`403`），仅合法独立测试子域放行（`200`）。同时，带有反代转发头（`X-Forwarded-Proto` / `X-Forwarded-For` / `CF-Connecting-IP`）的请求若试图访问本机回环域或 `.localhost` 域，也会被 `web-client` 直接拒绝（`403`），作为防公网默认站点串流至本机域的纵深兜底。
+- **本机与外网双入口并存**：设置 `PUBLIC_ORIGIN` 是在保留本机入口（`http://localhost:18788/`，以及 `http://127.0.0.1:18788/` 的 GET/HEAD 页面跳转别名）的前提下额外允许该 HTTPS 域名，绝不会把本机用户强制跳到公网，也不会把公网用户重定向回 `localhost`。两边共享同一 Gateway 与业务数据，但在浏览器中各自维护独立来源与会话（本机按端口签发 `skynet_session_v1_<port>`，公网签发带 `Secure` 的 `skynet_session_v1`），互不串用；停止外层反代后本机入口仍照常工作。
+- **入口访问矩阵强制隔离**：`web-client` 依据 `LOCAL_ENTRY_CIDR` 校验真实来源地址。`<project>-apps` 中的沙盒 Pod 即使绕过内置浏览器代理直连 `web-client` Service，访问本机主站（`localhost`）、IP 别名（`127.0.0.1`）与外网域名也会在 Nginx 入口被直接拒绝（`403`），仅合法独立测试子域放行（`200`）；沙盒内的 `localhost` 始终指向沙盒自身的开发预览服务。同时，带有反代转发头（`X-Forwarded-Proto` / `X-Forwarded-For` / `X-Forwarded-Host` / `Forwarded` / `CF-Connecting-IP`）的请求若试图访问本机回环或 `.localhost` 域，也会被 `web-client` 直接拒绝（`403`），绝不触发本机跳转。
 - **连接保活与僵尸回收**：Gateway 内置 25 秒周期的协议层 WebSocket `Ping` 保活，并在连接连续 60 秒无任何入站帧（含 `Pong` 与业务帧）后于 60–85 秒窗口内自动回收半开连接，适配常见反代 60–100 秒空闲超时。
 - **独立测试版边界**：外网单域名部署暂不支持在远程浏览器打开子应用独立测试版（Web 与 macOS 客户端点击时会给出明确提示；本机回环连接照常可用，集群内 Agent 浏览器沙盒自测不受影响）。
 
@@ -31,7 +32,7 @@ flowchart LR
 
 | 变量 | 默认值 | 说明与校验规则 |
 | --- | --- | --- |
-| `PUBLIC_ORIGIN` | 空（关闭外网） | 精确外网 HTTPS 来源，格式 `https://<域名>[:<端口>]`（域名自动转小写并规范去掉默认 `:443`，保留非标端口如 `:8443`）。留空时为纯本机模式，所有非 `.localhost` / 回环域名返 `403`；非空时禁止 `http://`、路径、查询串、通配符与回环地址，启动期非法直接退出 |
+| `PUBLIC_ORIGIN` | 空（关闭外网） | 精确外网 HTTPS 来源，格式 `https://<域名>[:<端口>]`（域名自动转小写并规范去掉默认 `:443`，保留非标端口如 `:8443`）。留空时为纯本机模式，仅允许规范 `localhost[:<port>]`、`127.0.0.1[:<port>]` 页面别名及合法独立测试子域，其余返 `403`；非空时禁止 `http://`、路径、查询串、通配符与回环地址，启动期非法直接退出 |
 | `REAL_IP_HEADER` | `X-Forwarded-For` | 当 `PUBLIC_ORIGIN` 非空时，`web-client` 用于还原真实客户端 IP 并执行按 IP（IPv4 单地址、IPv6 按 `/64` 网段）限流的请求头，仅允许 `X-Forwarded-For` 或 `CF-Connecting-IP`（拒绝 `X-Real-IP` 等其他值）。`web-client` 固定关闭 `real_ip_recursive`，防止客户端伪造前置转发头绕过限流 |
 | `LOCAL_ENTRY_CIDR` | `10.42.0.1/32` | K8s 中 `local-entry` 到达 `web-client` Pod 时的精确单主机 **IPv4 `/32`** 来源地址，同时用于入口访问矩阵与真实 IP 信任来源，启动期拒绝宽网段与非 IPv4 |
 
@@ -193,9 +194,11 @@ Web（`window.isSecureContext`）与 Apple 原生客户端（`ServerOrigin`）�
 
 | 现象 / 状态码 | 常见原因 | 排查与处理 |
 | --- | --- | --- |
+| 首页 `302` 重定向循环 | 反代误将上游 `Host` 改写为 `127.0.0.1:<端口>` 或未固定规范公网 `Host`，或 `Cloudflare Tunnel` 误指向开启了 Force SSL 的 NPM `80` 端口 | 确认反代固定发送与 `PUBLIC_ORIGIN` 一致的规范 `Host` 且绝不写 `localhost` / `127.0.0.1`；使用 Cloudflare Tunnel 回源 NPM 时必须指向 `https://...:443`；本机直接访问 `http://localhost:<端口>/` 检查是否 200 |
 | `404` / 证书不对 / 请求未进反代 | 同机 k3s 默认内置 Traefik 占用了宿主机 `80`/`443` 端口 | 在 `/etc/rancher/k3s/config.yaml` 添加 `disable: ["traefik"]` 并重启 `k3s`，确认 `80`/`443` 由 NPM / Nginx / Caddy 监听 |
-| `403 Forbidden` | 访问域名或端口与 `PUBLIC_ORIGIN` 不一致；反代未传 `X-Forwarded-Proto: https`（如 Cloudflare Tunnel 误指 NPM `80` 口）；跨站 `Origin`；外网请求 `/auth/test-ticket`；或 `LOCAL_ENTRY_CIDR` 与集群实际来源不匹配 | 核对 `server/.deploy.env` 的 `PUBLIC_ORIGIN` 与 `LOCAL_ENTRY_CIDR`；确认反代转发 `X-Forwarded-Proto: https` 与正确 `Host`；查看 `kubectl -n skynet-agent-core logs deploy/web-client` |
+| `403 Forbidden` | 访问域名或端口与 `PUBLIC_ORIGIN` 不一致；反代未传 `X-Forwarded-Proto: https`；反代把转发头透传到 `localhost` / `127.0.0.1`；跨站 `Origin`；直接向 `127.0.0.1` 发起 `/auth/*`、`/agent` 或 `/apps/*`；访问已移除的旧主站 `skynet-<端口>.localhost`；外网请求 `/auth/test-ticket`；或 `LOCAL_ENTRY_CIDR` 与集群实际来源不匹配 | 核对实际浏览器地址、`server/.deploy.env` 的 `PUBLIC_ORIGIN` 与 `LOCAL_ENTRY_CIDR`；确认反代转发 `X-Forwarded-Proto: https` 与规范 `Host`；查看 `kubectl -n skynet-agent-core logs deploy/web-client`（排查时勿打印 Cookie、授权头或启动链接凭据） |
 | `413 Content Too Large` | 反代默认上传体上限过小（如 Nginx 默认 `1m`），或业务文件超过 Agent `50 MiB` / 通道 `64 MiB` 上限 | 在 NPM Advanced 或 Nginx 中显式设置 `client_max_body_size 64m;`；单文件业务上传保持在 `50 MiB` 以内 |
 | `429 Too Many Requests` | 单 IP 或同 `/64` IPv6 短时登录/注册超限（客户端显示「尝试过于频繁，请稍后再试」）；或 `REAL_IP_HEADER` 配置错误导致所有外网用户被记到同一反代 IP 下共享限流额度 | 核对 `REAL_IP_HEADER` 与反代拓扑（Cloudflare Tunnel 用 `CF-Connecting-IP`，直连 NPM / Nginx / Caddy 用 `X-Forwarded-For`） |
-| WebSocket 频繁断开或无法建连 | 反代未开启 WebSocket 升级头转发，或读超时小于 Gateway 25 秒心跳周期 | NPM 勾选 **Websockets Support**；Nginx 补齐 `Upgrade`/`Connection` 与 `proxy_read_timeout 3600s;`; 确认未开启拦截原生端的 Cloudflare Access 页面 |
+| WebSocket 频繁断开或无法建连 | 反代未开启 WebSocket 升级头转发，或读超时小于 Gateway 25 秒心跳周期 | NPM 勾选 **Websockets Support**；Nginx 补齐 `Upgrade`/`Connection` 与 `proxy_read_timeout 3600s;`；确认未开启拦截原生端的 Cloudflare Access 页面 |
+| 更新后页面或入口规则未生效（过期镜像） | 仅改配置或本地镜像未重新推送，Pod 仍在运行旧版 `web-client` 镜像 | 检查 `curl -sS -H 'Host: localhost:18788' http://127.0.0.1:18788/host-version.json` 与 `client/apps/host/package.json` 版本号；按需重建并推送镜像后等待 `deploy/web-client` 滚动就绪 |
 | 点击「打开测试版」提示不支持 | 当前通过非回环外网域名访问 | 属第一层预期边界；需要人工浏览器访问独立测试版时请在服务器本机回环入口打开，Agent 集群内浏览器沙盒自测不受影响 |

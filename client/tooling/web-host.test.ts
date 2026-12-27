@@ -213,7 +213,7 @@ describe("browser runtime and presentation", () => {
                     reduceMotion: false,
                 },
             },
-            "http://skynet-18788.localhost:18788",
+            "http://localhost:18788",
             "body { background: transparent; }",
             {
                 "assets/index.js": {
@@ -562,7 +562,7 @@ describe("Web host dynamic catalog .skapp installation", () => {
     }
 
     async function setupHost({
-        origin = "http://skynet-18788.localhost:18788",
+        origin = "http://localhost:18788",
         bundles = new Map<string, ReturnType<typeof makeCatalogBundle>>(),
         records = new Map<string, unknown>(),
         stallPath,
@@ -1003,7 +1003,7 @@ describe("Web host dynamic catalog .skapp installation", () => {
         await expect(
             verifyPackage(traversalPkg, {
                 builtin: false,
-                distributor: "http://skynet-18788.localhost:18788",
+                distributor: "http://localhost:18788",
             }),
         ).rejects.toThrow("文件路径");
 
@@ -1019,7 +1019,7 @@ describe("Web host dynamic catalog .skapp installation", () => {
                 },
                 {
                     builtin: false,
-                    distributor: "http://skynet-18788.localhost:18788",
+                    distributor: "http://localhost:18788",
                 },
             ),
         ).rejects.toThrow("不受支持的权限");
@@ -1075,7 +1075,7 @@ describe("Web host dynamic catalog .skapp installation", () => {
 
         // 5. Cross-distributor overwrite rejected.
         const otherHost = await setupHost({
-            origin: "http://skynet-19999.localhost:19999",
+            origin: "http://localhost:19999",
             bundles,
             records,
         });
@@ -1201,7 +1201,7 @@ describe("Web host dynamic catalog .skapp installation", () => {
             );
         };
 
-        const originA = "http://skynet-18788.localhost:18788";
+        const originA = "http://localhost:18788";
         const hostA = makeHost(originA, "user-a");
         await hostA.command("login", {
             url: originA,
@@ -1379,7 +1379,7 @@ describe("Web host dynamic catalog .skapp installation", () => {
         const verified = await verifyPackage(validPkg, {
             builtin: false,
             expectedId: "notes",
-            distributor: "http://skynet-18788.localhost:18788",
+            distributor: "http://localhost:18788",
         });
         expect(verified.category).toBe("productivity");
         expect(verified.icon).toBe("store/icon.png");
@@ -1399,7 +1399,7 @@ describe("Web host dynamic catalog .skapp installation", () => {
                 ),
                 {
                     builtin: false,
-                    distributor: "http://skynet-18788.localhost:18788",
+                    distributor: "http://localhost:18788",
                 },
             ),
         ).rejects.toThrow("PNG 或 WebP");
@@ -1417,7 +1417,7 @@ describe("Web host dynamic catalog .skapp installation", () => {
                 ),
                 {
                     builtin: false,
-                    distributor: "http://skynet-18788.localhost:18788",
+                    distributor: "http://localhost:18788",
                 },
             ),
         ).rejects.toThrow("PNG、WebP 或 JPEG");
@@ -1425,14 +1425,14 @@ describe("Web host dynamic catalog .skapp installation", () => {
         await expect(
             verifyPackage(buildStored({ store: { category: "games" } }), {
                 builtin: false,
-                distributor: "http://skynet-18788.localhost:18788",
+                distributor: "http://localhost:18788",
             }),
         ).rejects.toThrow("应用分类");
 
         await expect(
             verifyPackage(buildStored({ store: { unknownField: "x" } }), {
                 builtin: false,
-                distributor: "http://skynet-18788.localhost:18788",
+                distributor: "http://localhost:18788",
             }),
         ).rejects.toThrow("不支持的字段");
 
@@ -1545,7 +1545,7 @@ describe("Web host dynamic catalog .skapp installation", () => {
             ["app-center", makeBuiltinEntry("app-center")],
             ["notes", verified],
         ]);
-        const origin = "http://skynet-18788.localhost:18788";
+        const origin = "http://localhost:18788";
         const auth: AuthClient = {
             status: async () => ({ status: "open" }),
             login: async (username) => ({

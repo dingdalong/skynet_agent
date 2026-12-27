@@ -62,7 +62,7 @@ verify_web_version() {
 }
 
 print_addresses() {
-    printf 'Web 客户端：%s\n' "$SKYNET_WEB_ADDRESS"
+    printf 'Web 客户端：http://localhost:%s/\n' "${WEB_CLIENT_PORT_ACTUAL:-18788}"
     printf 'Gateway：http://127.0.0.1:%s%s\n' "$SKYNET_WEB_GATEWAY_PORT" "${1:-}"
 }
 
@@ -77,12 +77,13 @@ case "${1:-}" in
         test_image_build
         test_project="skynet-test-web-$(date +%s)-$$"
         ctr="${test_project}-web-client"
+        ctr_2="${test_project}-web-client-2"
         ctr_xff="${test_project}-web-ext-xff"
         ctr_cf="${test_project}-web-ext-cf"
         cleanup() {
             result=$?
             trap - EXIT
-            docker rm -fv "$ctr" "$ctr_xff" "$ctr_cf" >/dev/null 2>&1 || true
+            docker rm -fv "$ctr" "$ctr_2" "$ctr_xff" "$ctr_cf" >/dev/null 2>&1 || true
             exit "$result"
         }
         trap cleanup EXIT
@@ -115,12 +116,12 @@ case "${1:-}" in
 
         ports=$(docker run --rm --label "io.skynet.test-project=$test_project" --network host "$test_image" node -e '
           const {createServer}=require("node:net");
-          const servers=[createServer(),createServer(),createServer(),createServer()];
+          const servers=Array.from({length:6},()=>createServer());
           Promise.all(servers.map(s=>new Promise(resolve=>s.listen(0,"127.0.0.1",()=>resolve(s.address().port)))))
             .then(ports=>{console.log(ports.join(" "));servers.forEach(s=>s.close());});
         ')
         set -- $ports
-        web_port=$1; gw_port=$2; ext_xff_port=$3; ext_cf_port=$4
+        web_port=$1; gw_port=$2; web_port_2=$3; gw_port_2=$4; ext_xff_port=$5; ext_cf_port=$6
         docker run -d --name "$ctr" --label "io.skynet.test-project=$test_project" --network host \
             -e "WEB_LISTEN_HOST=127.0.0.1" \
             -e "WEB_CLIENT_PORT=$web_port" \
@@ -128,13 +129,26 @@ case "${1:-}" in
             -e "DNS_RESOLVER=127.0.0.11" \
             -e 'NGINX_ENVSUBST_FILTER=^(WEB_LISTEN_HOST|WEB_CLIENT_PORT|GATEWAY_UPSTREAM|DNS_RESOLVER)$' \
             "$web_image" >/dev/null
-        for _ in $(seq 1 40); do
-            if docker exec "$ctr" nc -z 127.0.0.1 "$web_port" 2>/dev/null; then break; fi
-            sleep 0.1
+        docker run -d --name "$ctr_2" --label "io.skynet.test-project=$test_project" --network host \
+            -e "WEB_LISTEN_HOST=127.0.0.1" \
+            -e "WEB_CLIENT_PORT=$web_port_2" \
+            -e "GATEWAY_UPSTREAM=127.0.0.1:$gw_port_2" \
+            -e "DNS_RESOLVER=127.0.0.11" \
+            -e 'NGINX_ENVSUBST_FILTER=^(WEB_LISTEN_HOST|WEB_CLIENT_PORT|GATEWAY_UPSTREAM|DNS_RESOLVER)$' \
+            "$web_image" >/dev/null
+        for c_pair in "${ctr}:${web_port}" "${ctr_2}:${web_port_2}"; do
+            c_name=${c_pair%:*}
+            c_port=${c_pair#*:}
+            for _ in $(seq 1 40); do
+                if docker exec "$c_name" nc -z 127.0.0.1 "$c_port" 2>/dev/null; then break; fi
+                sleep 0.1
+            done
         done
         export SKYNET_WEB_ADDRESS="http://127.0.0.1:$web_port"
         export SKYNET_WEB_GATEWAY_PORT="$gw_port"
-        run_browser web-browser-test.mjs --label "io.skynet.test-project=$test_project"
+        run_browser web-browser-test.mjs --label "io.skynet.test-project=$test_project" \
+            -e "SKYNET_WEB_ADDRESS_2=http://127.0.0.1:$web_port_2" \
+            -e "SKYNET_WEB_GATEWAY_PORT_2=$gw_port_2"
 
         # 启动两套外网模式容器（仅监听回环 127.0.0.1，分别测试 XFF + 非标端口 :8443 与 CF-Connecting-IP + 大小写/:443 规范化）。
         docker run -d --name "$ctr_xff" --label "io.skynet.test-project=$test_project" --network host \

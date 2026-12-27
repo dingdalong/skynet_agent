@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
-import { get } from "node:http";
+import { request as httpRequest } from "node:http";
 import { fixtureGateway } from "./fixture-gateway.mjs";
 import { verifyReleaseLimits } from "./web-runtime-browser-test.mjs";
 import { verifyWorkspace } from "./web-workspace-test.mjs";
@@ -23,6 +23,12 @@ const gateway = await fixtureGateway({
     port: Number(process.env.SKYNET_WEB_GATEWAY_PORT),
     persistChats: true,
 });
+const secondWebUrl = process.env.SKYNET_WEB_ADDRESS_2 ?? "";
+const secondGwPort = Number(process.env.SKYNET_WEB_GATEWAY_PORT_2 ?? 0);
+const gateway2 =
+    secondWebUrl && Number.isInteger(secondGwPort) && secondGwPort > 0
+        ? await fixtureGateway({ port: secondGwPort, persistChats: true })
+        : null;
 try {
     await browserTest(async ({ url, artifacts, context, page, browser }) => {
         const errors = [];
@@ -41,6 +47,94 @@ try {
         };
         watch(page);
         try {
+            const webPort = new URL(url).port;
+            const sessionCookieName = `skynet_session_v1_${webPort}`;
+            const rawProbe = (
+                path,
+                { method = "GET", headers = {}, body = "" } = {},
+            ) =>
+                new Promise((resolve, reject) => {
+                    const finalHeaders = { ...headers };
+                    if (body && !finalHeaders["Content-Length"]) {
+                        finalHeaders["Content-Length"] = String(
+                            Buffer.byteLength(body),
+                        );
+                    }
+                    const req = httpRequest(
+                        url + path,
+                        { method, headers: finalHeaders },
+                        (response) => {
+                            const chunks = [];
+                            response.on("data", (c) => chunks.push(c));
+                            response.on("end", () =>
+                                resolve({
+                                    status: response.statusCode,
+                                    headers: response.headers,
+                                    text: Buffer.concat(chunks).toString(
+                                        "utf8",
+                                    ),
+                                }),
+                            );
+                        },
+                    );
+                    req.once("error", reject);
+                    if (body) req.write(body);
+                    req.end();
+                });
+
+            // 1. 拒绝未知主机、旧主站域、IPv6 字面量与畸形端口。
+            for (const badHost of [
+                "example.invalid",
+                `skynet-${webPort}.localhost:${webPort}`,
+                `[::1]:${webPort}`,
+                "localhost:0",
+                `localhost:0${webPort}`,
+                "localhost:65536",
+                "127.0.0.1:0",
+                `127.0.0.1:0${webPort}`,
+            ]) {
+                const res = await rawProbe("/", { headers: { Host: badHost } });
+                assert.equal(
+                    res.status,
+                    403,
+                    `Host=${badHost} 应返回 403，实际=${res.status}`,
+                );
+            }
+
+            // 2. 127.0.0.1 仅作为 GET/HEAD 页面入口别名（保留普通查询串），非 GET/HEAD 返回 405，
+            //    认证、WS 与 /apps/ 直接拒绝 403，/host-version.json 静态探针继续保留。
+            for (const method of ["GET", "HEAD"]) {
+                for (const path of [
+                    "/?tab=agent&mode=1",
+                    "/index.html?tab=agent&mode=1",
+                ]) {
+                    const redirectRes = await rawProbe(path, {
+                        method,
+                        headers: { Host: `127.0.0.1:${webPort}` },
+                    });
+                    assert.equal(redirectRes.status, 302);
+                    assert.equal(
+                        redirectRes.headers.location,
+                        `http://localhost:${webPort}/?tab=agent&mode=1`,
+                    );
+                }
+            }
+            for (const path of ["/", "/index.html"]) {
+                const postAlias = await rawProbe(path, {
+                    method: "POST",
+                    headers: { Host: `127.0.0.1:${webPort}` },
+                });
+                assert.equal(postAlias.status, 405);
+            }
+            const ipVersionProbe = await rawProbe("/host-version.json", {
+                headers: { Host: `127.0.0.1:${webPort}` },
+            });
+            assert.equal(ipVersionProbe.status, 200);
+            const localhostVersionProbe = await rawProbe("/host-version.json", {
+                headers: { Host: `localhost:${webPort}` },
+            });
+            assert.equal(localhostVersionProbe.status, 200);
+
             const refused = await fetch(url + "/agent", {
                 headers: { origin: "http://localhost:1" },
             });
@@ -53,52 +147,123 @@ try {
                 },
             });
             assert.equal(refusedAuth.status, 403);
-            const badHost = await new Promise((resolve, reject) =>
-                get(
-                    url + "/",
-                    { headers: { Host: "example.invalid" } },
-                    (response) => {
-                        response.resume();
-                        resolve(response.statusCode);
-                    },
-                ).once("error", reject),
+            const refusedIpAuth = await rawProbe("/auth/status", {
+                method: "POST",
+                headers: {
+                    Host: `127.0.0.1:${webPort}`,
+                    Origin: `http://127.0.0.1:${webPort}`,
+                    "X-Skynet-Auth": "1",
+                },
+            });
+            assert.equal(refusedIpAuth.status, 403);
+            const refusedIpApps = await rawProbe("/apps/agent/files", {
+                method: "GET",
+                headers: {
+                    Host: `127.0.0.1:${webPort}`,
+                    Origin: `http://127.0.0.1:${webPort}`,
+                },
+            });
+            assert.equal(refusedIpApps.status, 403);
+
+            // 3. SSH 不同端口转发（如 28788 -> W）与默认 HTTP 80 端口归一化。
+            const sshRedirect = await rawProbe("/?ssh=1", {
+                headers: { Host: "127.0.0.1:28788" },
+            });
+            assert.equal(sshRedirect.status, 302);
+            assert.equal(
+                sshRedirect.headers.location,
+                "http://localhost:28788/?ssh=1",
             );
-            assert.equal(badHost, 403);
-            const webHostHeader =
-                "skynet-" +
-                new URL(url).port +
-                ".localhost:" +
-                new URL(url).port;
+            const sshLogin = await rawProbe("/auth/login", {
+                method: "POST",
+                headers: {
+                    Host: "localhost:28788",
+                    Origin: "http://localhost:28788",
+                    "X-Skynet-Auth": "1",
+                    "Content-Type": "application/json",
+                },
+                body: JSON.stringify({
+                    username: "ssh-user",
+                    password: "native-fixture-password",
+                }),
+            });
+            assert.equal(sshLogin.status, 200);
+            const sshSetCookie = String(
+                (Array.isArray(sshLogin.headers["set-cookie"])
+                    ? sshLogin.headers["set-cookie"][0]
+                    : sshLogin.headers["set-cookie"]) ?? "",
+            );
+            assert.ok(
+                sshSetCookie.startsWith("skynet_session_v1_28788="),
+                `SSH 转发端口 28788 应签发 skynet_session_v1_28788，实际=${sshSetCookie}`,
+            );
+            const port80Redirect = await rawProbe("/", {
+                headers: { Host: "127.0.0.1:80" },
+            });
+            assert.equal(port80Redirect.status, 302);
+            assert.equal(port80Redirect.headers.location, "http://localhost/");
+            const port80Login = await rawProbe("/auth/login", {
+                method: "POST",
+                headers: {
+                    Host: "localhost:80",
+                    Origin: "http://localhost",
+                    "X-Skynet-Auth": "1",
+                    "Content-Type": "application/json",
+                },
+                body: JSON.stringify({
+                    username: "port80-user",
+                    password: "native-fixture-password",
+                }),
+            });
+            assert.equal(port80Login.status, 200);
+            const port80Cookie = String(
+                (Array.isArray(port80Login.headers["set-cookie"])
+                    ? port80Login.headers["set-cookie"][0]
+                    : port80Login.headers["set-cookie"]) ?? "",
+            );
+            assert.ok(
+                port80Cookie.startsWith("skynet_session_v1_80="),
+                `localhost:80 应签发 skynet_session_v1_80，实际=${port80Cookie}`,
+            );
+
+            // 4. 规范 localhost:<port> 首页、/index.html 与安全头/CSP。
+            const webHostHeader = `localhost:${webPort}`;
             const fetchHeaders = (path) =>
-                new Promise((resolve, reject) =>
-                    get(
-                        url + path,
-                        { headers: { Host: webHostHeader } },
-                        (response) => {
-                            response.resume();
-                            resolve({
-                                status: response.statusCode,
-                                headers: response.headers,
-                            });
-                        },
-                    ).once("error", reject),
-                );
+                rawProbe(path, { headers: { Host: webHostHeader } });
             const mainRes = await fetchHeaders("/");
             assert.equal(mainRes.status, 200);
             const mainCsp = mainRes.headers["content-security-policy"] ?? "";
             assert.match(mainCsp, /script-src 'self' 'wasm-unsafe-eval';/);
+            assert.match(
+                mainCsp,
+                new RegExp(`connect-src 'self' ws://localhost:${webPort};`),
+            );
             assert.doesNotMatch(mainCsp, /script-src[^;]*data:/);
             assert.doesNotMatch(mainCsp, /font-src[^;]*data:/);
             assert.equal(mainRes.headers["x-frame-options"], "DENY");
+            const indexRes = await fetchHeaders("/index.html");
+            assert.equal(indexRes.status, 200);
             const catRes = await fetchHeaders("/catalog-frame.html");
             assert.equal(catRes.status, 200);
             const catCsp = catRes.headers["content-security-policy"] ?? "";
             assert.match(catCsp, /script-src 'self' blob:;/);
             assert.match(catCsp, /frame-ancestors 'self'/);
             assert.equal(catRes.headers["x-frame-options"], "SAMEORIGIN");
+
+            // 浏览器访问 127.0.0.1:P/?from=ip 应 302 到 http://localhost:P/?from=ip 并在统一来源完成登录。
             const username = "native-agent";
-            await login(page, url, username, "native-fixture-password");
+            await login(
+                page,
+                url + "/?from=ip",
+                username,
+                "native-fixture-password",
+            );
             assert.equal(await page.locator("#gateway-url").count(), 0);
+            assert.equal(
+                new URL(page.url()).searchParams.get("from"),
+                "ip",
+                "127.0.0.1 别名跳转应保留普通查询参数",
+            );
             // HttpOnly Cookie 与宿主隔离：页面 JS 读不到 Cookie，也不写入 sessionStorage / localStorage。
             assert.deepEqual(
                 await page.evaluate(() => ({
@@ -110,28 +275,20 @@ try {
             );
             const origin = new URL(page.url()).origin;
             const authUrl = origin + "/auth/resume";
-            assert.equal(
-                new URL(origin).hostname,
-                "skynet-" + new URL(url).port + ".localhost",
-            );
+            assert.equal(origin, `http://localhost:${webPort}`);
             const initialCookies = await context.cookies(authUrl);
             assert(
                 (await context.cookies(origin + "/agent")).some(
-                    (item) => item.name === "skynet_session_v1",
+                    (item) => item.name === sessionCookieName,
                 ),
             );
-            for (const unrelated of [
-                url + "/auth/resume",
-                "http://skynet-1.localhost:1/auth/resume",
-            ]) {
-                assert(
-                    !(await context.cookies(unrelated)).some(
-                        (item) => item.name === "skynet_session_v1",
-                    ),
-                );
-            }
+            assert(
+                !(await context.cookies(url + "/auth/resume")).some(
+                    (item) => item.name === sessionCookieName,
+                ),
+            );
             const sessionCookie = initialCookies.find(
-                (item) => item.name === "skynet_session_v1",
+                (item) => item.name === sessionCookieName,
             );
             assert(sessionCookie);
             assert.equal(sessionCookie.httpOnly, true);
@@ -591,29 +748,192 @@ try {
             // 关闭旧标签页后，新标签页通过同源 HttpOnly Cookie 自动免登录，且不透明令牌保持不变。
             await launcher(other).waitFor();
             const resumedCookie = (await context.cookies(authUrl)).find(
-                (item) => item.name === "skynet_session_v1",
+                (item) => item.name === sessionCookieName,
             );
             assert(
                 resumedCookie && resumedCookie.value === sessionCookie.value,
             );
 
-            gateway.expireSessions();
-            await other.reload();
-            await other
-                .getByRole("button", { name: "登录", exact: true })
-                .waitFor();
-            assert.equal(
-                (await context.cookies(authUrl)).find(
-                    (item) => item.name === "skynet_session_v1",
-                ),
-                undefined,
-            );
+            // 同浏览器上下文并存两套独立本机实例（localhost:P 与 localhost:Q）：
+            // 分别登录、交叉刷新、上传下载、跨端口认证/WS 拒绝，以及 A 退出或过期不影响 B。
+            if (gateway2) {
+                const webPort2 = new URL(secondWebUrl).port;
+                const origin2 = `http://localhost:${webPort2}`;
+                const sessionCookieName2 = `skynet_session_v1_${webPort2}`;
+                const secondPage = await context.newPage();
+                const unwatchSecond = watch(secondPage);
+                try {
+                    await login(
+                        secondPage,
+                        origin2 + "/",
+                        "second-instance",
+                        "native-fixture-password",
+                    );
+                    assert.equal(new URL(secondPage.url()).origin, origin2);
+                    const cookiesAfterDual = await context.cookies(
+                        origin2 + "/auth/resume",
+                    );
+                    assert(
+                        cookiesAfterDual.some(
+                            (item) => item.name === sessionCookieName,
+                        ),
+                        "实例 1 Cookie 应保持存在",
+                    );
+                    assert(
+                        cookiesAfterDual.some(
+                            (item) => item.name === sessionCookieName2,
+                        ),
+                        "实例 2 Cookie 应独立签发",
+                    );
+
+                    // 交叉刷新两套实例，各自均保持已登录状态。
+                    await other.reload();
+                    await launcher(other).waitFor();
+                    await secondPage.reload();
+                    await launcher(secondPage).waitFor();
+
+                    // 两套实例分别通过各自 /apps/agent/http-fixture 执行上传与下载。
+                    const dualTransfer = async (targetPage, key, bodyText) =>
+                        await targetPage.evaluate(
+                            async ({ uploadKey, payload }) => {
+                                const up = await fetch(
+                                    `/apps/agent/http-fixture/upload?key=${encodeURIComponent(uploadKey)}`,
+                                    {
+                                        method: "POST",
+                                        credentials: "same-origin",
+                                        headers: {
+                                            "X-Skynet-Auth": "1",
+                                            "Content-Type":
+                                                "application/octet-stream",
+                                        },
+                                        body: payload,
+                                    },
+                                );
+                                const upJson = await up.json();
+                                const down = await fetch(
+                                    `/apps/agent/http-fixture/download?key=${encodeURIComponent(uploadKey)}`,
+                                    { credentials: "same-origin" },
+                                );
+                                return {
+                                    upStatus: up.status,
+                                    upSize: upJson.size,
+                                    downStatus: down.status,
+                                    downText: await down.text(),
+                                };
+                            },
+                            { uploadKey: key, payload: bodyText },
+                        );
+                    const pTransfer = await dualTransfer(
+                        other,
+                        "dual-p",
+                        "payload-from-p",
+                    );
+                    assert.deepEqual(pTransfer, {
+                        upStatus: 201,
+                        upSize: 14,
+                        downStatus: 200,
+                        downText: "payload-from-p",
+                    });
+                    const qTransfer = await dualTransfer(
+                        secondPage,
+                        "dual-q",
+                        "payload-from-q",
+                    );
+                    assert.deepEqual(qTransfer, {
+                        upStatus: 201,
+                        upSize: 14,
+                        downStatus: 200,
+                        downText: "payload-from-q",
+                    });
+
+                    // P 页面向 Q 端口发起跨端口带身份 HTTP 与 WS 握手均被拒绝（不依赖 watch 误报网络错误）。
+                    const crossCheck = await rawProbe("/auth/resume", {
+                        method: "POST",
+                        headers: {
+                            Host: `localhost:${webPort}`,
+                            Origin: origin2,
+                            "X-Skynet-Auth": "1",
+                        },
+                    });
+                    assert.equal(crossCheck.status, 403);
+                    const crossWs = await rawProbe("/agent", {
+                        method: "GET",
+                        headers: {
+                            Host: `localhost:${webPort}`,
+                            Origin: origin2,
+                            Upgrade: "websocket",
+                            Connection: "Upgrade",
+                        },
+                    });
+                    assert.equal(crossWs.status, 403);
+
+                    // 实例 1 过期仅清 skynet_session_v1_<P>，实例 2 仍保持登录可刷新。
+                    gateway.expireSessions();
+                    await other.reload();
+                    await other
+                        .getByRole("button", { name: "登录", exact: true })
+                        .waitFor();
+                    assert.equal(
+                        (await context.cookies(authUrl)).find(
+                            (item) => item.name === sessionCookieName,
+                        ),
+                        undefined,
+                    );
+                    await secondPage.reload();
+                    await launcher(secondPage).waitFor();
+                    assert(
+                        (await context.cookies(origin2 + "/auth/resume")).some(
+                            (item) => item.name === sessionCookieName2,
+                        ),
+                        "实例 1 会话过期不得清除实例 2 Cookie",
+                    );
+
+                    // 重新登录实例 1 后执行退出，确认实例 2 仍不受影响；最后退出实例 2。
+                    await login(
+                        other,
+                        origin + "/",
+                        username,
+                        "native-fixture-password",
+                    );
+                    await logout(other, username);
+                    assert.equal(
+                        (await context.cookies(authUrl)).find(
+                            (item) => item.name === sessionCookieName,
+                        ),
+                        undefined,
+                    );
+                    await secondPage.reload();
+                    await launcher(secondPage).waitFor();
+                    await logout(secondPage, "second-instance");
+                    assert.equal(
+                        (await context.cookies(origin2 + "/auth/resume")).find(
+                            (item) => item.name === sessionCookieName2,
+                        ),
+                        undefined,
+                    );
+                } finally {
+                    unwatchSecond();
+                    await secondPage.close();
+                }
+            } else {
+                gateway.expireSessions();
+                await other.reload();
+                await other
+                    .getByRole("button", { name: "登录", exact: true })
+                    .waitFor();
+                assert.equal(
+                    (await context.cookies(authUrl)).find(
+                        (item) => item.name === sessionCookieName,
+                    ),
+                    undefined,
+                );
+            }
             await login(other, url, username, "native-fixture-password");
             await verifyWorkspace(other);
             await logout(other, username);
             assert.equal(
                 (await context.cookies(authUrl)).find(
-                    (item) => item.name === "skynet_session_v1",
+                    (item) => item.name === sessionCookieName,
                 ),
                 undefined,
             );
@@ -973,4 +1293,5 @@ try {
     });
 } finally {
     await gateway.close();
+    if (gateway2) await gateway2.close();
 }

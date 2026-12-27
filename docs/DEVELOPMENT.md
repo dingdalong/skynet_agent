@@ -120,7 +120,7 @@ Linux 上直接运行 `make build`、`make check` 和 `make -C server test-integ
 
 Chromium Web 开发入口使用 `make dev PLATFORM=web`，在浏览器打开它打印的实际页面地址。`server/start.sh` 启动后内置 Agent 会通过 `platform_apps` 自动入驻并上线；首次部署直接打开 Web [首次创建账号](#首次创建账号)，登录即可配置模型服务并使用 Agent。
 
-Web 启动、状态检查、停止与真实验收沿用平台的 `APP_PROJECT`。单独停止本地代理可执行 `kubectl -n <project>-core scale deploy/web-client --replicas=0`；`./server/control.sh stop` 停止同一项目的整套服务。通过 SSH 访问时转发启动命令打印的 Web 页面端口，浏览器会经该端口代理连接 Gateway。浏览器打开回环入口后会跳到该入口端口专属的 skynet-端口号.localhost 主机名，各部署分别保存登录 Cookie。
+Web 启动、状态检查、停止与真实验收沿用平台的 `APP_PROJECT`。单独停止本地代理可执行 `kubectl -n <project>-core scale deploy/web-client --replicas=0`；`./server/control.sh stop` 停止同一项目的整套服务。通过 SSH 访问时转发启动命令打印的 Web 页面端口（支持本地不同端口转发，例如 `28788 -> 18788`），浏览器会经该端口代理连接 Gateway。本机 Web 正式入口统一使用 `http://localhost:<端口>/`（输入 `http://127.0.0.1:<端口>/` 会 302 跳转至同端口 `localhost`），各本机端口通过 `skynet_session_v1_<端口>` Cookie 防止同浏览器多实例相互覆盖。
 
 ```bash
 ./server/control.sh status

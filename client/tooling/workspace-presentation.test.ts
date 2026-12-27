@@ -261,12 +261,25 @@ describe("workspace presentation", () => {
             isSecure: true,
         });
         expect(
-            parseServerAddress("http://skynet-18788.localhost:18788", {
+            parseServerAddress("http://localhost:18788", {
                 isFixed: true,
             }),
         ).toEqual({
             ok: true,
-            origin: "http://skynet-18788.localhost:18788",
+            origin: "http://localhost:18788",
+            isLoopback: true,
+            isSecure: false,
+        });
+        expect(
+            parseServerAddress(
+                "http://skynet-test-0123456789ab-18788.localhost:18788",
+                {
+                    isFixed: true,
+                },
+            ),
+        ).toEqual({
+            ok: true,
+            origin: "http://skynet-test-0123456789ab-18788.localhost:18788",
             isLoopback: false,
             isSecure: false,
         });
