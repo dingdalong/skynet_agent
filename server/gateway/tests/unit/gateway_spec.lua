@@ -904,4 +904,269 @@ describe("gateway 单实例网络主服务（监听、HTTP 认证、WS Upgrade �
         svc_disabled:_keepalive_tick()
         assert.are.equal(0, #scheduled_timeouts)
     end)
+
+    it("本机 Cookie 方案 B：按 localhost 规范端口读写清理 Cookie，隔离多实例并拒绝畸形端口", function()
+        local token_a = string.rep("a", 64)
+        local token_b = string.rep("b", 64)
+        local token_80 = string.rep("c", 64)
+        local token_pub = string.rep("d", 64)
+        local token_test = string.rep("e", 64)
+        local last_tokens = {}
+        local resume_behavior = "ok"
+        auth_store_mock.http_auth = function(_, action, args)
+            if action == "register" or action == "login" then
+                return {
+                    ret = error_code.succ,
+                    identity = { username = args.username or "alice", user_id = "u-" .. (args.username or "alice") },
+                    token = args.username == "bob" and token_b
+                        or args.username == "port80" and token_80
+                        or args.username == "pub" and token_pub
+                        or token_a,
+                    persistent = true,
+                    max_age = 3600,
+                }
+            elseif action == "test_ticket" then
+                return {
+                    ret = error_code.succ,
+                    identity = { username = "dev", user_id = "u-dev" },
+                    token = token_test,
+                    max_age = 7200,
+                    test_scope = { app_id = "notes", as_admin = true },
+                }
+            elseif action == "resume" then
+                last_tokens[#last_tokens + 1] = { action = "resume", token = args.token }
+                if resume_behavior == "expired" then
+                    return { ret = error_code.fail, error = { message = "会话已过期", retryable = false } }
+                elseif resume_behavior == "transient" then
+                    return { ret = error_code.fail, error = { message = "数据库繁忙", retryable = true } }
+                end
+                return {
+                    ret = error_code.succ,
+                    identity = { username = "alice", user_id = "u-alice" },
+                }
+            elseif action == "logout" then
+                last_tokens[#last_tokens + 1] = { action = "logout", token = args.token }
+                return { ret = error_code.succ }
+            end
+            return { ret = error_code.succ, status = "open" }
+        end
+
+        -- 1. localhost:18788 注册与登录签发 skynet_session_v1_18788，忽略 X-Forwarded-Host
+        http_request = {
+            url = "/auth/register",
+            method = "POST",
+            header = {
+                host = "localhost:18788",
+                origin = "http://localhost:18788",
+                ["x-forwarded-host"] = "localhost:28788",
+                ["x-skynet-auth"] = "1",
+            },
+            body = cjson.encode({ username = "alice", password = "secret" }),
+        }
+        listen_cb(501, "127.0.0.1:55001")
+        assert.are.equal(200, http_responses[1].status)
+        assert.is_truthy(http_responses[1].headers["set-cookie"]:find("^skynet_session_v1_18788=" .. token_a .. ";"))
+        assert.is_nil(http_responses[1].headers["set-cookie"]:find("Secure", 1, true))
+        assert.is_nil(http_responses[1].headers["set-cookie"]:find("Domain=", 1, true))
+
+        -- 2. localhost（默认 HTTP 端口 80）签发 skynet_session_v1_80
+        http_request = {
+            url = "/auth/login",
+            method = "POST",
+            header = {
+                host = "localhost",
+                origin = "http://localhost",
+                ["x-skynet-auth"] = "1",
+            },
+            body = cjson.encode({ username = "port80", password = "secret" }),
+        }
+        listen_cb(502, "127.0.0.1:55002")
+        assert.are.equal(200, http_responses[2].status)
+        assert.is_truthy(http_responses[2].headers["set-cookie"]:find("^skynet_session_v1_80=" .. token_80 .. ";"))
+
+        -- 3. 混合 Cookie 头：localhost:18788 只取 skynet_session_v1_18788，绝不误读 28788 或无后缀名
+        local mixed_cookie = "skynet_session_v1=" .. token_pub
+            .. "; skynet_session_v1_28788=" .. token_b
+            .. "; skynet_session_v1_18788=" .. token_a
+        http_request = {
+            url = "/auth/resume",
+            method = "POST",
+            header = {
+                host = "localhost:18788",
+                origin = "http://localhost:18788",
+                ["x-skynet-auth"] = "1",
+                cookie = mixed_cookie,
+            },
+            body = "",
+        }
+        listen_cb(503, "127.0.0.1:55003")
+        assert.are.equal(200, http_responses[3].status)
+        assert.is_true(http_responses[3].body.ok)
+        assert.are.equal(token_a, last_tokens[#last_tokens].token)
+
+        -- 4. 仅有错误端口 Cookie 时返回 none，绝不逐个尝试其他名称
+        local before_count = #last_tokens
+        http_request = {
+            url = "/auth/resume",
+            method = "POST",
+            header = {
+                host = "localhost:18788",
+                origin = "http://localhost:18788",
+                ["x-skynet-auth"] = "1",
+                cookie = "skynet_session_v1=" .. token_pub .. "; skynet_session_v1_28788=" .. token_b,
+            },
+            body = "",
+        }
+        listen_cb(504, "127.0.0.1:55004")
+        assert.are.equal(200, http_responses[4].status)
+        assert.are.equal("none", http_responses[4].body.state)
+        assert.are.equal(before_count, #last_tokens)
+
+        -- 5. A 过期仅清 skynet_session_v1_18788，不清 B；临时故障完全不清 Cookie
+        resume_behavior = "expired"
+        http_request = {
+            url = "/auth/resume",
+            method = "POST",
+            header = {
+                host = "localhost:18788",
+                origin = "http://localhost:18788",
+                ["x-skynet-auth"] = "1",
+                cookie = mixed_cookie,
+            },
+            body = "",
+        }
+        listen_cb(505, "127.0.0.1:55005")
+        assert.are.equal("rejected", http_responses[5].body.state)
+        assert.is_truthy(http_responses[5].headers["set-cookie"]:find("^skynet_session_v1_18788=;.*Max%-Age=0"))
+
+        resume_behavior = "transient"
+        http_request = {
+            url = "/auth/resume",
+            method = "POST",
+            header = {
+                host = "localhost:18788",
+                origin = "http://localhost:18788",
+                ["x-skynet-auth"] = "1",
+                cookie = mixed_cookie,
+            },
+            body = "",
+        }
+        listen_cb(506, "127.0.0.1:55006")
+        assert.are.equal("unavailable", http_responses[6].body.state)
+        assert.is_nil(http_responses[6].headers["set-cookie"])
+
+        -- 6. A 退出仅携带并清除 skynet_session_v1_18788，B（28788）不受影响
+        resume_behavior = "ok"
+        http_request = {
+            url = "/auth/logout",
+            method = "POST",
+            header = {
+                host = "localhost:18788",
+                origin = "http://localhost:18788",
+                ["x-skynet-auth"] = "1",
+                cookie = mixed_cookie,
+            },
+            body = "",
+        }
+        listen_cb(507, "127.0.0.1:55007")
+        assert.is_true(http_responses[7].body.ok)
+        assert.are.equal(token_a, last_tokens[#last_tokens].token)
+        assert.is_truthy(http_responses[7].headers["set-cookie"]:find("^skynet_session_v1_18788=;.*Max%-Age=0"))
+
+        -- 7. 畸形本机 localhost 端口在 /auth/* 与 WS Upgrade 一律返回 400，绝不回退到 skynet_session_v1
+        for idx, bad_host in ipairs({ "localhost:", "localhost:0", "localhost:018788", "localhost:65536", "localhost:abc" }) do
+            http_request = {
+                url = "/auth/resume",
+                method = "POST",
+                header = {
+                    host = bad_host,
+                    ["x-skynet-auth"] = "1",
+                    cookie = "skynet_session_v1=" .. token_pub,
+                },
+                body = "",
+            }
+            listen_cb(520 + idx, "127.0.0.1:" .. tostring(55100 + idx))
+            assert.are.equal(400, http_responses[#http_responses].status, "应拒绝畸形 Host: " .. bad_host)
+
+            http_request = {
+                url = "/agent",
+                method = "GET",
+                header = ws_headers({
+                    host = bad_host,
+                    cookie = "skynet_session_v1=" .. token_pub,
+                }),
+                body = "",
+            }
+            listen_cb(540 + idx, "127.0.0.1:" .. tostring(55200 + idx))
+            assert.are.equal(400, http_responses[#http_responses].status, "WS 应拒绝畸形 Host: " .. bad_host)
+        end
+
+        -- 8. WS Upgrade 精确选取本端口 Cookie，仅有错误端口 Cookie 返 401
+        http_request = {
+            url = "/agent",
+            method = "GET",
+            header = ws_headers({
+                host = "localhost:18788",
+                origin = "http://localhost:18788",
+                cookie = "skynet_session_v1_28788=" .. token_b .. "; skynet_session_v1=" .. token_pub,
+            }),
+            body = "",
+        }
+        listen_cb(560, "127.0.0.1:55300")
+        assert.are.equal(401, http_responses[#http_responses].status)
+
+        local ws_seen_token = nil
+        local orig_open = auth_store_mock.open_connection
+        auth_store_mock.open_connection = function(self, tok, test_hash)
+            ws_seen_token = tok
+            return orig_open(self, token_a, test_hash)
+        end
+        ws_accept_fn = function(_, handle)
+            handle.handshake()
+            handle.close()
+            return true
+        end
+        http_request = {
+            url = "/agent",
+            method = "GET",
+            header = ws_headers({
+                host = "localhost:28788",
+                origin = "http://localhost:28788",
+                cookie = mixed_cookie,
+            }),
+            body = "",
+        }
+        listen_cb(561, "127.0.0.1:55301")
+        assert.are.equal(token_b, ws_seen_token)
+        auth_store_mock.open_connection = orig_open
+
+        -- 9. 公网 HTTPS 域名与独立测试子域维持基础名 skynet_session_v1
+        http_request = {
+            url = "/auth/login",
+            method = "POST",
+            header = {
+                host = "skynet.example.com:8443",
+                origin = "https://skynet.example.com:8443",
+                ["x-forwarded-proto"] = "https",
+                ["x-skynet-auth"] = "1",
+            },
+            body = cjson.encode({ username = "pub", password = "secret" }),
+        }
+        listen_cb(562, "127.0.0.1:55302")
+        assert.is_truthy(http_responses[#http_responses].headers["set-cookie"]:find("^skynet_session_v1=" .. token_pub .. ";.*Secure"))
+
+        local test_host = "skynet-test-0123456789ab-18788.localhost:18788"
+        http_request = {
+            url = "/auth/test-ticket",
+            method = "POST",
+            header = {
+                host = test_host,
+                origin = "http://" .. test_host,
+                ["x-skynet-auth"] = "1",
+            },
+            body = cjson.encode({ ticket = "t-1" }),
+        }
+        listen_cb(563, "127.0.0.1:55303")
+        assert.is_truthy(http_responses[#http_responses].headers["set-cookie"]:find("^skynet_session_v1=" .. token_test .. ";"))
+    end)
 end)

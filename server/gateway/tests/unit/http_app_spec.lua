@@ -218,51 +218,86 @@ describe("gateway 通用应用 HTTP 通道（鉴权、在线直查、背压与�
 
     it("通用鉴权：写操作强制 X-Skynet-Auth: 1，Cookie GET 仅放行 same-origin（拒 none/缺失/跨站），原生 Bearer 放行", function()
         local token = make_token("a")
+        local other_token = make_token("z")
         -- 1. 写操作缺少 X-Skynet-Auth: 1 -> 403
         local ok, status = HttpAuth.authenticate_http("POST", {
-            host = "skynet-18788.localhost:18788",
-            origin = "http://skynet-18788.localhost:18788",
+            host = "localhost:18788",
+            origin = "http://localhost:18788",
             ["sec-fetch-site"] = "same-origin",
-            cookie = "skynet_session_v1=" .. token,
+            cookie = "skynet_session_v1_18788=" .. token,
         })
         assert.is_false(ok)
         assert.are.equal(403, status)
 
         -- 2. Cookie GET 携带 Sec-Fetch-Site: none -> 403
         ok, status = HttpAuth.authenticate_http("GET", {
-            host = "skynet-18788.localhost:18788",
+            host = "localhost:18788",
             ["sec-fetch-site"] = "none",
-            cookie = "skynet_session_v1=" .. token,
+            cookie = "skynet_session_v1_18788=" .. token,
         })
         assert.is_false(ok)
         assert.are.equal(403, status)
 
         -- 3. Cookie GET 缺少 Sec-Fetch-Site -> 403
         ok, status = HttpAuth.authenticate_http("GET", {
-            host = "skynet-18788.localhost:18788",
-            cookie = "skynet_session_v1=" .. token,
+            host = "localhost:18788",
+            cookie = "skynet_session_v1_18788=" .. token,
         })
         assert.is_false(ok)
         assert.are.equal(403, status)
 
         -- 4. Cookie GET 携带 Sec-Fetch-Site: cross-site -> 403
         ok, status = HttpAuth.authenticate_http("GET", {
-            host = "skynet-18788.localhost:18788",
+            host = "localhost:18788",
             ["sec-fetch-site"] = "cross-site",
-            cookie = "skynet_session_v1=" .. token,
+            cookie = "skynet_session_v1_18788=" .. token,
         })
         assert.is_false(ok)
         assert.are.equal(403, status)
 
-        -- 5. Cookie GET 严格 Sec-Fetch-Site: same-origin -> 放行
+        -- 5. Cookie GET 严格 Sec-Fetch-Site: same-origin + 混合 Cookie 头仅精确读取本端口凭据
         local resolved_token
         ok, resolved_token = HttpAuth.authenticate_http("GET", {
-            host = "skynet-18788.localhost:18788",
+            host = "localhost:18788",
             ["sec-fetch-site"] = "same-origin",
-            cookie = "skynet_session_v1=" .. token,
+            cookie = "skynet_session_v1=" .. other_token
+                .. "; skynet_session_v1_28788=" .. other_token
+                .. "; skynet_session_v1_18788=" .. token,
         })
         assert.is_true(ok)
         assert.are.equal(token, resolved_token)
+
+        -- 5b. 仅有其他端口或无后缀 Cookie -> 401；畸形本机端口 -> 400
+        ok, status = HttpAuth.authenticate_http("GET", {
+            host = "localhost:18788",
+            ["sec-fetch-site"] = "same-origin",
+            cookie = "skynet_session_v1=" .. token .. "; skynet_session_v1_28788=" .. token,
+        })
+        assert.is_false(ok)
+        assert.are.equal(401, status)
+
+        ok, status = HttpAuth.authenticate_http("GET", {
+            host = "localhost:018788",
+            ["sec-fetch-site"] = "same-origin",
+            cookie = "skynet_session_v1=" .. token,
+        })
+        assert.is_false(ok)
+        assert.are.equal(400, status)
+
+        -- 5c. 本机应用 HTTP 请求绝不向业务应用转发 Cookie 或 Authorization 原始头
+        add_online_session(token, { username = "alice" })
+        rpc_calls = {}
+        HttpApp.handle(gateway_stub, 9, "GET", "/apps/agent/files", "/apps/agent/files", {
+            host = "localhost:18788",
+            ["sec-fetch-site"] = "same-origin",
+            cookie = "skynet_session_v1_18788=" .. token .. "; skynet_session_v1_28788=" .. other_token,
+            accept = "application/json",
+        }, "", new_reader({}))
+        assert.are.equal(200, parse_http_response(socket_writes[9]))
+        local open_req = rpc_calls[1].args[5]
+        assert.is_nil(open_req.headers.cookie)
+        assert.is_nil(open_req.headers.authorization)
+        assert.are.equal("application/json", open_req.headers.accept)
 
         -- 6. 原生 Bearer GET 无需 Sec-Fetch-Site -> 放行；Bearer POST 必须带 X-Skynet-Auth: 1
         ok, resolved_token = HttpAuth.authenticate_http("GET", {
@@ -281,8 +316,8 @@ describe("gateway 通用应用 HTTP 通道（鉴权、在线直查、背压与�
 
         -- 7. 浏览器携带 Bearer -> 403
         ok, status = HttpAuth.authenticate_http("GET", {
-            host = "skynet-18788.localhost:18788",
-            origin = "http://skynet-18788.localhost:18788",
+            host = "localhost:18788",
+            origin = "http://localhost:18788",
             authorization = "Bearer " .. token,
         })
         assert.is_false(ok)

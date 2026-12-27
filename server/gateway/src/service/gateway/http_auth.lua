@@ -4,6 +4,8 @@ local cjson = require("cjson")
 local error_code = require("error_code")
 
 -- Cookie 名称带版本后缀；后续如变更 Path/Domain 等作用域须递增版本号，避免与浏览器残留旧路径 Cookie 冲突。
+-- 本机 localhost 主站按规范入口端口附加后缀（skynet_session_v1_<port>，默认 80），
+-- 公网 HTTPS 域名与独立测试子域（skynet-test-<hash>-<port>.localhost）维持基础名 skynet_session_v1。
 local COOKIE_NAME = "skynet_session_v1"
 local AUTH_ROUTES = {
     ["/auth/status"] = "status",
@@ -84,10 +86,48 @@ local function origin_matches_host(origin, host)
     return normalized_origin == normalized_host
 end
 
+---依据入口转发的规范 Host 集中决定本次请求选用的 Cookie 名（方案 B）。
+---仅本机 localhost 主站按十进制端口（1-65535，省略时为 80）返回 skynet_session_v1_<port>；
+---畸形本机 localhost Host 直接报错，绝不回退至无后缀基础名；公网域名、测试子域与其他既有直连维持 skynet_session_v1。
+---@param host any
+---@return string? cookie_name
+---@return string? err_message
+function HttpAuth.resolve_cookie_name(host)
+    if type(host) == "table" then
+        return nil, "无效的 Host 请求头"
+    end
+    if type(host) ~= "string" then
+        return COOKIE_NAME, nil
+    end
+    local trimmed = host:match("^%s*(.-)%s*$")
+    if trimmed == "" then
+        return COOKIE_NAME, nil
+    end
+    local lower = trimmed:lower()
+    if lower == "localhost" then
+        return COOKIE_NAME .. "_80", nil
+    end
+    if lower:sub(1, 10) == "localhost:" then
+        local raw_port = lower:sub(11)
+        if not raw_port:match("^[1-9]%d*$") then
+            return nil, "无效的本机 Host 端口"
+        end
+        local port = math.tointeger(raw_port)
+        if not port or port < 1 or port > 65535 then
+            return nil, "无效的本机 Host 端口"
+        end
+        return COOKIE_NAME .. "_" .. tostring(port), nil
+    end
+    if lower:match("^localhost[^%a%d%.%-]") then
+        return nil, "无效的 Host 请求头"
+    end
+    return COOKIE_NAME, nil
+end
+
 ---Cookie 作用域覆盖同源 /auth/* 与 WebSocket Upgrade，同时保留 HttpOnly 与 SameSite=Strict 防护。
-local function build_cookie(value, max_age, secure)
+local function build_cookie(cookie_name, value, max_age, secure)
     local parts = {
-        COOKIE_NAME .. "=" .. (value or ""),
+        (cookie_name or COOKIE_NAME) .. "=" .. (value or ""),
         "Path=/",
         "HttpOnly",
         "SameSite=Strict",
@@ -141,8 +181,9 @@ end
 ---@return string? test_app_hash
 function HttpAuth.authenticate_upgrade(header)
     header = type(header) == "table" and header or {}
-    if type(header["host"]) == "table" then
-        return false, 400, "无效的 Host 请求头"
+    local cookie_name, host_err = HttpAuth.resolve_cookie_name(header["host"])
+    if not cookie_name then
+        return false, 400, host_err
     end
     local same_origin, origin_err, is_browser = check_same_origin(header)
     if not same_origin then
@@ -153,7 +194,7 @@ function HttpAuth.authenticate_upgrade(header)
     if bearer_token ~= nil and (is_browser or test_app_hash ~= nil) then
         return false, 403, "浏览器及测试子域请求必须使用 Cookie 认证"
     end
-    local token = bearer_token or extract_cookie(header["cookie"], COOKIE_NAME)
+    local token = bearer_token or extract_cookie(header["cookie"], cookie_name)
     if type(token) ~= "string" or token == "" then
         return false, 401, "缺少登录凭证"
     end
@@ -170,8 +211,9 @@ end
 ---@return string? test_app_hash
 function HttpAuth.authenticate_http(method, header)
     header = type(header) == "table" and header or {}
-    if type(header["host"]) == "table" then
-        return false, 400, "无效的 Host 请求头"
+    local cookie_name, host_err = HttpAuth.resolve_cookie_name(header["host"])
+    if not cookie_name then
+        return false, 400, host_err
     end
     local same_origin, origin_err, is_browser = check_same_origin(header)
     if not same_origin then
@@ -189,7 +231,7 @@ function HttpAuth.authenticate_http(method, header)
     if type(bearer_token) == "string" and bearer_token ~= "" then
         return true, bearer_token, nil, test_app_hash
     end
-    local cookie_token = extract_cookie(header["cookie"], COOKIE_NAME)
+    local cookie_token = extract_cookie(header["cookie"], cookie_name)
     if type(cookie_token) == "string" and cookie_token ~= "" then
         if method == "GET" and header["sec-fetch-site"] ~= "same-origin" then
             return false, 403, "拒绝非同源的 Cookie GET 请求"
@@ -212,8 +254,9 @@ function HttpAuth.handle(gateway, fd, method, path, header, body)
         HttpAuth.write_json(fd, 405, { ok = false, state = "rejected", message = "仅支持 POST 请求" })
         return
     end
-    if type(header["host"]) == "table" then
-        HttpAuth.write_json(fd, 400, { ok = false, state = "rejected", message = "无效的 Host 请求头" })
+    local cookie_name, host_err = HttpAuth.resolve_cookie_name(header["host"])
+    if not cookie_name then
+        HttpAuth.write_json(fd, 400, { ok = false, state = "rejected", message = host_err })
         return
     end
     local content_length = header["content-length"]
@@ -281,7 +324,7 @@ function HttpAuth.handle(gateway, fd, method, path, header, body)
     if is_bearer then
         token = bearer_token
     else
-        token = extract_cookie(header["cookie"], COOKIE_NAME)
+        token = extract_cookie(header["cookie"], cookie_name)
     end
     if action == "resume" then
         if not token or token == "" then
@@ -303,7 +346,8 @@ function HttpAuth.handle(gateway, fd, method, path, header, body)
         end
         if result.ret ~= error_code.succ then
             local retryable = result.error and result.error.retryable == true
-            local clear_cookie = (not is_bearer and not retryable) and build_cookie("", 0, secure) or nil
+            local clear_cookie = (not is_bearer and not retryable)
+                and build_cookie(cookie_name, "", 0, secure) or nil
             HttpAuth.write_json(fd, 200, {
                 ok = false,
                 state = retryable and "unavailable" or "rejected",
@@ -334,7 +378,8 @@ function HttpAuth.handle(gateway, fd, method, path, header, body)
                 { ok = false, state = "unavailable", retryable = true, message = "退出未确认，请重试" })
             return
         end
-        HttpAuth.write_json(fd, 200, { ok = true }, not is_bearer and build_cookie("", 0, secure) or nil)
+        HttpAuth.write_json(fd, 200, { ok = true },
+            not is_bearer and build_cookie(cookie_name, "", 0, secure) or nil)
         return
     end
     local parsed_ok, parsed = pcall(cjson.decode, body or "")
@@ -378,8 +423,12 @@ function HttpAuth.handle(gateway, fd, method, path, header, body)
     if is_bearer then
         response.token = result.token
     else
-        set_cookie = build_cookie(result.token, (result.persistent or result.test_scope) and result.max_age or nil,
-            secure)
+        set_cookie = build_cookie(
+            cookie_name,
+            result.token,
+            (result.persistent or result.test_scope) and result.max_age or nil,
+            secure
+        )
     end
     HttpAuth.write_json(fd, 200, response, set_cookie)
 end
