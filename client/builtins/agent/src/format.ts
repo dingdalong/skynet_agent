@@ -1,5 +1,7 @@
 import {
     isReasoningEffort,
+    isWorkbenchProject,
+    isWorkbenchSession,
     modelReasoningEfforts,
     splitGraphemes,
     utf8ByteLength,
@@ -558,15 +560,18 @@ export function groupSessionsByProject(
     projects: AgentProject[],
     query: string,
 ): ProjectGroup[] {
+    const chatProjects = projects.filter((item) => !isWorkbenchProject(item));
+    const chatSessions = sessions.filter((chat) => !isWorkbenchSession(chat));
     const groups = new Map<string, ProjectGroup>();
     const metadata = new Map(
-        projects.map((item) => [projectGroupKey(item.cloud_project), item]),
+        chatProjects.map((item) => [projectGroupKey(item.cloud_project), item]),
     );
-    function group(cloud: string) {
+    const projectById = new Map(chatProjects.map((item) => [item.id, item]));
+    function group(cloud: string, projectObj?: AgentProject) {
         const key = projectGroupKey(cloud);
         let item = groups.get(key);
         if (!item) {
-            const project = metadata.get(key);
+            const project = projectObj ?? metadata.get(key);
             const displayName = project?.display_name || cloud;
             const selectable = Boolean(project && !project.removed);
             item = {
@@ -584,13 +589,17 @@ export function groupSessionsByProject(
         }
         return item;
     }
-    for (const project of projects) {
+    for (const project of chatProjects) {
         if (!project.removed && project.cloud_project)
-            group(project.cloud_project);
+            group(project.cloud_project, project);
     }
-    for (const chat of sortSessions(sessions)) {
-        if (!chat.cloud_project) continue;
-        group(chat.cloud_project).sessions.push(chat);
+    for (const chat of sortSessions(chatSessions)) {
+        const matchedProj = chat.project_id
+            ? projectById.get(chat.project_id)
+            : undefined;
+        const cloud = matchedProj?.cloud_project || chat.cloud_project;
+        if (!cloud) continue;
+        group(cloud, matchedProj).sessions.push(chat);
     }
     const keyword = query.trim().toLowerCase();
     return [...groups.values()]
@@ -733,7 +742,9 @@ export function projectDisplayName(
     projects: AgentProject[] | undefined,
     cloud?: string,
 ) {
-    const project = projects?.find((item) => item.cloud_project === cloud);
+    const project = projects?.find(
+        (item) => !isWorkbenchProject(item) && item.cloud_project === cloud,
+    );
     return project?.display_name || cloud || "";
 }
 
@@ -1829,6 +1840,42 @@ export function presentToolCall(tool: ToolCall): ToolCallPresentation {
                 language: "json",
                 code: JSON.stringify(parsed, null, 2),
             },
+        };
+    }
+
+    if (tool.name === "workflow_get_state") {
+        return {
+            ...presentation,
+            node: "工作台状态",
+            target: "查询项目、里程碑、任务与待审批提案",
+            detailCode: parsed
+                ? {
+                      title: "工作台查询参数",
+                      language: "json",
+                      code: JSON.stringify(parsed, null, 2),
+                  }
+                : undefined,
+        };
+    }
+
+    if (tool.name === "workflow_propose_changes") {
+        const kind = typeof parsed?.kind === "string" ? parsed.kind : "";
+        const rationale =
+            typeof parsed?.rationale === "string"
+                ? truncateLine(parsed.rationale, 56)
+                : "";
+        return {
+            ...presentation,
+            node: "工作台提案",
+            target:
+                [kind, rationale].filter(Boolean).join(" · ") || "提交变更提案",
+            detailCode: parsed
+                ? {
+                      title: "工作台变更提案",
+                      language: "json",
+                      code: JSON.stringify(parsed, null, 2),
+                  }
+                : undefined,
         };
     }
 

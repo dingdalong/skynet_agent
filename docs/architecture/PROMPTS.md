@@ -6,8 +6,8 @@
 ## 文本与运行时事实
 
 `agent.prompts` 负责加载文本和组装消息。Markdown 模板位于
-`server/agent/src/service/agent/prompts/templates/`，按基础行为、工具使用、权限说明、独立权限判断、上下文压缩、标题总结、上架前 AI 辅助审查（`ai_review.md`，`R1`–`R7` 单一真源）、只读子智能体（`subagent.md`）与统一任务监控（`task_monitor.md`）拆分。
-基础行为适用于通用助手；工具与权限说明只在实际提供工具时加入；只读子智能体通过 `prompt_mode = "subagent"` 装配精简角色与白名单只读环境说明。
+`server/agent/src/service/agent/prompts/templates/`，按基础行为、工具使用、权限说明、独立权限判断、上下文压缩、标题总结、上架前 AI 辅助审查（`ai_review.md`，`R1`–`R7` 单一真源）、只读子智能体（`subagent.md`）、统一任务监控（`task_monitor.md`）与工作台规划指挥官（`workflow_commander.md`）拆分。
+基础行为适用于通用助手；工具与权限说明只在实际提供工具时加入；只读子智能体通过 `prompt_mode = "subagent"` 装配精简角色与白名单只读环境说明；工作台规划指挥官通过 `prompt_mode = "workflow_commander"` 装配，并将工具集严格锁死为只读检索、`ask_user` 与 `workflow_get_state` / `workflow_propose_changes`（仅可查询状态与提交待审提案，严禁修改代码或携带 `workspace_action`）。
 基础行为作为首条 system 消息发送，不使用 Responses API 顶层的 `instructions` 参数。
 
 每个常驻 `agent` 实例在初始化时调用 `Prompts.load_templates()` 与 `Skills.load()`，将加载后的静态模板与内置只读技能索引缓存在 `AgentService` 实例中，该实例内所有用户的会话共享同一份模板与内置技能目录（模块层本身不保留可变缓存）。

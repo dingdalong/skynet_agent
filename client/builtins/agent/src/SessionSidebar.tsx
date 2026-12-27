@@ -16,6 +16,8 @@ import {
     Layout,
     LayoutContent,
     LayoutFooter,
+    SegmentedControl,
+    SegmentedControlItem,
     SideNav,
     SideNavItem,
     SideNavSection,
@@ -34,12 +36,15 @@ import {
     Cog6ToothIcon,
     EllipsisHorizontalIcon,
     MagnifyingGlassIcon,
+    RectangleStackIcon,
     SignalIcon,
 } from "@heroicons/react/24/outline";
 import { ForkArrowIcon } from "./icons";
 import { app } from "@skynet/app-sdk";
 import {
+    activeChatProjects,
     draftProject,
+    isWorkbenchSession,
     kernelShortLabel,
     normalizeKernelType,
 } from "@skynet/agent-client/selectors";
@@ -83,6 +88,8 @@ function TitledSideNavItem({
 interface SidebarSharedProps {
     state: AgentState;
     sessions: ChatSession[];
+    appMode?: "chat" | "workbench";
+    onAppModeChange?: (mode: "chat" | "workbench") => void;
     onSelectSession: (sessionId: string) => void;
     onCreateSessionInProject: (project: string) => void;
     onOpenProjectFiles: (projectId: string, projectName: string) => void;
@@ -234,6 +241,7 @@ function SessionGroups({
             void app.command("session.search", {
                 query: trimmedQuery,
                 limit: 20,
+                scope: "chat",
             });
         }, 300);
         return () => window.clearTimeout(timer);
@@ -250,6 +258,7 @@ function SessionGroups({
         void app.command("session.search", {
             query: trimmedQuery,
             limit: 20,
+            scope: "chat",
         });
     }, [searchInvalidationSeq, isCollapsed, online, runningOnly, trimmedQuery]);
 
@@ -257,14 +266,16 @@ function SessionGroups({
         !isCollapsed &&
         !runningOnly &&
         trimmedQuery.length > 0 &&
-        state.sessionSearch?.query === trimmedQuery
+        state.sessionSearch?.query === trimmedQuery &&
+        (state.sessionSearch?.scope ?? "chat") === "chat"
             ? state.sessionSearch
             : null;
     const contentHits = useMemo(
         () =>
-            (activeSearch?.hits ?? []).filter((hit) =>
-                Boolean(state.sessions[hit.session_id]),
-            ),
+            (activeSearch?.hits ?? []).filter((hit) => {
+                const target = state.sessions[hit.session_id];
+                return Boolean(target && !isWorkbenchSession(target));
+            }),
         [activeSearch?.hits, state.sessions],
     );
     const hasContentSearchSection = Boolean(
@@ -828,6 +839,8 @@ function ConnectionFooterCard({
 export function SessionSideNav({
     state,
     sessions,
+    appMode = "chat",
+    onAppModeChange,
     isCollapsed,
     onCollapsedChange,
     onSelectSession,
@@ -846,14 +859,17 @@ export function SessionSideNav({
         state.connection.status,
         state.syncing,
     );
+    const chatSessions = useMemo(
+        () => sessions.filter((chat) => !isWorkbenchSession(chat)),
+        [sessions],
+    );
     const hasProjects =
-        sessions.length > 0 ||
-        Boolean(state.projects?.some((project) => !project.removed));
+        chatSessions.length > 0 || activeChatProjects(state).length > 0;
     const runningCount = useMemo(
         () =>
-            sessions.filter((chat) => sessionStatusKind(chat) === "running")
+            chatSessions.filter((chat) => sessionStatusKind(chat) === "running")
                 .length,
-        [sessions],
+        [chatSessions],
     );
 
     return (
@@ -862,14 +878,37 @@ export function SessionSideNav({
             data-agent-sessions-nav=""
             topContent={
                 !isCollapsed ? (
-                    <SidebarFilterBar
-                        hasProjects={hasProjects}
-                        runningCount={runningCount}
-                        searchQuery={searchQuery}
-                        runningOnly={runningOnly}
-                        onSearchChange={setSearchQuery}
-                        onRunningOnlyChange={setRunningOnly}
-                    />
+                    <VStack gap={2} width="100%">
+                        {onAppModeChange && (
+                            <SegmentedControl
+                                label="Agent 视图模式"
+                                data-agent-mode-switch="true"
+                                value={appMode}
+                                onChange={(val) => {
+                                    if (val === "chat" || val === "workbench") {
+                                        onAppModeChange(val);
+                                    }
+                                }}
+                            >
+                                <SegmentedControlItem
+                                    value="chat"
+                                    label="对话"
+                                />
+                                <SegmentedControlItem
+                                    value="workbench"
+                                    label="工作台"
+                                />
+                            </SegmentedControl>
+                        )}
+                        <SidebarFilterBar
+                            hasProjects={hasProjects}
+                            runningCount={runningCount}
+                            searchQuery={searchQuery}
+                            runningOnly={runningOnly}
+                            onSearchChange={setSearchQuery}
+                            onRunningOnlyChange={setRunningOnly}
+                        />
+                    </VStack>
                 ) : undefined
             }
             footer={
@@ -885,6 +924,36 @@ export function SessionSideNav({
             footerIcons={
                 isCollapsed ? (
                     <>
+                        {onAppModeChange && (
+                            <IconButton
+                                label={
+                                    appMode === "workbench"
+                                        ? "切换到对话"
+                                        : "切换到工作台"
+                                }
+                                tooltip={
+                                    appMode === "workbench"
+                                        ? "切换到对话"
+                                        : "切换到工作台"
+                                }
+                                variant={
+                                    appMode === "workbench"
+                                        ? "secondary"
+                                        : "ghost"
+                                }
+                                size="sm"
+                                icon={
+                                    <Icon icon={RectangleStackIcon} size="sm" />
+                                }
+                                onClick={() =>
+                                    onAppModeChange(
+                                        appMode === "workbench"
+                                            ? "chat"
+                                            : "workbench",
+                                    )
+                                }
+                            />
+                        )}
                         <IconButton
                             label={`服务器连接（${connection.label}）`}
                             tooltip={`服务器连接 · ${connection.label}`}
@@ -915,7 +984,7 @@ export function SessionSideNav({
             }}
         >
             <SessionGroups
-                sessions={sessions}
+                sessions={chatSessions}
                 state={state}
                 selectedId={state.selectedId}
                 query={searchQuery}
@@ -937,6 +1006,8 @@ export function SessionSideNav({
 export function SessionDrawer({
     state,
     sessions,
+    appMode = "chat",
+    onAppModeChange,
     isOpen,
     onOpenChange,
     onSelectSession,
@@ -953,14 +1024,17 @@ export function SessionDrawer({
     const [runningOnly, setRunningOnly] = useState(false);
 
     const drawerRef = useRef<HTMLDialogElement>(null);
+    const chatSessions = useMemo(
+        () => sessions.filter((chat) => !isWorkbenchSession(chat)),
+        [sessions],
+    );
     const hasProjects =
-        sessions.length > 0 ||
-        Boolean(state.projects?.some((project) => !project.removed));
+        chatSessions.length > 0 || activeChatProjects(state).length > 0;
     const runningCount = useMemo(
         () =>
-            sessions.filter((chat) => sessionStatusKind(chat) === "running")
+            chatSessions.filter((chat) => sessionStatusKind(chat) === "running")
                 .length,
-        [sessions],
+        [chatSessions],
     );
 
     return (
@@ -977,8 +1051,8 @@ export function SessionDrawer({
                     <DrawerHeader
                         title="会话列表"
                         subtitle={
-                            sessions.length
-                                ? `${sessions.length.toLocaleString("zh-CN")} 个会话`
+                            chatSessions.length
+                                ? `${chatSessions.length.toLocaleString("zh-CN")} 个会话`
                                 : undefined
                         }
                         hasDivider
@@ -988,6 +1062,30 @@ export function SessionDrawer({
                 content={
                     <LayoutContent style={{ overscrollBehavior: "contain" }}>
                         <VStack gap={3}>
+                            {onAppModeChange && (
+                                <SegmentedControl
+                                    label="Agent 视图模式"
+                                    value={appMode}
+                                    onChange={(val) => {
+                                        if (
+                                            val === "chat" ||
+                                            val === "workbench"
+                                        ) {
+                                            onAppModeChange(val);
+                                            onOpenChange(false);
+                                        }
+                                    }}
+                                >
+                                    <SegmentedControlItem
+                                        value="chat"
+                                        label="对话"
+                                    />
+                                    <SegmentedControlItem
+                                        value="workbench"
+                                        label="工作台"
+                                    />
+                                </SegmentedControl>
+                            )}
                             <SidebarFilterBar
                                 hasProjects={hasProjects}
                                 runningCount={runningCount}
@@ -1003,7 +1101,7 @@ export function SessionDrawer({
                                 gap={2}
                             >
                                 <SessionGroups
-                                    sessions={sessions}
+                                    sessions={chatSessions}
                                     state={state}
                                     selectedId={state.selectedId}
                                     query={searchQuery}

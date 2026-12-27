@@ -11,6 +11,11 @@ import {
     formatChangesCountLabel,
     projectChangesDiffCacheKey,
 } from "../builtins/agent/src/ProjectChanges";
+import {
+    legalRecoveryOptions,
+    parseProposalPayload,
+    taskKanbanColumnId,
+} from "../builtins/agent/src/workbench/workbenchHelpers";
 import { FilePreviewDialog } from "../builtins/agent/src/FilePreviewDialog";
 import { PlanBar } from "../builtins/agent/src/PlanBar";
 import { TaskPanel } from "../builtins/agent/src/TaskPanel";
@@ -4222,5 +4227,154 @@ describe("agent UI presentation helpers", () => {
             }),
         );
         expect(agyFallback.target).toBe("README.md");
+    });
+
+    it("Task 2.6: isolates chat sidebar from workbench projects, formats workflow tools, locks ProjectChanges baseline, and resolves legal recovery options", () => {
+        // 1. 同名工作台项目与工作台会话绝不混入普通对话侧栏
+        const wbSession = makeSession("s-wb", {
+            project_id: "p-wb-1",
+            cloud_project: "游戏开发",
+            session: { scope: "workbench", workflow_role: "planner" },
+        });
+        const chatSession = makeSession("s-chat", {
+            project_id: "p-chat-1",
+            cloud_project: "游戏开发",
+            session: { scope: "chat" },
+        });
+        const groups = groupSessionsByProject(
+            [wbSession, chatSession],
+            [
+                {
+                    id: "p-wb-1",
+                    cloud_project: "游戏开发",
+                    display_name: "工作台版游戏开发",
+                    scope: "workbench",
+                },
+                {
+                    id: "p-chat-1",
+                    cloud_project: "游戏开发",
+                    display_name: "对话版游戏开发",
+                    scope: "chat",
+                },
+                {
+                    id: "p-wb-only",
+                    cloud_project: "仅工作台项目",
+                    scope: "workbench",
+                },
+            ],
+            "",
+        );
+        expect(groups).toHaveLength(1);
+        expect(groups[0].name).toBe("对话版游戏开发");
+        expect(groups[0].sessions.map((s) => s.session.id)).toEqual(["s-chat"]);
+
+        // 2. 指挥官工具卡片友好展示
+        const stateTool = presentToolCall(
+            makeToolCall({
+                name: "workflow_get_state",
+                arguments: JSON.stringify({ include_runs: true }),
+            }),
+        );
+        expect(stateTool.node).toBe("工作台状态");
+        const proposeTool = presentToolCall(
+            makeToolCall({
+                name: "workflow_propose_changes",
+                arguments: JSON.stringify({
+                    kind: "split_task",
+                    rationale: "拆分为两步更稳妥",
+                    payload: { sub_tasks: [{ title: "A" }, { title: "B" }] },
+                }),
+            }),
+        );
+        expect(proposeTool.node).toBe("工作台提案");
+        expect(proposeTool.target).toContain("split_task");
+
+        // 3. ProjectChanges 固定基线与 skipped_paths 提示校验
+        const changesSource = readFileSync(
+            new URL(
+                "../builtins/agent/src/ProjectChanges.tsx",
+                import.meta.url,
+            ),
+            "utf8",
+        );
+        expect(changesSource).toContain("fixedBaseCheckpointId");
+        expect(changesSource).toContain("data-project-changes-fixed-base");
+        expect(changesSource).toContain("data-project-changes-skipped");
+
+        // 4. 工作台看板分组与按 blocked_reason 合法恢复策略
+        const baseTask = {
+            id: "t-1",
+            project_id: "wp-1",
+            milestone_id: "",
+            title: "实现关卡",
+            description: "",
+            acceptance_criteria: "",
+            flow_mode: "standard",
+            order: 1,
+            stage: "implement",
+            round: 1,
+            status: "needs_human",
+            blocked_reason: "implement_interrupted",
+            plan_content: "",
+            plan_version: 1,
+            review_summary: "",
+            base_checkpoint_id: "wf-t-1-base",
+            current_run_id: "",
+            implement_dispatched: true,
+            active_exec: null,
+            step_auto_resume_count: 0,
+            change_notes: [],
+            parent_task_id: "",
+            split_into_task_ids: [],
+            stage_sessions: [],
+            cooldown_until: 0,
+            source_proposal_id: "",
+            revision: 3,
+            updated_at: 1000,
+        };
+        expect(taskKanbanColumnId(baseTask)).toBe("attention");
+        expect(legalRecoveryOptions(baseTask).map((opt) => opt.action)).toEqual(
+            ["continue_implement", "rollback_and_redo", "redraft"],
+        );
+        // 存在未确认 active_exec 时禁止直接恢复，必须先 retryDestroy
+        expect(
+            legalRecoveryOptions({
+                ...baseTask,
+                active_exec: {
+                    exec_id: "ex-1",
+                    state: "unconfirmed",
+                    template_name: "cli_workspace",
+                    lease_key: "wf:1",
+                    pod_name: "sb-1",
+                    pod_uid: "uid-1",
+                    started_at: 100,
+                },
+            }),
+        ).toEqual([]);
+        expect(
+            legalRecoveryOptions({
+                ...baseTask,
+                stage: "final_review",
+                base_checkpoint_id: "",
+                implement_dispatched: false,
+                blocked_reason: "final_review_rejected",
+            }).map((opt) => opt.action),
+        ).toEqual(["redraft", "rereview", "approve_plan"]);
+        expect(
+            parseProposalPayload({
+                id: "pr-1",
+                project_id: "wp-1",
+                source_session_id: "",
+                source_task_id: "",
+                target_task_revision: 0,
+                kind: "add_task",
+                rationale: "",
+                payload_json: JSON.stringify({ title: "新任务" }),
+                status: "pending",
+                revision: 1,
+                created_at: 1,
+                updated_at: 1,
+            }),
+        ).toEqual({ title: "新任务" });
     });
 });

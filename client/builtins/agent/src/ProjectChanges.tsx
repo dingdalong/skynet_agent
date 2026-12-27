@@ -22,6 +22,7 @@ import {
 import { AppHttpError, http } from "@skynet/app-sdk";
 import { InfoPopover } from "@skynet/ui";
 import { AppliedPatchDiff } from "./PatchDiff";
+import { formatSkippedReasonLabel } from "./RollbackDialog";
 import {
     buildProjectChangeDiffUrl,
     buildProjectChangesUrl,
@@ -77,14 +78,18 @@ export interface ProjectChangesProps {
     projectId: string | null;
     online: boolean;
     refreshKey?: number;
+    fixedBaseCheckpointId?: string;
 }
 
 export function ProjectChanges({
     projectId,
     online,
     refreshKey = 0,
+    fixedBaseCheckpointId,
 }: ProjectChangesProps) {
-    const [baseId, setBaseId] = useState("baseline");
+    const lockedBase = fixedBaseCheckpointId?.trim() || "";
+    const [selectedBaseId, setSelectedBaseId] = useState("baseline");
+    const baseId = lockedBase || selectedBaseId;
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState("");
     const [summary, setSummary] = useState<ProjectChangesResponse | null>(null);
@@ -165,8 +170,8 @@ export function ProjectChanges({
             setExpanded({});
             setDiffs({});
             setError("");
-            if (baseId !== "baseline") {
-                setBaseId("baseline");
+            if (!lockedBase && selectedBaseId !== "baseline") {
+                setSelectedBaseId("baseline");
                 return;
             }
         }
@@ -188,7 +193,15 @@ export function ProjectChanges({
             return;
         }
         void loadChanges(projectId, baseId);
-    }, [projectId, online, baseId, refreshKey, loadChanges]);
+    }, [
+        projectId,
+        online,
+        baseId,
+        lockedBase,
+        selectedBaseId,
+        refreshKey,
+        loadChanges,
+    ]);
 
     const loadFileDiff = useCallback(
         async (file: ProjectChangeFile) => {
@@ -336,6 +349,13 @@ export function ProjectChanges({
                         忽略项、node_modules/、超 10 MiB
                         大文件、附件与嵌套子仓库不计入快照。
                     </InfoPopover>
+                    {lockedBase && (
+                        <Badge
+                            variant="info"
+                            label={`锁定基线：${lockedBase}`}
+                            data-project-changes-fixed-base={lockedBase}
+                        />
+                    )}
                     {summary?.has_baseline && (
                         <>
                             <Badge
@@ -375,13 +395,13 @@ export function ProjectChanges({
                 />
             </HStack>
 
-            {baseOptions.length > 1 && (
+            {!lockedBase && baseOptions.length > 1 && (
                 <Selector
                     label="对比基线"
                     options={baseOptions}
                     value={baseId}
                     onChange={(value) => {
-                        if (value) setBaseId(value);
+                        if (value) setSelectedBaseId(value);
                     }}
                 />
             )}
@@ -407,6 +427,40 @@ export function ProjectChanges({
                     }
                 />
             )}
+
+            {summary &&
+                ((summary.skipped_total ?? 0) > 0 ||
+                    (summary.skipped_paths?.length ?? 0) > 0) && (
+                    <Card
+                        variant="muted"
+                        padding={3}
+                        width="100%"
+                        data-project-changes-skipped="true"
+                    >
+                        <VStack gap={1} width="100%">
+                            <Text type="supporting" weight="semibold">
+                                {`快照范围说明：以下 ${Math.max(summary.skipped_total ?? 0, summary.skipped_paths?.length ?? 0)} 处路径未纳入快照（不计入受控 Diff）：`}
+                            </Text>
+                            {(summary.skipped_paths ?? [])
+                                .slice(0, 10)
+                                .map((item) => (
+                                    <Text
+                                        key={item.path}
+                                        type="supporting"
+                                        color="secondary"
+                                    >
+                                        {`• ${item.path}（${formatSkippedReasonLabel(item.reason)}）`}
+                                    </Text>
+                                ))}
+                            {(summary.skipped_truncated ||
+                                (summary.skipped_paths?.length ?? 0) > 10) && (
+                                <Text type="supporting" color="secondary">
+                                    {`… 其余 ${Math.max(0, Math.max(summary.skipped_total ?? 0, summary.skipped_paths?.length ?? 0) - Math.min(10, summary.skipped_paths?.length ?? 0))} 处已省略`}
+                                </Text>
+                            )}
+                        </VStack>
+                    </Card>
+                )}
 
             {loading && !summary ? (
                 <Center axis="both" padding={6}>

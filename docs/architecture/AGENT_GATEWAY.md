@@ -228,9 +228,10 @@ WebSocket 传输上限以 [common/proto/wire.json](../../common/proto/wire.json)
 | `AgentWorkspaceRollbackReq(session_id, checkpoint_id, expected_tree_id)` | 强校验 40 位 `expected_tree_id` 与本项目实时三步重建树严格一致且同项目无运行中任务后，先拍 `bak-*` 备份快照再在同一一次性索引下非强制还原受控工作区文件、写后校验并落盘 `rollback` 事件 |
 | `AgentSteerCancelReq(session_id, run_id, steer_id)`         | 撤回尚未被 `drain_steers()` 注入的排队插话（已注入时明确提示拒绝） |
 | `AgentSteerEditReq(session_id, run_id, steer_id, text)`     | 修改尚未被 `drain_steers()` 注入的排队插话正文（已注入时明确提示拒绝） |
-| `AgentSessionSearchReq(query, limit?)`                      | 在用户锁外通过部分索引一次查出用户重发记录并由 `rewind_filter` 算出有效区间，仅按 `created_at` 倒序流式检索有效历史正文（跳过作废序号且不占 500 预算、安全阀 5000）并返回去重命中片段 |
+| `AgentSessionSearchReq(query, limit?, scope?)`              | 在用户锁外通过部分索引按不可变 `scope` 前置过滤并由 `rewind_filter` 算出有效区间，仅按 `created_at` 倒序流式检索有效历史正文（跳过作废序号且不占 500 预算、安全阀 5000）并返回带 `project_id` 的去重命中片段 |
 | `AgentUsageSummaryReq(scope, range)`                        | 在用户锁外按视角与时间窗聚合 `usage_daily` 用量（`scope="all"` 仅管理员） |
 | `AgentCustomSkillsListReq` / `SaveReq` / `DeleteReq`        | 查询、保存与删除用户个人纯文本自定义技能（拒绝与平台内置技能重名，上限 24 条、单条 ≤ 64 KiB） |
+| `AgentWorkflow*Req` / `Res` / `Ntf`                         | 用户级 `agent.workflow` 模块承载工作台项目、立项审批、角色内核配置、里程碑、任务审批/暂停/恢复/开工确认/验收/打回/在途变更/拆分/作废/人工恢复/旧沙盒销毁确认及指挥官变更提案全套协议；方案阶段全程只读沙盒 + DB 真源，编码阶段强制任务独占可写沙盒与两步派发/退出销毁屏障，启动后由 `main.lua` 异步 4 来源分批经 `.app_endpoint` 恢复未完成操作与排队任务 |
 
 登录、注册、续期、退出、测试票据兑换和注册状态查询统一走 Gateway 的同源 HTTP 端点 `POST /auth/status`、`POST /auth/login`、`POST /auth/register`、`POST /auth/resume`、`POST /auth/test-ticket`、`POST /auth/logout`（要求 `X-Skynet-Auth: 1` 请求头，校验 `Sec-Fetch-Site` 及 `Origin` 与 `Host` 一致，并限制正文 ≤ 8 KiB）：
 主域（`skynet-<port>.localhost`）禁用 `/auth/test-ticket`；独立测试子域（`skynet-test-<12-hex-app-hash>-<port>.localhost`）仅放行 `/auth/{test-ticket,status,resume,logout}`、`/agent` 与 `/apps/<app_id>/...` 并禁用 `/auth/{login,register}`。一次性 `test_ticket`（15 分钟有效）经 `POST /auth/test-ticket` 兑换为绑定 `test_scope = { app_id, as_admin }` 的 2 小时临时 HttpOnly Cookie 会话，Gateway 路由仅放行目标测试槽 `app-test-<hash>`、目标应用的测试目录 `AppCenterListReq` 与测试包 `AppCenterClientPackageFileReq`，不顶掉主站登录态与正式版 IndexedDB 数据。

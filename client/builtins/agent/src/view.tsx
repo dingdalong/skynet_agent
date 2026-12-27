@@ -61,11 +61,14 @@ import {
     isRewindingSession,
     isRollingBackWorkspace,
     isSending,
+    isWorkbenchSession,
+    isWorkflowAutomatedSession,
     kernelShortLabel,
     latestAssistant,
     pendingQuestion,
     resolveMaxMessageBytes,
     waitingSummary,
+    workflowProjectPendingProposals,
 } from "@skynet/agent-client/selectors";
 import type {
     AgentState,
@@ -84,6 +87,8 @@ import { QuestionCard } from "./QuestionCard";
 import { RollbackDialog, type RollbackTarget } from "./RollbackDialog";
 import { SessionDrawer, SessionSideNav } from "./SessionSidebar";
 import { WelcomeView } from "./WelcomeView";
+import { WorkbenchView } from "./workbench/WorkbenchView";
+import { workflowRoleMeta } from "./workbench/workbenchHelpers";
 import {
     appendStarterPromptToDraft,
     buildContinueExecutionPrompt,
@@ -144,6 +149,8 @@ function Agent() {
     const [settingsInitialTab, setSettingsInitialTab] = useState<
         SettingsTab | undefined
     >(undefined);
+    const [appMode, setAppMode] = useState<"chat" | "workbench">("chat");
+    const lastPlannerOpenSeqRef = useRef(0);
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
     const [drawerOpen, setDrawerOpen] = useState(false);
     const [filesDrawerOpen, setFilesDrawerOpen] = useState(false);
@@ -295,7 +302,14 @@ function Agent() {
           )
         : undefined;
     const filesOpen = filesDrawerOpen && Boolean(activeFilesProject);
-    const hideChat = settingsOpen || (filesOpen && !wideFilesPanel);
+    const showWorkbench =
+        appMode === "workbench" &&
+        !settingsOpen &&
+        !(filesOpen && !wideFilesPanel);
+    const hideChat =
+        settingsOpen ||
+        (filesOpen && !wideFilesPanel) ||
+        appMode === "workbench";
     const captureChatScroll = useCallback(() => {
         if (hideChat || !scroll.current) return;
         const el = scroll.current;
@@ -474,9 +488,38 @@ function Agent() {
         if (wide) setSidebarCollapsed((collapsed) => !collapsed);
         else setDrawerOpen((open) => !open);
     };
+    const lastPlannerOpen = state?.workflow?.lastPlannerOpen;
+    useEffect(() => {
+        if (!lastPlannerOpen) return;
+        if (lastPlannerOpen.seq <= lastPlannerOpenSeqRef.current) return;
+        lastPlannerOpenSeqRef.current = lastPlannerOpen.seq;
+        setSettingsOpen(false);
+        setAppMode("chat");
+    }, [lastPlannerOpen]);
+    const handleAppModeChange = useCallback(
+        (mode: "chat" | "workbench") => {
+            setSettingsOpen(false);
+            setAppMode(mode);
+            if (mode === "workbench") {
+                if (state?.connection.status === "online") {
+                    void send("workflow.projects.load");
+                }
+            }
+        },
+        [send, state?.connection.status],
+    );
+    const openWorkbenchSession = useCallback(
+        (sessionId: string) => {
+            setSettingsOpen(false);
+            setAppMode("chat");
+            void send("session.select", { id: sessionId });
+        },
+        [send],
+    );
     const createSession = () => {
         setDrawerOpen(false);
         setSettingsOpen(false);
+        setAppMode("chat");
         if (!wideFilesPanel) {
             setFilesDrawerOpen(false);
             setFilesProjectId(null);
@@ -486,6 +529,7 @@ function Agent() {
     const createSessionInProject = (project: string) => {
         setDrawerOpen(false);
         setSettingsOpen(false);
+        setAppMode("chat");
         if (!wideFilesPanel) {
             setFilesDrawerOpen(false);
             setFilesProjectId(null);
@@ -499,6 +543,7 @@ function Agent() {
     };
     const selectSession = (sessionId: string) => {
         setSettingsOpen(false);
+        setAppMode("chat");
         if (!wideFilesPanel) {
             setFilesDrawerOpen(false);
             setFilesProjectId(null);
@@ -751,13 +796,26 @@ function Agent() {
         !isRewindingSession(state, state.selectedId) &&
         !isRollingBackWorkspace(state, state.selectedId);
     const projectHasRunningSession = Boolean(
-        session?.cloud_project &&
-        sessions.some(
-            (item) =>
-                item.session.run_id &&
-                item.cloud_project === session.cloud_project,
-        ),
+        session &&
+        sessions.some((item) => {
+            if (!item.session.run_id) return false;
+            if (session.project_id)
+                return item.project_id === session.project_id;
+            return (
+                !item.project_id &&
+                !isWorkbenchSession(item) &&
+                Boolean(session.cloud_project) &&
+                item.cloud_project === session.cloud_project
+            );
+        }),
     );
+    const inWorkbenchSession = isWorkbenchSession(session);
+    const inAutomatedWorkflowSession = isWorkflowAutomatedSession(session);
+    const sessionWorkflowProjectId = session?.session.workflow_project_id || "";
+    const sessionWorkflowPendingProposals = sessionWorkflowProjectId
+        ? workflowProjectPendingProposals(state, sessionWorkflowProjectId)
+              .length
+        : 0;
     const maxMessageBytes = resolveMaxMessageBytes(state);
     const forkedFrom = session?.session.forked_from?.session_id
         ? session.session.forked_from
@@ -776,6 +834,7 @@ function Agent() {
         "unavailable",
     ].includes(state.connection.status);
     const hasHeaderContent =
+        inWorkbenchSession ||
         showProjectTopBar ||
         showForkBanner ||
         showOfflineBanner ||
@@ -805,6 +864,8 @@ function Agent() {
                         <SessionSideNav
                             state={state}
                             sessions={sessions}
+                            appMode={appMode}
+                            onAppModeChange={handleAppModeChange}
                             isCollapsed={sidebarCollapsed}
                             onCollapsedChange={setSidebarCollapsed}
                             onSelectSession={selectSession}
@@ -839,6 +900,95 @@ function Agent() {
                             header={
                                 hasHeaderContent ? (
                                     <LayoutHeader padding={0}>
+                                        {inWorkbenchSession && (
+                                            <HStack
+                                                data-agent-workbench-drill-bar="true"
+                                                hAlign="between"
+                                                vAlign="center"
+                                                gap={2}
+                                                wrap="wrap"
+                                                width="100%"
+                                                paddingInline={wide ? 5 : 3}
+                                                paddingBlock={1.5}
+                                            >
+                                                <HStack
+                                                    gap={1.5}
+                                                    vAlign="center"
+                                                    wrap="wrap"
+                                                >
+                                                    <Badge
+                                                        variant="info"
+                                                        label="工作台"
+                                                    />
+                                                    <Text weight="semibold">
+                                                        {
+                                                            workflowRoleMeta(
+                                                                session?.session
+                                                                    .workflow_role ||
+                                                                    "planner",
+                                                            ).label
+                                                        }
+                                                    </Text>
+                                                    {inAutomatedWorkflowSession && (
+                                                        <Badge
+                                                            variant="neutral"
+                                                            label="自动步骤 · 只读查看"
+                                                        />
+                                                    )}
+                                                </HStack>
+                                                <HStack
+                                                    gap={1.5}
+                                                    vAlign="center"
+                                                >
+                                                    {sessionWorkflowPendingProposals >
+                                                        0 && (
+                                                        <Button
+                                                            label={`待审批提案 (${sessionWorkflowPendingProposals})`}
+                                                            size="sm"
+                                                            variant="primary"
+                                                            onClick={() => {
+                                                                if (
+                                                                    sessionWorkflowProjectId
+                                                                ) {
+                                                                    void send(
+                                                                        "workflow.project.select",
+                                                                        {
+                                                                            project_id:
+                                                                                sessionWorkflowProjectId,
+                                                                        },
+                                                                    );
+                                                                }
+                                                                handleAppModeChange(
+                                                                    "workbench",
+                                                                );
+                                                            }}
+                                                        />
+                                                    )}
+                                                    <Button
+                                                        data-agent-return-workbench="true"
+                                                        label="返回工作台"
+                                                        size="sm"
+                                                        variant="secondary"
+                                                        onClick={() => {
+                                                            if (
+                                                                sessionWorkflowProjectId
+                                                            ) {
+                                                                void send(
+                                                                    "workflow.project.select",
+                                                                    {
+                                                                        project_id:
+                                                                            sessionWorkflowProjectId,
+                                                                    },
+                                                                );
+                                                            }
+                                                            handleAppModeChange(
+                                                                "workbench",
+                                                            );
+                                                        }}
+                                                    />
+                                                </HStack>
+                                            </HStack>
+                                        )}
                                         {showProjectTopBar &&
                                             currentProjectId && (
                                                 <HStack
@@ -1357,7 +1507,15 @@ function Agent() {
                                                     </Text>
                                                 </HStack>
                                             ) : null}
-                                            {composerElement}
+                                            {inAutomatedWorkflowSession ? (
+                                                <Banner
+                                                    status="info"
+                                                    title="工作台自动编排步骤会话（只读）"
+                                                    description="该会话由工作台 24 小时流水线自动驱动，不支持手动发消息、插话、分叉或普通回滚。请点击顶部「返回工作台」执行暂停、确认或恢复操作。"
+                                                />
+                                            ) : (
+                                                composerElement
+                                            )}
                                         </VStack>
                                     }
                                 >
@@ -1435,11 +1593,13 @@ function Agent() {
                                                         : undefined;
                                                 const canEditThis =
                                                     canOperateMessages &&
+                                                    !inWorkbenchSession &&
                                                     currentKernelCapabilities.supports_rewind &&
                                                     message.role === 1 &&
                                                     message.status === 2;
                                                 const canRegenerateThis =
                                                     canOperateMessages &&
+                                                    !inWorkbenchSession &&
                                                     currentKernelCapabilities.supports_rewind &&
                                                     message.role === 2 &&
                                                     message.status !== 1;
@@ -1447,6 +1607,7 @@ function Agent() {
                                                     index < messages.length - 1;
                                                 const canForkThis =
                                                     canOperateMessages &&
+                                                    !inWorkbenchSession &&
                                                     currentKernelCapabilities.supports_fork &&
                                                     message.role === 2 &&
                                                     (message.status === 2 ||
@@ -1454,6 +1615,7 @@ function Agent() {
                                                         message.status === 4);
                                                 const canRollbackThis =
                                                     canOperateMessages &&
+                                                    !inWorkbenchSession &&
                                                     !projectHasRunningSession &&
                                                     message.role === 1 &&
                                                     Boolean(
@@ -1561,6 +1723,20 @@ function Agent() {
                             )}
                         </Layout>
                     </VStack>
+                    {showWorkbench && (
+                        <WorkbenchView
+                            state={state}
+                            send={send}
+                            online={online}
+                            wide={wide}
+                            filesRefreshKey={filesRefreshKey}
+                            onOpenSession={(sessionId) =>
+                                openWorkbenchSession(sessionId)
+                            }
+                            onOpenProjectFiles={openProjectFiles}
+                            onOpenCliAuth={openCliAuthSettings}
+                        />
+                    )}
                     {settingsOpen && (
                         <VStack
                             gap={0}
@@ -1620,6 +1796,8 @@ function Agent() {
                 <SessionDrawer
                     state={state}
                     sessions={sessions}
+                    appMode={appMode}
+                    onAppModeChange={handleAppModeChange}
                     isOpen={drawerOpen}
                     onOpenChange={setDrawerOpen}
                     onSelectSession={selectSession}
