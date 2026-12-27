@@ -1230,4 +1230,91 @@ describe("agent.database clear_field_if 与 agent.cli_auth 授权及 Codex 锁�
             assert.is_false(last_ntf.payload.status.authorized)
             assert.matches("数据库未确认", last_ntf.payload.message)
         end)
+
+    it("Codex OAuth 首屏前立即失败且清锁 RPC 让出协程时，start 绝不永久挂起并立即释放单槽供后续刷新", function()
+        local app = env.make_app("u-oauth-early-fail-yield")
+        local auth_h = nil
+        local resume_clear_db = nil
+        local orig_clear = env.Store.clear_codex_active_exec_if
+        env.Store.clear_codex_active_exec_if = function(a, exec_id)
+            -- 模拟真实 MongoDB RPC 让出协程：在 flow.done 置位前把调度权还给 start() 协程
+            local co = coroutine.running()
+            resume_clear_db = function()
+                env.skynet.wakeup(co)
+            end
+            env.skynet.wait(co)
+            return orig_clear(a, exec_id)
+        end
+
+        env.set_open_stream(function(_cfg, opts)
+            if opts.on_instance_meta then
+                assert.is_true(opts.on_instance_meta({
+                    lease_hash = "lh-early-fail",
+                    pod_name = "sb-early-fail-1",
+                    pod_uid = "uid-early-fail-1",
+                }))
+            end
+            auth_h = env.make_fake_handle({ done = false })
+            return auth_h, nil
+        end)
+
+        local start_res = nil
+        env.skynet.fork(function()
+            start_res = env.CliAuth.start(app, { kernel_type = "codex", auth_mode = "oauth" })
+        end)
+        env.pump()
+        assert.is_nil(start_res)
+        assert.is_truthy(auth_h)
+
+        -- 进程无 URL/设备码直接退出失败 -> 后台协程进入 clear_codex_active_exec_if 并让出
+        auth_h:finish(1, true)
+        env.pump()
+        assert.is_truthy(resume_clear_db)
+
+        -- MongoDB 清锁返回 -> 后台协程完成收尾、置 flow.done = true 并唤醒 start()，无需等超时也不死锁！
+        resume_clear_db()
+        env.pump()
+        env.Store.clear_codex_active_exec_if = orig_clear
+
+        assert.is_truthy(start_res, "CliAuth.start 不得在早期失败 + RPC 让出时永久死锁")
+        assert.are.equal(error_code.call_fail, start_res.ret)
+        assert.matches("Codex 设备码授权未完成", start_res.error.message)
+        assert.is_nil(app.cli_auth_state.codex_owner)
+        assert.is_nil(env.Store.get_cli_auth_doc(app).codex.active_exec)
+
+        -- 紧接着发起 refresh，必须能立即拿到单槽并正常返回，绝不卡死
+        env.set_open_stream(function(_cfg, opts)
+            if opts.on_instance_meta then
+                assert.is_true(opts.on_instance_meta({
+                    lease_hash = "lh-after-fail",
+                    pod_name = "sb-after-fail-1",
+                    pod_uid = "uid-after-fail-1",
+                }))
+            end
+            local h = env.make_fake_handle({
+                done = false,
+                on_write_stdin = function(self, data)
+                    for line in data:gmatch("[^\r\n]+") do
+                        local ok_d, msg = pcall(cjson.decode, line)
+                        if ok_d and type(msg) == "table" and msg.id == 2 then
+                            opts.on_stdout('{"id":2,"result":{"account":null}}\n')
+                        end
+                    end
+                end,
+                on_close_stdin = function(self) self:finish(0, true) end,
+            })
+            env.skynet.fork(function()
+                opts.on_stdout('{"id":1,"result":{"userAgent":"codex/0.180.0"}}\n')
+            end)
+            return h, nil
+        end)
+        local refresh_res = nil
+        env.skynet.fork(function()
+            refresh_res = env.CliAuth.refresh(app, { kernel_type = "codex" })
+        end)
+        env.pump()
+        assert.is_truthy(refresh_res)
+        assert.are.equal(error_code.succ, refresh_res.ret)
+        assert.is_false(refresh_res.status.authorized)
+    end)
 end)

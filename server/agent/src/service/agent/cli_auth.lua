@@ -30,7 +30,9 @@ local AGY_BIN = "/usr/local/bin/agy"
 local CODEX_BIN = "/usr/local/bin/codex"
 local DEFAULT_TURN_TIMEOUT_MS = 600000
 local DEFAULT_AUTH_TIMEOUT_MS = 900000
-local FLOW_START_WAIT_MS = 10000
+local FLOW_START_WAIT_MS = 8000
+local SUBMIT_CODE_WAIT_TICKS = 1200
+local CANCEL_WAIT_TICKS = 500
 local PROBE_TIMEOUT_MS = 30000
 local MAX_API_KEY_BYTES = 512
 local MAX_ADC_JSON_BYTES = 65536
@@ -1505,6 +1507,35 @@ local function close_flow_handle(flow)
     end
 end
 
+local function remove_waiter(list, co)
+    for i = #list, 1, -1 do
+        if list[i] == co then
+            table.remove(list, i)
+            return
+        end
+    end
+end
+
+local function wait_for_flow_done(flow, timeout_ticks)
+    if flow.done then return true end
+    local co = coroutine.running()
+    flow.done_waiters[#flow.done_waiters + 1] = co
+    local timed_out = false
+    local waiting = true
+    skynet.timeout(timeout_ticks, function()
+        if waiting and not flow.done then
+            timed_out = true
+            skynet.wakeup(co)
+        end
+    end)
+    while not flow.done and not timed_out do
+        skynet.wait(co)
+    end
+    waiting = false
+    remove_waiter(flow.done_waiters, co)
+    return flow.done == true
+end
+
 ---发起外部 CLI 授权（`agy` 支持 `oauth`/`adc`，`codex` 支持 `oauth`/`api_key`）。
 ---@param app agent.App
 ---@param args table?
@@ -1811,11 +1842,6 @@ function CliAuth.start(app, args)
         process_hint_line(line_bufs.stderr)
         line_bufs.stdout = ""
         line_bufs.stderr = ""
-        if flow.hint_waiter then
-            local co = flow.hint_waiter
-            flow.hint_waiter = nil
-            skynet.wakeup(co)
-        end
         local term_state, cli_exit_code = finalize_auth_handle(handle, slot, template_name, lease_key)
         if state.flows[kernel_type] == flow then
             state.flows[kernel_type] = nil
@@ -1881,6 +1907,11 @@ function CliAuth.start(app, args)
         flow.flow_state = flow_state
         flow.notify_msg = notify_msg
         flow.done = true
+        if flow.hint_waiter then
+            local co = flow.hint_waiter
+            flow.hint_waiter = nil
+            skynet.wakeup(co)
+        end
         for _, co in ipairs(flow.done_waiters) do
             skynet.wakeup(co)
         end
@@ -1898,10 +1929,11 @@ function CliAuth.start(app, args)
         local co = coroutine.running()
         flow.hint_waiter = co
         local timed_out = false
+        local waiting = true
         skynet.timeout(math.max(1, math.ceil(FLOW_START_WAIT_MS / 10)), function()
-            if flow.hint_waiter == co then
+            if waiting then
                 timed_out = true
-                flow.hint_waiter = nil
+                if flow.hint_waiter == co then flow.hint_waiter = nil end
                 skynet.wakeup(co)
             end
         end)
@@ -1909,13 +1941,14 @@ function CliAuth.start(app, args)
             and not (flow.verification_url and (kernel_type ~= "codex" or flow.user_code)) do
             skynet.wait(co)
         end
+        waiting = false
         if flow.hint_waiter == co then flow.hint_waiter = nil end
     end
 
     if flow.done and not (app.cli_auth_status[kernel_type] and app.cli_auth_status[kernel_type].authorized) then
         return {
             ret = error_code.call_fail,
-            error = { message = "发起授权流程失败，请稍后重试", retryable = true },
+            error = { message = flow.notify_msg or "发起授权流程失败，请稍后重试", retryable = true },
             status = CliAuth.view_kernel(app, kernel_type),
         }
     end
@@ -1955,21 +1988,8 @@ function CliAuth.submit_code(app, args)
     if not written then
         return { ret = error_code.call_fail, error = { message = "授权通道已断开，请重新发起登录" } }
     end
-    -- 等待后台完成探测（最多 20 秒），同步返回最新授权视图。
-    if not flow.done then
-        local co = coroutine.running()
-        flow.done_waiters[#flow.done_waiters + 1] = co
-        local timed_out = false
-        skynet.timeout(2000, function()
-            if not flow.done then
-                timed_out = true
-                skynet.wakeup(co)
-            end
-        end)
-        while not flow.done and not timed_out do
-            skynet.wait(co)
-        end
-    end
+    -- 等待后台完成探测（控制在网关 15s RPC 超时以内），同步返回最新授权视图。
+    wait_for_flow_done(flow, SUBMIT_CODE_WAIT_TICKS)
     local view = CliAuth.view_kernel(app, "agy")
     if flow.done and flow.flow_state == "completed" and view.authorized then
         return { ret = error_code.succ, status = view }
@@ -1997,17 +2017,7 @@ function CliAuth.cancel(app, args)
         return { ret = error_code.succ, status = CliAuth.view_kernel(app, kernel_type) }
     end
     close_flow_handle(flow)
-    if not flow.done then
-        local co = coroutine.running()
-        flow.done_waiters[#flow.done_waiters + 1] = co
-        skynet.timeout(500, function()
-            if not flow.done then skynet.wakeup(co) end
-        end)
-        while not flow.done do
-            skynet.wait(co)
-            break
-        end
-    end
+    wait_for_flow_done(flow, CANCEL_WAIT_TICKS)
     return { ret = error_code.succ, status = CliAuth.view_kernel(app, kernel_type) }
 end
 
