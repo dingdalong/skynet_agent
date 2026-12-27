@@ -1,4 +1,5 @@
 import AppKit
+import Foundation
 import ImageIO
 
 func loadCGImage(_ path: String) -> CGImage {
@@ -10,15 +11,39 @@ func loadCGImage(_ path: String) -> CGImage {
     return cg
 }
 
+final class KeyableBorderlessWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+struct CustomPillSpec: Decodable {
+    let x: Double
+    let y: Double
+    let w: Double
+    let h: Double
+    let radius: Double
+    let iconMode: String?
+}
+
+struct CustomLayoutSpec: Decodable {
+    let width: Double
+    let height: Double
+    let pills: [CustomPillSpec]
+}
+
 final class OpticalNativeDelegate: NSObject, NSApplicationDelegate {
     let dir: String
+    let borderless: Bool
     var window: NSWindow!
     var root: NSView!
     var bg: NSView!
     var glassViews: [NSView] = []
     var imgCache: [String: CGImage] = [:]
 
-    init(dir: String) { self.dir = dir }
+    init(dir: String, borderless: Bool) {
+        self.dir = dir
+        self.borderless = borderless
+    }
 
     func cachedImage(_ name: String) -> CGImage {
         if let hit = imgCache[name] { return hit }
@@ -39,8 +64,23 @@ final class OpticalNativeDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applyScene(chart: String, isDark: Bool, styleName: String, layout: String) {
+        var customSpec: CustomLayoutSpec? = nil
+        if layout.hasPrefix("custom:") {
+            let specPath = String(layout.dropFirst("custom:".count))
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: specPath)),
+                  let decoded = try? JSONDecoder().decode(CustomLayoutSpec.self, from: data) else {
+                fatalError("Failed to decode custom layout spec at \(specPath)")
+            }
+            customSpec = decoded
+        }
+
         let isNarrow = (layout == "prod-narrow")
-        let winSize = isNarrow ? NSSize(width: 430, height: 800) : NSSize(width: 1280, height: 800)
+        let winSize: NSSize
+        if let spec = customSpec {
+            winSize = NSSize(width: spec.width, height: spec.height)
+        } else {
+            winSize = isNarrow ? NSSize(width: 430, height: 800) : NSSize(width: 1280, height: 800)
+        }
         if window.contentLayoutRect.size != winSize {
             window.setContentSize(winSize)
             root.frame = NSRect(origin: .zero, size: winSize)
@@ -53,10 +93,10 @@ final class OpticalNativeDelegate: NSObject, NSApplicationDelegate {
 
         if #available(macOS 26.0, *) {
             let style: NSGlassEffectView.Style = (styleName == "regular") ? .regular : .clear
-            func addGlass(_ x: CGFloat, _ yTop: CGFloat, _ w: CGFloat, _ h: CGFloat, iconMode: String = "none") {
+            func addGlass(_ x: CGFloat, _ yTop: CGFloat, _ w: CGFloat, _ h: CGFloat, radius: CGFloat = 28, iconMode: String = "none") {
                 let yBottom = winSize.height - yTop - h
                 let g = NSGlassEffectView(frame: NSRect(x: x, y: yBottom, width: w, height: h))
-                g.cornerRadius = 28
+                g.cornerRadius = min(radius, min(w, h) * 0.5)
                 g.style = style
                 if #available(macOS 27.0, *) { g.effectIsInteractive = true }
                 if iconMode != "none" {
@@ -79,7 +119,18 @@ final class OpticalNativeDelegate: NSObject, NSApplicationDelegate {
                 root.addSubview(g)
                 glassViews.append(g)
             }
-            if layout == "grid" {
+            if let spec = customSpec {
+                for pill in spec.pills {
+                    addGlass(
+                        CGFloat(pill.x),
+                        CGFloat(pill.y),
+                        CGFloat(pill.w),
+                        CGFloat(pill.h),
+                        radius: CGFloat(pill.radius),
+                        iconMode: pill.iconMode ?? "none"
+                    )
+                }
+            } else if layout == "grid" {
                 addGlass(336, 150, 608, 92)
                 addGlass(240, 360, 100, 92)
                 addGlass(516, 360, 248, 92)
@@ -115,15 +166,26 @@ final class OpticalNativeDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let size = NSSize(width: 1280, height: 800)
-        window = NSWindow(
-            contentRect: NSRect(origin: NSPoint(x: 80, y: 80), size: size),
-            styleMask: [.titled, .closable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
-        window.title = "Native Optical Calibration"
+        if borderless {
+            window = KeyableBorderlessWindow(
+                contentRect: NSRect(origin: NSPoint(x: 80, y: 80), size: size),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.isOpaque = true
+            window.hasShadow = false
+        } else {
+            window = NSWindow(
+                contentRect: NSRect(origin: NSPoint(x: 80, y: 80), size: size),
+                styleMask: [.titled, .closable, .fullSizeContentView],
+                backing: .buffered,
+                defer: false
+            )
+            window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
+            window.title = "Native Optical Calibration"
+        }
         window.colorSpace = .sRGB
 
         root = NSView(frame: NSRect(origin: .zero, size: size))
@@ -135,9 +197,13 @@ final class OpticalNativeDelegate: NSObject, NSApplicationDelegate {
         root.addSubview(bg)
 
         window.contentView = root
-        applyScene(chart: "chart-luminance.png", isDark: false, styleName: "clear", layout: "grid")
+        if !borderless {
+            applyScene(chart: "chart-luminance.png", isDark: false, styleName: "clear", layout: "grid")
+        }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        print("WINDOW_ID \(window.windowNumber)")
+        fflush(stdout)
 
         DispatchQueue.global(qos: .userInteractive).async {
             while let line = readLine() {
@@ -154,6 +220,7 @@ final class OpticalNativeDelegate: NSObject, NSApplicationDelegate {
 
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
-let delegate = OpticalNativeDelegate(dir: CommandLine.arguments[1])
+let borderlessFlag = CommandLine.arguments.contains("--borderless")
+let delegate = OpticalNativeDelegate(dir: CommandLine.arguments[1], borderless: borderlessFlag)
 app.delegate = delegate
 app.run()

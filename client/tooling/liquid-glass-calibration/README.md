@@ -8,21 +8,22 @@
 
 ## 文件清单
 
-| 文件                                                            | 作用                                                                                                                                                                                                                |
-| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `run-calibration.sh`                                            | 一键端到端复现脚本：从全新空目录执行资源拷贝、测试图生成、原生采集/归一化、5 阶段 GPU 标定、批量对照渲染、正式组件实测/实拍与图表合成                                                                               |
-| `make-srgb-charts.swift`                                        | 生成 4 套显式 `CGColorSpace.sRGB` 2560×1600（2× Retina）光学测试图（含严格隔离验证图 `chart-validation.png`）                                                                                                       |
-| `native-optical.swift`                                          | 在真机 macOS 27 聚焦窗口（`window.colorSpace = .sRGB`）中渲染原生 `NSGlassEffectView (.clear)`，支持 `grid` / `val` / `real` / `prod-wide`（92/236/596pt）/ `prod-narrow`（92/228/296pt）                           |
-| `normalize-srgb.swift`                                          | 将窗口抓图统一归一化到显式 `CGColorSpace.sRGB`，消除显示器 ICC 配置差异                                                                                                                                             |
-| `baselines.ts`                                                  | 保留 `v4`（标定前）、`Cal-R2`（第 2 轮）、`Cal-R3`（阶段 1A 历史基线，28pt pad + 4-tap FD 法线）与实验性 `S2` 13 点模糊核，用于多方对照与历史基线复现                                                               |
-| `calibrator.ts`                                                 | 5 阶段 GPU 自动标定器：区分并同条件实测 `v4`、`Cal-R2`、`Cal-R3 (1A Historical, 28pt pad)` 与正式 `S1 (Simplified Cal-R3, 2pt pad)`，输出分区域误差、亚像素平移波动与正式宽度 GPU 耗时（`calibration-result.json`） |
-| `wk-calibrator.swift` / `wk-calibrator.html`                    | 在真机 macOS `WKWebView`（Metal WebGL）中运行 `calibrator.ts`                                                                                                                                                       |
-| `eval-render.ts` / `wk-eval-batch.swift` / `wk-eval-batch.html` | 使用正式 `S1`（`LIQUID_GLASS_ACTIVE_PARAMS`）与历史基线（`v4`、`Cal-R2`、`Cal-R3 (1A Historical)`）批量渲染全部测试图、真实壁纸、正式宽窄屏与 3 行亚像素平移序列                                                    |
-| `measure-production-dock.swift`                                 | 加载正式打包 `workspace/index.html`，实测 `Launchers.tsx` 在宽屏与窄屏下的 `getBoundingClientRect()` 与 `borderRadius`                                                                                              |
-| `capture-prod-app.swift`                                        | 加载正式打包 `skynet agent test.app/Contents/Resources/workspace`，实拍 6 套壁纸与窄屏真实 Dock                                                                                                                     |
-| `make-eval-visuals.swift`                                       | 从实测图像与 `calibration-result.json` 动态读取全部指标，按严格 1:1 原比例合成对照图（含 `S1 vs Cal-R3(1A)` 留出对照）、误差热力图、六组光学曲线图、3 行亚像素探测图与正式组件实拍总览                              |
-| `dynamic/`                                                      | 阶段 1B Dock 动态标定与正式组件交互复现工具集（原生主动拖拽采集/追踪/曲线拟合 + 正式 `<Launchers />` + `S1` 全场景 `WKWebView` 验证与 1:1 图表生成），详见 [dynamic/README.md](dynamic/README.md)                   |
-| `shared/`                                                       | 阶段 3D.5 共享 S1 与公共 UI 验收工具集（真实折射负对照、区域动态增删与纯位置变化、滑块竞态/取消、真实 `app-bootstrap.ts` 沙盒 iframe 跨应用快照同步、图片引用释放与 `app-toolchain` 6 组合模板依赖校验）            |
+| 文件                                                            | 作用                                                                                                                                                                                                                                                                         |
+| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `run-calibration.sh`                                            | 一键端到端复现脚本：从全新空目录执行资源拷贝、测试图生成、原生采集/归一化、5 阶段 GPU 标定、批量对照渲染、正式组件实测/实拍与图表合成                                                                                                                                        |
+| `make-srgb-charts.swift`                                        | 生成 4 套显式 `CGColorSpace.sRGB` 2560×1600（2× Retina）光学测试图（含严格隔离验证图 `chart-validation.png`）                                                                                                                                                                |
+| `native-optical.swift`                                          | 在真机 macOS 27 聚焦窗口（`window.colorSpace = .sRGB`）中渲染原生 `NSGlassEffectView`（`.clear` / `.regular`），支持原有 `grid` / `val` / `real` / `prod-wide`（92/236/596pt）/ `prod-narrow`（92/228/296pt）及 `--borderless` + `custom:<spec.json>` 实测胶囊尺寸与圆角布局 |
+| `normalize-srgb.swift`                                          | 将窗口抓图统一归一化到显式 `CGColorSpace.sRGB`，消除显示器 ICC 配置差异                                                                                                                                                                                                      |
+| `baselines.ts`                                                  | 保留 `v4`（标定前）、`Cal-R2`（第 2 轮）、`Cal-R3`（阶段 1A 历史基线，28pt pad + 4-tap FD 法线）与实验性 `S2` 13 点模糊核，用于多方对照与历史基线复现                                                                                                                        |
+| `calibrator.ts`                                                 | 5 阶段 GPU 自动标定器：区分并同条件实测 `v4`、`Cal-R2`、`Cal-R3 (1A Historical, 28pt pad)` 与正式 `S1 (Simplified Cal-R3, 2pt pad)`，输出分区域误差、亚像素平移波动与正式宽度 GPU 耗时（`calibration-result.json`）                                                          |
+| `wk-calibrator.swift` / `wk-calibrator.html`                    | 在真机 macOS `WKWebView`（Metal WebGL）中运行 `calibrator.ts`                                                                                                                                                                                                                |
+| `eval-render.ts` / `wk-eval-batch.swift` / `wk-eval-batch.html` | 使用正式 `S1`（`LIQUID_GLASS_ACTIVE_PARAMS`）与历史基线（`v4`、`Cal-R2`、`Cal-R3 (1A Historical)`）批量渲染全部测试图、真实壁纸、正式宽窄屏与 3 行亚像素平移序列                                                                                                             |
+| `measure-production-dock.swift`                                 | 加载正式打包 `workspace/index.html`，实测 `Launchers.tsx` 在宽屏与窄屏下的 `getBoundingClientRect()` 与 `borderRadius`                                                                                                                                                       |
+| `capture-prod-app.swift`                                        | 加载正式打包 `skynet agent test.app/Contents/Resources/workspace`，实拍 6 套壁纸与窄屏真实 Dock                                                                                                                                                                              |
+| `make-eval-visuals.swift`                                       | 从实测图像与 `calibration-result.json` 动态读取全部指标，按严格 1:1 原比例合成对照图（含 `S1 vs Cal-R3(1A)` 留出对照）、误差热力图、六组光学曲线图、3 行亚像素探测图与正式组件实拍总览                                                                                       |
+| `dynamic/`                                                      | 阶段 1B Dock 动态标定与正式组件交互复现工具集（原生主动拖拽采集/追踪/曲线拟合 + 正式 `<Launchers />` + `S1` 全场景 `WKWebView` 验证与 1:1 图表生成），详见 [dynamic/README.md](dynamic/README.md)                                                                            |
+| `shared/`                                                       | 阶段 3D.5 共享 S1 与公共 UI 验收工具集（真实折射负对照、区域动态增删与纯位置变化、滑块竞态/取消、真实 `app-bootstrap.ts` 沙盒 iframe 跨应用快照同步、图片引用释放与 `app-toolchain` 6 组合模板依赖校验）                                                                     |
+| `compare/`                                                      | 顶栏可读性诊断与三方液态玻璃对照实验工具集（A 正式 S1 / B LiquidUI / C macOS 原生 `NSGlassEffectView`），支持显式 sRGB 顶栏+Dock 压力图、双引擎（WKWebView + 本机硬件 Metal Chromium）采集与分项性能基准，及回环交互评审页                                                   |
 
 ## 资源源路径
 
@@ -74,3 +75,27 @@ bash client/tooling/liquid-glass-calibration/shared/run-shared-verify.sh \
     client/test-artifacts/liquid-glass/shared-cleanroom \
     --chromium --toolchain --negative-test
 ```
+
+## 顶栏可读性与三方液态玻璃对照实验（`compare/`）
+
+面向正式顶栏与 3 图标 Dock 的三方同条件对照工具：
+
+- **样本 A（正式 S1）**：直接挂载正式 `<Launchers />`（宽屏 1280×800 注入 `--window-controls-end: 72px`、窄屏 430×800 紧凑态），通过构建期代理注入压力图而不改动产品代码；测默认 `35` 及两端 `0`、`100`。
+- **样本 B（外部 LiquidUI）**：隔离加载上游预构建产物，不进入正式依赖或锁文件：
+    - 来源：`https://github.com/Leo66Gao/Liquid-Glass`
+    - 锁定提交：`01f29ff73e0e64cae9b8481ed23d9cc4cb596c75`（`liquidui@0.4.0`）
+    - 压缩包 SHA-256：`44341896c0ace1de6aad49a30ac1441bff4322b2ea3e65c0b71dbd4d7f98ac13`
+    - 许可证：MIT（解包保留 `LICENSE` 至隔离运行目录，禁用任何安装与构建脚本）
+- **样本 C（macOS 原生）**：调用 `native-optical.swift --borderless` 按实测 DOM 几何 JSON 采集 `NSGlassEffectView`（`.regular` / `.clear`）无字光学底板并经 `normalize-srgb.swift` 归一化到 sRGB（仅作底板折射与同前景叠图参照，不含原生 vibrancy 自动变色）。
+
+### 运行命令（仓库根目录）
+
+```bash
+# 全量运行（生成显式 sRGB 压力图 -> WKWebView -> 宿主机硬件 Chromium -> macOS 原生采集 -> 汇总报告）
+node client/tooling/liquid-glass-calibration/compare/run.mjs
+
+# 启动仅回环监听的本机交互评审页（默认加载最新运行目录，也可指定目录）
+node client/tooling/liquid-glass-calibration/compare/run.mjs --preview
+```
+
+所有输出写入已 gitignore 的独立目录 `client/test-artifacts/liquid-glass/compare/<run>/`。

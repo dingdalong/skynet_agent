@@ -1,0 +1,2744 @@
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { createRoot } from "react-dom/client";
+import {
+    Avatar,
+    Button,
+    Card,
+    DropdownMenu,
+    HStack,
+    Icon,
+    IconButton,
+    LayerProvider,
+    Text,
+    Theme,
+    Toolbar,
+    VStack,
+} from "@astryxdesign/core";
+import { InternationalizationProvider } from "@astryxdesign/core/i18n";
+import chinese from "@astryxdesign/core/locales/zh-CN.generated.js";
+import { neutralTheme } from "@astryxdesign/theme-neutral/built";
+import "@astryxdesign/core/reset.css";
+import "@astryxdesign/core/astryx.css";
+import "@astryxdesign/theme-neutral/theme.css";
+import "../../../packages/tokens/theme.css";
+import "../../../builtins/settings/src/styles.css";
+import type {
+    AppSummary,
+    HostSnapshot,
+    LayoutTier,
+    Wallpaper,
+} from "@skynet/contracts";
+import { applyDocumentGlassIntensity } from "@skynet/ui";
+import { getRetainedGlassImageCount } from "../../../packages/ui/src/liquidGlassCore";
+import {
+    AppArtwork,
+    Launchers,
+} from "../../../packages/workspace/src/Launchers";
+import {
+    DOCK_ICON_SIZE,
+    dockShellWidth,
+    TIER_DOCK_HALF_GAP,
+} from "../../../packages/workspace/src/launcherLayout";
+import {
+    ArrowRightStartOnRectangleIcon,
+    Cog6ToothIcon,
+    MagnifyingGlassIcon,
+    RectangleStackIcon,
+} from "@heroicons/react/24/outline";
+import {
+    mountLiquidUIScene,
+    type LiquidUIDiagnostics,
+    type LiquidUIMaterial,
+    type MountedLiquidUIScene,
+} from "./liquidui.ts";
+
+export type CompareLayer = "full" | "backdrop" | "mask";
+export type SampleId =
+    | "a-35"
+    | "a-0"
+    | "a-100"
+    | "b-regular"
+    | "b-clear"
+    | "c-regular"
+    | "c-clear";
+
+export interface SceneDescriptor {
+    readonly id: string;
+    readonly label: string;
+    readonly kind: "wallpaper" | "stress";
+    readonly wallpaper: Wallpaper;
+    readonly appearance: "light" | "dark";
+    readonly bgFile: string;
+}
+
+export interface ViewportDescriptor {
+    readonly id: "wide" | "narrow";
+    readonly width: number;
+    readonly height: number;
+    readonly compact: boolean;
+    readonly layoutTier: LayoutTier;
+    readonly windowControlsEndPx: number;
+}
+
+export interface MeasuredRect {
+    readonly x: number;
+    readonly y: number;
+    readonly w: number;
+    readonly h: number;
+}
+
+export interface MeasuredPillGeometry extends MeasuredRect {
+    readonly id: string;
+    readonly radius: number;
+    readonly iconMode?: "none" | "wide3" | "narrow3";
+}
+
+export interface MeasuredElementGeometry extends MeasuredRect {
+    readonly id: string;
+    readonly pillId: "topbar-left" | "topbar-right";
+    readonly role: "text" | "secondary-text" | "icon" | "avatar";
+    readonly minContrast: number | null;
+    readonly label: string;
+    readonly fontSizePx: number | null;
+    readonly computedColor: string;
+}
+
+export interface ViewportGeometryReport {
+    readonly viewportId: "wide" | "narrow";
+    readonly width: number;
+    readonly height: number;
+    readonly pills: MeasuredPillGeometry[];
+    readonly elements: MeasuredElementGeometry[];
+}
+
+export interface CaptureRecord {
+    readonly sceneId: string;
+    readonly sceneKind: "wallpaper" | "stress";
+    readonly appearance: "light" | "dark";
+    readonly viewportId: "wide" | "narrow";
+    readonly width: number;
+    readonly height: number;
+    readonly sampleId: Exclude<SampleId, "c-regular" | "c-clear">;
+    readonly family: "A" | "B";
+    readonly variant: string;
+    readonly fullImage: string;
+    readonly backdropImage: string;
+    readonly maskImage: string;
+    readonly webglActive: boolean;
+    readonly fallbackReason: string | null;
+    readonly canvasCount: number;
+    readonly geometryDeltaMaxPx: number;
+    readonly liquidUiDiagnostics?: LiquidUIDiagnostics;
+}
+
+export interface EngineEnvInfo {
+    readonly engine: "wkwebview" | "chromium" | "preview";
+    readonly userAgent: string;
+    readonly dpr: number;
+    readonly webgl1: boolean;
+    readonly webgl2: boolean;
+    readonly offscreenCanvas: boolean;
+    readonly vendor: string;
+    readonly renderer: string;
+    readonly softwareRenderer: boolean;
+    readonly colorSpace: string;
+}
+
+export interface WebglFallbackCheckRecord {
+    readonly sampleId: "a-35" | "b-regular";
+    readonly webglActive: boolean;
+    readonly fallbackDetected: boolean;
+    readonly canvasCount: number;
+    readonly error: string | null;
+    readonly snapshotImage: string;
+    readonly remainingCanvasesAfterTeardown: number;
+}
+
+export interface ColdStartTrial {
+    readonly trial: number;
+    readonly totalMs: number;
+    readonly firstPresentMs: number | null;
+    readonly firstDrawCpuMs: number | null;
+    readonly settled: boolean;
+    readonly marks: Array<{ name: string; startTimeMs: number }>;
+}
+
+export interface MotionTrackStats {
+    readonly track: "topbar-motion" | "dock-motion";
+    readonly rounds: number;
+    readonly framesPerRound: number;
+    readonly rafMedianMs: number;
+    readonly rafP95Ms: number;
+    readonly rafMaxMs: number;
+    readonly jankOver20ms: number;
+    readonly mainScriptMedianMs: number;
+    readonly mainScriptP95Ms: number;
+    readonly drawCallsTotal: number;
+    readonly drawCpuMedianMs: number | null;
+    readonly drawCpuP95Ms: number | null;
+    readonly canvasReallocs: number;
+    readonly texUploads: number;
+    readonly workerPresentCount: number | null;
+    readonly workerPresentIntervalMedianMs: number | null;
+    readonly workerPresentIntervalP95Ms: number | null;
+    readonly telemetryTotals: Record<
+        string,
+        { count: number; ms: number }
+    > | null;
+    readonly workerTotals: Record<string, { count: number; ms: number }> | null;
+}
+
+export interface SamplePerfBenchmark {
+    readonly sampleId: "a-35" | "b-regular" | "b-clear";
+    readonly family: "A" | "B";
+    readonly variant: string;
+    readonly initialColdBootMs: number | null;
+    readonly initialColdFirstPresentMs: number | null;
+    readonly initialColdMarks: Array<{ name: string; startTimeMs: number }>;
+    readonly coldStartTrials: ColdStartTrial[];
+    readonly coldStartMedianMs: number;
+    readonly coldStartFirstPresentMedianMs: number | null;
+    readonly tracks: MotionTrackStats[];
+    readonly idle2sDraws: number;
+    readonly idle2sWorkerPresents: number | null;
+    readonly idle2sFrameCallbacks: number | null;
+    readonly teardownRemainingCanvases: number;
+    readonly teardownRetainedImages: number;
+}
+
+export interface EngineSuiteResult {
+    readonly engine: "wkwebview" | "chromium";
+    readonly timestamp: string;
+    readonly env: EngineEnvInfo;
+    readonly liquidUiAvailable: boolean;
+    readonly liquidUiError: string | null;
+    readonly geometry: Record<"wide" | "narrow", ViewportGeometryReport>;
+    readonly captures: CaptureRecord[];
+    readonly fallbackChecks: WebglFallbackCheckRecord[];
+    readonly benchmarks: SamplePerfBenchmark[];
+    readonly workerLifecycle: {
+        readonly created: number;
+        readonly terminated: number;
+        readonly activeAfterTeardown: number;
+        readonly activeAfterPagehide: number;
+    };
+    readonly teardownZeroLeakVerified: boolean;
+}
+
+declare global {
+    interface Window {
+        __compareWallpaperOverride?: string | null;
+        __compareSuiteResult?: EngineSuiteResult;
+        __compareSuiteError?: string;
+        __wkHostAck?: (id: string, ok: boolean, detail: string) => void;
+        __chromiumHostResize?: (w: number, h: number) => Promise<boolean>;
+        __chromiumHostSnapshot?: (
+            relPath: string,
+            w: number,
+            h: number,
+        ) => Promise<string>;
+    }
+}
+
+interface WKCompareMessageHandler {
+    postMessage: (payload: Record<string, unknown>) => void;
+}
+
+function getWkCompareHandler(): WKCompareMessageHandler | undefined {
+    const w = window as unknown as {
+        webkit?: {
+            messageHandlers?: { compare?: WKCompareMessageHandler };
+        };
+    };
+    return w.webkit?.messageHandlers?.compare;
+}
+
+export const SCENES: readonly SceneDescriptor[] = [
+    {
+        id: "forest-light",
+        label: "森林 · 浅色",
+        kind: "wallpaper",
+        wallpaper: "forest",
+        appearance: "light",
+        bgFile: "forest-light.webp",
+    },
+    {
+        id: "forest-dark",
+        label: "森林 · 深色",
+        kind: "wallpaper",
+        wallpaper: "forest",
+        appearance: "dark",
+        bgFile: "forest-dark.webp",
+    },
+    {
+        id: "coast-light",
+        label: "海岸 · 浅色",
+        kind: "wallpaper",
+        wallpaper: "coast",
+        appearance: "light",
+        bgFile: "coast-light.webp",
+    },
+    {
+        id: "coast-dark",
+        label: "海岸 · 深色",
+        kind: "wallpaper",
+        wallpaper: "coast",
+        appearance: "dark",
+        bgFile: "coast-dark.webp",
+    },
+    {
+        id: "dusk-light",
+        label: "暮色 · 浅色",
+        kind: "wallpaper",
+        wallpaper: "dusk",
+        appearance: "light",
+        bgFile: "dusk-light.webp",
+    },
+    {
+        id: "dusk-dark",
+        label: "暮色 · 深色",
+        kind: "wallpaper",
+        wallpaper: "dusk",
+        appearance: "dark",
+        bgFile: "dusk-dark.webp",
+    },
+    {
+        id: "stress-bw-split-light",
+        label: "压力 · 黑白硬交界（浅）",
+        kind: "stress",
+        wallpaper: "forest",
+        appearance: "light",
+        bgFile: "stress-bw-split.png",
+    },
+    {
+        id: "stress-bw-split-dark",
+        label: "压力 · 黑白硬交界（深）",
+        kind: "stress",
+        wallpaper: "forest",
+        appearance: "dark",
+        bgFile: "stress-bw-split.png",
+    },
+    {
+        id: "stress-grid-light",
+        label: "压力 · 高频网格（浅）",
+        kind: "stress",
+        wallpaper: "forest",
+        appearance: "light",
+        bgFile: "stress-grid.png",
+    },
+    {
+        id: "stress-grid-dark",
+        label: "压力 · 高频网格（深）",
+        kind: "stress",
+        wallpaper: "forest",
+        appearance: "dark",
+        bgFile: "stress-grid.png",
+    },
+    {
+        id: "stress-dense-text-light",
+        label: "压力 · 密集文字（浅）",
+        kind: "stress",
+        wallpaper: "forest",
+        appearance: "light",
+        bgFile: "stress-dense-text.png",
+    },
+    {
+        id: "stress-dense-text-dark",
+        label: "压力 · 密集文字（深）",
+        kind: "stress",
+        wallpaper: "forest",
+        appearance: "dark",
+        bgFile: "stress-dense-text.png",
+    },
+];
+
+export const VIEWPORTS: readonly ViewportDescriptor[] = [
+    {
+        id: "wide",
+        width: 1280,
+        height: 800,
+        compact: false,
+        layoutTier: "wide",
+        windowControlsEndPx: 72,
+    },
+    {
+        id: "narrow",
+        width: 430,
+        height: 800,
+        compact: true,
+        layoutTier: "narrow",
+        windowControlsEndPx: 0,
+    },
+];
+
+const LIQUIDUI_MODULE_URL = new URL(
+    "./vendor/liquidui/index.js",
+    window.location.href,
+).href;
+
+const FICTIONAL_APPS: AppSummary[] = [
+    {
+        id: "agent",
+        name: "Agent",
+        version: "1.0.0",
+        source: "builtin",
+        size: 0,
+        networkOrigins: [],
+        permissions: [],
+        status: "running",
+        pid: 1,
+        actions: {},
+    },
+    {
+        id: "settings",
+        name: "设置",
+        version: "1.0.0",
+        source: "builtin",
+        size: 0,
+        networkOrigins: [],
+        permissions: [],
+        status: "stopped",
+        pid: 0,
+        actions: {},
+    },
+    {
+        id: "app-center",
+        name: "应用中心",
+        version: "1.0.0",
+        source: "builtin",
+        size: 0,
+        networkOrigins: [],
+        permissions: [],
+        status: "stopped",
+        pid: 0,
+        actions: {},
+    },
+];
+
+function makeFictionalSnapshot(
+    wallpaper: Wallpaper,
+    appearance: "light" | "dark",
+    glassIntensity: number,
+): HostSnapshot {
+    return {
+        revision: 1,
+        user: {
+            userId: "compare-user",
+            username: "示例用户",
+            url: "http://127.0.0.1:0",
+        },
+        apps: FICTIONAL_APPS,
+        capabilities: {
+            platform: "macos",
+            canSplit: true,
+            canInstall: false,
+        },
+        preferences: {
+            appearance,
+            wallpaper,
+            reduceMotion: true,
+            glassIntensity,
+        },
+        workspace: {
+            mode: "desktop",
+            panes: [],
+            recent: ["agent"],
+            ratio: 0.5,
+            layouts: {
+                wide: {
+                    desktop: [],
+                    dock: ["agent", "settings", "app-center"],
+                },
+                narrow: {
+                    desktop: [],
+                    dock: ["agent", "settings", "app-center"],
+                },
+            },
+        },
+    } as unknown as HostSnapshot;
+}
+
+// ---------- Low-level instrumentation for WebGL draw counting & no-WebGL fallback test ----------
+
+let blockAllWebGL = false;
+const webglStats = {
+    drawCalls: 0,
+    drawCpuMs: [] as number[],
+    texUploads: 0,
+    canvasReallocs: 0,
+};
+
+function resetWebglStats() {
+    webglStats.drawCalls = 0;
+    webglStats.drawCpuMs = [];
+    webglStats.texUploads = 0;
+    webglStats.canvasReallocs = 0;
+}
+
+const origGetContext = HTMLCanvasElement.prototype.getContext;
+HTMLCanvasElement.prototype.getContext = function (
+    this: HTMLCanvasElement,
+    type: string,
+    attrs?: unknown,
+) {
+    if (
+        blockAllWebGL &&
+        (type === "webgl" || type === "webgl2" || type === "experimental-webgl")
+    ) {
+        return null;
+    }
+    return origGetContext.call(
+        this,
+        type as "2d",
+        attrs as CanvasRenderingContext2DSettings,
+    );
+} as typeof HTMLCanvasElement.prototype.getContext;
+
+if (typeof OffscreenCanvas !== "undefined") {
+    const origOffscreenGetContext = OffscreenCanvas.prototype.getContext;
+    OffscreenCanvas.prototype.getContext = function (
+        this: OffscreenCanvas,
+        type: string,
+        attrs?: unknown,
+    ) {
+        if (
+            blockAllWebGL &&
+            (type === "webgl" ||
+                type === "webgl2" ||
+                type === "experimental-webgl")
+        ) {
+            return null;
+        }
+        return origOffscreenGetContext.call(
+            this,
+            type as "2d",
+            attrs as CanvasRenderingContext2DSettings,
+        );
+    } as typeof OffscreenCanvas.prototype.getContext;
+}
+
+// Track live Workers & inject OffscreenCanvas WebGL disabling inside inline data-URL Workers when
+// simulating no-WebGL, so Worker-based renderers (LiquidUI) exercise their genuine fallback path.
+const workerTracker = {
+    created: 0,
+    terminated: 0,
+    active: 0,
+};
+
+if (typeof window !== "undefined" && typeof window.Worker === "function") {
+    const OrigWorker = window.Worker;
+    const workerNoWebglPrefix =
+        'if(typeof OffscreenCanvas!=="undefined"){const _og=OffscreenCanvas.prototype.getContext;OffscreenCanvas.prototype.getContext=function(t,a){if(t==="webgl"||t==="webgl2"||t==="experimental-webgl")return null;return _og.call(this,t,a);};}\n';
+    const wrapWorker = (w: Worker): Worker => {
+        workerTracker.created += 1;
+        workerTracker.active += 1;
+        let ended = false;
+        const origTerminate = w.terminate.bind(w);
+        w.terminate = () => {
+            if (!ended) {
+                ended = true;
+                workerTracker.terminated += 1;
+                workerTracker.active = Math.max(0, workerTracker.active - 1);
+            }
+            return origTerminate();
+        };
+        const origPost = w.postMessage.bind(w);
+        w.postMessage = ((msg: unknown, transfer?: Transferable[]) => {
+            if (
+                msg &&
+                typeof msg === "object" &&
+                (msg as { type?: string }).type === "dispose" &&
+                !ended
+            ) {
+                ended = true;
+                workerTracker.terminated += 1;
+                workerTracker.active = Math.max(0, workerTracker.active - 1);
+            }
+            return transfer ? origPost(msg, transfer) : origPost(msg);
+        }) as Worker["postMessage"];
+        return w;
+    };
+    const PatchedWorker = function (
+        this: Worker,
+        scriptURL: string | URL,
+        options?: WorkerOptions,
+    ) {
+        if (blockAllWebGL) {
+            const urlStr = String(scriptURL);
+            if (urlStr.startsWith("blob:")) {
+                // Force LiquidUI's built-in catch branch to use data-URL worker so we can disable
+                // WebGL inside the worker's OffscreenCanvas without touching upstream source.
+                throw new Error(
+                    "Simulated WebGL-disabled blob worker redirect",
+                );
+            }
+            const prefix = "data:text/javascript;charset=utf-8,";
+            if (urlStr.startsWith(prefix)) {
+                const body = decodeURIComponent(urlStr.slice(prefix.length));
+                const patchedUrl =
+                    prefix + encodeURIComponent(workerNoWebglPrefix + body);
+                return wrapWorker(new OrigWorker(patchedUrl, options));
+            }
+        }
+        return wrapWorker(new OrigWorker(scriptURL, options));
+    } as unknown as typeof Worker;
+    PatchedWorker.prototype = OrigWorker.prototype;
+    window.Worker = PatchedWorker;
+}
+
+const origDrawArrays = WebGLRenderingContext.prototype.drawArrays;
+WebGLRenderingContext.prototype.drawArrays = function (mode, first, count) {
+    const t0 = performance.now();
+    const out = origDrawArrays.call(this, mode, first, count);
+    webglStats.drawCalls += 1;
+    webglStats.drawCpuMs.push(performance.now() - t0);
+    return out;
+};
+
+const origTexImage2D = WebGLRenderingContext.prototype.texImage2D;
+WebGLRenderingContext.prototype.texImage2D = function (...args: unknown[]) {
+    webglStats.texUploads += 1;
+    return (origTexImage2D as (...a: unknown[]) => void).apply(this, args);
+};
+
+const origCanvasWidthDesc = Object.getOwnPropertyDescriptor(
+    HTMLCanvasElement.prototype,
+    "width",
+);
+if (origCanvasWidthDesc?.get && origCanvasWidthDesc.set) {
+    Object.defineProperty(HTMLCanvasElement.prototype, "width", {
+        get() {
+            return origCanvasWidthDesc.get!.call(this);
+        },
+        set(v: number) {
+            const prev = origCanvasWidthDesc.get!.call(this);
+            if (prev > 0 && prev !== v) {
+                webglStats.canvasReallocs += 1;
+            }
+            origCanvasWidthDesc.set!.call(this, v);
+        },
+    });
+}
+
+// ---------- Host IPC abstraction (WKWebView & Chromium) ----------
+
+let wkReqSeq = 0;
+const wkPending = new Map<
+    string,
+    { resolve: (v: { ok: boolean; detail: string }) => void }
+>();
+
+window.__wkHostAck = (id, ok, detail) => {
+    const item = wkPending.get(id);
+    if (item) {
+        wkPending.delete(id);
+        item.resolve({ ok, detail });
+    }
+};
+
+function detectEngine(): "wkwebview" | "chromium" | "preview" {
+    const params = new URLSearchParams(window.location.search);
+    const explicit = params.get("engine");
+    if (explicit === "wkwebview" || explicit === "chromium") return explicit;
+    if (params.get("mode") === "preview") return "preview";
+    if (getWkCompareHandler()) return "wkwebview";
+    if (window.__chromiumHostSnapshot) return "chromium";
+    return "preview";
+}
+
+function hostLog(msg: string) {
+    console.log(msg);
+    getWkCompareHandler()?.postMessage({
+        type: "log",
+        text: msg,
+    });
+}
+
+async function hostResize(width: number, height: number): Promise<void> {
+    if (window.__chromiumHostResize) {
+        await window.__chromiumHostResize(width, height);
+        await waitFrames(2);
+        return;
+    }
+    const wk = getWkCompareHandler();
+    if (wk) {
+        const id = `resize-${++wkReqSeq}`;
+        await new Promise<{ ok: boolean; detail: string }>((resolve) => {
+            wkPending.set(id, { resolve });
+            wk.postMessage({
+                type: "resize",
+                id,
+                width,
+                height,
+            });
+        });
+        await waitFrames(2);
+    }
+}
+
+async function hostSnapshot(
+    relPath: string,
+    width: number,
+    height: number,
+): Promise<string> {
+    if (window.__chromiumHostSnapshot) {
+        return await window.__chromiumHostSnapshot(relPath, width, height);
+    }
+    const wk = getWkCompareHandler();
+    if (wk) {
+        const id = `snap-${++wkReqSeq}`;
+        const res = await new Promise<{ ok: boolean; detail: string }>(
+            (resolve) => {
+                wkPending.set(id, { resolve });
+                wk.postMessage({
+                    type: "snapshot",
+                    id,
+                    relPath,
+                    width,
+                    height,
+                    scale: 2,
+                });
+            },
+        );
+        if (!res.ok) {
+            throw new Error(`WK snapshot failed for ${relPath}: ${res.detail}`);
+        }
+        return relPath;
+    }
+    return relPath;
+}
+
+function nextFrame(): Promise<number> {
+    return new Promise((resolve) => requestAnimationFrame(resolve));
+}
+
+async function waitFrames(count: number): Promise<void> {
+    for (let i = 0; i < count; i++) {
+        await nextFrame();
+    }
+}
+
+async function waitMs(ms: number): Promise<void> {
+    await new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+}
+
+const preloadCache = new Map<string, Promise<void>>();
+function preloadImage(src: string): Promise<void> {
+    let p = preloadCache.get(src);
+    if (!p) {
+        p = new Promise<void>((resolve, reject) => {
+            const img = new Image();
+            img.onload = () => resolve();
+            img.onerror = () => reject(new Error(`Failed to preload ${src}`));
+            img.src = src;
+        });
+        preloadCache.set(src, p);
+    }
+    return p;
+}
+
+function probeEnvInfo(
+    engine: "wkwebview" | "chromium" | "preview",
+): EngineEnvInfo {
+    const c1 = document.createElement("canvas");
+    const gl2 = c1.getContext("webgl2");
+    const c2 = document.createElement("canvas");
+    const gl1 = c2.getContext("webgl");
+    const gl = gl2 || gl1;
+    let vendor = "none";
+    let renderer = "none";
+    if (gl) {
+        const ext = gl.getExtension("WEBGL_debug_renderer_info");
+        vendor = String(
+            ext
+                ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL)
+                : gl.getParameter(gl.VENDOR),
+        );
+        renderer = String(
+            ext
+                ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)
+                : gl.getParameter(gl.RENDERER),
+        );
+    }
+    const softwareRenderer =
+        /swiftshader|llvmpipe|software|mesa offscreen|basic render/i.test(
+            renderer,
+        ) || !gl;
+    return {
+        engine,
+        userAgent: navigator.userAgent,
+        dpr: window.devicePixelRatio || 1,
+        webgl1: Boolean(gl1),
+        webgl2: Boolean(gl2),
+        offscreenCanvas: typeof OffscreenCanvas !== "undefined",
+        vendor,
+        renderer,
+        softwareRenderer,
+        colorSpace: "sRGB",
+    };
+}
+
+function percentile(values: readonly number[], p: number): number {
+    if (values.length === 0) return 0;
+    const sorted = [...values].sort((a, b) => a - b);
+    const idx = Math.min(
+        sorted.length - 1,
+        Math.max(0, Math.ceil((p / 100) * sorted.length) - 1),
+    );
+    return Number(sorted[idx].toFixed(3));
+}
+
+function round2(n: number): number {
+    return Number(n.toFixed(2));
+}
+
+// ---------- Exact formal & LiquidUI scenes ----------
+
+function FormalSampleAView({
+    scene,
+    viewport,
+    intensity,
+    layer,
+    motionDx,
+    dockExtraWidth,
+}: {
+    scene: SceneDescriptor;
+    viewport: ViewportDescriptor;
+    intensity: number;
+    layer: CompareLayer;
+    motionDx: number;
+    dockExtraWidth: number;
+}) {
+    const wrapRef = useRef<HTMLDivElement>(null);
+
+    // Synchronously set the wallpaper override BEFORE <Launchers /> renders so its initial
+    // wallpaperArtworkSrc() call and useLayoutEffect S1 attachment receive the exact stress chart.
+    window.__compareWallpaperOverride =
+        scene.kind === "stress" ? `./${scene.bgFile}` : null;
+
+    useLayoutEffect(() => {
+        document.documentElement.dataset.theme = scene.appearance;
+        document.documentElement.style.setProperty(
+            "--window-controls-end",
+            `${viewport.windowControlsEndPx + motionDx}px`,
+        );
+        applyDocumentGlassIntensity(intensity);
+    }, [scene, viewport, intensity, motionDx]);
+
+    useLayoutEffect(() => {
+        if (!wrapRef.current) return;
+        const dockEl = wrapRef.current.querySelector<HTMLElement>(
+            '[data-drop-area="dock"]',
+        );
+        if (dockEl) {
+            const baseW = dockShellWidth(3, viewport.layoutTier);
+            dockEl.style.width = `${baseW + dockExtraWidth}px`;
+        }
+    }, [dockExtraWidth, viewport.layoutTier]);
+
+    const snapshot = makeFictionalSnapshot(
+        scene.wallpaper,
+        scene.appearance,
+        intensity,
+    );
+
+    return (
+        <div
+            ref={wrapRef}
+            data-compare-stage-root="true"
+            data-compare-layer={layer}
+            style={{
+                width: viewport.width,
+                height: viewport.height,
+                overflow: "hidden",
+                position: "relative",
+            }}
+        >
+            <Theme theme={neutralTheme} mode={scene.appearance}>
+                <InternationalizationProvider
+                    locale="zh-CN"
+                    messages={{ "zh-CN": chinese }}
+                >
+                    <LayerProvider>
+                        <Launchers
+                            key={`${scene.id}-${viewport.id}`}
+                            snapshot={snapshot}
+                            execute={async () => true}
+                            compact={viewport.compact}
+                            layoutTier={viewport.layoutTier}
+                            onOpenPalette={() => {}}
+                            onRequestLogout={() => {}}
+                        />
+                    </LayerProvider>
+                </InternationalizationProvider>
+            </Theme>
+        </div>
+    );
+}
+
+function LiquidUISampleBView({
+    scene,
+    viewport,
+    material,
+    layer,
+    motionDx,
+    dockExtraWidth,
+    onMounted,
+}: {
+    scene: SceneDescriptor;
+    viewport: ViewportDescriptor;
+    material: LiquidUIMaterial;
+    layer: CompareLayer;
+    motionDx: number;
+    dockExtraWidth: number;
+    onMounted?: (
+        mounted: MountedLiquidUIScene | null,
+        err: string | null,
+    ) => void;
+}) {
+    const rootRef = useRef<HTMLDivElement>(null);
+    const leftPillRef = useRef<HTMLDivElement>(null);
+    const rightPillRef = useRef<HTMLDivElement>(null);
+    const dockRef = useRef<HTMLDivElement>(null);
+    const mountedRef = useRef<MountedLiquidUIScene | null>(null);
+    const onMountedRef = useRef(onMounted);
+    onMountedRef.current = onMounted;
+    const [fallback, setFallback] = useState(false);
+
+    const dockSlotHalfGap = TIER_DOCK_HALF_GAP[viewport.layoutTier];
+    const dockTargetWidth =
+        dockShellWidth(3, viewport.layoutTier) + dockExtraWidth;
+
+    useLayoutEffect(() => {
+        document.documentElement.dataset.theme = scene.appearance;
+        document.documentElement.style.setProperty(
+            "--window-controls-end",
+            `${viewport.windowControlsEndPx + motionDx}px`,
+        );
+    }, [scene.appearance, viewport.windowControlsEndPx, motionDx]);
+
+    useEffect(() => {
+        let cancelled = false;
+        const rootEl = rootRef.current;
+        const leftEl = leftPillRef.current;
+        const rightEl = rightPillRef.current;
+        const dockEl = dockRef.current;
+        if (!rootEl || !leftEl || !rightEl || !dockEl) return;
+
+        setFallback(false);
+        void mountLiquidUIScene({
+            moduleUrl: LIQUIDUI_MODULE_URL,
+            root: rootEl,
+            material,
+            appearance: scene.appearance,
+            telemetry: true,
+            targets: [
+                {
+                    id: "topbar-left",
+                    element: leftEl,
+                    radius: "capsule",
+                    roomy: true,
+                },
+                {
+                    id: "topbar-right",
+                    element: rightEl,
+                    radius: "capsule",
+                    roomy: true,
+                },
+                {
+                    id: "dock",
+                    element: dockEl,
+                    radius: 28,
+                    roomy: true,
+                },
+            ],
+        })
+            .then((mounted) => {
+                if (cancelled) {
+                    mounted.destroy();
+                    return;
+                }
+                mountedRef.current = mounted;
+                if (mounted.scene.error) {
+                    setFallback(true);
+                }
+                onMountedRef.current?.(mounted, mounted.scene.error);
+            })
+            .catch((err) => {
+                if (cancelled) return;
+                setFallback(true);
+                onMountedRef.current?.(null, String(err));
+            });
+
+        return () => {
+            cancelled = true;
+            if (mountedRef.current) {
+                mountedRef.current.destroy();
+                mountedRef.current = null;
+            }
+            onMountedRef.current?.(null, null);
+        };
+        // Mount once per (scene, viewport, material) combination
+    }, [scene.id, viewport.id, material]);
+
+    useEffect(() => {
+        if (mountedRef.current) {
+            mountedRef.current.scene.requestFrame();
+        }
+    }, [motionDx, dockExtraWidth]);
+
+    const bgUrl = `./${scene.bgFile}`;
+
+    return (
+        <div
+            ref={rootRef}
+            data-compare-stage-root="true"
+            data-compare-layer={layer}
+            style={{
+                width: viewport.width,
+                height: viewport.height,
+                overflow: "hidden",
+                position: "relative",
+                backgroundColor:
+                    scene.appearance === "dark" ? "#111317" : "#eef0f3",
+            }}
+        >
+            {/* Full-bleed cover image identical to CSS background-size: cover; background-position: center */}
+            {layer !== "mask" && (
+                <img
+                    src={bgUrl}
+                    alt=""
+                    aria-hidden="true"
+                    style={{
+                        position: "absolute",
+                        inset: 0,
+                        width: "100%",
+                        height: "100%",
+                        objectFit: "cover",
+                        objectPosition: "center",
+                        pointerEvents: "none",
+                        zIndex: 0,
+                        display: "block",
+                    }}
+                />
+            )}
+            <Theme theme={neutralTheme} mode={scene.appearance}>
+                <InternationalizationProvider
+                    locale="zh-CN"
+                    messages={{ "zh-CN": chinese }}
+                >
+                    <LayerProvider>
+                        <VStack
+                            data-layout-tier={viewport.layoutTier}
+                            height="100%"
+                            gap={0}
+                            padding={0}
+                            style={{
+                                position: "relative",
+                                zIndex: 1,
+                                minHeight: 0,
+                            }}
+                        >
+                            <Toolbar
+                                label="桌面"
+                                data-single-row-toolbar=""
+                                style={{
+                                    paddingBlockStart: "0px",
+                                    paddingInlineStart: "0px",
+                                    paddingInlineEnd: "0px",
+                                }}
+                                startContent={
+                                    <HStack
+                                        align="center"
+                                        gap={2}
+                                        style={{
+                                            paddingInlineStart:
+                                                "var(--window-controls-end, 0px)",
+                                        }}
+                                    >
+                                        <HStack
+                                            ref={leftPillRef}
+                                            align="center"
+                                            gap={0.5}
+                                            data-compare-b-pill="true"
+                                            data-compare-pill-id="topbar-left"
+                                            data-compare-fallback={
+                                                fallback ? "true" : undefined
+                                            }
+                                        >
+                                            {viewport.compact ? (
+                                                <IconButton
+                                                    icon={
+                                                        <Icon
+                                                            icon={
+                                                                MagnifyingGlassIcon
+                                                            }
+                                                        />
+                                                    }
+                                                    label="搜索"
+                                                    variant="ghost"
+                                                    onClick={() => {}}
+                                                />
+                                            ) : (
+                                                <Button
+                                                    label="搜索"
+                                                    variant="ghost"
+                                                    size="sm"
+                                                    icon={
+                                                        <Icon
+                                                            icon={
+                                                                MagnifyingGlassIcon
+                                                            }
+                                                        />
+                                                    }
+                                                    endContent={
+                                                        <Text
+                                                            type="supporting"
+                                                            color="secondary"
+                                                        >
+                                                            ⌘K
+                                                        </Text>
+                                                    }
+                                                    onClick={() => {}}
+                                                />
+                                            )}
+                                        </HStack>
+                                    </HStack>
+                                }
+                                endContent={
+                                    <HStack
+                                        ref={rightPillRef}
+                                        align="center"
+                                        gap={0.5}
+                                        data-compare-b-pill="true"
+                                        data-compare-pill-id="topbar-right"
+                                        data-compare-fallback={
+                                            fallback ? "true" : undefined
+                                        }
+                                        style={{
+                                            minWidth: 0,
+                                            maxWidth: "100%",
+                                        }}
+                                    >
+                                        <IconButton
+                                            icon={
+                                                <Icon
+                                                    icon={RectangleStackIcon}
+                                                />
+                                            }
+                                            label="后台应用"
+                                            variant="ghost"
+                                            onClick={() => {}}
+                                        />
+                                        <DropdownMenu
+                                            alignment="end"
+                                            hasChevron
+                                            button={{
+                                                label: "示例用户",
+                                                variant: "ghost",
+                                                size: "sm",
+                                                style: {
+                                                    maxWidth: viewport.compact
+                                                        ? "min(10rem, 46vw)"
+                                                        : "13.75rem",
+                                                    minWidth: 0,
+                                                },
+                                                icon: (
+                                                    <Avatar
+                                                        name="示例用户"
+                                                        size={20}
+                                                        tooltip={false}
+                                                    />
+                                                ),
+                                            }}
+                                            items={[
+                                                {
+                                                    id: "settings",
+                                                    label: "打开设置",
+                                                    icon: (
+                                                        <Icon
+                                                            icon={Cog6ToothIcon}
+                                                        />
+                                                    ),
+                                                    onClick: () => {},
+                                                },
+                                                {
+                                                    id: "logout",
+                                                    label: "退出登录",
+                                                    icon: (
+                                                        <Icon
+                                                            icon={
+                                                                ArrowRightStartOnRectangleIcon
+                                                            }
+                                                        />
+                                                    ),
+                                                    variant: "destructive",
+                                                    onClick: () => {},
+                                                },
+                                            ]}
+                                        />
+                                    </HStack>
+                                }
+                            />
+
+                            <VStack
+                                gap={3}
+                                style={{
+                                    flex: 1,
+                                    minHeight: 0,
+                                    paddingBlockStart: "var(--spacing-3)",
+                                    paddingBlockEnd: "var(--spacing-3)",
+                                    paddingInlineStart: "var(--spacing-3)",
+                                    paddingInlineEnd: "var(--spacing-3)",
+                                }}
+                            >
+                                <VStack style={{ flex: 1, minHeight: 0 }} />
+                                <HStack
+                                    justify="center"
+                                    paddingBlockEnd={2}
+                                    width="100%"
+                                    style={{ overflow: "visible" }}
+                                >
+                                    <Card
+                                        ref={dockRef}
+                                        role="group"
+                                        aria-label="Dock"
+                                        padding={2}
+                                        variant="transparent"
+                                        elevation="med"
+                                        maxWidth="100%"
+                                        data-compare-b-dock="true"
+                                        data-compare-fallback={
+                                            fallback ? "true" : undefined
+                                        }
+                                        style={
+                                            {
+                                                width: `${dockTargetWidth}px`,
+                                                overflow: "visible",
+                                                "--dock-slot-half-gap": `${dockSlotHalfGap}px`,
+                                            } as React.CSSProperties
+                                        }
+                                    >
+                                        <HStack
+                                            justify="center"
+                                            align="end"
+                                            gap={0}
+                                            wrap="nowrap"
+                                            width="100%"
+                                            paddingBlockStart={2}
+                                            style={{
+                                                minHeight:
+                                                    "calc(60px + var(--spacing-4))",
+                                                overflow: "visible",
+                                            }}
+                                        >
+                                            {FICTIONAL_APPS.map((app, idx) => (
+                                                <VStack
+                                                    key={app.id}
+                                                    align="center"
+                                                    width={DOCK_ICON_SIZE}
+                                                    style={{
+                                                        flex: `0 0 ${DOCK_ICON_SIZE}px`,
+                                                        minWidth: 0,
+                                                        marginInline: `${dockSlotHalfGap}px`,
+                                                    }}
+                                                >
+                                                    <VStack
+                                                        align="center"
+                                                        gap={1}
+                                                        style={{ minWidth: 0 }}
+                                                    >
+                                                        <Button
+                                                            data-launcher-button=""
+                                                            label={app.name}
+                                                            variant="ghost"
+                                                            elevation="low"
+                                                            width={
+                                                                DOCK_ICON_SIZE
+                                                            }
+                                                            style={{
+                                                                height: DOCK_ICON_SIZE,
+                                                                padding: 0,
+                                                            }}
+                                                            onClick={() => {}}
+                                                        >
+                                                            <AppArtwork
+                                                                app={app}
+                                                                size={
+                                                                    DOCK_ICON_SIZE
+                                                                }
+                                                            />
+                                                        </Button>
+                                                        <HStack
+                                                            aria-hidden="true"
+                                                            width={4}
+                                                            height={4}
+                                                            data-dock-indicator={
+                                                                idx === 0
+                                                                    ? "active"
+                                                                    : undefined
+                                                            }
+                                                            style={{
+                                                                opacity:
+                                                                    idx === 0
+                                                                        ? 1
+                                                                        : 0,
+                                                            }}
+                                                        />
+                                                    </VStack>
+                                                </VStack>
+                                            ))}
+                                        </HStack>
+                                    </Card>
+                                </HStack>
+                            </VStack>
+                        </VStack>
+                    </LayerProvider>
+                </InternationalizationProvider>
+            </Theme>
+        </div>
+    );
+}
+
+// ---------- DOM Geometry measurement ----------
+
+function findTextNodeRect(
+    root: Element,
+    needle: string,
+): { rect: MeasuredRect; color: string; fontSizePx: number | null } | null {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node: Node | null;
+    while ((node = walker.nextNode())) {
+        const text = node.textContent?.trim();
+        if (text === needle) {
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            const r = range.getBoundingClientRect();
+            const parentEl = node.parentElement;
+            const cs = parentEl ? getComputedStyle(parentEl) : null;
+            if (r.width > 0 && r.height > 0) {
+                return {
+                    rect: {
+                        x: round2(r.left),
+                        y: round2(r.top),
+                        w: round2(r.width),
+                        h: round2(r.height),
+                    },
+                    color: cs?.color ?? "",
+                    fontSizePx: cs
+                        ? round2(parseFloat(cs.fontSize) || 0)
+                        : null,
+                };
+            }
+        }
+    }
+    return null;
+}
+
+function measureStageGeometry(
+    stageEl: HTMLElement,
+    viewport: ViewportDescriptor,
+    family: "A" | "B",
+): ViewportGeometryReport {
+    const pillSelector =
+        family === "A"
+            ? '[data-liquid-glass="true"]'
+            : '[data-compare-b-pill="true"]';
+    const dockSelector =
+        family === "A"
+            ? '[data-drop-area="dock"]'
+            : '[data-compare-b-dock="true"]';
+
+    const pillEls = Array.from(
+        stageEl.querySelectorAll<HTMLElement>(pillSelector),
+    );
+    const dockEl = stageEl.querySelector<HTMLElement>(dockSelector);
+    if (pillEls.length < 2 || !dockEl) {
+        throw new Error(
+            `Expected >= 2 topbar pills and dock in family ${family}, got pills=${pillEls.length}, dock=${Boolean(dockEl)}`,
+        );
+    }
+
+    const leftPill = pillEls[0];
+    const rightPill = pillEls[1];
+
+    const toPill = (
+        id: string,
+        el: HTMLElement,
+        iconMode?: "none" | "wide3" | "narrow3",
+    ): MeasuredPillGeometry => {
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        const rawRadius = parseFloat(cs.borderTopLeftRadius) || r.height * 0.5;
+        return {
+            id,
+            x: round2(r.left),
+            y: round2(r.top),
+            w: round2(r.width),
+            h: round2(r.height),
+            radius: round2(
+                Math.min(rawRadius, Math.min(r.width, r.height) * 0.5),
+            ),
+            iconMode,
+        };
+    };
+
+    const pills: MeasuredPillGeometry[] = [
+        toPill("topbar-left", leftPill, "none"),
+        toPill("topbar-right", rightPill, "none"),
+        toPill("dock", dockEl, viewport.compact ? "narrow3" : "wide3"),
+    ];
+
+    const elements: MeasuredElementGeometry[] = [];
+
+    // Left pill elements
+    const leftSvg = leftPill.querySelector("svg");
+    if (leftSvg) {
+        const r = leftSvg.getBoundingClientRect();
+        const cs = getComputedStyle(leftSvg);
+        elements.push({
+            id: "search-icon",
+            pillId: "topbar-left",
+            role: "icon",
+            minContrast: 3.0,
+            label: "搜索图标",
+            x: round2(r.left),
+            y: round2(r.top),
+            w: round2(r.width),
+            h: round2(r.height),
+            fontSizePx: null,
+            computedColor: cs.color,
+        });
+    }
+    if (!viewport.compact) {
+        const searchText = findTextNodeRect(leftPill, "搜索");
+        if (searchText) {
+            elements.push({
+                id: "search-label",
+                pillId: "topbar-left",
+                role: "text",
+                minContrast: 4.5,
+                label: "搜索",
+                ...searchText.rect,
+                fontSizePx: searchText.fontSizePx,
+                computedColor: searchText.color,
+            });
+        }
+        const kbdText = findTextNodeRect(leftPill, "⌘K");
+        if (kbdText) {
+            elements.push({
+                id: "search-shortcut",
+                pillId: "topbar-left",
+                role: "secondary-text",
+                minContrast: 4.5,
+                label: "⌘K",
+                ...kbdText.rect,
+                fontSizePx: kbdText.fontSizePx,
+                computedColor: kbdText.color,
+            });
+        }
+    }
+
+    // Right pill elements (present on both wide and narrow!)
+    const rightSvgs = Array.from(rightPill.querySelectorAll("svg"));
+    if (rightSvgs[0]) {
+        const r = rightSvgs[0].getBoundingClientRect();
+        const cs = getComputedStyle(rightSvgs[0]);
+        elements.push({
+            id: "overview-icon",
+            pillId: "topbar-right",
+            role: "icon",
+            minContrast: 3.0,
+            label: "后台应用图标",
+            x: round2(r.left),
+            y: round2(r.top),
+            w: round2(r.width),
+            h: round2(r.height),
+            fontSizePx: null,
+            computedColor: cs.color,
+        });
+    }
+    const userText = findTextNodeRect(rightPill, "示例用户");
+    if (userText) {
+        elements.push({
+            id: "user-name",
+            pillId: "topbar-right",
+            role: "text",
+            minContrast: 4.5,
+            label: "示例用户",
+            ...userText.rect,
+            fontSizePx: userText.fontSizePx,
+            computedColor: userText.color,
+        });
+    }
+    if (rightSvgs.length >= 2) {
+        const chevron = rightSvgs[rightSvgs.length - 1];
+        const r = chevron.getBoundingClientRect();
+        const cs = getComputedStyle(chevron);
+        elements.push({
+            id: "user-chevron",
+            pillId: "topbar-right",
+            role: "icon",
+            minContrast: 3.0,
+            label: "用户下拉箭头",
+            x: round2(r.left),
+            y: round2(r.top),
+            w: round2(r.width),
+            h: round2(r.height),
+            fontSizePx: null,
+            computedColor: cs.color,
+        });
+    }
+
+    return {
+        viewportId: viewport.id,
+        width: viewport.width,
+        height: viewport.height,
+        pills,
+        elements,
+    };
+}
+
+function maxPillGeometryDelta(
+    ref: ViewportGeometryReport,
+    other: ViewportGeometryReport,
+): number {
+    let maxD = 0;
+    for (const rp of ref.pills) {
+        const op = other.pills.find((p) => p.id === rp.id);
+        if (!op) return 999;
+        maxD = Math.max(
+            maxD,
+            Math.abs(rp.x - op.x),
+            Math.abs(rp.y - op.y),
+            Math.abs(rp.w - op.w),
+            Math.abs(rp.h - op.h),
+        );
+    }
+    return round2(maxD);
+}
+
+// ---------- Automated Capture & Benchmark Runner ----------
+
+async function waitForFormalS1Ready(
+    container: HTMLElement,
+    timeoutMs = 5000,
+): Promise<{ webglActive: boolean; canvasCount: number }> {
+    const t0 = performance.now();
+    while (performance.now() - t0 < timeoutMs) {
+        const pills = Array.from(
+            container.querySelectorAll<HTMLElement>(
+                '[data-liquid-glass="true"]',
+            ),
+        );
+        const dock = container.querySelector<HTMLElement>(
+            '[data-drop-area="dock"]',
+        );
+        const topCanvas = container.querySelector<HTMLCanvasElement>(
+            "[data-liquid-glass-canvas]",
+        );
+        const dockCanvas = container.querySelector<HTMLCanvasElement>(
+            "[data-dock-liquid-glass]",
+        );
+        const allPillsActive =
+            pills.length >= 2 &&
+            pills.every((p) => p.dataset.glassSurface === "webgl");
+        const dockActive = dock?.dataset.dockGlass === "webgl";
+        if (
+            allPillsActive &&
+            dockActive &&
+            topCanvas &&
+            topCanvas.width > 0 &&
+            topCanvas.style.display !== "none" &&
+            dockCanvas &&
+            dockCanvas.width > 0 &&
+            dockCanvas.style.display !== "none"
+        ) {
+            await waitFrames(2);
+            return {
+                webglActive: true,
+                canvasCount: container.querySelectorAll("canvas").length,
+            };
+        }
+        await nextFrame();
+    }
+    return {
+        webglActive: false,
+        canvasCount: container.querySelectorAll("canvas").length,
+    };
+}
+
+async function runAutomatedSuite(
+    engine: "wkwebview" | "chromium",
+): Promise<void> {
+    const rootEl = document.getElementById("root")!;
+    const reactRoot = createRoot(rootEl);
+
+    try {
+        const env = probeEnvInfo(engine);
+        hostLog(
+            `[COMPARE] Starting ${engine} suite (dpr=${env.dpr}, renderer=${env.renderer}, software=${env.softwareRenderer})`,
+        );
+
+        // Preload all 9 unique background images upfront
+        const uniqueBgs = [...new Set(SCENES.map((s) => `./${s.bgFile}`))];
+        await Promise.all(uniqueBgs.map((src) => preloadImage(src)));
+
+        // Verify LiquidUI module availability
+        let liquidUiAvailable = true;
+        let liquidUiError: string | null = null;
+        try {
+            const resp = await fetch(LIQUIDUI_MODULE_URL);
+            if (!resp.ok) {
+                liquidUiAvailable = false;
+                liquidUiError = `HTTP ${resp.status} fetching ${LIQUIDUI_MODULE_URL}`;
+            }
+        } catch (err) {
+            liquidUiAvailable = false;
+            liquidUiError = String(err);
+        }
+
+        const geometry = {} as Record<
+            "wide" | "narrow",
+            ViewportGeometryReport
+        >;
+        const captures: CaptureRecord[] = [];
+        const initialColdBoot: Record<
+            "a-35" | "b-regular" | "b-clear",
+            {
+                totalMs: number;
+                firstPresentMs: number | null;
+                marks: Array<{ name: string; startTimeMs: number }>;
+            } | null
+        > = { "a-35": null, "b-regular": null, "b-clear": null };
+
+        const unmountAll = async () => {
+            flushSync(() => {
+                reactRoot.render(null);
+            });
+            await waitFrames(2);
+        };
+
+        // ---- Phase 1: Full-matrix captures for both viewports ----
+        for (const viewport of VIEWPORTS) {
+            await hostResize(viewport.width, viewport.height);
+
+            // 1A. Measure formal A geometry & capture fixed high-contrast mask for A (records true first cold boot of A)
+            const maskScene = SCENES[0];
+            const coldAStart = performance.now();
+            flushSync(() => {
+                reactRoot.render(
+                    <FormalSampleAView
+                        scene={maskScene}
+                        viewport={viewport}
+                        intensity={35}
+                        layer="full"
+                        motionDx={0}
+                        dockExtraWidth={0}
+                    />,
+                );
+            });
+            await waitForFormalS1Ready(rootEl);
+            if (!initialColdBoot["a-35"]) {
+                const ms = round2(performance.now() - coldAStart);
+                initialColdBoot["a-35"] = {
+                    totalMs: ms,
+                    firstPresentMs: ms,
+                    marks: [],
+                };
+            }
+            const formalGeom = measureStageGeometry(rootEl, viewport, "A");
+            geometry[viewport.id] = formalGeom;
+
+            // Capture fixed mask for A (white backdrop + pure black foreground glyphs)
+            flushSync(() => {
+                reactRoot.render(
+                    <FormalSampleAView
+                        scene={maskScene}
+                        viewport={viewport}
+                        intensity={35}
+                        layer="mask"
+                        motionDx={0}
+                        dockExtraWidth={0}
+                    />,
+                );
+            });
+            await waitFrames(3);
+            const maskRelA = `${engine}/mask-${viewport.id}-A.png`;
+            await hostSnapshot(maskRelA, viewport.width, viewport.height);
+            await unmountAll();
+
+            // 1B. Capture Sample A (intensities 35, 0, 100) across ALL 12 scenes
+            const aVariants: Array<{
+                id: "a-35" | "a-0" | "a-100";
+                intensity: number;
+                variant: string;
+            }> = [
+                { id: "a-35", intensity: 35, variant: "S1 default (35)" },
+                { id: "a-0", intensity: 0, variant: "S1 translucent (0)" },
+                { id: "a-100", intensity: 100, variant: "S1 dense (100)" },
+            ];
+
+            for (const scene of SCENES) {
+                for (const av of aVariants) {
+                    flushSync(() => {
+                        reactRoot.render(
+                            <FormalSampleAView
+                                scene={scene}
+                                viewport={viewport}
+                                intensity={av.intensity}
+                                layer="full"
+                                motionDx={0}
+                                dockExtraWidth={0}
+                            />,
+                        );
+                    });
+                    const ready = await waitForFormalS1Ready(rootEl);
+                    const curGeom = measureStageGeometry(rootEl, viewport, "A");
+                    const deltaPx = maxPillGeometryDelta(formalGeom, curGeom);
+
+                    const fullRel = `${engine}/${viewport.id}/${scene.id}/${av.id}-full.png`;
+                    await hostSnapshot(
+                        fullRel,
+                        viewport.width,
+                        viewport.height,
+                    );
+
+                    // Backdrop-only layer (same live WebGL surface, visibility:hidden on foreground)
+                    flushSync(() => {
+                        reactRoot.render(
+                            <FormalSampleAView
+                                scene={scene}
+                                viewport={viewport}
+                                intensity={av.intensity}
+                                layer="backdrop"
+                                motionDx={0}
+                                dockExtraWidth={0}
+                            />,
+                        );
+                    });
+                    await waitFrames(3);
+                    const backdropRel = `${engine}/${viewport.id}/${scene.id}/${av.id}-backdrop.png`;
+                    await hostSnapshot(
+                        backdropRel,
+                        viewport.width,
+                        viewport.height,
+                    );
+
+                    captures.push({
+                        sceneId: scene.id,
+                        sceneKind: scene.kind,
+                        appearance: scene.appearance,
+                        viewportId: viewport.id,
+                        width: viewport.width,
+                        height: viewport.height,
+                        sampleId: av.id,
+                        family: "A",
+                        variant: av.variant,
+                        fullImage: fullRel,
+                        backdropImage: backdropRel,
+                        maskImage: maskRelA,
+                        webglActive: ready.webglActive,
+                        fallbackReason: ready.webglActive
+                            ? null
+                            : "S1 WebGL inactive",
+                        canvasCount: ready.canvasCount,
+                        geometryDeltaMaxPx: deltaPx,
+                    });
+                    await unmountAll();
+                }
+            }
+
+            // 1C. Capture Sample B (LiquidUI Mac Regular & Clear) across ALL 12 scenes
+            if (liquidUiAvailable) {
+                let bMaskCaptured = false;
+                const maskRelB = `${engine}/mask-${viewport.id}-B.png`;
+
+                const bVariants: Array<{
+                    id: "b-regular" | "b-clear";
+                    material: LiquidUIMaterial;
+                    variant: string;
+                }> = [
+                    {
+                        id: "b-regular",
+                        material: "regular",
+                        variant: "LiquidUI Mac Regular",
+                    },
+                    {
+                        id: "b-clear",
+                        material: "clear",
+                        variant: "LiquidUI Mac Clear",
+                    },
+                ];
+
+                for (const scene of SCENES) {
+                    for (const bv of bVariants) {
+                        let mountedHandle: MountedLiquidUIScene | null = null;
+                        let mountErr: string | null = null;
+                        const onMounted = (
+                            m: MountedLiquidUIScene | null,
+                            err: string | null,
+                        ) => {
+                            mountedHandle = m;
+                            mountErr = err;
+                        };
+
+                        const coldBStart = performance.now();
+                        flushSync(() => {
+                            reactRoot.render(
+                                <LiquidUISampleBView
+                                    scene={scene}
+                                    viewport={viewport}
+                                    material={bv.material}
+                                    layer="full"
+                                    motionDx={0}
+                                    dockExtraWidth={0}
+                                    onMounted={onMounted}
+                                />,
+                            );
+                        });
+
+                        // Wait for mount callback
+                        const waitStart = performance.now();
+                        while (
+                            !mountedHandle &&
+                            !mountErr &&
+                            performance.now() - waitStart < 5000
+                        ) {
+                            await waitMs(20);
+                        }
+                        if (mountedHandle) {
+                            await (
+                                mountedHandle as MountedLiquidUIScene
+                            ).waitDrawn(8000);
+                            if (!initialColdBoot[bv.id]) {
+                                const totalMs = round2(
+                                    performance.now() - coldBStart,
+                                );
+                                const d0 = (
+                                    mountedHandle as MountedLiquidUIScene
+                                ).getDiagnostics();
+                                const sMark = d0.marks.find(
+                                    (m) => m.name === "liquid-glass:scene",
+                                );
+                                const pMark = d0.marks.find(
+                                    (m) =>
+                                        m.name === "liquid-glass:first-present",
+                                );
+                                initialColdBoot[bv.id] = {
+                                    totalMs,
+                                    firstPresentMs:
+                                        sMark && pMark
+                                            ? round2(
+                                                  pMark.startTimeMs -
+                                                      sMark.startTimeMs,
+                                              )
+                                            : null,
+                                    marks: d0.marks,
+                                };
+                            }
+                            await waitFrames(3);
+                        }
+                        const diag = mountedHandle
+                            ? (
+                                  mountedHandle as MountedLiquidUIScene
+                              ).getDiagnostics()
+                            : undefined;
+                        const bGeom = measureStageGeometry(
+                            rootEl,
+                            viewport,
+                            "B",
+                        );
+                        const deltaPx = maxPillGeometryDelta(formalGeom, bGeom);
+
+                        const fullRel = `${engine}/${viewport.id}/${scene.id}/${bv.id}-full.png`;
+                        await hostSnapshot(
+                            fullRel,
+                            viewport.width,
+                            viewport.height,
+                        );
+
+                        // Backdrop-only layer (foreground hidden without altering glass)
+                        flushSync(() => {
+                            reactRoot.render(
+                                <LiquidUISampleBView
+                                    scene={scene}
+                                    viewport={viewport}
+                                    material={bv.material}
+                                    layer="backdrop"
+                                    motionDx={0}
+                                    dockExtraWidth={0}
+                                    onMounted={onMounted}
+                                />,
+                            );
+                        });
+                        await waitFrames(4);
+                        const backdropRel = `${engine}/${viewport.id}/${scene.id}/${bv.id}-backdrop.png`;
+                        await hostSnapshot(
+                            backdropRel,
+                            viewport.width,
+                            viewport.height,
+                        );
+
+                        if (!bMaskCaptured) {
+                            flushSync(() => {
+                                reactRoot.render(
+                                    <LiquidUISampleBView
+                                        scene={scene}
+                                        viewport={viewport}
+                                        material={bv.material}
+                                        layer="mask"
+                                        motionDx={0}
+                                        dockExtraWidth={0}
+                                        onMounted={onMounted}
+                                    />,
+                                );
+                            });
+                            await waitFrames(3);
+                            await hostSnapshot(
+                                maskRelB,
+                                viewport.width,
+                                viewport.height,
+                            );
+                            bMaskCaptured = true;
+                        }
+
+                        const webglActive = Boolean(
+                            diag &&
+                            !diag.error &&
+                            diag.enteredCount >= 3 &&
+                            diag.canvasCount >= 3,
+                        );
+                        captures.push({
+                            sceneId: scene.id,
+                            sceneKind: scene.kind,
+                            appearance: scene.appearance,
+                            viewportId: viewport.id,
+                            width: viewport.width,
+                            height: viewport.height,
+                            sampleId: bv.id,
+                            family: "B",
+                            variant: bv.variant,
+                            fullImage: fullRel,
+                            backdropImage: backdropRel,
+                            maskImage: maskRelB,
+                            webglActive,
+                            fallbackReason:
+                                mountErr ??
+                                diag?.error ??
+                                (webglActive
+                                    ? null
+                                    : "LiquidUI surfaces not entered"),
+                            canvasCount: diag?.canvasCount ?? 0,
+                            geometryDeltaMaxPx: deltaPx,
+                            liquidUiDiagnostics: diag,
+                        });
+
+                        await unmountAll();
+                        const leftover = document.querySelectorAll(
+                            "canvas[data-lg-canvas]",
+                        ).length;
+                        if (leftover > 0) {
+                            hostLog(
+                                `[COMPARE] WARN: ${leftover} leftover LiquidUI canvases after unmount`,
+                            );
+                        }
+                    }
+                }
+            }
+            hostLog(
+                `[COMPARE] Completed captures for viewport=${viewport.id} (${captures.length} records so far)`,
+            );
+        }
+
+        // ---- Phase 2: Simulated WebGL-disabled fallback checks ----
+        const wideVp = VIEWPORTS[0];
+        const fallbackScene = SCENES[0];
+        await hostResize(wideVp.width, wideVp.height);
+        const fallbackChecks: WebglFallbackCheckRecord[] = [];
+
+        blockAllWebGL = true;
+        try {
+            // A fallback
+            flushSync(() => {
+                reactRoot.render(
+                    <FormalSampleAView
+                        scene={fallbackScene}
+                        viewport={wideVp}
+                        intensity={35}
+                        layer="full"
+                        motionDx={0}
+                        dockExtraWidth={0}
+                    />,
+                );
+            });
+            await waitFrames(6);
+            const aSnap = `${engine}/fallback-a-35.png`;
+            await hostSnapshot(aSnap, wideVp.width, wideVp.height);
+            const aActivePills = rootEl.querySelectorAll(
+                '[data-glass-surface="webgl"]',
+            ).length;
+            const aVisibleCanvas = Array.from(
+                rootEl.querySelectorAll<HTMLCanvasElement>("canvas"),
+            ).filter((c) => c.style.display !== "none").length;
+            await unmountAll();
+            fallbackChecks.push({
+                sampleId: "a-35",
+                webglActive: aActivePills > 0,
+                fallbackDetected: aActivePills === 0 && aVisibleCanvas === 0,
+                canvasCount: aVisibleCanvas,
+                error: null,
+                snapshotImage: aSnap,
+                remainingCanvasesAfterTeardown:
+                    document.querySelectorAll("canvas").length,
+            });
+
+            // B fallback: evict any idle pooled LiquidUI worker via pagehide first so a fresh worker
+            // boots under simulated WebGL-disabled conditions.
+            if (liquidUiAvailable) {
+                window.dispatchEvent(new Event("pagehide"));
+                await waitMs(120);
+                let bMounted: MountedLiquidUIScene | null = null;
+                let bErr: string | null = null;
+                flushSync(() => {
+                    reactRoot.render(
+                        <LiquidUISampleBView
+                            scene={fallbackScene}
+                            viewport={wideVp}
+                            material="regular"
+                            layer="full"
+                            motionDx={0}
+                            dockExtraWidth={0}
+                            onMounted={(m, e) => {
+                                bMounted = m;
+                                bErr = e;
+                            }}
+                        />,
+                    );
+                });
+                await waitMs(1500);
+                if (bMounted) {
+                    await (bMounted as MountedLiquidUIScene).waitDrawn(2000);
+                }
+                await waitFrames(3);
+                const diag = bMounted
+                    ? (bMounted as MountedLiquidUIScene).getDiagnostics()
+                    : null;
+                const bSnap = `${engine}/fallback-b-regular.png`;
+                await hostSnapshot(bSnap, wideVp.width, wideVp.height);
+                const activeCount = diag?.enteredCount ?? 0;
+                const errText = bErr ?? diag?.error ?? null;
+                await unmountAll();
+                window.dispatchEvent(new Event("pagehide"));
+                await waitMs(80);
+                fallbackChecks.push({
+                    sampleId: "b-regular",
+                    webglActive: activeCount > 0 && !errText,
+                    fallbackDetected: activeCount === 0 || Boolean(errText),
+                    canvasCount: diag?.canvasCount ?? 0,
+                    error: errText,
+                    snapshotImage: bSnap,
+                    remainingCanvasesAfterTeardown:
+                        document.querySelectorAll("canvas").length,
+                });
+            }
+        } finally {
+            blockAllWebGL = false;
+        }
+
+        // ---- Phase 3: Dual-engine cold-start, hot motion trajectories & 2s idle benchmarks ----
+        const benchmarks: SamplePerfBenchmark[] = [];
+        const benchScene = SCENES[0]; // forest-light 1280x800
+        const ROUNDS = 3;
+        const FRAMES_PER_ROUND = 45;
+
+        // 3A. Formal S1 (A default 35)
+        {
+            hostLog(`[PERF] Benchmarking A (S1 default 35) on ${engine}...`);
+            const coldTrials: ColdStartTrial[] = [];
+            for (let t = 0; t < 3; t++) {
+                await unmountAll();
+                resetWebglStats();
+                const t0 = performance.now();
+                flushSync(() => {
+                    reactRoot.render(
+                        <FormalSampleAView
+                            scene={benchScene}
+                            viewport={wideVp}
+                            intensity={35}
+                            layer="full"
+                            motionDx={0}
+                            dockExtraWidth={0}
+                        />,
+                    );
+                });
+                const ready = await waitForFormalS1Ready(rootEl, 5000);
+                const totalMs = round2(performance.now() - t0);
+                coldTrials.push({
+                    trial: t + 1,
+                    totalMs,
+                    firstPresentMs: totalMs,
+                    firstDrawCpuMs:
+                        webglStats.drawCpuMs.length > 0
+                            ? Number(
+                                  webglStats.drawCpuMs
+                                      .reduce((a, b) => a + b, 0)
+                                      .toFixed(3),
+                              )
+                            : null,
+                    settled: ready.webglActive,
+                    marks: [],
+                });
+            }
+
+            // Keep mounted for hot motion tracks
+            const tracks: MotionTrackStats[] = [];
+            for (const track of ["topbar-motion", "dock-motion"] as const) {
+                const rafIntervals: number[] = [];
+                const scriptTimes: number[] = [];
+                let totalDraws = 0;
+                const allDrawCpu: number[] = [];
+                let totalReallocs = 0;
+                let totalTexUploads = 0;
+
+                for (let r = 0; r < ROUNDS; r++) {
+                    resetWebglStats();
+                    let prevTs = await nextFrame();
+                    for (let f = 0; f < FRAMES_PER_ROUND; f++) {
+                        const phase =
+                            (f / (FRAMES_PER_ROUND - 1)) * Math.PI * 2;
+                        const dx =
+                            track === "topbar-motion"
+                                ? Math.round(Math.sin(phase) * 18)
+                                : 0;
+                        const dw =
+                            track === "dock-motion"
+                                ? Math.round((1 - Math.cos(phase)) * 0.5 * 72)
+                                : 0;
+                        const s0 = performance.now();
+                        flushSync(() => {
+                            reactRoot.render(
+                                <FormalSampleAView
+                                    scene={benchScene}
+                                    viewport={wideVp}
+                                    intensity={35}
+                                    layer="full"
+                                    motionDx={dx}
+                                    dockExtraWidth={dw}
+                                />,
+                            );
+                        });
+                        scriptTimes.push(performance.now() - s0);
+                        const nowTs = await nextFrame();
+                        rafIntervals.push(nowTs - prevTs);
+                        prevTs = nowTs;
+                    }
+                    totalDraws += webglStats.drawCalls;
+                    allDrawCpu.push(...webglStats.drawCpuMs);
+                    totalReallocs += webglStats.canvasReallocs;
+                    totalTexUploads += webglStats.texUploads;
+                }
+
+                // Reset to resting geometry
+                flushSync(() => {
+                    reactRoot.render(
+                        <FormalSampleAView
+                            scene={benchScene}
+                            viewport={wideVp}
+                            intensity={35}
+                            layer="full"
+                            motionDx={0}
+                            dockExtraWidth={0}
+                        />,
+                    );
+                });
+                await waitFrames(4);
+
+                tracks.push({
+                    track,
+                    rounds: ROUNDS,
+                    framesPerRound: FRAMES_PER_ROUND,
+                    rafMedianMs: percentile(rafIntervals, 50),
+                    rafP95Ms: percentile(rafIntervals, 95),
+                    rafMaxMs: percentile(rafIntervals, 100),
+                    jankOver20ms: rafIntervals.filter((x) => x > 20).length,
+                    mainScriptMedianMs: percentile(scriptTimes, 50),
+                    mainScriptP95Ms: percentile(scriptTimes, 95),
+                    drawCallsTotal: totalDraws,
+                    drawCpuMedianMs:
+                        allDrawCpu.length > 0
+                            ? percentile(allDrawCpu, 50)
+                            : null,
+                    drawCpuP95Ms:
+                        allDrawCpu.length > 0
+                            ? percentile(allDrawCpu, 95)
+                            : null,
+                    canvasReallocs: totalReallocs,
+                    texUploads: totalTexUploads,
+                    workerPresentCount: null,
+                    workerPresentIntervalMedianMs: null,
+                    workerPresentIntervalP95Ms: null,
+                    telemetryTotals: null,
+                    workerTotals: null,
+                });
+            }
+
+            // 2s idle check
+            await waitMs(250);
+            resetWebglStats();
+            await waitMs(2000);
+            const idle2sDraws = webglStats.drawCalls;
+
+            await unmountAll();
+            benchmarks.push({
+                sampleId: "a-35",
+                family: "A",
+                variant: "S1 default (35)",
+                initialColdBootMs: initialColdBoot["a-35"]?.totalMs ?? null,
+                initialColdFirstPresentMs:
+                    initialColdBoot["a-35"]?.firstPresentMs ?? null,
+                initialColdMarks: initialColdBoot["a-35"]?.marks ?? [],
+                coldStartTrials: coldTrials,
+                coldStartMedianMs: percentile(
+                    coldTrials.map((c) => c.totalMs),
+                    50,
+                ),
+                coldStartFirstPresentMedianMs: percentile(
+                    coldTrials.map((c) => c.firstPresentMs ?? c.totalMs),
+                    50,
+                ),
+                tracks,
+                idle2sDraws,
+                idle2sWorkerPresents: null,
+                idle2sFrameCallbacks: null,
+                teardownRemainingCanvases:
+                    document.querySelectorAll("canvas").length,
+                teardownRetainedImages: getRetainedGlassImageCount(),
+            });
+        }
+
+        // 3B. LiquidUI (Mac Regular & Clear)
+        if (liquidUiAvailable) {
+            for (const bv of [
+                {
+                    id: "b-regular" as const,
+                    material: "regular" as LiquidUIMaterial,
+                    variant: "LiquidUI Mac Regular",
+                },
+                {
+                    id: "b-clear" as const,
+                    material: "clear" as LiquidUIMaterial,
+                    variant: "LiquidUI Mac Clear",
+                },
+            ]) {
+                hostLog(`[PERF] Benchmarking ${bv.variant} on ${engine}...`);
+                const coldTrials: ColdStartTrial[] = [];
+                const activeBox: { current: MountedLiquidUIScene | null } = {
+                    current: null,
+                };
+
+                for (let t = 0; t < 3; t++) {
+                    await unmountAll();
+                    activeBox.current = null;
+                    let errMsg: string | null = null;
+                    const t0 = performance.now();
+                    flushSync(() => {
+                        reactRoot.render(
+                            <LiquidUISampleBView
+                                scene={benchScene}
+                                viewport={wideVp}
+                                material={bv.material}
+                                layer="full"
+                                motionDx={0}
+                                dockExtraWidth={0}
+                                onMounted={(m, e) => {
+                                    activeBox.current = m;
+                                    errMsg = e;
+                                }}
+                            />,
+                        );
+                    });
+                    const w0 = performance.now();
+                    while (
+                        !activeBox.current &&
+                        !errMsg &&
+                        performance.now() - w0 < 5000
+                    ) {
+                        await waitMs(10);
+                    }
+                    let settled = false;
+                    const mountedNow =
+                        activeBox.current as MountedLiquidUIScene | null;
+                    if (mountedNow) {
+                        const res = await mountedNow.waitDrawn(8000);
+                        settled = res.settled;
+                    }
+                    const totalMs = round2(performance.now() - t0);
+                    const diag = mountedNow
+                        ? mountedNow.getDiagnostics()
+                        : null;
+                    const sceneMark = diag?.marks.find(
+                        (m) => m.name === "liquid-glass:scene",
+                    );
+                    const firstPresentMark = diag?.marks.find(
+                        (m) => m.name === "liquid-glass:first-present",
+                    );
+                    const firstPresentMs =
+                        sceneMark && firstPresentMark
+                            ? round2(
+                                  firstPresentMark.startTimeMs -
+                                      sceneMark.startTimeMs,
+                              )
+                            : null;
+                    coldTrials.push({
+                        trial: t + 1,
+                        totalMs,
+                        firstPresentMs,
+                        firstDrawCpuMs: null,
+                        settled,
+                        marks: diag?.marks ?? [],
+                    });
+                }
+
+                // Hot motion tracks using the mounted LiquidUI scene
+                const tracks: MotionTrackStats[] = [];
+                for (const track of ["topbar-motion", "dock-motion"] as const) {
+                    const rafIntervals: number[] = [];
+                    const scriptTimes: number[] = [];
+                    const workerIntervals: number[] = [];
+                    let totalWorkerPresents = 0;
+                    const mergedTelemetry: Record<
+                        string,
+                        { count: number; ms: number }
+                    > = {};
+                    const mergedWorker: Record<
+                        string,
+                        { count: number; ms: number }
+                    > = {};
+
+                    const addMap = (
+                        dst: Record<string, { count: number; ms: number }>,
+                        src: Record<string, { count: number; ms: number }>,
+                    ) => {
+                        for (const [k, v] of Object.entries(src)) {
+                            if (dst[k]) {
+                                dst[k].count += v.count;
+                                dst[k].ms = Number(
+                                    (dst[k].ms + v.ms).toFixed(3),
+                                );
+                            } else {
+                                dst[k] = {
+                                    count: v.count,
+                                    ms: Number(v.ms.toFixed(3)),
+                                };
+                            }
+                        }
+                    };
+
+                    for (let r = 0; r < ROUNDS; r++) {
+                        activeBox.current?.resetCounters();
+                        let prevTs = await nextFrame();
+                        for (let f = 0; f < FRAMES_PER_ROUND; f++) {
+                            const phase =
+                                (f / (FRAMES_PER_ROUND - 1)) * Math.PI * 2;
+                            const dx =
+                                track === "topbar-motion"
+                                    ? Math.round(Math.sin(phase) * 18)
+                                    : 0;
+                            const dw =
+                                track === "dock-motion"
+                                    ? Math.round(
+                                          (1 - Math.cos(phase)) * 0.5 * 72,
+                                      )
+                                    : 0;
+                            const s0 = performance.now();
+                            flushSync(() => {
+                                reactRoot.render(
+                                    <LiquidUISampleBView
+                                        scene={benchScene}
+                                        viewport={wideVp}
+                                        material={bv.material}
+                                        layer="full"
+                                        motionDx={dx}
+                                        dockExtraWidth={dw}
+                                    />,
+                                );
+                            });
+                            scriptTimes.push(performance.now() - s0);
+                            const nowTs = await nextFrame();
+                            rafIntervals.push(nowTs - prevTs);
+                            prevTs = nowTs;
+                        }
+                        await waitMs(120);
+                        const stamps =
+                            activeBox.current?.getFrameTimestamps() ?? [];
+                        for (let i = 1; i < stamps.length; i++) {
+                            workerIntervals.push(stamps[i] - stamps[i - 1]);
+                        }
+                        totalWorkerPresents += stamps.length;
+                        const diag = activeBox.current?.getDiagnostics();
+                        if (diag) {
+                            addMap(mergedTelemetry, diag.telemetryTotals);
+                            addMap(mergedWorker, diag.workerTotals);
+                        }
+                    }
+
+                    flushSync(() => {
+                        reactRoot.render(
+                            <LiquidUISampleBView
+                                scene={benchScene}
+                                viewport={wideVp}
+                                material={bv.material}
+                                layer="full"
+                                motionDx={0}
+                                dockExtraWidth={0}
+                            />,
+                        );
+                    });
+                    await waitFrames(4);
+
+                    tracks.push({
+                        track,
+                        rounds: ROUNDS,
+                        framesPerRound: FRAMES_PER_ROUND,
+                        rafMedianMs: percentile(rafIntervals, 50),
+                        rafP95Ms: percentile(rafIntervals, 95),
+                        rafMaxMs: percentile(rafIntervals, 100),
+                        jankOver20ms: rafIntervals.filter((x) => x > 20).length,
+                        mainScriptMedianMs: percentile(scriptTimes, 50),
+                        mainScriptP95Ms: percentile(scriptTimes, 95),
+                        drawCallsTotal: totalWorkerPresents,
+                        drawCpuMedianMs: null,
+                        drawCpuP95Ms: null,
+                        canvasReallocs: 0,
+                        texUploads: 0,
+                        workerPresentCount: totalWorkerPresents,
+                        workerPresentIntervalMedianMs:
+                            workerIntervals.length > 0
+                                ? percentile(workerIntervals, 50)
+                                : null,
+                        workerPresentIntervalP95Ms:
+                            workerIntervals.length > 0
+                                ? percentile(workerIntervals, 95)
+                                : null,
+                        telemetryTotals: mergedTelemetry,
+                        workerTotals: mergedWorker,
+                    });
+                }
+
+                // 2s idle check: let trailing telemetry reports flush before resetting counters
+                await waitMs(1200);
+                activeBox.current?.resetCounters();
+                await waitMs(2000);
+                const idleDiag = activeBox.current?.getDiagnostics();
+                const idleCallbacks =
+                    activeBox.current?.getFrameTimestamps().length ?? 0;
+                const idleWorkerPresents =
+                    idleDiag?.workerTotals["worker.present"]?.count ??
+                    idleDiag?.telemetryTotals["worker.present"]?.count ??
+                    0;
+
+                await unmountAll();
+                benchmarks.push({
+                    sampleId: bv.id,
+                    family: "B",
+                    variant: bv.variant,
+                    initialColdBootMs: initialColdBoot[bv.id]?.totalMs ?? null,
+                    initialColdFirstPresentMs:
+                        initialColdBoot[bv.id]?.firstPresentMs ?? null,
+                    initialColdMarks: initialColdBoot[bv.id]?.marks ?? [],
+                    coldStartTrials: coldTrials,
+                    coldStartMedianMs: percentile(
+                        coldTrials.map((c) => c.totalMs),
+                        50,
+                    ),
+                    coldStartFirstPresentMedianMs: coldTrials.some(
+                        (c) => c.firstPresentMs !== null,
+                    )
+                        ? percentile(
+                              coldTrials
+                                  .map((c) => c.firstPresentMs)
+                                  .filter((x): x is number => x !== null),
+                              50,
+                          )
+                        : null,
+                    tracks,
+                    idle2sDraws: idleCallbacks,
+                    idle2sWorkerPresents: idleWorkerPresents,
+                    idle2sFrameCallbacks: idleCallbacks,
+                    teardownRemainingCanvases:
+                        document.querySelectorAll("canvas").length,
+                    teardownRetainedImages: getRetainedGlassImageCount(),
+                });
+            }
+        }
+
+        const finalCanvases = document.querySelectorAll("canvas").length;
+        const finalRetained = getRetainedGlassImageCount();
+        const activeAfterTeardown = workerTracker.active;
+        window.dispatchEvent(new Event("pagehide"));
+        await waitMs(80);
+        const activeAfterPagehide = workerTracker.active;
+        const result: EngineSuiteResult = {
+            engine,
+            timestamp: new Date().toISOString(),
+            env,
+            liquidUiAvailable,
+            liquidUiError,
+            geometry,
+            captures,
+            fallbackChecks,
+            benchmarks,
+            workerLifecycle: {
+                created: workerTracker.created,
+                terminated: workerTracker.terminated,
+                activeAfterTeardown,
+                activeAfterPagehide,
+            },
+            teardownZeroLeakVerified:
+                finalCanvases === 0 &&
+                finalRetained === 0 &&
+                activeAfterPagehide === 0,
+        };
+
+        window.__compareSuiteResult = result;
+        getWkCompareHandler()?.postMessage({
+            type: "result",
+            json: JSON.stringify(result, null, 2),
+        });
+        hostLog(
+            `[COMPARE] Finished ${engine} suite: ${captures.length} captures, ${benchmarks.length} benchmarks, zeroLeak=${result.teardownZeroLeakVerified}`,
+        );
+    } catch (err) {
+        const msg =
+            err instanceof Error ? (err.stack ?? err.message) : String(err);
+        window.__compareSuiteError = msg;
+        getWkCompareHandler()?.postMessage({
+            type: "fatal",
+            text: msg,
+        });
+        console.error("[COMPARE] FATAL:", msg);
+    }
+}
+
+// ---------- Interactive Local Preview Workbench (?mode=preview) ----------
+
+function PreviewWorkbench() {
+    const [sceneId, setSceneId] = useState(SCENES[0].id);
+    const [viewportId, setViewportId] = useState<"wide" | "narrow">("wide");
+    const [sampleId, setSampleId] = useState<SampleId>("a-35");
+    const [layer, setLayer] = useState<CompareLayer>("full");
+    const [showNames, setShowNames] = useState(true);
+    const [focusArea, setFocusArea] = useState<"all" | "topbar" | "dock">(
+        "all",
+    );
+    const [nativeAvailable, setNativeAvailable] = useState(true);
+    const [env] = useState(() => probeEnvInfo("preview"));
+
+    const scene = SCENES.find((s) => s.id === sceneId) ?? SCENES[0];
+    const viewport = VIEWPORTS.find((v) => v.id === viewportId) ?? VIEWPORTS[0];
+
+    const nativeImgUrl = `./native/srgb-native-${viewport.id}-${scene.id}-${sampleId === "c-regular" ? "regular" : "clear"}.png`;
+
+    useEffect(() => {
+        document.body.dataset.compareMode = "preview";
+        setNativeAvailable(true);
+    }, [nativeImgUrl]);
+
+    const stageStyle: React.CSSProperties =
+        focusArea === "topbar"
+            ? { width: viewport.width, height: 110, overflow: "hidden" }
+            : focusArea === "dock"
+              ? { width: viewport.width, height: 150, overflow: "hidden" }
+              : { width: viewport.width, height: viewport.height };
+
+    const innerOffsetStyle: React.CSSProperties =
+        focusArea === "dock"
+            ? { transform: `translateY(-${viewport.height - 150}px)` }
+            : {};
+
+    return (
+        <div className="cmp-shell">
+            <div className="cmp-bar">
+                <span className="cmp-group">
+                    <label>壁纸 / 压力图</label>
+                    <select
+                        value={sceneId}
+                        onChange={(e) => setSceneId(e.target.value)}
+                    >
+                        {SCENES.map((s) => (
+                            <option key={s.id} value={s.id}>
+                                {s.label}
+                            </option>
+                        ))}
+                    </select>
+                </span>
+                <span className="cmp-group">
+                    <label>宽窄</label>
+                    {(["wide", "narrow"] as const).map((id) => (
+                        <button
+                            key={id}
+                            type="button"
+                            className={viewportId === id ? "active" : ""}
+                            onClick={() => setViewportId(id)}
+                        >
+                            {id === "wide" ? "宽屏 1280×800" : "窄屏 430×800"}
+                        </button>
+                    ))}
+                </span>
+                <span className="cmp-group">
+                    <label>聚焦</label>
+                    {(
+                        [
+                            ["all", "整页"],
+                            ["topbar", "顶栏"],
+                            ["dock", "Dock"],
+                        ] as const
+                    ).map(([k, text]) => (
+                        <button
+                            key={k}
+                            type="button"
+                            className={focusArea === k ? "active" : ""}
+                            onClick={() => setFocusArea(k)}
+                        >
+                            {text}
+                        </button>
+                    ))}
+                </span>
+                <span className="cmp-group">
+                    <label>图层</label>
+                    {(
+                        [
+                            ["full", "有前景"],
+                            ["backdrop", "无前景底板"],
+                        ] as const
+                    ).map(([k, text]) => (
+                        <button
+                            key={k}
+                            type="button"
+                            className={layer === k ? "active" : ""}
+                            onClick={() => setLayer(k)}
+                        >
+                            {text}
+                        </button>
+                    ))}
+                </span>
+                <span className="cmp-group">
+                    <label>样本</label>
+                    {(
+                        [
+                            ["a-35", "A 正式 S1 (35)"],
+                            ["a-0", "A S1 (0)"],
+                            ["a-100", "A S1 (100)"],
+                            ["b-regular", "B LiquidUI Regular"],
+                            ["b-clear", "B LiquidUI Clear"],
+                            ["c-regular", "C 原生 Regular"],
+                            ["c-clear", "C 原生 Clear"],
+                        ] as const
+                    ).map(([id, text]) => (
+                        <button
+                            key={id}
+                            type="button"
+                            className={sampleId === id ? "active" : ""}
+                            onClick={() => setSampleId(id)}
+                        >
+                            {showNames ? text : id.toUpperCase()}
+                        </button>
+                    ))}
+                </span>
+                <button type="button" onClick={() => setShowNames((v) => !v)}>
+                    {showNames ? "隐藏名称（盲评）" : "显示名称"}
+                </button>
+                <a
+                    href="./report.html"
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{
+                        color: "#5ac8fa",
+                        fontSize: 12,
+                        textDecoration: "none",
+                        marginLeft: "auto",
+                    }}
+                >
+                    打开完整测量报告 →
+                </a>
+            </div>
+
+            <div className="cmp-meta">
+                <span>
+                    <strong>当前引擎：</strong>
+                    {env.renderer} (DPR {env.dpr})
+                </span>
+                <span>
+                    <strong>场景：</strong>
+                    {scene.label} · {viewport.width}×{viewport.height}
+                </span>
+                <span>
+                    <strong>活动实现：</strong>
+                    {sampleId.startsWith("c-")
+                        ? "macOS 原生静图（同位置无字光学底板参照）"
+                        : "单实现独占运行（切换时销毁前一个上下文）"}
+                </span>
+            </div>
+
+            <div className="cmp-stage-frame" style={stageStyle}>
+                <div style={innerOffsetStyle}>
+                    {sampleId === "a-35" ||
+                    sampleId === "a-0" ||
+                    sampleId === "a-100" ? (
+                        <FormalSampleAView
+                            scene={scene}
+                            viewport={viewport}
+                            intensity={
+                                sampleId === "a-0"
+                                    ? 0
+                                    : sampleId === "a-100"
+                                      ? 100
+                                      : 35
+                            }
+                            layer={layer}
+                            motionDx={0}
+                            dockExtraWidth={0}
+                        />
+                    ) : sampleId === "b-regular" || sampleId === "b-clear" ? (
+                        <LiquidUISampleBView
+                            scene={scene}
+                            viewport={viewport}
+                            material={
+                                sampleId === "b-regular" ? "regular" : "clear"
+                            }
+                            layer={layer}
+                            motionDx={0}
+                            dockExtraWidth={0}
+                        />
+                    ) : nativeAvailable ? (
+                        <img
+                            src={nativeImgUrl}
+                            alt="macOS Native NSGlassEffectView"
+                            width={viewport.width}
+                            height={viewport.height}
+                            style={{ display: "block" }}
+                            onError={() => setNativeAvailable(false)}
+                        />
+                    ) : (
+                        <div style={{ padding: 24, color: "#f6a6a6" }}>
+                            未找到原生采集图（{nativeImgUrl}
+                            ），请先运行完整采集。
+                        </div>
+                    )}
+                </div>
+            </div>
+        </div>
+    );
+}
+
+// ---------- Entrypoint ----------
+
+const engineMode = detectEngine();
+if (engineMode === "preview") {
+    const rootEl = document.getElementById("root")!;
+    createRoot(rootEl).render(<PreviewWorkbench />);
+} else {
+    void runAutomatedSuite(engineMode);
+}

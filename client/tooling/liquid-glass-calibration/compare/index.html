@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="zh-CN">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <link rel="icon" href="data:," />
+        <title>液态玻璃对照实验（A 正式 S1 / B LiquidUI / C macOS 原生）</title>
+        <link rel="stylesheet" href="./scenes.bundle.css" />
+        <style>
+            html,
+            body,
+            #root {
+                margin: 0;
+                padding: 0;
+                width: 100%;
+                height: 100%;
+                overflow: hidden;
+                background: #111;
+            }
+
+            body[data-compare-mode="preview"],
+            body[data-compare-mode="preview"] #root {
+                overflow: auto;
+                height: auto;
+                min-height: 100%;
+                background: #14161a;
+                color: #e8ecf2;
+                font-family:
+                    -apple-system, BlinkMacSystemFont, "SF Pro Text",
+                    "PingFang SC", sans-serif;
+            }
+
+            /* Independent LiquidUI (Sample B) capsules: identical geometry to <LiquidGlass> / Dock Card,
+               zero S1 frosted backdrop overlap when active; explicit CSS fallback when WebGL is disabled. */
+            [data-compare-b-pill="true"] {
+                box-sizing: border-box;
+                min-height: var(--size-element-md);
+                padding-inline: var(--spacing-1);
+                border-radius: var(--radius-full);
+                background: transparent;
+                box-shadow: none;
+                -webkit-backdrop-filter: none;
+                backdrop-filter: none;
+            }
+
+            [data-compare-b-pill="true"] .astryx-button,
+            [data-compare-b-pill="true"] .astryx-icon-button {
+                border-radius: var(--radius-full);
+            }
+
+            [data-compare-b-pill="true"][data-compare-fallback="true"] {
+                background-color: var(--color-background-surface);
+                box-shadow:
+                    0 0 0 0.5px var(--color-border),
+                    var(--shadow-low);
+            }
+
+            .astryx-card[data-compare-b-dock="true"] {
+                box-sizing: border-box;
+                --dock-inset: calc(
+                    var(--spacing-4) - var(--dock-slot-half-gap, 0px)
+                );
+                position: relative;
+                z-index: 2;
+                isolation: isolate;
+                display: flex;
+                justify-content: center;
+                align-items: center;
+                padding-inline: var(--dock-inset);
+                overflow: visible;
+                background-color: transparent;
+                background-image: none;
+                box-shadow: none;
+                -webkit-backdrop-filter: none;
+                backdrop-filter: none;
+                border-radius: var(--radius-page);
+            }
+
+            .astryx-card[data-compare-b-dock="true"][data-compare-fallback="true"] {
+                background-color: var(--color-background-surface);
+                box-shadow: var(--shadow-med);
+            }
+
+            /* Backdrop-only capture layer: hide foreground glyphs/icons without changing layout or glass geometry */
+            [data-compare-layer="backdrop"]
+                [data-liquid-glass="true"]
+                > :not([data-liquid-glass-canvas]):not([data-lg-canvas]),
+            [data-compare-layer="backdrop"]
+                [data-compare-b-pill="true"]
+                > :not([data-liquid-glass-canvas]):not([data-lg-canvas]),
+            [data-compare-layer="backdrop"] [data-launcher-button],
+            [data-compare-layer="backdrop"] [data-dock-indicator] {
+                visibility: hidden !important;
+            }
+
+            /* Fixed high-contrast mask layer: pure white backdrop + pure black foreground glyphs/icons,
+               zero layout shift, used exclusively to locate glyph & icon coverage pixels reliably. */
+            [data-compare-layer="mask"] [data-compare-stage-root="true"],
+            [data-compare-layer="mask"] [data-layout-tier] {
+                background-color: #ffffff !important;
+                background-image: none !important;
+            }
+
+            [data-compare-layer="mask"] [data-liquid-glass-canvas],
+            [data-compare-layer="mask"] [data-dock-liquid-glass],
+            [data-compare-layer="mask"] canvas[data-lg-canvas] {
+                opacity: 0 !important;
+            }
+
+            [data-compare-layer="mask"] [data-liquid-glass="true"],
+            [data-compare-layer="mask"] [data-compare-b-pill="true"],
+            [data-compare-layer="mask"] .astryx-card[data-drop-area="dock"],
+            [data-compare-layer="mask"]
+                .astryx-card[data-compare-b-dock="true"] {
+                background-color: #ffffff !important;
+                background-image: none !important;
+                box-shadow: none !important;
+                -webkit-backdrop-filter: none !important;
+                backdrop-filter: none !important;
+            }
+
+            [data-compare-layer="mask"] [data-liquid-glass="true"] *,
+            [data-compare-layer="mask"] [data-compare-b-pill="true"] * {
+                color: #000000 !important;
+                text-shadow: none !important;
+                filter: none !important;
+                opacity: 1 !important;
+            }
+
+            [data-compare-layer="mask"] [data-liquid-glass="true"] svg,
+            [data-compare-layer="mask"] [data-compare-b-pill="true"] svg {
+                color: #000000 !important;
+                stroke: #000000 !important;
+            }
+
+            /* Exclude solid Avatar badge from text/icon glyph mask so only real text & icons are measured */
+            [data-compare-layer="mask"] [data-compare-avatar-slot="true"],
+            [data-compare-layer="mask"] .astryx-avatar {
+                visibility: hidden !important;
+            }
+
+            /* Preview workbench styling */
+            .cmp-shell {
+                max-width: 1440px;
+                margin: 0 auto;
+                padding: 16px 20px 40px;
+                display: flex;
+                flex-direction: column;
+                gap: 14px;
+            }
+
+            .cmp-bar {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 10px 14px;
+                align-items: center;
+                padding: 12px 14px;
+                border-radius: 12px;
+                background: #1d2128;
+                border: 1px solid #2d333d;
+                font-size: 13px;
+            }
+
+            .cmp-group {
+                display: inline-flex;
+                align-items: center;
+                gap: 6px;
+            }
+
+            .cmp-group label {
+                color: #9ba5b5;
+                font-size: 12px;
+            }
+
+            .cmp-bar select,
+            .cmp-bar button {
+                background: #282e38;
+                color: #eef2f8;
+                border: 1px solid #3c4452;
+                border-radius: 7px;
+                padding: 5px 10px;
+                font-size: 12px;
+                cursor: pointer;
+            }
+
+            .cmp-bar button.active {
+                background: #0a84ff;
+                border-color: #3da0ff;
+                color: #fff;
+                font-weight: 600;
+            }
+
+            .cmp-stage-frame {
+                position: relative;
+                border: 1px solid #303744;
+                border-radius: 10px;
+                overflow: hidden;
+                background: #000;
+                box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+            }
+
+            .cmp-meta {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 12px;
+                font-size: 12px;
+                color: #a9b3c4;
+                padding: 8px 12px;
+                background: #181c22;
+                border-radius: 8px;
+                border: 1px solid #282e38;
+            }
+
+            .cmp-meta strong {
+                color: #eef2f8;
+            }
+
+            .cmp-cards {
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+                gap: 12px;
+            }
+
+            .cmp-card {
+                background: #1a1e25;
+                border: 1px solid #2c333f;
+                border-radius: 10px;
+                padding: 10px;
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+            }
+
+            .cmp-card img {
+                display: block;
+                max-width: 100%;
+                border-radius: 6px;
+                image-rendering: pixelated;
+                border: 1px solid #2e3642;
+            }
+        </style>
+    </head>
+    <body>
+        <div id="root"></div>
+        <script src="./scenes.bundle.js"></script>
+    </body>
+</html>
