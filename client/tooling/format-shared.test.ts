@@ -61,11 +61,22 @@ describe("shared formatter", () => {
             const script = fileURLToPath(
                 new URL("./format-shared.mjs", import.meta.url),
             );
-            const run = (scope: string) =>
-                execFileSync(process.execPath, [script, scope], {
+            const run = (...args: string[]) =>
+                execFileSync(process.execPath, [script, ...args], {
                     env: { ...process.env, SKYNET_CLIENT_WORKSPACE: workspace },
+                    stdio: "pipe",
                 });
             const formatted = "export const demo = { enabled: true };\n";
+
+            // --check must fail on unformatted changed files without modifying any file on disk.
+            expect(() => run("changed", "--check")).toThrow();
+            for (const name of ["staged.ts", "unstaged.ts", "one revision.ts"])
+                expect(await read(name)).toBe(messy);
+
+            // Unknown flags and extra positional args fail fast instead of silently running --write.
+            expect(() => run("changed", "--unknown")).toThrow(/不支持的参数/);
+            expect(() => run("changed", "all")).toThrow(/多余的位置参数/);
+            expect(await read("unstaged.ts")).toBe(messy);
 
             run("changed");
             for (const name of ["staged.ts", "unstaged.ts", "one revision.ts"])
@@ -73,10 +84,16 @@ describe("shared formatter", () => {
             expect(await read("unchanged.ts")).toBe(messy);
             expect(await read("ignored.ts")).toBe(messy);
             expect(git("diff", "--cached")).toEqual(originalIndex);
+            expect(() => run("changed", "--check")).not.toThrow();
+
+            // --check on "all" catches unchanged committed unformatted files without modifying them.
+            expect(() => run("all", "--check")).toThrow();
+            expect(await read("unchanged.ts")).toBe(messy);
 
             run("all");
             expect(await read("unchanged.ts")).toBe(formatted);
             expect(await read("ignored.ts")).toBe(messy);
+            expect(() => run("all", "--check")).not.toThrow();
         } finally {
             await rm(repository, { recursive: true, force: true });
         }

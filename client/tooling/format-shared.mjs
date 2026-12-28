@@ -4,7 +4,20 @@ import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { clientWorkspace } from "./generated-file.mjs";
 
-const scope = process.argv[2] ?? "changed";
+let scope;
+let checkOnly = false;
+for (const arg of process.argv.slice(2)) {
+    if (arg === "--check") {
+        checkOnly = true;
+    } else if (arg.startsWith("-")) {
+        throw new Error(`不支持的参数：${arg}`);
+    } else if (scope === undefined) {
+        scope = arg;
+    } else {
+        throw new Error(`多余的位置参数：${arg}`);
+    }
+}
+scope ??= "changed";
 if (!["changed", "all"].includes(scope))
     throw new Error(`无效的格式化范围：${scope}`);
 
@@ -61,12 +74,13 @@ const prettier = resolve(
     dirname(require.resolve("prettier/package.json")),
     "bin/prettier.cjs",
 );
+const prettierMode = checkOnly ? "--check" : "--write";
 for (let index = 0; index < files.length; index += 100) {
     execFileSync(
         process.execPath,
         [
             prettier,
-            "--write",
+            prettierMode,
             "--ignore-unknown",
             "--",
             ...files.slice(index, index + 100),
