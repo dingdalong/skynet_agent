@@ -5,7 +5,7 @@ export type Wallpaper = "coast" | "dusk" | "forest";
 
 /**
  * Calibrated default Liquid Glass intensity (0 = ultra-clear, 100 = dense frosted).
- * Anchored at 35 so default Dock S1 matches the accepted Cal-R3 baseline identically
+ * Anchored at 35 so default surfaces match the accepted unified S1 optical baseline identically
  * while leaving smooth visual headroom on both translucent (0..35) and frosted (35..100) ends.
  */
 export const DEFAULT_GLASS_INTENSITY = 35;
