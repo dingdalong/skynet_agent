@@ -4348,6 +4348,7 @@ export function createWizardServer(options = {}) {
                     });
                     return;
                 }
+                const wasMaintenance = Boolean(maintenance.active);
                 const shutdownRes = await performPreWriteShutdown({
                     reason: "USER_CANCEL",
                     exitCode: 0,
@@ -4365,7 +4366,7 @@ export function createWizardServer(options = {}) {
                 const restoreResult = shutdownRes.restoreResult || { restored: false };
                 const message = shutdownRes.childStopUnverified
                     ? `无法确认启动脚本或派生进程已停止，已阻止自动恢复并保留项目互斥锁：${restoreResult.error || "请按终端提示人工核查"}`
-                    : maintenance.active
+                    : wasMaintenance || restoreResult.restored || Boolean(restoreResult.error)
                       ? restoreResult.restored
                           ? "已取消安装并恢复原有正式入口服务，您可以关闭此页面或重新打开正式网页。"
                           : `已取消安装，但恢复原入口未自动完成：${restoreResult.error || restoreResult.message || "请按终端提示核查并手动恢复"}`
@@ -6399,6 +6400,14 @@ export async function runSetupWizardCli(options = {}) {
                         writeOut("存在以下需处理的告警（页面已暂停自动跳转，请按指引处理）：");
                         for (const w of summary.actionableWarnings) {
                             writeOut(`  - ${w.title}：${w.remediation}`);
+                            if (w.snippet) writeOut(w.snippet);
+                        }
+                    }
+                    if (Array.isArray(summary.cleanupWarnings) && summary.cleanupWarnings.length > 0) {
+                        writeOut("临时资源清理告警明细（请手动核查以下残留资源）：");
+                        for (const cw of summary.cleanupWarnings) {
+                            const scope = cw.namespace ? `${cw.namespace}/` : cw.db ? `${cw.db}.` : "";
+                            writeOut(`  - [${cw.kind}] ${scope}${cw.name}：${cw.error}`);
                         }
                     }
                 } else {
@@ -6423,6 +6432,13 @@ export async function runSetupWizardCli(options = {}) {
                         writeOut(
                             "未修改持久化配置，当前向导仍保持运行（维护状态与互斥锁保留）。请返回原启动链接修改重试，或在终端按 Ctrl+C 取消安装。",
                         );
+                    }
+                    if (Array.isArray(summary.cleanupWarnings) && summary.cleanupWarnings.length > 0) {
+                        writeErr("临时资源清理告警明细（请手动核查以下残留资源）：");
+                        for (const cw of summary.cleanupWarnings) {
+                            const scope = cw.namespace ? `${cw.namespace}/` : cw.db ? `${cw.db}.` : "";
+                            writeErr(`  - [${cw.kind}] ${scope}${cw.name}：${cw.error}`);
+                        }
                     }
                 }
             },

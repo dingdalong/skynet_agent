@@ -2124,6 +2124,129 @@ sock.on("data", (c) => {
             fs.rmSync(tmpDir, { recursive: true, force: true });
         }
     }
+
+    // 额外核实：存在镜像转发缺失与清理告警时，终端必须打印告警明细与 registries.yaml 片段且不泄露口令
+    {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "skynet-handoff-warn-"));
+        const lockDir = path.join(tmpDir, "locks");
+        const envFile = path.join(tmpDir, ".deploy.env");
+        const webPort = await allocateFreeIpv4Port();
+        const gwPort = await allocateFreeIpv4Port();
+        const giteaPort = await allocateFreeIpv4Port();
+        let outText = "";
+        let exitResolve;
+        const exitPromise = new Promise((r) => { exitResolve = r; });
+        try {
+            const base = createK8sAdapter({
+                deployEnvFile: envFile,
+                env: {
+                    APP_PROJECT: "warn-demo",
+                    KUBE_CONTEXT: "ctx-warn",
+                    WEB_CLIENT_PORT: String(webPort),
+                    GATEWAY_PORT: String(gwPort),
+                    GITEA_REGISTRY_ENTRY_PORT: String(giteaPort),
+                },
+                inspectTarget: async () => ({
+                    kubeContext: "ctx-warn",
+                    contextExplicit: true,
+                    clusterName: "cluster-warn",
+                    clusterServer: "https://127.0.0.1:6443",
+                    clusterUid: "uid-cluster-warn",
+                    coreNsExists: false,
+                    coreNsUid: "",
+                    appsNsExists: false,
+                    appsNsUid: "",
+                    policiesState: "absent",
+                    localEntry: { exists: false, uid: "", projectLabel: "", replicas: 0, readyReplicas: 0 },
+                }),
+            });
+            const cli = await runSetupWizardCli({
+                adapter: {
+                    ...base,
+                    checkNodePidsLimit: async () => ({ ok: true, nodes: [{ name: "n1", podPidsLimit: 2048, ok: true }] }),
+                    inspectLocalEntry: async () => ({
+                        exists: true,
+                        uid: "u1",
+                        projectLabel: "warn-demo",
+                        replicas: 1,
+                        readyReplicas: 1,
+                        webPort,
+                        gatewayPort: gwPort,
+                        giteaPort,
+                    }),
+                    inspectExisting: async () => ({
+                        hasAnyConfig: false,
+                        k8sReadFailed: false,
+                        deployMode: "local",
+                        gatewayPort: gwPort,
+                        webClientPort: webPort,
+                        giteaRegistryEntryPort: giteaPort,
+                        initialized: false,
+                        inspectFailed: false,
+                        hasBusinessApps: false,
+                        businessAppCount: 0,
+                        cleanupWarnings: [
+                            { kind: "pod", namespace: "warn-demo-core", name: "probe-leftover", error: "password=supersecret delete timeout" },
+                        ],
+                        mongo: null,
+                        gitea: null,
+                    }),
+                    readK3sMirrorConfig: async () => ({
+                        configured: false,
+                        registryHost: "gitea.warn-demo-core.svc:3000",
+                        entryPort: giteaPort,
+                        snippet: 'mirrors:\n  "gitea.warn-demo-core.svc:3000":',
+                    }),
+                    spawnStartScript: () => makeMockStartChild({ code: 0 }),
+                },
+                lockDir,
+                env: {
+                    APP_PROJECT: "warn-demo",
+                    KUBE_CONTEXT: "ctx-warn",
+                    WEB_CLIENT_PORT: String(webPort),
+                    GATEWAY_PORT: String(gwPort),
+                    GITEA_REGISTRY_ENTRY_PORT: String(giteaPort),
+                },
+                probePort: async () => ({ free: true }),
+                waitPortFree: async () => ({ free: true }),
+                verifyFormalWeb: async () => ({
+                    ok: true,
+                    hostVersion: { version: expectedVersion, build: "b-warn" },
+                    authStatus: "open",
+                    ipv6: { conflict: false, checked: true },
+                }),
+                stdout: { write: (s) => { outText += s; } },
+                stderr: { write: () => {} },
+                exit: (code) => exitResolve(code),
+            });
+            await rawLoopbackRequest({
+                port: webPort,
+                reqPath: "/api/status",
+                headers: { Host: `127.0.0.1:${webPort}`, "X-Setup-Token": cli.wizard.token },
+            });
+            const prev = JSON.parse((await rawLoopbackRequest({
+                port: webPort,
+                method: "POST",
+                reqPath: "/api/check-apply",
+                headers: { Host: `127.0.0.1:${webPort}`, Origin: `http://127.0.0.1:${webPort}`, "X-Setup-Token": cli.wizard.token, "Content-Type": "application/json" },
+                body: JSON.stringify({ deployMode: "local", webClientPort: webPort, gatewayPort: gwPort, giteaRegistryEntryPort: giteaPort, skipBuild: true }),
+            })).body);
+            await rawLoopbackRequest({
+                port: webPort,
+                method: "POST",
+                reqPath: "/api/apply",
+                headers: { Host: `127.0.0.1:${webPort}`, Origin: `http://127.0.0.1:${webPort}`, "X-Setup-Token": cli.wizard.token, "Content-Type": "application/json" },
+                body: JSON.stringify({ deployMode: "local", webClientPort: webPort, gatewayPort: gwPort, giteaRegistryEntryPort: giteaPort, skipBuild: true, reviewToken: prev.reviewToken }),
+            });
+            assert.equal(await exitPromise, 0);
+            assert.ok(outText.includes("临时资源清理告警明细"), "终端必须打印清理告警明细");
+            assert.ok(outText.includes("[pod] warn-demo-core/probe-leftover"), "终端必须列出具体残留资源名");
+            assert.ok(outText.includes('gitea.warn-demo-core.svc:3000'), "终端必须打印缺失的镜像转发配置片段");
+            assert.ok(!outText.includes("supersecret"), "终端告警明细不得泄露明文密码");
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    }
 });
 
 test("任务5：正式就绪验证严格拦截 302/500/非法 authStatus/过期 Web 镜像，并检测 IPv6 [::1] 冲突", async () => {
@@ -2447,6 +2570,7 @@ test("任务5：维护确认（非交互拒绝/取消/同意暂停）、写入�
         const cancelData = JSON.parse(cancelRes.body);
         assert.equal(cancelData.ok, true);
         assert.equal(cancelData.restored, true);
+        assert.match(cancelData.message, /恢复原有正式入口服务/, "维护模式取消并恢复后必须返回已恢复入口提示");
         await exit3Promise;
         assert.equal(exitCode3, 0);
         assert.deepEqual(st1.scaleCalls, [0, 1], "取消安装后必须恢复原副本数 1");

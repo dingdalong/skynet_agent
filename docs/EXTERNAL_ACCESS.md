@@ -20,8 +20,8 @@ flowchart LR
 
 核心边界：
 
-- **单一上游入口**：外部反代只需转发到 `http://127.0.0.1:18788`（包含 Web 页面、`/auth/*`、`/agent` WebSocket 与 `/apps/*` 64 MiB 流式通道）。`127.0.0.1:18787`（原生直连口）与 `127.0.0.1:18790`（内置 Gitea OCI 拉镜口）仅保留本机回环，绝不对外暴露。
-- **本机与外网双入口并存**：设置 `PUBLIC_ORIGIN` 是在保留本机入口（`http://localhost:18788/`，以及 `http://127.0.0.1:18788/` 的 GET/HEAD 页面跳转别名）的前提下额外允许该 HTTPS 域名，绝不会把本机用户强制跳到公网，也不会把公网用户重定向回 `localhost`。两边共享同一 Gateway 与业务数据，但在浏览器中各自维护独立来源与会话（本机按端口签发 `skynet_session_v1_<port>`，公网签发带 `Secure` 的 `skynet_session_v1`），互不串用；停止外层反代后本机入口仍照常工作。
+- **单一上游入口**：外部反代只需转发到 `http://127.0.0.1:18788`（包含 Web 页面、`/auth/*`、`/agent` WebSocket 与 `/apps/*` 64 MiB 流式通道；`18788` 为默认 `WEB_CLIENT_PORT`，若通过 `WEB_CLIENT_PORT=<新端口> ./server/setup-ui.sh` 或部署文件调整了端口，须同步更新外部反代上游、Cloudflare Tunnel 目标及 SSH 端口转发）。`127.0.0.1:18787`（原生直连口）与 `127.0.0.1:18790`（内置 Gitea OCI 拉镜口）仅保留本机回环，绝不对外暴露。
+- **本机与外网双入口并存**：设置 `PUBLIC_ORIGIN` 是在保留本机入口（`http://localhost:18788/`，以及 `http://127.0.0.1:18788/` 的 GET/HEAD 页面跳转别名）的前提下额外允许该 HTTPS 域名，绝不会把本机用户强制跳到公网，也不会把公网用户重定向回 `localhost`。两边共享同一 Gateway 与业务数据，但在浏览器中各自维护独立来源与会话（本机按端口签发 `skynet_session_v1_<port>`，公网签发带 `Secure` 的 `skynet_session_v1`），互不串用；停止外层反代后本机入口仍照常工作。通过 `./server/setup-ui.sh` 暂停入口进行维护期间，外网反代请求会被向导直接拒绝（向导仅接受无转发头的精确 `127.0.0.1:<端口>` 本机访问与一次性终端启动凭据），公网用户无法访问或操作安装向导。
 - **入口访问矩阵强制隔离**：`web-client` 依据 `LOCAL_ENTRY_CIDR` 校验真实来源地址。`<project>-apps` 中的沙盒 Pod 即使绕过内置浏览器代理直连 `web-client` Service，访问本机主站（`localhost`）、IP 别名（`127.0.0.1`）与外网域名也会在 Nginx 入口被直接拒绝（`403`），仅合法独立测试子域放行（`200`）；沙盒内的 `localhost` 始终指向沙盒自身的开发预览服务。同时，带有反代转发头（`X-Forwarded-Proto` / `X-Forwarded-For` / `X-Forwarded-Host` / `Forwarded` / `CF-Connecting-IP`）的请求若试图访问本机回环或 `.localhost` 域，也会被 `web-client` 直接拒绝（`403`），绝不触发本机跳转。
 - **连接保活与僵尸回收**：Gateway 内置 25 秒周期的协议层 WebSocket `Ping` 保活，并在连接连续 60 秒无任何入站帧（含 `Pong` 与业务帧）后于 60–85 秒窗口内自动回收半开连接，适配常见反代 60–100 秒空闲超时。
 - **独立测试版边界**：外网单域名部署暂不支持在远程浏览器打开子应用独立测试版（Web 与 macOS 客户端点击时会给出明确提示；本机回环连接照常可用，集群内 Agent 浏览器沙盒自测不受影响）。
@@ -43,7 +43,7 @@ flowchart LR
    PUBLIC_ORIGIN=https://skynet.example.com
    REAL_IP_HEADER=CF-Connecting-IP
    ```
-2. 执行免重建滚动生效：
+2. 执行免重建滚动生效（使用自定义部署文件时显式传入同一 `DEPLOY_ENV_FILE`）：
    ```bash
    SKIP_BUILD=1 ./server/start.sh
    ```

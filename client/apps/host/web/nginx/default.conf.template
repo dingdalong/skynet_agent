@@ -1,3 +1,6 @@
+# 允许最长 253 字符合法外网域名（含端口后缀）写入 map 哈希表，避免默认 64 字节桶上限导致长域名启动失败。
+map_hash_bucket_size 512;
+
 include /etc/nginx/conf.d/skynet-access-http.inc;
 
 map $http_host $strict_host_port {

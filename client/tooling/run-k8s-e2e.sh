@@ -74,13 +74,17 @@ docker run --name "$runner" -e "SKYNET_E2E_RUNNER=$runner" --rm --init --network
     -e SKYNET_TEST_ADMIN_USERNAME -e SKYNET_TEST_USERNAME \
     -e SKYNET_TEST_TIMEOUT_SCALE \
     -e KUBECONFIG=/tmp/kubeconfig \
-    -e "KUBE_CONTEXT=${KUBE_CONTEXT:-}" \
+    -e KUBE_CONTEXT \
     -e "BUILD_PROXY=${resolved_build_proxy:-off}" \
     -e "OFFLINE=${OFFLINE:-0}" \
-    -e "BASE_IMAGE_MODE=${BASE_IMAGE_MODE:-}" \
-    -e "BASE_IMAGE_REGISTRY=${BASE_IMAGE_REGISTRY:-}" \
-    -e "ENV_IMAGE_MODE=${ENV_IMAGE_MODE:-}" \
-    -e "ENV_IMAGE_REGISTRY=${ENV_IMAGE_REGISTRY:-}" \
+    -e BASE_IMAGE_MODE \
+    -e BASE_IMAGE_REGISTRY \
+    -e BASE_IMAGE_TAG \
+    -e BASE_IMAGE_PULL_ALWAYS \
+    -e ENV_IMAGE_MODE \
+    -e ENV_IMAGE_REGISTRY \
+    -e ENV_IMAGE_TAG \
+    -e ENV_IMAGE_PULL_ALWAYS \
     -e "NO_PROXY=${NO_PROXY:-${no_proxy:-}}" \
     -e "REGISTRY=${REGISTRY:-registry.skynet-registry.svc:15000}" \
     -e "LOCAL_REGISTRY_PUSH=${LOCAL_REGISTRY_PUSH:-127.0.0.1:15000}" \

@@ -1873,12 +1873,6 @@ export function parseDeployTargetInspectOutput(stdout) {
     };
 }
 
-export const PRESERVED_EXTERNAL_ENV_KEYS = [
-    "PUBLIC_ORIGIN",
-    "REAL_IP_HEADER",
-    "LOCAL_ENTRY_CIDR",
-];
-
 const WIZARD_MANAGED_DEPLOY_KEYS = new Set([
     "APP_PROJECT",
     "CORE_NAMESPACE",

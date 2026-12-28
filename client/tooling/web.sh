@@ -113,6 +113,18 @@ case "${1:-}" in
         assert_web_config_rejected "loopback origin" -e "PUBLIC_ORIGIN=https://localhost:8443"
         assert_web_config_rejected "unsupported REAL_IP_HEADER" -e "PUBLIC_ORIGIN=https://skynet.example.com" -e "REAL_IP_HEADER=X-Real-IP"
         assert_web_config_rejected "wide LOCAL_ENTRY_CIDR" -e "LOCAL_ENTRY_CIDR=10.42.0.0/16"
+        # 校验最长 253 字符合法外网域名（含端口后缀）能通过 Nginx map_hash_bucket_size 配置检查。
+        if ! docker run --rm --label "io.skynet.test-project=$test_project" \
+            -e "WEB_LISTEN_HOST=127.0.0.1" \
+            -e "WEB_CLIENT_PORT=18788" \
+            -e "GATEWAY_UPSTREAM=127.0.0.1:18787" \
+            -e "DNS_RESOLVER=127.0.0.11" \
+            -e "PUBLIC_ORIGIN=https://a1234567890123456789012345678901234567890123456789012345678901.b1234567890123456789012345678901234567890123456789012345678901.c1234567890123456789012345678901234567890123456789012345678901.d123456789012345678901234567890123456789012345678901234567.com:65535" \
+            -e 'NGINX_ENVSUBST_FILTER=^(WEB_LISTEN_HOST|WEB_CLIENT_PORT|GATEWAY_UPSTREAM|DNS_RESOLVER)$' \
+            "$web_image" nginx -t >/dev/null 2>&1; then
+            echo "预期 web-client 允许 253 字符合法外网域名通过 nginx -t，但实际失败" >&2
+            exit 1
+        fi
 
         ports=$(docker run --rm --label "io.skynet.test-project=$test_project" --network host "$test_image" node -e '
           const {createServer}=require("node:net");

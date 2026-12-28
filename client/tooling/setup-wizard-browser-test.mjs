@@ -1325,19 +1325,29 @@ try {
             await page.locator("#btnStartInstall").click();
             await enteredWriteP;
 
-            // 模拟竞态：写入已开始，浏览器仍发起 /api/cancel → 收到 409 后隐藏取消按钮并继续展示进度
-            const cancelRace = await page.evaluate(async () => {
-                // 等待 UI 同步隐藏按钮前/或直接验证 409 状态提示
-                const btn = document.getElementById("btnCancel");
-                return {
-                    hiddenAfterWritePhase: Boolean(btn?.hidden),
-                    hint:
+            // 进入不可取消的写入阶段后，服务端推送 canCancel=false，页面隐藏取消按钮并提示等待完成
+            await page.waitForFunction(
+                () =>
+                    Boolean(document.getElementById("btnCancel")?.hidden) &&
+                    /已开始写入，请等待完成/.test(
                         document.getElementById("installCancelHint")
                             ?.textContent || "",
-                };
-            });
-            assert.equal(cancelRace.hiddenAfterWritePhase, true);
-            assert.match(cancelRace.hint, /已开始写入，请等待完成/);
+                    ),
+            );
+            // 同步核实若此时发来迟到的 /api/cancel，服务端返回 409 CANNOT_CANCEL_AFTER_WRITE
+            const cancel409 = await page.evaluate(async (tok) => {
+                const r = await fetch("/api/cancel", {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "X-Setup-Token": tok,
+                    },
+                    body: "{}",
+                });
+                return { status: r.status, data: await r.json() };
+            }, wiz.token);
+            assert.equal(cancel409.status, 409);
+            assert.equal(cancel409.data.code, "CANNOT_CANCEL_AFTER_WRITE");
 
             // 放行写入完成 → 因 mirror 告警暂停自动跳转，显示警告与手动继续按钮
             releaseWrite();
