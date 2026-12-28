@@ -203,9 +203,10 @@
             }
 
             /* ================================================================
-               1. Reproduce REAL production cross-document baseline ("现状"):
-               In production, subapps live in separate WebViews/iframes without
-               host launcher.css, so subapp DropdownMenu & InfoPopover are solid.
+               1. Reproduce pre-upgrade cross-document baseline ("现状"):
+               Formal viewport.css now ships the unified frosted menu & dark-calibrated
+               InfoPopover rules directly. Toggling "现状" overrides subapp popovers
+               back to solid opaque for side-by-side comparison.
                ================================================================ */
             :root[data-ds-candidate-popovers="off"]
                 [data-ds-scope="subapp"]
@@ -221,85 +222,7 @@
                 backdrop-filter: none;
             }
 
-            /* ================================================================
-               2. Candidate 1: Unified Cross-Document Frosted Menu & InfoPopover
-               Applies ONLY to [role="menu"] and [data-info-popover-content],
-               leaving complex model/form Popovers and Dialogs untouched solid.
-               ================================================================ */
-            @supports (
-                (backdrop-filter: blur(1px)) or
-                    (-webkit-backdrop-filter: blur(1px))
-            ) {
-                :root[data-ds-candidate-popovers="on"]
-                    [popover]:popover-open
-                    > .astryx-popover:has([role="menu"]),
-                :root[data-ds-candidate-popovers="on"]
-                    [popover]:popover-open
-                    > .astryx-popover:has([data-info-popover-content="true"]) {
-                    background-color: light-dark(
-                        color-mix(
-                            in oklab,
-                            color-mix(
-                                    in oklab,
-                                    var(--color-background-surface) 80%,
-                                    var(--color-background-body)
-                                )
-                                var(--skynet-menu-alpha-light, 76%),
-                            transparent
-                        ),
-                        color-mix(
-                            in oklab,
-                            color-mix(
-                                    in oklab,
-                                    var(--color-background-surface) 84%,
-                                    var(--color-on-dark)
-                                )
-                                var(--skynet-menu-alpha-dark, 66%),
-                            transparent
-                        )
-                    );
-                    box-shadow:
-                        0 0 0 0.5px
-                            light-dark(
-                                color-mix(
-                                    in oklab,
-                                    var(--color-on-light) 11%,
-                                    transparent
-                                ),
-                                color-mix(
-                                    in oklab,
-                                    var(--color-on-light) 38%,
-                                    transparent
-                                )
-                            ),
-                        inset 0 0 0 1px
-                            light-dark(
-                                color-mix(
-                                    in oklab,
-                                    var(--color-on-dark) 60%,
-                                    transparent
-                                ),
-                                color-mix(
-                                    in oklab,
-                                    var(--color-on-dark) 16%,
-                                    transparent
-                                )
-                            ),
-                        var(--shadow-low);
-                    -webkit-backdrop-filter: blur(var(--skynet-menu-blur, 36px))
-                        saturate(1.5);
-                    backdrop-filter: blur(var(--skynet-menu-blur, 36px))
-                        saturate(1.5);
-                }
-            }
-
-            /* Respect Reduce Transparency & High Contrast on candidate popovers */
-            :root[data-reduce-transparency="true"]
-                [popover]:popover-open
-                > .astryx-popover:has([role="menu"]),
-            :root[data-reduce-transparency="true"]
-                [popover]:popover-open
-                > .astryx-popover:has([data-info-popover-content="true"]),
+            /* Simulated High Contrast preview inside browser without changing OS prefs */
             :root[data-ds-force-contrast="true"]
                 [popover]:popover-open
                 > .astryx-popover:has([role="menu"]),
@@ -307,135 +230,79 @@
                 [popover]:popover-open
                 > .astryx-popover:has([data-info-popover-content="true"]) {
                 background-color: var(--color-background-popover);
-                box-shadow: var(--shadow-low);
-                -webkit-backdrop-filter: none;
-                backdrop-filter: none;
-            }
-
-            @media (prefers-reduced-transparency: reduce) {
-                :root[data-ds-candidate-popovers="on"]
-                    [popover]:popover-open
-                    > .astryx-popover:has([role="menu"]),
-                :root[data-ds-candidate-popovers="on"]
-                    [popover]:popover-open
-                    > .astryx-popover:has([data-info-popover-content="true"]) {
-                    background-color: var(--color-background-popover);
-                    box-shadow: var(--shadow-low);
-                    -webkit-backdrop-filter: none;
-                    backdrop-filter: none;
-                }
-            }
-
-            @media (prefers-contrast: more) {
-                :root[data-ds-candidate-popovers="on"]
-                    [popover]:popover-open
-                    > .astryx-popover:has([role="menu"]),
-                :root[data-ds-candidate-popovers="on"]
-                    [popover]:popover-open
-                    > .astryx-popover:has([data-info-popover-content="true"]) {
-                    background-color: var(--color-background-popover);
-                    box-shadow:
-                        inset 0 0 0 1.5px
-                            var(--color-border-emphasized, var(--color-border)),
-                        var(--shadow-low);
-                    -webkit-backdrop-filter: none;
-                    backdrop-filter: none;
-                }
-            }
-
-            :root[data-ds-force-contrast="true"]
-                [popover]:popover-open
-                > .astryx-popover:has([role="menu"]),
-            :root[data-ds-force-contrast="true"]
-                [popover]:popover-open
-                > .astryx-popover:has([data-info-popover-content="true"]) {
                 box-shadow:
                     inset 0 0 0 1.5px
                         var(--color-border-emphasized, var(--color-border)),
                     var(--shadow-low);
+                -webkit-backdrop-filter: none;
+                backdrop-filter: none;
             }
 
             /* ================================================================
-               3. Candidate 2: Refined Host PanelToolbar Capsules
-               Soft macOS 27 Tahoe specular top highlight, concentric inset,
-               subtle lift on active pane, calm low-noise inactive split pane.
+               2. Pre-upgrade PanelToolbar baseline ("现状"):
+               Formal launcher.css now ships the refined macOS 27 Tahoe toolbar
+               capsules and high-contrast inactive split-pane fallback directly.
                ================================================================ */
-            :root[data-ds-candidate-toolbar="on"]
+            :root[data-ds-candidate-toolbar="off"]
                 [data-toolbar-capsule="start"],
-            :root[data-ds-candidate-toolbar="on"] [data-toolbar-capsule="end"],
-            :root[data-ds-candidate-toolbar="on"]
+            :root[data-ds-candidate-toolbar="off"] [data-toolbar-capsule="end"],
+            :root[data-ds-candidate-toolbar="off"]
                 [data-pane-toolbar]
                 .astryx-overflow-list {
-                padding-inline: var(--spacing-1);
+                padding-inline: var(--spacing-0-5);
                 background-color: light-dark(
                     color-mix(
                         in oklab,
-                        var(--color-background-surface) 84%,
-                        var(--color-background-body)
+                        var(--color-on-light) 4.5%,
+                        transparent
                     ),
-                    color-mix(
-                        in oklab,
-                        var(--color-on-dark) 10%,
-                        var(--color-background-surface)
-                    )
+                    color-mix(in oklab, var(--color-on-dark) 8%, transparent)
                 );
-                box-shadow:
-                    0 0 0 0.5px
-                        light-dark(
-                            color-mix(
-                                in oklab,
-                                var(--color-on-light) 10%,
-                                transparent
-                            ),
-                            color-mix(
-                                in oklab,
-                                var(--color-on-light) 32%,
-                                transparent
-                            )
+                box-shadow: inset 0 0 0 0.5px
+                    light-dark(
+                        color-mix(
+                            in oklab,
+                            var(--color-on-light) 8%,
+                            transparent
                         ),
-                    inset 0 1px 0
-                        light-dark(
-                            color-mix(
-                                in oklab,
-                                var(--color-on-dark) 78%,
-                                transparent
-                            ),
-                            color-mix(
-                                in oklab,
-                                var(--color-on-dark) 16%,
-                                transparent
-                            )
-                        ),
-                    0 1px 2px
-                        light-dark(rgba(0, 0, 0, 0.05), rgba(0, 0, 0, 0.24));
+                        color-mix(
+                            in oklab,
+                            var(--color-on-dark) 12%,
+                            transparent
+                        )
+                    );
             }
 
-            :root[data-ds-candidate-toolbar="on"]
+            :root[data-ds-candidate-toolbar="off"]
                 [data-pane-toolbar][data-split-pane="true"][data-active-pane="false"]
                 [data-toolbar-capsule="start"],
-            :root[data-ds-candidate-toolbar="on"]
+            :root[data-ds-candidate-toolbar="off"]
                 [data-pane-toolbar][data-split-pane="true"][data-active-pane="false"]
                 [data-toolbar-capsule="end"],
-            :root[data-ds-candidate-toolbar="on"]
+            :root[data-ds-candidate-toolbar="off"]
                 [data-pane-toolbar][data-split-pane="true"][data-active-pane="false"]
                 .astryx-overflow-list {
                 background-color: light-dark(
-                    color-mix(
-                        in oklab,
-                        var(--color-on-light) 3.5%,
-                        transparent
-                    ),
-                    color-mix(in oklab, var(--color-on-dark) 5%, transparent)
+                    color-mix(in oklab, var(--color-on-light) 3%, transparent),
+                    color-mix(in oklab, var(--color-on-dark) 4.5%, transparent)
                 );
-                box-shadow: inset 0 0 0 0.5px
-                    color-mix(in oklab, var(--color-border) 55%, transparent);
-                opacity: 0.74;
+                box-shadow: none;
+                opacity: 0.72;
             }
 
             :root[data-ds-force-contrast="true"] [data-toolbar-capsule="start"],
             :root[data-ds-force-contrast="true"] [data-toolbar-capsule="end"],
             :root[data-ds-force-contrast="true"]
                 [data-pane-toolbar]
+                .astryx-overflow-list,
+            :root[data-ds-force-contrast="true"]
+                [data-pane-toolbar][data-split-pane="true"][data-active-pane="false"]
+                [data-toolbar-capsule="start"],
+            :root[data-ds-force-contrast="true"]
+                [data-pane-toolbar][data-split-pane="true"][data-active-pane="false"]
+                [data-toolbar-capsule="end"],
+            :root[data-ds-force-contrast="true"]
+                [data-pane-toolbar][data-split-pane="true"][data-active-pane="false"]
                 .astryx-overflow-list {
                 background-color: var(--color-background-surface);
                 box-shadow: inset 0 0 0 1.5px

@@ -1646,5 +1646,15 @@ describe("app-center presentation helpers", () => {
         expect(servicesPageSource).not.toContain(
             "包含新建应用立项、测试资源额度或正式发布审批，请审核后批准。",
         );
+
+        // App Center inherits shared frosted DropdownMenu CSS via AppBoundary/viewport.css with zero S1 shader imports.
+        const appCenterCss = readFileSync(
+            new URL("../builtins/app-center/src/styles.css", import.meta.url),
+            "utf8",
+        );
+        expect(viewSource).toContain("AppBoundary");
+        expect(viewSource).not.toContain("@skynet/ui/s1");
+        expect(appCenterCss).not.toContain("backdrop-filter");
+        expect(appCenterCss).not.toContain("!important");
     });
 });

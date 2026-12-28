@@ -775,15 +775,24 @@ function AgentScene({
                                         </HStack>
                                         <div
                                             data-agent-effort-slider-wrap="true"
+                                            data-effort-index={String(
+                                                effortIdx,
+                                            )}
                                             style={{ width: "100%" }}
                                         >
                                             <Slider
+                                                containerClassName="agent-effort-slider"
                                                 label="思考深度"
                                                 isLabelHidden
+                                                width="100%"
                                                 min={0}
                                                 max={4}
                                                 step={1}
                                                 value={effortIdx}
+                                                valueDisplay="none"
+                                                marks={[0, 1, 2, 3, 4].map(
+                                                    (value) => ({ value }),
+                                                )}
                                                 onChange={(v: number) => {
                                                     setEffortIdx(v);
                                                     onLog(
@@ -1252,15 +1261,22 @@ function ControlsDeckScene({
                             </HStack>
                             <div
                                 data-agent-effort-slider-wrap="true"
+                                data-effort-index={String(discreteVal)}
                                 style={{ width: "100%" }}
                             >
                                 <Slider
+                                    containerClassName="agent-effort-slider"
                                     label="离散滑块"
                                     isLabelHidden
+                                    width="100%"
                                     min={0}
                                     max={4}
                                     step={1}
                                     value={discreteVal}
+                                    valueDisplay="none"
+                                    marks={[0, 1, 2, 3, 4].map((value) => ({
+                                        value,
+                                    }))}
                                     onChange={(v: number) => {
                                         setDiscreteVal(v);
                                         onLog(`Slider 离散 -> ${v}`);
@@ -1854,6 +1870,16 @@ function WorkbenchApp() {
                                             {
                                                 currentVars[
                                                     "--skynet-menu-alpha-dark"
+                                                ]
+                                            }
+                                        </div>
+                                        <div>
+                                            <span className="ds-code-pill">
+                                                --skynet-popover-alpha-dark
+                                            </span>{" "}
+                                            {
+                                                currentVars[
+                                                    "--skynet-popover-alpha-dark"
                                                 ]
                                             }
                                         </div>

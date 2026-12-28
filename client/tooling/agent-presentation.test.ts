@@ -4446,4 +4446,47 @@ describe("agent UI presentation helpers", () => {
             }),
         ).toEqual({ title: "新任务" });
     });
+
+    it("keeps complex Agent popovers solid while inheriting shared frosted menus/InfoPopovers and preserving effort slider + project bar a11y fallbacks", () => {
+        const modelControl = readFileSync(
+            new URL("../builtins/agent/src/ModelControl.tsx", import.meta.url),
+            "utf8",
+        );
+        const composer = readFileSync(
+            new URL("../builtins/agent/src/Composer.tsx", import.meta.url),
+            "utf8",
+        );
+        const agentCss = readFileSync(
+            new URL("../builtins/agent/src/styles.css", import.meta.url),
+            "utf8",
+        );
+        const agentView = readFileSync(
+            new URL("../builtins/agent/src/view.tsx", import.meta.url),
+            "utf8",
+        );
+
+        // Agent relies on AppBoundary (viewport.css) for shared frosted menus/InfoPopovers without bundling S1 shaders.
+        expect(agentView).toContain("AppBoundary");
+        expect(agentView).not.toContain("@skynet/ui/s1");
+
+        // Complex operational Popovers stay solid (never carry menu role or info-popover attribute).
+        expect(modelControl).toContain('data-agent-model-popover="effort"');
+        expect(modelControl).toContain(
+            'containerClassName="agent-effort-slider"',
+        );
+        expect(modelControl).not.toContain("data-info-popover-content");
+        expect(composer).toContain('label="添加聊天附件"');
+        expect(composer).not.toContain("data-info-popover-content");
+
+        // Fixed 88% project bar preserves all three accessibility solid fallbacks and does not track low slider values.
+        expect(agentCss).toContain('[data-agent-project-bar="true"]');
+        expect(agentCss).not.toContain("--skynet-menu-");
+        expect(agentCss).toContain(
+            ':where(:root[data-reduce-transparency="true"]) [data-agent-project-bar="true"]',
+        );
+        expect(agentCss).toContain(
+            "@media (prefers-reduced-transparency: reduce)",
+        );
+        expect(agentCss).toContain("@media (prefers-contrast: more)");
+    });
 });
