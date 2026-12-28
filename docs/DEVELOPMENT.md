@@ -131,7 +131,14 @@ Web 启动、状态检查、停止与真实验收沿用平台的 `APP_PROJECT`�
 
 `hotfix` 的用法见[不停服热修](#不停服热修)。
 
-`./server/start.sh`（或通过一次性网页向导 `./server/setup-ui.sh` 经 `server/deploy/deploy-lock.sh` 宿主机项目互斥锁与父子管道两阶段交接拉起）构建并推送平台、`skynet-platform-sdk-app` 业务底座、`app-builder`（含离线前端编译工具链与扩展 `git-sandbox`）与 Agent 镜像至本地基础镜像仓；直接运行 `./server/start.sh` 不等待向导信号，整份清单一次应用。在 `local` 模式下于 `<project>-core` 按“已存在不覆盖”生成随机 `skynet-cluster-key`、`skynet-mongo-config` 与 `skynet-gitea-admin` Secret 并拉起内置 MongoDB 与 Gitea，在 `external-local` 模式下校验外部 Secret、清理旧内置工作负载（保留旧 PVC）并按稳定 CIDR 同步出网策略，按序部署全部核心工作负载与本机回环入口 `local-entry` 并等待就绪（各核心工作负载、会话库与应用记录恢复机制见[服务生命周期](architecture/AGENT_GATEWAY.md#服务生命周期)与[配置说明](CONFIGURATION.md#应用部署清单与双槽编排)）。重配期间若原有 `local-entry` 运行，向导会在终端确认后先暂停该入口、在写入前支持一键或 Ctrl+C 安全恢复，并在异常中断时给出按实际项目恢复的 `kubectl scale` 命令。
+`./server/start.sh`（或通过一次性网页向导 `./server/setup-ui.sh` 经 `server/deploy/deploy-lock.sh` 宿主机项目互斥锁与父子管道两阶段交接拉起）构建并推送平台、`skynet-platform-sdk-app` 业务底座、`app-builder`（含离线前端编译工具链与扩展 `git-sandbox`）与 Agent 镜像至本地基础镜像仓；直接运行 `./server/start.sh` 不等待向导信号，整份清单一次应用。`setup-ui.sh`、`start.sh` 与 `control.sh stop|force-stop|hotfix` 按规范项目名共享固定在 `/tmp/skynet-deploy-locks-<uid>` 下的本机原子互斥锁（不随终端 `TMPDIR` 漂移），仅锁所有者可释放，释放失败会明确告警并以非零退出；`control.sh status` 保持只读可用。
+
+在 `local` 模式下于 `<project>-core` 按“已存在不覆盖”生成随机 `skynet-cluster-key`、`skynet-mongo-config` 与 `skynet-gitea-admin` Secret 并拉起内置 MongoDB 与 Gitea，在 `external-local` 模式下校验外部 Secret、清理旧内置工作负载（保留旧 PVC）并按稳定 CIDR 同步出网策略，按序部署全部核心工作负载与本机回环入口 `local-entry` 并等待就绪（各核心工作负载、会话库与应用记录恢复机制见[服务生命周期](architecture/AGENT_GATEWAY.md#服务生命周期)与[配置说明](CONFIGURATION.md#应用部署清单与双槽编排)）。
+
+**向导维护、取消与异常中断处理**：
+- 若原有 `local-entry` 正在运行（`replicas > 0`），向导在锁获取前即接管 `SIGINT`/`SIGTERM`，终端确认后会复核集群 UID、入口 UID、规格与资源版本并带 `--current-replicas` / `--resource-version` 前提暂停入口、保存回执；原先已停（`replicas = 0`）则保持停止，绝不擅自扩容。
+- 启动脚本在独立进程组中运行：写入正式配置前，网页取消或 `Ctrl+C` 会终止整组脚本及构建派生进程，并在核实对象 UID、规格代次与 `replicas = 0` 后带最新资源版本前提恢复原入口；写入决定一旦做出，拒绝网页取消，终端信号会等待在途脚本安全结束且绝不自动恢复旧入口。关闭浏览器标签页仅停止该连接推送，已提交任务继续执行，终端输出脱敏结果并可靠释放互斥锁。
+- 若暂停时缩放回执丢失（单凭 `replicas = 0` 无法证明由本次暂停）、恢复前检测到外部规格或副本变更，或无法确认子进程组已停止，向导绝不强制扩容或抢锁：其中子进程未确认停止时会保留互斥锁并输出进程与锁目录核查步骤，写入后失败会列出已完成与未完成步骤并要求人工核对 Secret、部署文件与 Pod 日志后再决定下一步。
 
 单独重启或重建 Gateway Pod 会断开现有 WebSocket 连接，但已落盘的登录会话仍然有效，客户端会自动免登录重连（`web-client` 经 CoreDNS 动态解析无需重启），运行中的 Agent 也不会因此停止。Agent 重启会中断在途任务，用户再次访问时恢复已保存的历史，不自动续跑任务。
 

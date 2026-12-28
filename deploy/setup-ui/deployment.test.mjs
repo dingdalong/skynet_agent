@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseDeployEnvResolveOutput, parseDeployTargetInspectOutput } from "./wizard-core.mjs";
-import { createK8sAdapter } from "./server.mjs";
+import { createK8sAdapter, releaseHostDeployLock, terminateChildProcess } from "./server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../..");
@@ -209,6 +209,17 @@ if (cmd === "get") {
             const envPairs = Object.entries(obj.env || {}).map(([k, v]) => \`\${k}=\${v};\`).join("");
             if (jp.includes("infra-secret-rv")) {
                 process.stdout.write(\`\${obj.infraSecretRv || ""}\\t\${envPairs}\`);
+            } else if (jp.includes("generation")) {
+                process.stdout.write([
+                    obj.uid || "dep-uid",
+                    obj.rv || "1",
+                    String(obj.generation ?? 1),
+                    obj.project || "",
+                    String(obj.replicas ?? 1),
+                    String(obj.readyReplicas ?? 1),
+                    obj.image || "nginx:1.27-alpine",
+                    envPairs,
+                ].join("\\t"));
             } else {
                 process.stdout.write([
                     obj.uid || "dep-uid",
@@ -1673,4 +1684,147 @@ test("真实 server/start.sh 双阶段父子管道协调：先准备清单再写
 
     const startSrc = fs.readFileSync(path.join(REPO_ROOT, "server/start.sh"), "utf8");
     assert.equal(/BUILD_NETWORK=none[ \t]+run_clean_fds\b/.test(startSrc), false);
+});
+
+test("任务2（修复）：跨 TMPDIR 锁路径稳定、control.sh 变更命令共享互斥锁而 status 只读可用、锁释放失败报错与真实进程组清理", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "skynet-task2-lock-"));
+    const uniqueProj = `t2-${Math.random().toString(16).slice(2, 10)}`;
+    let defaultLockPath = "";
+    let defaultLockToken = "";
+    try {
+        // 1. 不设 SKYNET_DEPLOY_LOCK_DIR 时，不同 TMPDIR 的两个终端命中同一 /tmp/skynet-deploy-locks-<uid> 锁目录
+        const tmpA = path.join(tmpDir, "tmp-a");
+        const tmpB = path.join(tmpDir, "tmp-b");
+        fs.mkdirSync(tmpA, { recursive: true });
+        fs.mkdirSync(tmpB, { recursive: true });
+        const acqDefault = execFileSync(
+            "sh",
+            ["server/deploy/deploy-lock.sh", "--acquire", uniqueProj, "setup-ui", `${uniqueProj}-core`, `${uniqueProj}-apps`, "ctx-default", "28788"],
+            { cwd: REPO_ROOT, env: cleanEnv({ TMPDIR: tmpA }), encoding: "utf8" },
+        );
+        defaultLockPath = /LOCK_PATH=(.+)/.exec(acqDefault)?.[1]?.trim() || "";
+        defaultLockToken = /LOCK_TOKEN=(.+)/.exec(acqDefault)?.[1]?.trim() || "";
+        assert.ok(defaultLockPath.startsWith("/tmp/skynet-deploy-locks-"), `默认锁应位于 /tmp/skynet-deploy-locks-<uid>：${defaultLockPath}`);
+        assert.throws(
+            () =>
+                execFileSync(
+                    "sh",
+                    ["server/deploy/deploy-lock.sh", "--acquire", uniqueProj, "start.sh"],
+                    { cwd: REPO_ROOT, env: cleanEnv({ TMPDIR: tmpB }), encoding: "utf8", stdio: "pipe" },
+                ),
+            /已有部署或安装向导正在运行/,
+        );
+
+        // 2. 错误令牌释放必须报错返回非零，且绝不删除他人持有的锁
+        const badRelease = await releaseHostDeployLock(
+            { lockPath: defaultLockPath, token: "wrong-token-1234" },
+            cleanEnv({ TMPDIR: tmpB }),
+        );
+        assert.equal(badRelease.ok, false);
+        assert.match(badRelease.error, /令牌与当前持有者不匹配/);
+        assert.equal(fs.existsSync(defaultLockPath), true, "错误令牌不得删除已有锁");
+
+        // 3. control.sh stop / force-stop / hotfix 与向导共享互斥锁且忽略环境伪造令牌，而 status 保持只读可用
+        const fx = createStatefulKubectlFixture(
+            tmpDir,
+            makeConsistentDeployedState({ project: uniqueProj }),
+        );
+        const envFile = path.join(tmpDir, `${uniqueProj}.env`);
+        fs.writeFileSync(
+            envFile,
+            `DEPLOY_MODE=local\nAPP_PROJECT=${uniqueProj}\nKUBE_CONTEXT=ctx-default\nDEPLOY_CLUSTER_UID=uid-cluster-default\n`,
+            "utf8",
+        );
+        for (const action of ["stop", "force-stop", "hotfix"]) {
+            assert.throws(
+                () =>
+                    execFileSync("sh", ["server/control.sh", action], {
+                        cwd: REPO_ROOT,
+                        env: cleanEnv({
+                            PATH: `${fx.binDir}:${process.env.PATH}`,
+                            TMPDIR: tmpB,
+                            DEPLOY_ENV_FILE: envFile,
+                            // 即使故意传入正确令牌，control.sh 也绝不复用向导锁
+                            SKYNET_DEPLOY_LOCK_TOKEN: defaultLockToken,
+                        }),
+                        encoding: "utf8",
+                        stdio: "pipe",
+                    }),
+                /已有部署或安装向导正在运行/,
+                `control.sh ${action} 必须与运行中向导互斥`,
+            );
+        }
+        const statusOut = execFileSync("sh", ["server/control.sh", "status"], {
+            cwd: REPO_ROOT,
+            env: cleanEnv({
+                PATH: `${fx.binDir}:${process.env.PATH}`,
+                TMPDIR: tmpB,
+                DEPLOY_ENV_FILE: envFile,
+            }),
+            encoding: "utf8",
+        });
+        assert.match(statusOut, /STATUS_TARGET/, "持锁期间 control.sh status 必须保持只读可用");
+
+        // 释放默认锁后，control.sh stop 可正常获得并在退出时自动释放锁
+        const okRelease = await releaseHostDeployLock(
+            { lockPath: defaultLockPath, token: defaultLockToken },
+            cleanEnv({ TMPDIR: tmpA }),
+        );
+        assert.equal(okRelease.ok, true);
+        assert.equal(fs.existsSync(defaultLockPath), false);
+        defaultLockPath = "";
+
+        execFileSync("sh", ["server/control.sh", "stop"], {
+            cwd: REPO_ROOT,
+            env: cleanEnv({
+                PATH: `${fx.binDir}:${process.env.PATH}`,
+                TMPDIR: tmpB,
+                DEPLOY_ENV_FILE: envFile,
+            }),
+            encoding: "utf8",
+        });
+        const expectedLock = path.join(
+            `/tmp/skynet-deploy-locks-${process.getuid()}`,
+            `skynet-deploy-lock-${uniqueProj}.lock`,
+        );
+        assert.equal(fs.existsSync(expectedLock), false, "control.sh stop 结束后必须释放项目锁");
+
+        // 4. 真实独立进程组（detached: true）下，terminateChildProcess 同时终止父脚本与派生孙进程并核实退出
+        const grandPidFile = path.join(tmpDir, "grandchild.pid");
+        const detachedChild = spawn(
+            "sh",
+            [
+                "-c",
+                `trap '' TERM; sleep 60 & echo $! > ${JSON.stringify(grandPidFile)}; wait`,
+            ],
+            {
+                cwd: REPO_ROOT,
+                detached: true,
+                stdio: ["ignore", "pipe", "pipe"],
+            },
+        );
+        const waitStart = Date.now();
+        while (!fs.existsSync(grandPidFile) || !fs.readFileSync(grandPidFile, "utf8").trim()) {
+            if (Date.now() - waitStart > 5_000) throw new Error("等待孙进程 PID 写入超时");
+            await new Promise((r) => setTimeout(r, 30));
+        }
+        const grandPid = Number(fs.readFileSync(grandPidFile, "utf8").trim());
+        assert.ok(Number.isInteger(grandPid) && grandPid > 0);
+        // 确认孙进程正在运行
+        process.kill(grandPid, 0);
+
+        // 父脚本忽略了 SIGTERM，terminateChildProcess 应在短暂等待后升级 SIGKILL 杀掉整组并核实退出
+        const termRes = await terminateChildProcess(detachedChild, {
+            termTimeoutMs: 250,
+            killTimeoutMs: 2_000,
+        });
+        assert.equal(termRes.stopped, true, `整组应已确认停止：${termRes.error}`);
+        assert.throws(() => process.kill(detachedChild.pid, 0), { code: "ESRCH" });
+        assert.throws(() => process.kill(grandPid, 0), { code: "ESRCH" }, "派生孙进程必须随进程组一并终止");
+    } finally {
+        if (defaultLockPath && defaultLockToken) {
+            await releaseHostDeployLock({ lockPath: defaultLockPath, token: defaultLockToken }).catch(() => {});
+        }
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
 });

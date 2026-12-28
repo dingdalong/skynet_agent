@@ -26,16 +26,19 @@ agent_ref="${AGENT_REF:-${registry}/${agent_push#${push_registry}/}}"
 overlay_dir="deploy/k8s/overlays/${deploy_mode}"
 wizard_handshake_enabled="${SKYNET_WIZARD_HANDSHAKE:-0}"
 
-skynet_deploy_lock_acquire "$project" "start.sh" "$core_ns" "$apps_ns" "${KUBE_CONTEXT:-}" "$web_port"
+SKYNET_LOCK_OWNED=0
 cleanup_start_lock() {
     _rc=$?
     trap - EXIT
-    skynet_deploy_lock_release
+    if ! skynet_deploy_lock_release; then
+        [ "$_rc" -eq 0 ] && _rc=1
+    fi
     exit "$_rc"
 }
 trap cleanup_start_lock EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+skynet_deploy_lock_acquire "$project" "start.sh" "$core_ns" "$apps_ns" "${KUBE_CONTEXT:-}" "$web_port"
 
 # 仅在由安装向导拉起（SKYNET_WIZARD_HANDSHAKE=1）时通过专用父子管道 fd 3 / fd 4 协调阶段；
 # 普通直接运行 ./server/start.sh 不等待任何向导信号，也不依赖 Node。
@@ -560,7 +563,8 @@ if [ -z "$rendered_ns_core" ] || [ -z "$rendered_ns_apps" ]; then
 fi
 
 # 阶段信号 1：镜像构建、推送与清单渲染全部就绪，向导在收到此信号后完成最终复核并写入 Secret 与部署文件。
-wizard_handshake "READY_FOR_WRITE" "PROCEED_WRITE" 180
+_write_timeout_sec="${SKYNET_WIZARD_WRITE_HANDSHAKE_TIMEOUT_SEC:-360}"
+wizard_handshake "READY_FOR_WRITE" "PROCEED_WRITE" "$_write_timeout_sec"
 
 # 写入前再次核验目标集群、命名空间与准入策略归属未发生漂移。
 SKYNET_EXPECTED_CONTEXT="$SKYNET_PINNED_CONTEXT"

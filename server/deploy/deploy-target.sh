@@ -325,6 +325,8 @@ skynet_target_inspect_local_entry() {
     SKYNET_ENTRY_EXISTS="0"
     SKYNET_ENTRY_UID=""
     SKYNET_ENTRY_RV=""
+    SKYNET_ENTRY_GENERATION=""
+    SKYNET_ENTRY_IMAGE=""
     SKYNET_ENTRY_PROJECT_LABEL=""
     SKYNET_ENTRY_REPLICAS="0"
     SKYNET_ENTRY_READY_REPLICAS="0"
@@ -334,7 +336,7 @@ skynet_target_inspect_local_entry() {
     SKYNET_ENTRY_CM_RV=""
 
     _rc=0
-    skynet_target_get_optional -n "$_core_ns" deployment local-entry -o 'jsonpath={.metadata.uid}{"\t"}{.metadata.resourceVersion}{"\t"}{.metadata.labels.skynet\.io/project}{"\t"}{.spec.replicas}{"\t"}{.status.readyReplicas}{"\t"}{range .spec.template.spec.containers[0].env[*]}{.name}{"="}{.value}{";"}{end}' || _rc=$?
+    skynet_target_get_optional -n "$_core_ns" deployment local-entry -o 'jsonpath={.metadata.uid}{"\t"}{.metadata.resourceVersion}{"\t"}{.metadata.generation}{"\t"}{.metadata.labels.skynet\.io/project}{"\t"}{.spec.replicas}{"\t"}{.status.readyReplicas}{"\t"}{.spec.template.spec.containers[0].image}{"\t"}{range .spec.template.spec.containers[0].env[*]}{.name}{"="}{.value}{";"}{end}' || _rc=$?
     if [ "$_rc" -eq 1 ]; then
         skynet_target_fail "读取 ${_core_ns}/deployment/local-entry 失败：${SKYNET_LAST_ERR}"
         return 1
@@ -345,10 +347,12 @@ skynet_target_inspect_local_entry() {
     SKYNET_ENTRY_EXISTS="1"
     SKYNET_ENTRY_UID=$(printf '%s' "$SKYNET_LAST_OUT" | awk -F '\t' '{print $1}')
     SKYNET_ENTRY_RV=$(printf '%s' "$SKYNET_LAST_OUT" | awk -F '\t' '{print $2}')
-    SKYNET_ENTRY_PROJECT_LABEL=$(printf '%s' "$SKYNET_LAST_OUT" | awk -F '\t' '{print $3}')
-    _reps=$(printf '%s' "$SKYNET_LAST_OUT" | awk -F '\t' '{print $4}')
-    _ready=$(printf '%s' "$SKYNET_LAST_OUT" | awk -F '\t' '{print $5}')
-    _envs=$(printf '%s' "$SKYNET_LAST_OUT" | awk -F '\t' '{print $6}')
+    SKYNET_ENTRY_GENERATION=$(printf '%s' "$SKYNET_LAST_OUT" | awk -F '\t' '{print $3}')
+    SKYNET_ENTRY_PROJECT_LABEL=$(printf '%s' "$SKYNET_LAST_OUT" | awk -F '\t' '{print $4}')
+    _reps=$(printf '%s' "$SKYNET_LAST_OUT" | awk -F '\t' '{print $5}')
+    _ready=$(printf '%s' "$SKYNET_LAST_OUT" | awk -F '\t' '{print $6}')
+    SKYNET_ENTRY_IMAGE=$(printf '%s' "$SKYNET_LAST_OUT" | awk -F '\t' '{print $7}')
+    _envs=$(printf '%s' "$SKYNET_LAST_OUT" | awk -F '\t' '{print $8}')
     SKYNET_ENTRY_REPLICAS=${_reps:-0}
     SKYNET_ENTRY_READY_REPLICAS=${_ready:-0}
 
@@ -637,6 +641,8 @@ if [ "${1:-}" = "--inspect" ]; then
         SKYNET_ENTRY_EXISTS="0"
         SKYNET_ENTRY_UID=""
         SKYNET_ENTRY_RV=""
+        SKYNET_ENTRY_GENERATION=""
+        SKYNET_ENTRY_IMAGE=""
         SKYNET_ENTRY_PROJECT_LABEL=""
         SKYNET_ENTRY_REPLICAS="0"
         SKYNET_ENTRY_READY_REPLICAS="0"
@@ -658,6 +664,8 @@ if [ "${1:-}" = "--inspect" ]; then
     printf 'ENTRY_EXISTS\t%s\n' "$SKYNET_ENTRY_EXISTS"
     printf 'ENTRY_UID\t%s\n' "$SKYNET_ENTRY_UID"
     printf 'ENTRY_RV\t%s\n' "$SKYNET_ENTRY_RV"
+    printf 'ENTRY_GENERATION\t%s\n' "$SKYNET_ENTRY_GENERATION"
+    printf 'ENTRY_IMAGE\t%s\n' "$SKYNET_ENTRY_IMAGE"
     printf 'ENTRY_PROJECT_LABEL\t%s\n' "$SKYNET_ENTRY_PROJECT_LABEL"
     printf 'ENTRY_REPLICAS\t%s\n' "$SKYNET_ENTRY_REPLICAS"
     printf 'ENTRY_READY_REPLICAS\t%s\n' "$SKYNET_ENTRY_READY_REPLICAS"

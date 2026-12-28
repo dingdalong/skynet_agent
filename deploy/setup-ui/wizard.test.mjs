@@ -1508,27 +1508,13 @@ test("任务4：数据库业务应用计数精简、预览纯计算不增 Pod、
         assert.equal(tamperedApply.status, 409);
         assert.equal(tamperedApply.data.code, "CONFIG_CHANGED_REPREVIEW");
 
-        // 目标身份（kubeContext）在确认后漂移 → 要求重启向导
-        liveKubeContext = "other-cluster";
-        const ctxDrift = await reqJson("POST", "/api/apply", {
+        // 提交已占用并作废原 reviewToken，重用旧凭据必须返回 REVIEW_REQUIRED
+        const reusedTokenApply = await reqJson("POST", "/api/apply", {
             deployMode: "local",
             reviewToken: prev1.data.reviewToken,
         });
-        assert.equal(ctxDrift.status, 409);
-        assert.equal(ctxDrift.data.code, "TARGET_IDENTITY_CHANGED");
-        assert.equal(ctxDrift.data.mustRestartWizard, true);
-        liveKubeContext = "skynet-k3s";
-
-        // 部署文件在确认后发生外部变更 → 要求刷新重确认
-        const prev2 = await reqJson("POST", "/api/check-apply", { deployMode: "local" });
-        liveFileHash = "hash-v2-external-edit";
-        const fileDrift = await reqJson("POST", "/api/apply", {
-            deployMode: "local",
-            reviewToken: prev2.data.reviewToken,
-        });
-        assert.equal(fileDrift.status, 409);
-        assert.equal(fileDrift.data.code, "DEPLOY_FILE_CHANGED");
-        liveFileHash = "hash-v1";
+        assert.equal(reusedTokenApply.status, 409);
+        assert.equal(reusedTokenApply.data.code, "REVIEW_REQUIRED");
 
         // 集群现状（例如突然变为已初始化）在确认后漂移 → 写入前 READY_FOR_WRITE 阶段复核中止且不写持久配置
         const prev3 = await reqJson("POST", "/api/check-apply", { deployMode: "local" });
@@ -2286,7 +2272,7 @@ test("任务5：维护确认（非交互拒绝/取消/同意暂停）、写入�
         st4.localEntry.uid = "uid-replaced-by-someone-else";
         sigTarget4.emit("SIGINT");
         await exit4Promise;
-        assert.equal(exitCode4, 0);
+        assert.equal(exitCode4, 1, "无法证明应当恢复时必须非零退出");
         assert.deepEqual(st4.scaleCalls, [0], "原 local-entry UID 变化时绝不得盲目自动恢复");
         assert.match(err4, /身份已变化.*停止自动恢复/);
 
@@ -2397,27 +2383,29 @@ test("任务5：维护确认（非交互拒绝/取消/同意暂停）、写入�
         assert.equal(failDeployDone.wrotePersistent, true);
         assert.equal(st5.envWritten, 1);
 
-        // 写入后禁止 /api/cancel 自动恢复旧入口
-        const cancelAfterWrite = await rawLoopbackRequest({
-            port: webPort,
-            method: "POST",
-            reqPath: "/api/cancel",
-            headers: {
-                Host: `127.0.0.1:${webPort}`,
-                Origin: `http://127.0.0.1:${webPort}`,
-                "X-Setup-Token": cli5.wizard.token,
-                "Content-Type": "application/json",
-            },
-            body: "{}",
-        });
-        assert.equal(cancelAfterWrite.status, 409);
-
-        // 写入后按 Ctrl+C 也绝不自动恢复旧入口，并退出 1
-        sigTarget5.emit("SIGINT");
+        // 写入后失败按统一退出规则自动收尾退出非零，且绝不自动恢复旧入口
         await exit5Promise;
         assert.equal(exitCode5, 1);
         assert.deepEqual(st5.scaleCalls, [0], "已开始持久写入后绝不得自动恢复旧 local-entry");
-        assert.match(err5, /未自动恢复旧入口/);
+        assert.match(err5, /不会假装回滚也不会自动恢复旧入口/);
+
+        // 退出后原向导端口不再提供服务
+        await assert.rejects(
+            () =>
+                rawLoopbackRequest({
+                    port: webPort,
+                    method: "POST",
+                    reqPath: "/api/cancel",
+                    headers: {
+                        Host: `127.0.0.1:${webPort}`,
+                        Origin: `http://127.0.0.1:${webPort}`,
+                        "X-Setup-Token": cli5.wizard.token,
+                        "Content-Type": "application/json",
+                    },
+                    body: "{}",
+                }),
+            /ECONNREFUSED|ECONNRESET/,
+        );
 
         // 6. 端口抢占：handoff 阶段 waitPortFree 返回占用 → 明确报错在 handoff 阶段并退出 1
         let hijackExit = null;
@@ -2858,6 +2846,1018 @@ test("任务1（修复）：真实旧端口 diff、BUILD_PROXY 隐身、锁定�
             assert.match(badWebJson.error, /Web 入口端口.*固定/);
         } finally {
             server.close();
+        }
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test("任务2（修复）：取消与复核/写入决定竞争、双击防重入、慢请求跨阶段拦截、预算不足中止、中途断管与真套接字关页释放锁", async () => {
+    const webPort = await allocateFreeIpv4Port();
+    const gwPort = await allocateFreeIpv4Port();
+    const giteaPort = await allocateFreeIpv4Port();
+
+    const makeAdapter = (opts = {}) => {
+        const st = {
+            inspectCalls: 0,
+            spawnCalls: 0,
+            secretsWritten: 0,
+            envWritten: 0,
+            ctx: opts.ctx || "skynet-k3s",
+            fileHash: opts.fileHash || "hash-v1",
+            ...opts.state,
+        };
+        const adapter = {
+            envFilePath: path.join(REPO_ROOT, "server/.deploy.env"),
+            rawEnvFile: "server/.deploy.env",
+            resolveProject: async () => ({
+                project: "t2-race",
+                coreNs: "t2-race-core",
+                appsNs: "t2-race-apps",
+                kubeContext: st.ctx,
+                contextExplicit: true,
+                clusterName: "c1",
+                clusterServer: "https://127.0.0.1:6443",
+                clusterUid: "uid-c1",
+                coreNsExists: true,
+                coreNsUid: "uid-core",
+                appsNsExists: true,
+                appsNsUid: "uid-apps",
+                policiesState: "present",
+                effective: {
+                    values: {
+                        APP_PROJECT: "t2-race",
+                        CORE_NAMESPACE: "t2-race-core",
+                        APPS_NAMESPACE: "t2-race-apps",
+                        DEPLOY_MODE: "local",
+                        GATEWAY_PORT: String(gwPort),
+                        WEB_CLIENT_PORT: String(webPort),
+                        GITEA_REGISTRY_ENTRY_PORT: String(giteaPort),
+                        SKIP_BUILD: "1",
+                    },
+                    sources: {},
+                    isSet: {},
+                    lockedEnv: {},
+                    fileEntries: [],
+                    ignoreDeployEnv: false,
+                    fileHash: st.fileHash,
+                },
+            }),
+            checkNodePidsLimit: async () => ({ ok: true, nodes: [{ name: "n1", podPidsLimit: 2048, ok: true }] }),
+            inspectExisting: async () => {
+                st.inspectCalls += 1;
+                if (opts.onInspect) await opts.onInspect(st.inspectCalls);
+                return {
+                    hasAnyConfig: false,
+                    k8sReadFailed: false,
+                    deployMode: "local",
+                    gatewayPort: gwPort,
+                    webClientPort: webPort,
+                    giteaRegistryEntryPort: giteaPort,
+                    initialized: false,
+                    inspectFailed: false,
+                    hasBusinessApps: false,
+                    businessAppCount: 0,
+                    hasBuiltinMongoPvc: false,
+                    builtinBackupAvailable: false,
+                    cleanupWarnings: [],
+                };
+            },
+            readK3sMirrorConfig: async () => ({ configured: true, snippet: "" }),
+            readSecret: async () => null,
+            applySecret: async (_ns, name) => {
+                st.secretsWritten += 1;
+                if (opts.onApplySecret) await opts.onApplySecret(name, st.secretsWritten);
+                return { resourceVersion: String(100 + st.secretsWritten) };
+            },
+            deleteSecret: async () => {},
+            hasBuiltinMongoPvc: async () => false,
+            probeMongo: async () => ({ ok: true, hasBootstrap: false, hasSuperAdmin: false, cleanupWarnings: [] }),
+            syncGiteaCredsToMongo: async () => ({ cleanupWarnings: [] }),
+            inspectLocalEntry: async () => ({
+                exists: true,
+                uid: "uid-le",
+                resourceVersion: "10",
+                generation: 2,
+                image: "nginx:1.27",
+                specFingerprint: `nginx:1.27|${webPort}|${gwPort}|${giteaPort}`,
+                projectLabel: "t2-race",
+                replicas: 1,
+                readyReplicas: 1,
+                webPort,
+                gatewayPort: gwPort,
+                giteaPort,
+            }),
+            writeDeployEnv: () => {
+                st.envWritten += 1;
+                if (opts.onWriteEnv) opts.onWriteEnv();
+                return path.join(REPO_ROOT, "server/.deploy.env");
+            },
+            spawnStartScript: (spawnArgs) => {
+                st.spawnCalls += 1;
+                return opts.spawnFn ? opts.spawnFn(spawnArgs) : makeMockStartChild({ delayMs: 5 });
+            },
+        };
+        return { adapter, st };
+    };
+
+    // 场景 1：写前取消抢在写入决定之前（在 READY_FOR_WRITE 复核期间）→ 零持久化写入、仅恢复一次、退出码 0、重复取消共享收尾
+    {
+        let releaseInspect;
+        let inspectHit = 0;
+        const inspectGate = new Promise((r) => { releaseInspect = r; });
+        let cancelHookCalls = 0;
+        let exitArgs = null;
+        let exitResolve;
+        const exitDone = new Promise((r) => { exitResolve = r; });
+
+        const { adapter, st } = makeAdapter({
+            onInspect: async (n) => {
+                inspectHit = n;
+                if (n === 2) await inspectGate;
+            },
+        });
+        const wiz = createWizardServer({
+            adapter,
+            port: webPort,
+            maintenance: { active: true, originalReplicas: 1 },
+            probePort: async () => ({ free: true }),
+            waitPortFree: async () => ({ free: true }),
+            verifyFormalWeb: async () => ({ ok: true, authStatus: "setup_required", hostVersion: { version: "0.21.3", build: "b1" }, ipv6: { conflict: false } }),
+            onCancel: async () => {
+                cancelHookCalls += 1;
+                return { restored: true };
+            },
+            onWizardExit: (code, opts) => {
+                exitArgs = { code, opts };
+                exitResolve();
+            },
+        });
+        await new Promise((r) => wiz.server.listen(0, "127.0.0.1", r));
+        const p = wiz.server.address().port;
+        try {
+            const prev = JSON.parse((await rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/check-apply",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
+                body: JSON.stringify({ deployMode: "local" }),
+            })).body);
+
+            const applyReq = rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/apply",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
+                body: JSON.stringify({ deployMode: "local", reviewToken: prev.reviewToken }),
+            });
+
+            // 等到进入 READY_FOR_WRITE 复核（第 2 次 inspectExisting）
+            while (inspectHit < 2) await new Promise((r) => setTimeout(r, 10));
+
+            // 忙碌期间查 GET /api/status 不得触发第 3 次 inspectExisting
+            const busyStatus = JSON.parse((await rawLoopbackRequest({
+                port: p,
+                method: "GET",
+                reqPath: "/api/status",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token },
+            })).body);
+            assert.equal(busyStatus.applying, true);
+            assert.equal(st.inspectCalls, 2, "已有任务时 GET /api/status 只返回当前状态，不重复探测");
+
+            // 并发发出两次 /api/cancel 与一次信号取消（确保两个 HTTP 取消请求都已进入服务端后再放行复核）
+            const c1 = rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/cancel",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
+                body: "{}",
+            });
+            const c2 = rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/cancel",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
+                body: "{}",
+            });
+            while (!wiz.getState().cancelRequested) await new Promise((r) => setTimeout(r, 5));
+            await new Promise((r) => setTimeout(r, 20));
+            const sigP = wiz.handleProcessSignal("SIGINT");
+            // 放行复核
+            releaseInspect();
+
+            const [r1, r2, sigRes] = await Promise.all([c1, c2, sigP, applyReq]);
+            await exitDone;
+            assert.equal(r1.status, 200);
+            assert.equal(JSON.parse(r1.body).restored, true);
+            assert.equal(r2.status, 200);
+            assert.equal(JSON.parse(r2.body).restored, true);
+            assert.equal(sigRes.persistentWriteStarted, false);
+            assert.equal(st.secretsWritten, 0, "写前取消先到，持久化 Secret 写入必须为零");
+            assert.equal(st.envWritten, 0, "写前取消先到，部署文件写入必须为零");
+            assert.equal(cancelHookCalls, 1, "并发取消与信号必须共享一次收尾且最多恢复一次");
+            assert.equal(exitArgs.code, 0);
+            assert.equal(exitArgs.opts?.retainLock, false);
+        } finally {
+            wiz.server.close();
+        }
+    }
+
+    // 场景 2：写入决定先到 → /api/cancel 返回 409、SIGINT 等待在途部署安全结束且零自动恢复、不打断独立子进程
+    {
+        let enteredWrite;
+        const writeEnteredP = new Promise((r) => { enteredWrite = r; });
+        let releaseWrite;
+        const writeGate = new Promise((r) => { releaseWrite = r; });
+        let cancelHookCalls = 0;
+        let childKilled = false;
+
+        const { adapter, st } = makeAdapter({
+            onWriteEnv: () => {},
+            spawnFn: () => {
+                const c = makeMockStartChild({ delayMs: 10 });
+                const origKill = c.kill;
+                c.kill = (sig) => {
+                    childKilled = true;
+                    return origKill(sig);
+                };
+                return c;
+            },
+        });
+        // 用 external-local 或拦截 writeDeployEnv 延迟写入阶段来精确卡在写入后
+        let writeSecretCount = 0;
+        adapter.readSecret = async (_ns, name) =>
+            String(name).includes("backup")
+                ? null
+                : { host: "external.old", url: "https://old.example" };
+        adapter.deleteSecret = async () => {
+            writeSecretCount += 1;
+            if (writeSecretCount === 1) {
+                enteredWrite();
+                await writeGate;
+            }
+        };
+
+        let exitCode = null;
+        const exitDone = new Promise((r) => {
+            adapter._onExit = (c) => { exitCode = c; r(); };
+        });
+        const wiz = createWizardServer({
+            adapter,
+            port: webPort,
+            maintenance: { active: true, originalReplicas: 1 },
+            probePort: async () => ({ free: true }),
+            waitPortFree: async () => ({ free: true }),
+            verifyFormalWeb: async () => ({ ok: true, authStatus: "open", hostVersion: { version: "0.21.3", build: "b1" }, ipv6: { conflict: false } }),
+            onCancel: async () => { cancelHookCalls += 1; return { restored: true }; },
+            onWizardExit: (code) => adapter._onExit(code),
+        });
+        await new Promise((r) => wiz.server.listen(0, "127.0.0.1", r));
+        const p = wiz.server.address().port;
+        try {
+            const prev = JSON.parse((await rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/check-apply",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
+                body: JSON.stringify({ deployMode: "local" }),
+            })).body);
+            const applyP = rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/apply",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
+                body: JSON.stringify({ deployMode: "local", reviewToken: prev.reviewToken }),
+            });
+            await writeEnteredP;
+
+            // 写入决定已做出：网页取消返回 409，终端信号等待任务安全完成且绝不杀子进程或自动恢复
+            const cancelRes = await rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/cancel",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
+                body: "{}",
+            });
+            assert.equal(cancelRes.status, 409);
+            assert.equal(JSON.parse(cancelRes.body).code, "CANNOT_CANCEL_AFTER_WRITE");
+
+            const sigP = wiz.handleProcessSignal("SIGTERM");
+            releaseWrite();
+            const [applyRes, sigRes] = await Promise.all([applyP, sigP]);
+            await exitDone;
+            assert.equal(sigRes.persistentWriteStarted, true);
+            assert.equal(childKilled, false, "写入决定后收到信号不得杀掉启动脚本");
+            assert.equal(cancelHookCalls, 0, "写入决定先到，自动恢复必须为零");
+            assert.equal(st.envWritten, 1);
+            assert.equal(exitCode, 0);
+            const doneEv = applyRes.body.trim().split("\n").map((l) => JSON.parse(l)).at(-1);
+            assert.equal(doneEv.ok, true);
+        } finally {
+            wiz.server.close();
+        }
+    }
+
+    // 场景 3：双击并发提交 + 慢请求体跨阶段提交 → 仅启动一次脚本，慢请求在读完 body 后被 409 拒绝
+    {
+        let releasePrep;
+        const prepGate = new Promise((r) => { releasePrep = r; });
+        const { adapter, st } = makeAdapter({
+            spawnFn: () => makeMockStartChild({ delayMs: 5, onPrepare: () => prepGate }),
+        });
+        const wiz = createWizardServer({
+            adapter,
+            port: webPort,
+            probePort: async () => ({ free: true }),
+            waitPortFree: async () => ({ free: true }),
+            verifyFormalWeb: async () => ({ ok: true, authStatus: "open", hostVersion: { version: "0.21.3", build: "b1" }, ipv6: { conflict: false } }),
+        });
+        await new Promise((r) => wiz.server.listen(0, "127.0.0.1", r));
+        const p = wiz.server.address().port;
+        try {
+            const prevA = JSON.parse((await rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/check-apply",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
+                body: JSON.stringify({ deployMode: "local" }),
+            })).body);
+            const prevB = JSON.parse((await rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/check-apply",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
+                body: JSON.stringify({ deployMode: "local" }),
+            })).body);
+
+            // 打开一个慢 body 的 /api/check-apply（请求头在 apply 前发出，但 body 在 apply 启动后才发完）
+            const slowBodyPromise = new Promise((resolve, reject) => {
+                const req = http.request(
+                    {
+                        host: "127.0.0.1",
+                        family: 4,
+                        port: p,
+                        method: "POST",
+                        path: "/api/check-apply",
+                        headers: {
+                            Host: `127.0.0.1:${p}`,
+                            "X-Setup-Token": wiz.token,
+                            "Content-Type": "application/json",
+                        },
+                    },
+                    (res) => {
+                        const chunks = [];
+                        res.on("data", (c) => chunks.push(c));
+                        res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }));
+                    },
+                );
+                req.on("error", reject);
+                req.write('{"deployMode":');
+                setTimeout(() => req.end('"local"}'), 60);
+            });
+
+            // 立刻并发双击两次 /api/apply
+            const a1 = rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/apply",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
+                body: JSON.stringify({ deployMode: "local", reviewToken: prevA.reviewToken }),
+            });
+            const a2 = rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/apply",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
+                body: JSON.stringify({ deployMode: "local", reviewToken: prevB.reviewToken }),
+            });
+            await new Promise((r) => setTimeout(r, 100));
+            const slowRes = await slowBodyPromise;
+            assert.equal(slowRes.status, 409, "慢请求体跨过 apply 开始阶段后必须返回 409");
+            releasePrep();
+            const [resA, resB] = await Promise.all([a1, a2]);
+            const statuses = [resA.status, resB.status].sort();
+            assert.deepEqual(statuses, [200, 409], "并发双击只能放行一次提交");
+            assert.equal(st.spawnCalls, 1, "一次提交只启动一次脚本");
+        } finally {
+            wiz.server.close();
+        }
+    }
+
+    // 场景 4：真实套接字在部署中途关闭（用户关闭标签页）→ 任务继续完成、终端收到结果并可靠触发退出与锁释放
+    {
+        let releasePrep;
+        const prepGate = new Promise((r) => { releasePrep = r; });
+        const { adapter, st } = makeAdapter({
+            spawnFn: () => makeMockStartChild({ delayMs: 10, onPrepare: () => prepGate }),
+        });
+        let terminalSummary = null;
+        let exitCode = null;
+        const exitDone = new Promise((r) => {
+            adapter._onExit = (c) => { exitCode = c; r(); };
+        });
+        const wiz = createWizardServer({
+            adapter,
+            port: webPort,
+            responseFlushTimeoutMs: 200,
+            probePort: async () => ({ free: true }),
+            waitPortFree: async () => ({ free: true }),
+            verifyFormalWeb: async () => ({ ok: true, authStatus: "setup_required", hostVersion: { version: "0.21.3", build: "b1" }, ipv6: { conflict: false } }),
+            onDeployComplete: (s) => { terminalSummary = s; },
+            onWizardExit: (c) => adapter._onExit(c),
+        });
+        await new Promise((r) => wiz.server.listen(0, "127.0.0.1", r));
+        const p = wiz.server.address().port;
+        try {
+            const prev = JSON.parse((await rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/check-apply",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
+                body: JSON.stringify({ deployMode: "local" }),
+            })).body);
+
+            // 收到第一条 NDJSON 事件后立刻暴力销毁客户端 TCP 连接（模拟关闭浏览器标签页）
+            await new Promise((resolve, reject) => {
+                const req = http.request(
+                    {
+                        host: "127.0.0.1",
+                        family: 4,
+                        port: p,
+                        method: "POST",
+                        path: "/api/apply",
+                        headers: {
+                            Host: `127.0.0.1:${p}`,
+                            "X-Setup-Token": wiz.token,
+                            "Content-Type": "application/json",
+                        },
+                    },
+                    (res) => {
+                        res.once("data", () => {
+                            req.destroy();
+                            resolve();
+                        });
+                    },
+                );
+                req.on("error", () => resolve());
+                req.end(JSON.stringify({ deployMode: "local", reviewToken: prev.reviewToken }));
+            });
+
+            releasePrep();
+            await exitDone;
+            assert.equal(st.envWritten, 1, "关闭标签页后已提交任务必须继续完成");
+            assert.equal(terminalSummary?.ok, true, "关页后终端仍必须收到最终成功摘要");
+            assert.equal(exitCode, 0, "关页后不得因 HTTP 回调丢失而卡住退出或漏释放锁");
+        } finally {
+            wiz.server.close();
+        }
+    }
+
+    // 场景 5：写入前握手余量不足 → 写前中止且零写入；写入中途子进程退出 → 停止后续写入并报告已完成/未完成步骤
+    {
+        const { adapter, st } = makeAdapter({
+            onInspect: async (n) => {
+                if (n === 2) await new Promise((r) => setTimeout(r, 90));
+            },
+        });
+        const wiz = createWizardServer({
+            adapter,
+            port: webPort,
+            writeHandshakeBudgetMs: 120,
+            minWriteReserveMs: 60,
+            probePort: async () => ({ free: true }),
+            waitPortFree: async () => ({ free: true }),
+        });
+        await new Promise((r) => wiz.server.listen(0, "127.0.0.1", r));
+        const p = wiz.server.address().port;
+        try {
+            const prev = JSON.parse((await rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/check-apply",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
+                body: JSON.stringify({ deployMode: "local" }),
+            })).body);
+            const res = await rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/apply",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
+                body: JSON.stringify({ deployMode: "local", reviewToken: prev.reviewToken }),
+            });
+            const done = res.body.trim().split("\n").map((l) => JSON.parse(l)).at(-1);
+            assert.equal(done.ok, false);
+            assert.equal(done.code, "WRITE_BUDGET_EXHAUSTED");
+            assert.equal(done.wrotePersistent, false);
+            assert.equal(done.retryable, true);
+            assert.equal(st.envWritten, 0);
+        } finally {
+            wiz.server.close();
+        }
+    }
+
+    // 场景 6：写入中途（写完第一项 Secret 后）子进程突然退出 → 不启动后续写部署文件步骤，报告已完成与未完成项
+    {
+        let activeMockChild = null;
+        let exitCode = null;
+        const exitDone = new Promise((r) => {
+            setTimeout(() => {}, 0);
+            activeMockChild = { resolveExit: (c) => { exitCode = c; r(); } };
+        });
+        let spawnedChild = null;
+        const { adapter, st } = makeAdapter({
+            spawnFn: () => {
+                spawnedChild = makeMockStartChild({ delayMs: 5 });
+                return spawnedChild;
+            },
+        });
+        adapter.readSecret = async (_ns, name) =>
+            String(name).includes("backup")
+                ? null
+                : { host: "old.external", url: "https://old.example" };
+        let delCount = 0;
+        adapter.deleteSecret = async () => {
+            delCount += 1;
+            if (delCount === 1) {
+                // 第一项 Secret 清理完后，子进程异常死亡
+                spawnedChild.kill("SIGKILL");
+            }
+        };
+        const wiz = createWizardServer({
+            adapter,
+            port: webPort,
+            responseFlushTimeoutMs: 200,
+            probePort: async () => ({ free: true }),
+            waitPortFree: async () => ({ free: true }),
+            onWizardExit: (c) => activeMockChild.resolveExit(c),
+        });
+        await new Promise((r) => wiz.server.listen(0, "127.0.0.1", r));
+        const p = wiz.server.address().port;
+        try {
+            const prev = JSON.parse((await rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/check-apply",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
+                body: JSON.stringify({ deployMode: "local" }),
+            })).body);
+            const res = await rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/apply",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
+                body: JSON.stringify({ deployMode: "local", reviewToken: prev.reviewToken }),
+            });
+            await exitDone;
+            const done = res.body.trim().split("\n").map((l) => JSON.parse(l)).at(-1);
+            assert.equal(done.ok, false);
+            assert.equal(done.wrotePersistent, true);
+            assert.equal(st.envWritten, 0, "子进程中途退出后绝不得继续写部署文件");
+            assert.ok(done.completedSteps.length >= 1, "应报告已完成步骤");
+            assert.ok(done.pendingSteps.includes("保存部署配置文件"), "应报告未完成步骤");
+            assert.equal(exitCode, 1);
+        } finally {
+            wiz.server.close();
+        }
+    }
+
+    // 场景 7：写前目标漂移（TARGET_IDENTITY_CHANGED）与文件外部改动（DEPLOY_FILE_CHANGED）均触发清理、按条件恢复原入口并退出非零
+    for (const driftKind of ["ctx", "file"]) {
+        let cancelCalls = 0;
+        let exitCode = null;
+        let resolveExit;
+        const exitP = new Promise((r) => { resolveExit = r; });
+        const { adapter, st } = makeAdapter();
+        const wiz = createWizardServer({
+            adapter,
+            port: webPort,
+            maintenance: { active: true, originalReplicas: 1 },
+            responseFlushTimeoutMs: 200,
+            probePort: async () => ({ free: true }),
+            waitPortFree: async () => ({ free: true }),
+            onCancel: async () => { cancelCalls += 1; return { restored: true }; },
+            onWizardExit: (c) => { exitCode = c; resolveExit(); },
+        });
+        await new Promise((r) => wiz.server.listen(0, "127.0.0.1", r));
+        const p = wiz.server.address().port;
+        try {
+            const prev = JSON.parse((await rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/check-apply",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
+                body: JSON.stringify({ deployMode: "local" }),
+            })).body);
+            if (driftKind === "ctx") st.ctx = "other-cluster";
+            else st.fileHash = "hash-modified-externally";
+            const res = await rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/apply",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
+                body: JSON.stringify({ deployMode: "local", reviewToken: prev.reviewToken }),
+            });
+            await exitP;
+            assert.equal(res.status, 409);
+            const data = JSON.parse(res.body);
+            assert.equal(data.code, driftKind === "ctx" ? "TARGET_IDENTITY_CHANGED" : "DEPLOY_FILE_CHANGED");
+            assert.equal(data.mustRestartWizard, true);
+            assert.equal(data.restored, true);
+            assert.equal(cancelCalls, 1);
+            assert.equal(exitCode, 1);
+        } finally {
+            wiz.server.close();
+        }
+    }
+});
+
+test("任务2（修复）：可核实维护暂停与恢复（回执丢失、原副本为零、正常状态 RV 变更 vs 外部规格变更、锁释放失败与未确认停止子进程保留锁）", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "skynet-task2-cli-"));
+    const lockDir = path.join(tmpDir, "locks");
+    const webPort = await allocateFreeIpv4Port();
+    const gwPort = await allocateFreeIpv4Port();
+    const giteaPort = await allocateFreeIpv4Port();
+
+    const makeCliAdapter = (st) => ({
+        envFilePath: path.join(tmpDir, "t2.env"),
+        rawEnvFile: path.join(tmpDir, "t2.env"),
+        resolveProject: async () => ({
+            project: "t2-cli",
+            coreNs: "t2-cli-core",
+            appsNs: "t2-cli-apps",
+            kubeContext: "ctx-1",
+            contextExplicit: true,
+            clusterName: "c1",
+            clusterServer: "https://127.0.0.1:6443",
+            clusterUid: st.clusterUid || "uid-c1",
+            coreNsExists: true,
+            coreNsUid: "uid-core",
+            appsNsExists: true,
+            appsNsUid: "uid-apps",
+            policiesState: "present",
+            localEntry: { ...st.localEntry },
+            effective: {
+                values: {
+                    APP_PROJECT: "t2-cli",
+                    CORE_NAMESPACE: "t2-cli-core",
+                    APPS_NAMESPACE: "t2-cli-apps",
+                    DEPLOY_MODE: "local",
+                    GATEWAY_PORT: String(gwPort),
+                    WEB_CLIENT_PORT: String(webPort),
+                    GITEA_REGISTRY_ENTRY_PORT: String(giteaPort),
+                    SKIP_BUILD: "1",
+                },
+                sources: {},
+                isSet: {},
+                lockedEnv: {},
+                fileEntries: [],
+                ignoreDeployEnv: false,
+                fileHash: "missing",
+            },
+        }),
+        checkNodePidsLimit: async () => ({ ok: true, nodes: [{ name: "n1", podPidsLimit: 2048, ok: true }] }),
+        readSecret: async () => null,
+        hasBuiltinMongoPvc: async () => false,
+        inspectLocalEntry: async () => ({ ...st.localEntry }),
+        scaleLocalEntry: async (_ns, replicas, opts = {}) => {
+            st.scaleCalls.push({ replicas, opts });
+            if (st.onScale) return st.onScale(replicas, opts);
+            st.localEntry.replicas = replicas;
+            st.localEntry.readyReplicas = replicas;
+            st.localEntry.generation = Number(st.localEntry.generation || 1) + 1;
+            st.localEntry.resourceVersion = String(Number(st.localEntry.resourceVersion || 10) + 1);
+            return {
+                ok: true,
+                receiptVerified: true,
+                uid: st.localEntry.uid,
+                resourceVersion: st.localEntry.resourceVersion,
+                generation: st.localEntry.generation,
+                replicas,
+                specFingerprint: st.localEntry.specFingerprint,
+            };
+        },
+        inspectExisting: async () => ({
+            hasAnyConfig: true,
+            k8sReadFailed: false,
+            deployMode: "local",
+            gatewayPort: gwPort,
+            webClientPort: webPort,
+            giteaRegistryEntryPort: giteaPort,
+            initialized: true,
+            inspectFailed: false,
+            hasBusinessApps: false,
+            businessAppCount: 0,
+            hasBuiltinMongoPvc: true,
+            builtinBackupAvailable: false,
+            cleanupWarnings: [],
+        }),
+        readK3sMirrorConfig: async () => ({ configured: true, snippet: "" }),
+        writeDeployEnv: () => path.join(tmpDir, "t2.env"),
+        spawnStartScript: () => (st.spawnFn ? st.spawnFn() : makeMockStartChild({ delayMs: 5 })),
+    });
+
+    const baseEnv = {
+        APP_PROJECT: "t2-cli",
+        DEPLOY_ENV_FILE: path.join(tmpDir, "t2.env"),
+        WEB_CLIENT_PORT: String(webPort),
+        GATEWAY_PORT: String(gwPort),
+        GITEA_REGISTRY_ENTRY_PORT: String(giteaPort),
+    };
+
+    try {
+        // 1. 回执丢失场景：scale(0) 网络超时报错但集群实际已变为 replicas=0 → 读回后绝不单凭 replicas=0 认定由本次暂停，禁止自动恢复
+        {
+            const st = {
+                localEntry: {
+                    exists: true,
+                    uid: "uid-e1",
+                    resourceVersion: "10",
+                    generation: 3,
+                    image: "nginx:1.27",
+                    specFingerprint: `nginx:1.27|${webPort}|${gwPort}|${giteaPort}`,
+                    projectLabel: "t2-cli",
+                    replicas: 1,
+                    readyReplicas: 1,
+                    webPort,
+                    gatewayPort: gwPort,
+                    giteaPort,
+                },
+                scaleCalls: [],
+                onScale: async () => {
+                    // 模拟 apiserver 已缩为 0 但回执丢失
+                    st.localEntry.replicas = 0;
+                    st.localEntry.generation = 4;
+                    throw new Error("i/o timeout waiting for scale response");
+                },
+            };
+            let exitCode = null;
+            let errOut = "";
+            await runSetupWizardCli({
+                adapter: makeCliAdapter(st),
+                lockDir,
+                env: baseEnv,
+                confirmMaintenance: async () => ({ confirmed: true, nonInteractive: false }),
+                stdout: { write: () => {} },
+                stderr: { write: (s) => { errOut += s; } },
+                exit: (c) => { exitCode = c; },
+                signalTarget: new EventEmitter(),
+                probePort: async () => ({ free: true }),
+                waitPortFree: async () => ({ free: true }),
+            });
+            assert.equal(exitCode, 1);
+            assert.equal(st.scaleCalls.length, 1, "回执丢失时禁止自动扩容恢复");
+            assert.match(errOut, /回执丢失.*单凭副本为零不能证明由本次暂停/);
+        }
+
+        // 2. 原副本本来为 0：不提示维护、不暂停、取消后保持 replicas=0（零 scale 调用）
+        {
+            const st = {
+                localEntry: {
+                    exists: true,
+                    uid: "uid-zero",
+                    resourceVersion: "10",
+                    generation: 2,
+                    image: "nginx:1.27",
+                    specFingerprint: `nginx:1.27|${webPort}|${gwPort}|${giteaPort}`,
+                    projectLabel: "t2-cli",
+                    replicas: 0,
+                    readyReplicas: 0,
+                    webPort,
+                    gatewayPort: gwPort,
+                    giteaPort,
+                },
+                scaleCalls: [],
+            };
+            let confirmCalled = false;
+            let exitCode = null;
+            let resolveExit;
+            const exitP = new Promise((r) => { resolveExit = r; });
+            const sigTarget = new EventEmitter();
+            await runSetupWizardCli({
+                adapter: makeCliAdapter(st),
+                lockDir,
+                env: baseEnv,
+                confirmMaintenance: async () => { confirmCalled = true; return { confirmed: true, nonInteractive: false }; },
+                stdout: { write: () => {} },
+                stderr: { write: () => {} },
+                exit: (c) => { exitCode = c; resolveExit(); },
+                signalTarget: sigTarget,
+                probePort: async () => ({ free: true }),
+                waitPortFree: async () => ({ free: true }),
+            });
+            assert.equal(confirmCalled, false, "原副本为 0 不应要求暂停维护");
+            sigTarget.emit("SIGINT");
+            await exitP;
+            assert.equal(exitCode, 0);
+            assert.equal(st.scaleCalls.length, 0, "原先已停必须保持停止");
+        }
+
+        // 3. 区分正常状态 RV 更新（允许带最新 RV 恢复）与外部规格变更（generation/image 变化禁止恢复并退出 1）
+        {
+            const st = {
+                localEntry: {
+                    exists: true,
+                    uid: "uid-rv",
+                    resourceVersion: "20",
+                    generation: 5,
+                    image: "nginx:1.27",
+                    specFingerprint: `nginx:1.27|${webPort}|${gwPort}|${giteaPort}`,
+                    projectLabel: "t2-cli",
+                    replicas: 2,
+                    readyReplicas: 2,
+                    webPort,
+                    gatewayPort: gwPort,
+                    giteaPort,
+                },
+                scaleCalls: [],
+            };
+            let exitCode = null;
+            let resolveExit;
+            const exitP = new Promise((r) => { resolveExit = r; });
+            const sigTarget = new EventEmitter();
+            await runSetupWizardCli({
+                adapter: makeCliAdapter(st),
+                lockDir,
+                env: baseEnv,
+                confirmMaintenance: async () => ({ confirmed: true, nonInteractive: false }),
+                stdout: { write: () => {} },
+                stderr: { write: () => {} },
+                exit: (c) => { exitCode = c; resolveExit(); },
+                signalTarget: sigTarget,
+                probePort: async () => ({ free: true }),
+                waitPortFree: async () => ({ free: true }),
+            });
+            // 模拟 Pod 退场导致 status 刷新（仅 resourceVersion 增长，generation 与 specFingerprint 不变）
+            st.localEntry.resourceVersion = "99";
+            sigTarget.emit("SIGINT");
+            await exitP;
+            assert.equal(exitCode, 0, "正常状态 RV 更新应允许按最新 RV 恢复");
+            assert.equal(st.scaleCalls.length, 2);
+            assert.equal(st.scaleCalls[0].opts.resourceVersion, "20");
+            assert.equal(st.scaleCalls[0].opts.currentReplicas, 2);
+            assert.equal(st.scaleCalls[1].replicas, 2);
+            assert.equal(st.scaleCalls[1].opts.resourceVersion, "99", "恢复必须带上最新核实的 resourceVersion 前提");
+            assert.equal(st.scaleCalls[1].opts.currentReplicas, 0);
+        }
+
+        // 4. 外部规格变更（generation 增长且镜像变更）→ 拒绝自动恢复且非零退出
+        {
+            const st = {
+                localEntry: {
+                    exists: true,
+                    uid: "uid-spec",
+                    resourceVersion: "30",
+                    generation: 5,
+                    image: "nginx:1.27",
+                    specFingerprint: `nginx:1.27|${webPort}|${gwPort}|${giteaPort}`,
+                    projectLabel: "t2-cli",
+                    replicas: 1,
+                    readyReplicas: 1,
+                    webPort,
+                    gatewayPort: gwPort,
+                    giteaPort,
+                },
+                scaleCalls: [],
+            };
+            let exitCode = null;
+            let resolveExit;
+            const exitP = new Promise((r) => { resolveExit = r; });
+            const sigTarget = new EventEmitter();
+            let errOut = "";
+            await runSetupWizardCli({
+                adapter: makeCliAdapter(st),
+                lockDir,
+                env: baseEnv,
+                confirmMaintenance: async () => ({ confirmed: true, nonInteractive: false }),
+                stdout: { write: () => {} },
+                stderr: { write: (s) => { errOut += s; } },
+                exit: (c) => { exitCode = c; resolveExit(); },
+                signalTarget: sigTarget,
+                probePort: async () => ({ free: true }),
+                waitPortFree: async () => ({ free: true }),
+            });
+            st.localEntry.generation = 7;
+            st.localEntry.specFingerprint = `nginx:1.28|${webPort}|${gwPort}|${giteaPort}`;
+            sigTarget.emit("SIGINT");
+            await exitP;
+            assert.equal(exitCode, 1);
+            assert.equal(st.scaleCalls.length, 1, "外部规格变更后禁止自动恢复");
+            assert.match(errOut, /规格代次发生外部变更.*停止自动恢复/);
+        }
+
+        // 5. 规则 9：无法确认子进程停止 → 阻止自动恢复、保留互斥锁、退出码 1
+        {
+            const st = {
+                localEntry: {
+                    exists: true,
+                    uid: "uid-stubborn",
+                    resourceVersion: "40",
+                    generation: 2,
+                    image: "nginx:1.27",
+                    specFingerprint: `nginx:1.27|${webPort}|${gwPort}|${giteaPort}`,
+                    projectLabel: "t2-cli",
+                    replicas: 1,
+                    readyReplicas: 1,
+                    webPort,
+                    gatewayPort: gwPort,
+                    giteaPort,
+                },
+                scaleCalls: [],
+                spawnFn: () => {
+                    // 构造拒绝响应 SIGTERM/SIGKILL 且永不触发 close 的顽固假子进程
+                    const stubborn = new EventEmitter();
+                    stubborn.pid = 999999;
+                    stubborn.stdout = new PassThrough();
+                    stubborn.stderr = new PassThrough();
+                    stubborn.stdio = [null, stubborn.stdout, stubborn.stderr, new PassThrough(), new PassThrough()];
+                    stubborn.exitCode = null;
+                    stubborn.signalCode = null;
+                    stubborn.kill = () => {};
+                    return stubborn;
+                },
+            };
+            let exitCode = null;
+            let resolveExit;
+            const exitP = new Promise((r) => { resolveExit = r; });
+            let releaseCalled = false;
+            let errOut = "";
+            const sigTarget = new EventEmitter();
+            const cli = await runSetupWizardCli({
+                adapter: makeCliAdapter(st),
+                lockDir,
+                env: baseEnv,
+                childTerminateTimeoutMs: 60,
+                responseFlushTimeoutMs: 100,
+                confirmMaintenance: async () => ({ confirmed: true, nonInteractive: false }),
+                acquireLock: async () => ({ lockPath: path.join(lockDir, "fake.lock"), lockDir, token: "tok-9" }),
+                releaseLock: async () => { releaseCalled = true; return { ok: true }; },
+                stdout: { write: () => {} },
+                stderr: { write: (s) => { errOut += s; } },
+                exit: (c) => { exitCode = c; resolveExit(); },
+                signalTarget: sigTarget,
+                probePort: async () => ({ free: true }),
+                waitPortFree: async () => ({ free: true }),
+            });
+            const p = cli.actualPort;
+            const prev = JSON.parse((await rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/check-apply",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": cli.wizard.token, "Content-Type": "application/json" },
+                body: JSON.stringify({ deployMode: "local" }),
+            })).body);
+            const applyP = rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/apply",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": cli.wizard.token, "Content-Type": "application/json" },
+                body: JSON.stringify({ deployMode: "local", reviewToken: prev.reviewToken }),
+            });
+            await new Promise((r) => setTimeout(r, 30));
+            const cancelRes = await rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath: "/api/cancel",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": cli.wizard.token, "Content-Type": "application/json" },
+                body: "{}",
+            });
+            await Promise.all([applyP, exitP]);
+            assert.equal(cancelRes.status, 500);
+            assert.equal(JSON.parse(cancelRes.body).childStopUnverified, true);
+            assert.equal(st.scaleCalls.length, 1, "未确认子进程停止时绝不能自动恢复");
+            assert.equal(releaseCalled, false, "未确认子进程停止时必须保留项目互斥锁");
+            assert.equal(exitCode, 1);
+            assert.match(errOut, /已保留项目互斥锁/);
+        }
+
+        // 6. 锁释放失败时必须告警并以非零退出码结束
+        {
+            const st = {
+                localEntry: { exists: false, uid: "", replicas: 0, readyReplicas: 0 },
+                scaleCalls: [],
+            };
+            let exitCode = null;
+            let resolveExit;
+            const exitP = new Promise((r) => { resolveExit = r; });
+            let errOut = "";
+            const sigTarget = new EventEmitter();
+            await runSetupWizardCli({
+                adapter: makeCliAdapter(st),
+                lockDir,
+                env: baseEnv,
+                acquireLock: async () => ({ lockPath: path.join(lockDir, "ro.lock"), lockDir, token: "tok-ro" }),
+                releaseLock: async () => ({ ok: false, error: "EACCES: permission denied" }),
+                stdout: { write: () => {} },
+                stderr: { write: (s) => { errOut += s; } },
+                exit: (c) => { exitCode = c; resolveExit(); },
+                signalTarget: sigTarget,
+                probePort: async () => ({ free: true }),
+                waitPortFree: async () => ({ free: true }),
+            });
+            sigTarget.emit("SIGINT");
+            await exitP;
+            assert.equal(exitCode, 1, "锁释放失败时不得静默返回 0");
+            assert.match(errOut, /释放项目互斥锁失败.*EACCES/);
         }
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });

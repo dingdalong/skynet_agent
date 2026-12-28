@@ -1117,6 +1117,10 @@ export function parseDeployTargetInspectOutput(stdout) {
         return Number.isInteger(n) && n > 0 ? n : null;
     };
     const entryExists = map.ENTRY_EXISTS === "1";
+    const webPort = entryExists ? toPort(map.ENTRY_WEB_PORT) : null;
+    const gatewayPort = entryExists ? toPort(map.ENTRY_GATEWAY_PORT) : null;
+    const giteaPort = entryExists ? toPort(map.ENTRY_GITEA_PORT) : null;
+    const entryImage = map.ENTRY_IMAGE || "";
     return {
         kubeContext: map.RESOLVED_CONTEXT || "",
         contextExplicit: map.CONTEXT_EXPLICIT === "1",
@@ -1132,12 +1136,17 @@ export function parseDeployTargetInspectOutput(stdout) {
             exists: entryExists,
             uid: map.ENTRY_UID || "",
             resourceVersion: map.ENTRY_RV || "",
+            generation: map.ENTRY_GENERATION ? Number(map.ENTRY_GENERATION) : null,
+            image: entryImage,
+            specFingerprint: entryExists
+                ? `${entryImage}|${webPort || ""}|${gatewayPort || ""}|${giteaPort || ""}`
+                : "",
             projectLabel: map.ENTRY_PROJECT_LABEL || "",
             replicas: entryExists ? Number(map.ENTRY_REPLICAS || 0) : 0,
             readyReplicas: entryExists ? Number(map.ENTRY_READY_REPLICAS || 0) : 0,
-            webPort: entryExists ? toPort(map.ENTRY_WEB_PORT) : null,
-            gatewayPort: entryExists ? toPort(map.ENTRY_GATEWAY_PORT) : null,
-            giteaPort: entryExists ? toPort(map.ENTRY_GITEA_PORT) : null,
+            webPort,
+            gatewayPort,
+            giteaPort,
             cmResourceVersion: map.ENTRY_CM_RV || "",
         },
     };

@@ -6,8 +6,12 @@
 
 skynet_deploy_lock_dir() {
     _proj=$1
-    _base="${SKYNET_DEPLOY_LOCK_DIR:-${TMPDIR:-/tmp}}"
-    _base="${_base%/}"
+    if [ -n "${SKYNET_DEPLOY_LOCK_DIR:-}" ]; then
+        _base="${SKYNET_DEPLOY_LOCK_DIR%/}"
+    else
+        _uid=$(id -u 2>/dev/null || echo 0)
+        _base="/tmp/skynet-deploy-locks-${_uid}"
+    fi
     printf '%s/skynet-deploy-lock-%s.lock' "$_base" "$_proj"
 }
 
@@ -61,7 +65,11 @@ skynet_deploy_lock_acquire() {
     fi
 
     _lock_parent=$(dirname "$_lock_dir")
-    mkdir -p "$_lock_parent" 2>/dev/null || true
+    if ! mkdir -p "$_lock_parent" 2>/dev/null; then
+        echo "无法创建部署互斥锁目录父路径：${_lock_parent}" >&2
+        return 1
+    fi
+    chmod 700 "$_lock_parent" 2>/dev/null || true
 
     if mkdir "$_lock_dir" 2>/dev/null; then
         chmod 700 "$_lock_dir" 2>/dev/null || true
@@ -124,15 +132,31 @@ skynet_deploy_lock_release() {
     fi
     _lock_dir="${SKYNET_LOCK_PATH:-}"
     _tok="${SKYNET_LOCK_TOKEN:-}"
-    [ -n "$_lock_dir" ] && [ -n "$_tok" ] && [ -d "$_lock_dir" ] || return 0
+    if [ -z "$_lock_dir" ] || [ -z "$_tok" ]; then
+        SKYNET_LOCK_OWNED=0
+        return 0
+    fi
+    if [ ! -d "$_lock_dir" ]; then
+        SKYNET_LOCK_OWNED=0
+        return 0
+    fi
     _info_file="${_lock_dir}/owner.info"
     _token_file="${_lock_dir}/owner.token"
     _stored_token=$(cat "$_token_file" 2>/dev/null | tr -d '\r\n' || true)
-    if [ "$_stored_token" = "$_tok" ]; then
-        rm -f "$_info_file" "$_token_file" "${_info_file}".tmp.* "${_token_file}".tmp.* 2>/dev/null || true
-        rmdir "$_lock_dir" 2>/dev/null || rm -rf "$_lock_dir" 2>/dev/null || true
+    if [ "$_stored_token" != "$_tok" ]; then
+        echo "警告：部署互斥锁（${_lock_dir}）令牌与当前持有者不匹配，已拒绝释放他人锁" >&2
+        SKYNET_LOCK_OWNED=0
+        return 1
+    fi
+    rm -f "$_info_file" "$_token_file" "${_info_file}".tmp.* "${_token_file}".tmp.* 2>/dev/null || true
+    if ! rmdir "$_lock_dir" 2>/dev/null; then
+        if ! rm -rf "$_lock_dir" 2>/dev/null || [ -d "$_lock_dir" ]; then
+            echo "警告：释放部署互斥锁目录失败（${_lock_dir}），请人工核查权限后手动清理" >&2
+            return 1
+        fi
     fi
     SKYNET_LOCK_OWNED=0
+    return 0
 }
 
 if [ "${1:-}" = "--acquire" ] || [ "${1:-}" = "--release" ]; then

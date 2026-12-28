@@ -4,11 +4,32 @@ cd "$(dirname "$0")/.."
 
 . server/deploy/deploy-env.sh
 skynet_load_deploy_env
+. server/deploy/deploy-lock.sh
 . server/deploy/deploy-target.sh
 
 project="$SKYNET_PROJECT"
 core_ns="$SKYNET_CORE_NAMESPACE"
 apps_ns="$SKYNET_APPS_NAMESPACE"
+
+control_action="${1:-status}"
+case "$control_action" in
+    stop|force-stop|hotfix)
+        unset SKYNET_DEPLOY_LOCK_TOKEN
+        SKYNET_LOCK_OWNED=0
+        cleanup_control_lock() {
+            _rc=$?
+            trap - EXIT
+            if ! skynet_deploy_lock_release; then
+                [ "$_rc" -eq 0 ] && _rc=1
+            fi
+            exit "$_rc"
+        }
+        trap cleanup_control_lock EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        skynet_deploy_lock_acquire "$project" "control.sh:${control_action}" "$core_ns" "$apps_ns" "${KUBE_CONTEXT:-}" "$SKYNET_WEB_CLIENT_PORT"
+        ;;
+esac
 
 skynet_target_resolve "${KUBE_CONTEXT:-}" "${SKYNET_BOUND_CLUSTER_UID:-}"
 skynet_target_check_namespaces "$project" "$core_ns" "$apps_ns"
