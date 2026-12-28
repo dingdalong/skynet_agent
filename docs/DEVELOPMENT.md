@@ -140,6 +140,39 @@ Web 启动、状态检查、停止与真实验收沿用平台的 `APP_PROJECT`�
 - 启动脚本在独立进程组中运行：写入正式配置前，网页取消或 `Ctrl+C` 会终止整组脚本及构建派生进程，并在核实对象 UID、规格代次与 `replicas = 0` 后带最新资源版本前提恢复原入口；写入决定一旦做出，拒绝网页取消，终端信号会等待在途脚本安全结束且绝不自动恢复旧入口。关闭浏览器标签页仅停止该连接推送，已提交任务继续执行，终端输出脱敏结果并可靠释放互斥锁。
 - 若暂停时缩放回执丢失（单凭 `replicas = 0` 无法证明由本次暂停）、恢复前检测到外部规格或副本变更，或无法确认子进程组已停止，向导绝不强制扩容或抢锁：其中子进程未确认停止时会保留互斥锁并输出进程与锁目录核查步骤，写入后失败会列出已完成与未完成步骤并要求人工核对 Secret、部署文件与 Pod 日志后再决定下一步。
 
+### 内置双卷离线恢复与半写入排查
+
+由 `local` 切往 `external-local` 时，向导会先备份并核实 `skynet-mongo-config-builtin-backup` 与 `skynet-gitea-admin-builtin-backup`（在注解中记录原项目名、PVC 名与 PVC UID），随后停用内置 `mongodb` 与 `gitea` 工作负载并保留两块原卷（`mongo-data-mongodb-0` 与 `gitea-data-gitea-0`）。外部模式普通重配与重启不会覆盖备份或清理已恢复的内置工作负载。
+
+当需要从 `external-local` 切回保留的内置服务，而向导提示 `BUILTIN_SERVICES_OFFLINE` 时，可选择先取消并恢复外部入口，或按以下步骤人工只读拉起原内置双服务供向导核实（**全程不修改外部活动 Secret `skynet-mongo-config` / `skynet-gitea-admin`**，禁止自动挂载、清卷或借首次注册绕过）：
+
+1. **备份并核对双卷与备份身份**（将 `<core_ns>`、`<project>` 与 `<ctx>` 替换为实际目标）：
+   ```bash
+   kubectl --context <ctx> -n <core_ns> get pvc mongo-data-mongodb-0 gitea-data-gitea-0 -o custom-columns=NAME:.metadata.name,STATUS:.status.phase,UID:.metadata.uid,VOLUME:.spec.volumeName
+   kubectl --context <ctx> -n <core_ns> get secret skynet-mongo-config-builtin-backup skynet-gitea-admin-builtin-backup -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.annotations.skynet\.io/backup-project}{"\t"}{.metadata.annotations.skynet\.io/backup-pvc-name}{"\t"}{.metadata.annotations.skynet\.io/backup-pvc-uid}{"\n"}{end}'
+   kubectl --context <ctx> -n <core_ns> get pod -o wide  # 确认没有任何 Pod 正在挂载上述两块 PVC（独占挂载）
+   ```
+   确认两块 PVC 均为 `Bound` 且 UID 与两份备份注解中的 `skynet.io/backup-pvc-uid` 完全一致；切回前建议先对宿主机存储目录做一次冷备份。
+
+2. **使用备份 Secret 临时拉起受限双服务（禁初始化 / 禁建账号 / 禁迁移）**：
+   保持 `selector`、`serviceName` 与 `volumeClaimTemplates` 与 [内置 MongoDB 清单](../deploy/k8s/components/builtin-mongodb/mongodb.yaml)、[内置 Gitea 清单](../deploy/k8s/components/builtin-gitea/gitea.yaml)完全一致（以便向导通过后由正式清单原地接管），但挂载 `*-builtin-backup` Secret，并在启动命令中**拒绝空卷初始化、拒绝 `gitea migrate` 与 `admin user create`**：
+   - MongoDB 临时核验 StatefulSet：启动前校验 `test -f /data/db/WiredTiger || exit 1` 后直接 `exec mongod --auth --bind_ip_all`，不传 `MONGO_INITDB_ROOT_*`；配合 `Service/mongodb` 与受限 `NetworkPolicy/mongodb-ingress`（仅放行 `skynet.io/setup-probe: "true"`）。
+   - Gitea 临时核验 StatefulSet：挂载 `skynet-gitea-admin-builtin-backup`，启动命令仅校验 `test -f "${GITEA_APP_INI}" && test -f "${GITEA__database__PATH}" || exit 1` 后直接 `exec /usr/local/bin/gitea -c "${GITEA_APP_INI}" web`（跳过 `docker-setup.sh`、`migrate` 与 `admin user create`）；配合 `Service/gitea` 与 `NetworkPolicy/gitea-ingress`（不开放额外端口，向导仅通过 `kubectl exec -i gitea-0` 在 Pod 内部回环只读校验）。
+
+3. **等待就绪并重跑向导完成切换**：
+   确认 `mongodb-0` 与 `gitea-0` 均 `Ready` 且挂载原卷后，重新运行 `./server/setup-ui.sh`，在选择页点击「验证并继续」完成内置 MongoDB 与 Gitea 双端只读核验，核对差异确认后即由正式清单原地接管并恢复活动 Secret。
+
+4. **若决定放弃切回并保持外部模式**：
+   停用并删除本次人工拉起的临时 `statefulset/gitea`、`service/gitea`、`networkpolicy/gitea-ingress`、`statefulset/mongodb`、`service/mongodb`、`networkpolicy/mongodb-ingress`（**切勿删除两块 PVC 与两份 `*-builtin-backup` Secret**），然后继续使用外部模式。
+
+**写入中途失败（半写入）核查清单**：
+若在备份、替换 Secret、同步 `platform_settings` 或保存部署文件之间中断，按终端列出的已完成与未完成步骤逐项核对后再重开向导（不自动续写或回滚）：
+- 两份活动 Secret：`kubectl --context <ctx> -n <core_ns> get secret skynet-mongo-config skynet-gitea-admin -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.resourceVersion}{"\n"}{end}'`
+- 两份备份 Secret 与两块 PVC：`skynet-mongo-config-builtin-backup`、`skynet-gitea-admin-builtin-backup`、`mongo-data-mongodb-0`、`gitea-data-gitea-0`
+- 部署文件（`DEPLOY_ENV_FILE`）中的 `DEPLOY_MODE`、`DEPLOY_CLUSTER_UID` 与三端口
+- 核心服务配置版本：`kubectl --context <ctx> -n <core_ns> get deploy app-center app-builder gateway -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.template.metadata.annotations.skynet\.io/infra-secret-rv}{"\n"}{end}'`（若仅此注解与两份 Secret 版本不一致，切勿手工补丁注解，应先确认实际目标后经 `./server/setup-ui.sh` 重新核验部署）
+- 外部模式下的 `skynet_agent.platform_settings`（`_id = "gitea_admin_creds"`）是否与当前外部 Gitea 凭据一致。
+
 单独重启或重建 Gateway Pod 会断开现有 WebSocket 连接，但已落盘的登录会话仍然有效，客户端会自动免登录重连（`web-client` 经 CoreDNS 动态解析无需重启），运行中的 Agent 也不会因此停止。Agent 重启会中断在途任务，用户再次访问时恢复已保存的历史，不自动续跑任务。
 
 `stop` 分四步有序停服：先停入口、`app-builder`、`sandbox-manager` 与 `app-center`（在 `app-center` 90 秒宽限期且 Gateway 与 MongoDB 在线的窗口内尽量排空并缩容应用），随后兜底缩容剩余应用并清理残留沙盒，再依次停止 Gateway 与 MongoDB（全程保留 PVC 与 Secret 数据）。

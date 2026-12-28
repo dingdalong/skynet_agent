@@ -627,6 +627,15 @@ if [ "$deploy_mode" = "local" ]; then
             echo "检测到 ${core_ns} 已存在内置 MongoDB 数据卷（${existing_mongo_pvc}）但缺少 skynet-mongo-config Secret；为避免随机生成不匹配的新密码导致连库失败，已中止启动。请恢复原 skynet-mongo-config Secret，或确认清理旧数据卷后再重新初始化。" >&2
             exit 1
         fi
+        _brc=0
+        skynet_target_get_optional -n "$core_ns" secret skynet-mongo-config-builtin-backup -o name || _brc=$?
+        if [ "$_brc" -eq 1 ]; then
+            echo "读取 ${core_ns}/secret/skynet-mongo-config-builtin-backup 失败：${SKYNET_LAST_ERR}" >&2
+            exit 1
+        elif [ "$_brc" -eq 0 ]; then
+            echo "检测到 ${core_ns} 已存在 skynet-mongo-config-builtin-backup 备份但缺少活动 skynet-mongo-config Secret；禁止自动生成新密码，请核查后通过 ./server/setup-ui.sh 处理。" >&2
+            exit 1
+        fi
         mongo_pass=$(run_clean_fds openssl rand -hex 32)
         kctl -n "$core_ns" create secret generic skynet-mongo-config \
             --from-literal="host=mongodb.${core_ns}.svc" \
@@ -654,6 +663,15 @@ if [ "$deploy_mode" = "local" ]; then
         rm -f "$_p_out" "$_p_err"
         if [ -n "$existing_gitea_pvc" ]; then
             echo "检测到 ${core_ns} 已存在内置 Gitea 数据卷（${existing_gitea_pvc}）但缺少 skynet-gitea-admin Secret；为避免随机生成不匹配的新密码导致 Gitea 管理员认证失败，已中止启动。请恢复原 skynet-gitea-admin Secret，或确认清理旧数据卷后再重新初始化。" >&2
+            exit 1
+        fi
+        _brc=0
+        skynet_target_get_optional -n "$core_ns" secret skynet-gitea-admin-builtin-backup -o name || _brc=$?
+        if [ "$_brc" -eq 1 ]; then
+            echo "读取 ${core_ns}/secret/skynet-gitea-admin-builtin-backup 失败：${SKYNET_LAST_ERR}" >&2
+            exit 1
+        elif [ "$_brc" -eq 0 ]; then
+            echo "检测到 ${core_ns} 已存在 skynet-gitea-admin-builtin-backup 备份但缺少活动 skynet-gitea-admin Secret；禁止自动生成新密码，请核查后通过 ./server/setup-ui.sh 处理。" >&2
             exit 1
         fi
         gitea_pass=$(run_clean_fds openssl rand -hex 32)

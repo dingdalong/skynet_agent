@@ -10,12 +10,16 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+    BACKUP_ANNOTATION_KEYS,
     PROBE_JSON_MARKER,
+    buildBuiltinGiteaProbeScript,
     buildMongoProbeScript,
     checkK3sRegistryMirror,
     computePortDiff,
+    evaluateBuiltinSwitchbackReadiness,
     evaluateRerunGuard,
     normalizeIpv4CidrList,
+    parseBuiltinGiteaProbeOutput,
     parseDeployEnvResolveOutput,
     parseMongoProbeOutput,
     renderDeployEnv,
@@ -674,29 +678,18 @@ test("旧库探测失败时 fail-closed 按已初始化且存在业务应用拦�
         },
     };
 
-    // 旧库连不上 + 目标是空库 → 必须拦截（绝不当首次安装放行）
-    const emptyBlocked = evaluateRerunGuard({
+    // 旧库连不上 + 镜像仓地址变化 → 优先给出确定性阻断 GITEA_IDENTITY_LOCKED（避免无用探测）
+    const regBlocked = evaluateRerunGuard({
         existing: failedExisting,
         target: extTarget,
         coreNs: "skynet-agent-core",
         mongoProbe: { ok: true, hasBootstrap: false, hasSuperAdmin: false },
         confirmManualMigration: false,
     });
-    assert.equal(emptyBlocked.allowed, false);
-    assert.equal(emptyBlocked.code, "TARGET_MONGO_UNINITIALIZED");
-
-    // 旧库连不上 + 目标非空但镜像仓地址变化 → 保守按已有业务应用拦截
-    const regBlocked = evaluateRerunGuard({
-        existing: failedExisting,
-        target: extTarget,
-        coreNs: "skynet-agent-core",
-        mongoProbe: { ok: true, hasBootstrap: true, hasSuperAdmin: true },
-        confirmManualMigration: true,
-    });
     assert.equal(regBlocked.allowed, false);
     assert.equal(regBlocked.code, "GITEA_IDENTITY_LOCKED");
 
-    // 旧库连不上 + 地址不变但未勾选确认 → 要求差异确认
+    // 旧库连不上 + 镜像仓不变但目标是空库 → 必须拦截 TARGET_MONGO_UNINITIALIZED（绝不当首次安装放行）
     const sameRegTarget = {
         ...extTarget,
         gitea: {
@@ -704,6 +697,17 @@ test("旧库探测失败时 fail-closed 按已初始化且存在业务应用拦�
             registryHost: "gitea.skynet-agent-core.svc:3000",
         },
     };
+    const emptyBlocked = evaluateRerunGuard({
+        existing: failedExisting,
+        target: sameRegTarget,
+        coreNs: "skynet-agent-core",
+        mongoProbe: { ok: true, hasBootstrap: false, hasSuperAdmin: false },
+        confirmManualMigration: false,
+    });
+    assert.equal(emptyBlocked.allowed, false);
+    assert.equal(emptyBlocked.code, "TARGET_MONGO_UNINITIALIZED");
+
+    // 旧库连不上 + 地址不变但未勾选确认 → 要求差异确认
     const confirmBlocked = evaluateRerunGuard({
         existing: failedExisting,
         target: sameRegTarget,
@@ -716,72 +720,219 @@ test("旧库探测失败时 fail-closed 按已初始化且存在业务应用拦�
 });
 
 test("模式切换 local → external-local → local 备份并完整恢复内置 Secret，纯外部切内置清理旧外部 Secret", async () => {
-    const secrets = {
+    const secretObjs = {
         "skynet-mongo-config": {
-            host: "mongodb.skynet-test-core.svc",
-            port: "27017",
-            username: "root",
-            password: "builtin-mongo-random-pass",
-            authdb: "admin",
-            name: "skynet_agent",
+            exists: true,
+            uid: "uid-m-sec",
+            resourceVersion: "11",
+            labels: { "skynet.io/project": "skynet-test", "custom.io/keep": "yes" },
+            annotations: { "custom.io/note": "preserve-me" },
+            data: {
+                host: "mongodb.skynet-test-core.svc",
+                port: "27017",
+                username: "root",
+                password: "builtin-mongo-random-pass",
+                authdb: "admin",
+                name: "skynet_agent",
+            },
         },
         "skynet-gitea-admin": {
-            url: "http://gitea.skynet-test-core.svc:3000",
-            org: "skynet-apps",
-            registry_host: "gitea.skynet-test-core.svc:3000",
-            insecure: "1",
-            username: "skynet-admin",
-            password: "builtin-gitea-random-pass",
+            exists: true,
+            uid: "uid-g-sec",
+            resourceVersion: "12",
+            labels: { "skynet.io/project": "skynet-test" },
+            annotations: {},
+            data: {
+                url: "http://gitea.skynet-test-core.svc:3000",
+                org: "skynet-apps",
+                registry_host: "gitea.skynet-test-core.svc:3000",
+                insecure: "1",
+                username: "skynet-admin",
+                password: "builtin-gitea-random-pass",
+            },
         },
     };
+    let nextRv = 20;
+    let hasBuiltinVolumes = true;
     let curDeployMode = "local";
+    let lastProceedPayload = null;
+    const makeBuiltinState = () => ({
+        activeMongoMeta: secretObjs["skynet-mongo-config"]
+            ? { ...secretObjs["skynet-mongo-config"] }
+            : { exists: false, uid: "", resourceVersion: "", labels: {}, annotations: {} },
+        activeGiteaMeta: secretObjs["skynet-gitea-admin"]
+            ? { ...secretObjs["skynet-gitea-admin"] }
+            : { exists: false, uid: "", resourceVersion: "", labels: {}, annotations: {} },
+        mongoBackupMeta: secretObjs["skynet-mongo-config-builtin-backup"]
+            ? { ...secretObjs["skynet-mongo-config-builtin-backup"] }
+            : { exists: false, uid: "", resourceVersion: "", labels: {}, annotations: {} },
+        giteaBackupMeta: secretObjs["skynet-gitea-admin-builtin-backup"]
+            ? { ...secretObjs["skynet-gitea-admin-builtin-backup"] }
+            : { exists: false, uid: "", resourceVersion: "", labels: {}, annotations: {} },
+        mongoBackupData: secretObjs["skynet-mongo-config-builtin-backup"]?.data
+            ? { ...secretObjs["skynet-mongo-config-builtin-backup"].data }
+            : null,
+        giteaBackupData: secretObjs["skynet-gitea-admin-builtin-backup"]?.data
+            ? { ...secretObjs["skynet-gitea-admin-builtin-backup"].data }
+            : null,
+        mongoPvc: hasBuiltinVolumes
+            ? { exists: true, name: "mongo-data-mongodb-0", uid: "uid-pvc-mongo-1", resourceVersion: "5", phase: "Bound", volumeName: "pv-m1" }
+            : { exists: false, name: "mongo-data-mongodb-0", uid: "", resourceVersion: "", phase: "", volumeName: "" },
+        giteaPvc: hasBuiltinVolumes
+            ? { exists: true, name: "gitea-data-gitea-0", uid: "uid-pvc-gitea-1", resourceVersion: "6", phase: "Bound", volumeName: "pv-g1" }
+            : { exists: false, name: "gitea-data-gitea-0", uid: "", resourceVersion: "", phase: "", volumeName: "" },
+        anyMongoPvc: hasBuiltinVolumes,
+        anyGiteaPvc: hasBuiltinVolumes,
+        mongoSts: hasBuiltinVolumes ? { exists: true, uid: "uid-sts-m", replicas: 1, readyReplicas: 1, pvcTemplateName: "mongo-data" } : { exists: false, replicas: 0, readyReplicas: 0 },
+        giteaSts: hasBuiltinVolumes ? { exists: true, uid: "uid-sts-g", replicas: 1, readyReplicas: 1, pvcTemplateName: "gitea-data" } : { exists: false, replicas: 0, readyReplicas: 0 },
+        mongoPod: hasBuiltinVolumes ? { exists: true, name: "mongodb-0", uid: "uid-pod-m0", phase: "Running", ready: true, mountedPvcName: "mongo-data-mongodb-0" } : { exists: false, ready: false },
+        giteaPod: hasBuiltinVolumes ? { exists: true, name: "gitea-0", uid: "uid-pod-g0", phase: "Running", ready: true, mountedPvcName: "gitea-data-gitea-0" } : { exists: false, ready: false },
+        mongoSvc: hasBuiltinVolumes ? { exists: true, uid: "uid-svc-m", endpointPodUids: ["uid-pod-m0"] } : { exists: false, endpointPodUids: [] },
+        giteaSvc: hasBuiltinVolumes ? { exists: true, uid: "uid-svc-g", endpointPodUids: ["uid-pod-g0"] } : { exists: false, endpointPodUids: [] },
+    });
     const fakeAdapter = {
         envFilePath: "/tmp/skynet-setup-switch-test.env",
+        rawEnvFile: "/tmp/skynet-setup-switch-test.env",
         resolveProject: async () => ({
             project: "skynet-test",
             coreNs: "skynet-test-core",
             appsNs: "skynet-test-apps",
+            kubeContext: "ctx-1",
+            clusterUid: "uid-c1",
+            coreNsExists: true,
+            coreNsUid: "uid-ns-core",
+            appsNsExists: true,
+            appsNsUid: "uid-ns-apps",
+            policiesState: "present",
         }),
         checkNodePidsLimit: async () => ({
             ok: true,
             nodes: [{ name: "n1", podPidsLimit: 2048, ok: true }],
         }),
         ensureCoreNamespace: async () => {},
-        readSecret: async (_ns, name) => (secrets[name] ? { ...secrets[name] } : null),
-        applySecret: async (_ns, name, _proj, data) => {
-            secrets[name] = { ...data };
+        readSecretFull: async (_ns, name) =>
+            secretObjs[name]
+                ? {
+                      ...secretObjs[name],
+                      data: { ...secretObjs[name].data },
+                      labels: { ...secretObjs[name].labels },
+                      annotations: { ...secretObjs[name].annotations },
+                  }
+                : null,
+        readSecret: async (_ns, name) => (secretObjs[name]?.data ? { ...secretObjs[name].data } : null),
+        writeSecretConditional: async ({
+            name,
+            project,
+            stringData,
+            expectedMeta,
+            annotations,
+            stripBackupAnnotations,
+        }) => {
+            const cur = secretObjs[name];
+            if (expectedMeta?.exists) {
+                assert.ok(cur, `期望更新已有 Secret ${name}`);
+                assert.equal(cur.uid, expectedMeta.uid, `${name} UID 前提不匹配`);
+                assert.equal(cur.resourceVersion, expectedMeta.resourceVersion, `${name} RV 前提不匹配`);
+            } else {
+                assert.equal(cur, undefined, `期望创建不存在的 Secret ${name}`);
+            }
+            const nextAnn = { ...(expectedMeta?.annotations || {}) };
+            if (stripBackupAnnotations) {
+                for (const k of Object.keys(nextAnn)) {
+                    if (k.startsWith("skynet.io/backup-")) delete nextAnn[k];
+                }
+            }
+            if (annotations) Object.assign(nextAnn, annotations);
+            const rv = String(++nextRv);
+            secretObjs[name] = {
+                exists: true,
+                uid: cur?.uid || `uid-${name}-${rv}`,
+                resourceVersion: rv,
+                labels: { ...(expectedMeta?.labels || {}), "skynet.io/project": project },
+                annotations: nextAnn,
+                data: { ...stringData },
+            };
+            return { uid: secretObjs[name].uid, resourceVersion: rv, annotations: nextAnn };
         },
         deleteSecret: async (_ns, name) => {
-            delete secrets[name];
+            delete secretObjs[name];
         },
-        hasBuiltinMongoPvc: async () => true,
+        hasBuiltinMongoPvc: async () => hasBuiltinVolumes,
         probeMongo: async () => ({
             ok: true,
             hasBootstrap: false,
             hasSuperAdmin: false,
+            accountCount: 0,
+            hasAccounts: false,
+            businessAppCount: 0,
+            hasBusinessApps: false,
             cleanupWarnings: [],
+        }),
+        probeBuiltinGitea: async () => ({
+            ok: true,
+            basicChecked: true,
+            orgExists: false,
+            orgPrivate: true,
+            hasRepos: false,
+            ociOk: true,
+            message: "ok",
         }),
         inspectExisting: async () => ({
             hasAnyConfig: true,
+            k8sReadFailed: false,
+            mixedState: false,
             deployMode: curDeployMode,
+            appCenterMode: curDeployMode,
             gatewayPort: 18787,
             webClientPort: 18788,
             giteaRegistryEntryPort: 18790,
             initialized: false,
+            hasSuperAdmin: false,
+            accountCount: 0,
+            hasAccounts: false,
             inspectFailed: false,
+            hasBusinessApps: false,
             businessAppCount: 0,
-            mongo: secrets["skynet-mongo-config"] ?? null,
-            gitea: secrets["skynet-gitea-admin"] ?? null,
+            hasBuiltinMongoPvc: hasBuiltinVolumes,
+            hasBuiltinGiteaPvc: hasBuiltinVolumes,
+            builtinBackupAvailable: Boolean(secretObjs["skynet-mongo-config-builtin-backup"]),
+            builtinGiteaBackupAvailable: Boolean(secretObjs["skynet-gitea-admin-builtin-backup"]),
+            builtinState: makeBuiltinState(),
+            mongo: secretObjs["skynet-mongo-config"]?.data ? { ...secretObjs["skynet-mongo-config"].data } : null,
+            gitea: secretObjs["skynet-gitea-admin"]?.data
+                ? {
+                      url: secretObjs["skynet-gitea-admin"].data.url,
+                      org: secretObjs["skynet-gitea-admin"].data.org,
+                      registryHost: secretObjs["skynet-gitea-admin"].data.registry_host,
+                      username: secretObjs["skynet-gitea-admin"].data.username,
+                      passwordConfigured: Boolean(secretObjs["skynet-gitea-admin"].data.password),
+                      tokenConfigured: Boolean(secretObjs["skynet-gitea-admin"].data.token),
+                      egressCidrs: (secretObjs["skynet-gitea-admin"].data.egress_cidrs || "").split(",").filter(Boolean),
+                  }
+                : null,
         }),
         writeDeployEnv: (t) => {
             curDeployMode = t.deployMode;
             return "/tmp/skynet-setup-switch-test.env";
         },
         readK3sMirrorConfig: async () => ({ configured: true }),
-        spawnStartScript: () => makeMockStartChild({ code: 0 }),
+        spawnStartScript: () => {
+            const c = makeMockStartChild({ code: 0 });
+            const origWrite = c.stdio[4].write.bind(c.stdio[4]);
+            c.stdio[4].write = (chunk, ...rest) => {
+                const s = String(chunk || "");
+                if (s.startsWith("PROCEED_WRITE ")) {
+                    try {
+                        lastProceedPayload = JSON.parse(s.slice("PROCEED_WRITE ".length).trim());
+                    } catch {}
+                }
+                return origWrite(chunk, ...rest);
+            };
+            return c;
+        },
     };
 
-    const runOneSwitch = async (payload) => {
+    const runOneSwitch = async (payload, { builtinVerify = false } = {}) => {
         const { server, token } = createWizardServer({
             adapter: fakeAdapter,
             testGitea: async () => ({ ok: true, message: "ok" }),
@@ -811,27 +962,32 @@ test("模式切换 local → external-local → local 备份并完整恢复内�
             if (payload.deployMode === "external-local") {
                 assert.equal((await postJson("/api/test-mongo", { mongo: payload.mongo })).data.ok, true);
                 assert.equal((await postJson("/api/test-gitea", { gitea: payload.gitea })).data.ok, true);
+            } else if (builtinVerify) {
+                assert.equal((await postJson("/api/test-mongo", { targetKind: "builtin" })).data.ok, true);
+                assert.equal((await postJson("/api/test-gitea", { targetKind: "builtin" })).data.ok, true);
             }
-            const preview = await postJson("/api/check-apply", payload);
+            const reqPayload = { confirmManualMigration: true, ...payload };
+            const preview = await postJson("/api/check-apply", reqPayload);
             assert.equal(preview.status, 200);
+            assert.equal(preview.data.guard.allowed, true, preview.data.guard.error);
             const res = await fetch(`http://127.0.0.1:${port}/api/apply`, {
                 method: "POST",
                 headers: {
                     "Content-Type": "application/json",
                     "X-Setup-Token": token,
                 },
-                body: JSON.stringify({ ...payload, reviewToken: preview.data.reviewToken }),
+                body: JSON.stringify({ ...reqPayload, reviewToken: preview.data.reviewToken }),
             });
             assert.equal(res.status, 200);
             const lines = (await res.text()).trim().split("\n").map((l) => JSON.parse(l));
-            assert.equal(lines.at(-1)?.ok, true);
+            assert.equal(lines.at(-1)?.ok, true, lines.at(-1)?.error);
         } finally {
             try {
                 await new Promise((r) => server.close(r));
             } catch {}
         }
     };
-    // 1. local → external-local：自动备份原内置随机密码并写入外部 Secret
+    // 1. local → external-local：带原卷 UID 注解备份并核实双凭据，按版本前提替换活动 Secret 且保留无关注解
     await runOneSwitch({
         deployMode: "external-local",
         mongo: {
@@ -849,35 +1005,65 @@ test("模式切换 local → external-local → local 备份并完整恢复内�
             registryHost: "git.corp.example:3000",
             username: "extadmin",
             password: "ext-gitea-password",
+            token: "ext-stale-token",
             egressCidrs: "10.0.0.20",
         },
     });
-    assert.equal(secrets["skynet-mongo-config"].host, "10.0.0.10");
-    assert.equal(
-        secrets["skynet-mongo-config-builtin-backup"].password,
-        "builtin-mongo-random-pass",
-    );
-    assert.equal(
-        secrets["skynet-gitea-admin-builtin-backup"].password,
-        "builtin-gitea-random-pass",
-    );
+    assert.equal(secretObjs["skynet-mongo-config"].data.host, "10.0.0.10");
+    assert.equal(secretObjs["skynet-mongo-config"].annotations["custom.io/note"], "preserve-me");
+    assert.equal(secretObjs["skynet-mongo-config"].annotations[BACKUP_ANNOTATION_KEYS.pvcUid], undefined);
+    assert.equal(secretObjs["skynet-mongo-config-builtin-backup"].data.password, "builtin-mongo-random-pass");
+    assert.equal(secretObjs["skynet-mongo-config-builtin-backup"].annotations[BACKUP_ANNOTATION_KEYS.pvcUid], "uid-pvc-mongo-1");
+    assert.equal(secretObjs["skynet-gitea-admin-builtin-backup"].data.password, "builtin-gitea-random-pass");
+    assert.equal(secretObjs["skynet-gitea-admin-builtin-backup"].annotations[BACKUP_ANNOTATION_KEYS.pvcUid], "uid-pvc-gitea-1");
+    assert.equal(lastProceedPayload?.cleanupBuiltin, true);
 
-    // 2. external-local → local：从备份精确恢复原内置密码与地址，匹配原内置 PVC
-    await runOneSwitch({ deployMode: "local" });
-    assert.equal(secrets["skynet-mongo-config"].host, "mongodb.skynet-test-core.svc");
-    assert.equal(secrets["skynet-mongo-config"].password, "builtin-mongo-random-pass");
-    assert.equal(secrets["skynet-gitea-admin"].url, "http://gitea.skynet-test-core.svc:3000");
-    assert.equal(secrets["skynet-gitea-admin"].password, "builtin-gitea-random-pass");
+    // 1b. external-local → external-local 普通重配绝不覆盖原内置备份，且 cleanupBuiltin=false
+    lastProceedPayload = null;
+    await runOneSwitch({
+        deployMode: "external-local",
+        mongo: {
+            host: "10.0.0.11",
+            port: 27017,
+            authdb: "admin",
+            name: "skynet_agent",
+            username: "extroot",
+            password: "ext-mongo-password-2",
+            egressCidrs: "10.0.0.11",
+        },
+        gitea: {
+            url: "https://git.corp.example:3000",
+            org: "skynet-apps",
+            registryHost: "git.corp.example:3000",
+            username: "extadmin",
+            password: "ext-gitea-password-2",
+            egressCidrs: "10.0.0.20",
+        },
+    });
+    assert.equal(secretObjs["skynet-mongo-config-builtin-backup"].data.password, "builtin-mongo-random-pass");
+    assert.equal(lastProceedPayload?.cleanupBuiltin, false, "外部模式普通重配绝不得清理管理员临时恢复的内置服务");
 
-    // 3. 无内置备份的纯外部环境切 local：删除旧外部 Secret，避免 start.sh 跳过重建仍连外部库
-    delete secrets["skynet-mongo-config-builtin-backup"];
-    delete secrets["skynet-gitea-admin-builtin-backup"];
-    secrets["skynet-mongo-config"] = { host: "10.0.0.99", password: "ext" };
-    secrets["skynet-gitea-admin"] = { url: "https://ext.example", password: "ext" };
+    // 2. external-local → local：双卷在线 + 双实测后精确恢复并清除过期外部 token 与 egress_cidrs
+    await runOneSwitch({ deployMode: "local" }, { builtinVerify: true });
+    assert.equal(secretObjs["skynet-mongo-config"].data.host, "mongodb.skynet-test-core.svc");
+    assert.equal(secretObjs["skynet-mongo-config"].data.password, "builtin-mongo-random-pass");
+    assert.equal(secretObjs["skynet-mongo-config"].data.egress_cidrs, undefined);
+    assert.equal(secretObjs["skynet-mongo-config"].data.was_initialized, undefined);
+    assert.equal(secretObjs["skynet-gitea-admin"].data.url, "http://gitea.skynet-test-core.svc:3000");
+    assert.equal(secretObjs["skynet-gitea-admin"].data.password, "builtin-gitea-random-pass");
+    assert.equal(secretObjs["skynet-gitea-admin"].data.token, undefined);
+    assert.equal(secretObjs["skynet-gitea-admin"].data.egress_cidrs, undefined);
+
+    // 3. 无内置卷与备份且源库证实未初始化/无账号/无应用的纯外部环境切 local：删除旧外部 Secret
+    hasBuiltinVolumes = false;
+    delete secretObjs["skynet-mongo-config-builtin-backup"];
+    delete secretObjs["skynet-gitea-admin-builtin-backup"];
+    secretObjs["skynet-mongo-config"].data = { host: "10.0.0.99", password: "ext" };
+    secretObjs["skynet-gitea-admin"].data = { url: "https://ext.example", org: "skynet-apps", registry_host: "ext.example", password: "ext" };
     curDeployMode = "external-local";
     await runOneSwitch({ deployMode: "local" });
-    assert.equal(secrets["skynet-mongo-config"], undefined);
-    assert.equal(secrets["skynet-gitea-admin"], undefined);
+    assert.equal(secretObjs["skynet-mongo-config"], undefined);
+    assert.equal(secretObjs["skynet-gitea-admin"], undefined);
 });
 
 test("首次本地安装中途失败遗留 .deploy.env 时重跑可按首次安装放行，kubectl 读取异常或已有 PVC 仍 fail-closed", async () => {
@@ -889,10 +1075,7 @@ test("首次本地安装中途失败遗留 .deploy.env 时重跑可按首次安�
         const cleanAdapter = createK8sAdapter({
             deployEnvFile: envFile,
             kctl: async (args) => {
-                if (args.includes("secret") && args.includes("--ignore-not-found")) {
-                    return { stdout: "", stderr: "" };
-                }
-                if (args.includes("pvc")) {
+                if (args.includes("--ignore-not-found")) {
                     return { stdout: "", stderr: "" };
                 }
                 throw new Error(`unexpected kctl: ${args.join(" ")}`);
@@ -962,12 +1145,14 @@ test("首次本地安装中途失败遗留 .deploy.env 时重跑可按首次安�
         assert.equal(blockedByClusterRead.allowed, false);
         assert.equal(blockedByClusterRead.code, "CLUSTER_INSPECT_FAILED");
 
-        // 3. Secret 缺失但集群里已有内置 MongoDB PVC → 仍 fail-closed，且无法跳过核对更换镜像仓
+        // 3. Secret 缺失但集群里已有内置 MongoDB PVC → 仍 fail-closed（按混杂状态拦截，绝不当新装放行）
         const pvcOnlyAdapter = createK8sAdapter({
             deployEnvFile: envFile,
             kctl: async (args) => {
-                if (args.includes("secret")) return { stdout: "", stderr: "" };
-                if (args.includes("pvc")) return { stdout: "persistentvolumeclaim/data-mongodb-0\n", stderr: "" };
+                if (args.includes("pvc") && args.includes("-l") && args.includes("skynet.io/component=mongodb")) {
+                    return { stdout: "persistentvolumeclaim/mongo-data-mongodb-0\n", stderr: "" };
+                }
+                if (args.includes("--ignore-not-found")) return { stdout: "", stderr: "" };
                 throw new Error(`unexpected kctl: ${args.join(" ")}`);
             },
         });
@@ -977,6 +1162,7 @@ test("首次本地安装中途失败遗留 .deploy.env 时重跑可按首次安�
         });
         assert.equal(pvcInspect.hasAnyConfig, true);
         assert.equal(pvcInspect.k8sReadFailed, false);
+        assert.equal(pvcInspect.mixedState, true);
         assert.equal(pvcInspect.inspectFailed, true);
         const blockedPvcRegChange = evaluateRerunGuard({
             existing: pvcInspect,
@@ -1005,7 +1191,7 @@ test("首次本地安装中途失败遗留 .deploy.env 时重跑可按首次安�
             confirmManualMigration: true,
         });
         assert.equal(blockedPvcRegChange.allowed, false);
-        assert.equal(blockedPvcRegChange.code, "GITEA_IDENTITY_LOCKED");
+        assert.equal(blockedPvcRegChange.code, "MIXED_CLUSTER_STATE");
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -1531,7 +1717,7 @@ test("任务4：数据库业务应用计数精简、预览纯计算不增 Pod、
         await reqJson("GET", "/api/status?refresh=1");
         const pidsAfterRefresh = pidsCalls;
 
-        // 外部切回内置：已初始化且有内置备份 + PVC 时，自动预览纯计算放行差异确认，不新增 Pod（需在交接停监听前验证）
+        // 外部切回内置：未通过双卷与双备份核实前，自动预览纯计算直接阻断且不新增 Pod
         liveInitialized = true;
         liveDeployMode = "external-local";
         await reqJson("GET", "/api/status?refresh=1");
@@ -1541,8 +1727,8 @@ test("任务4：数据库业务应用计数精简、预览纯计算不增 Pod、
             deployMode: "local",
         });
         assert.equal(backupPreview.status, 200);
-        assert.equal(backupPreview.data.requiresManualMigrationConfirm, true);
-        assert.equal(backupPreview.data.guard.code, "MIGRATION_CONFIRM_REQUIRED");
+        assert.equal(backupPreview.data.guard.allowed, false);
+        assert.equal(backupPreview.data.guard.code, "BUILTIN_BACKUP_MISSING");
         assert.equal(inspectCalls, beforeBackupPreviewInspect, "外部切内置预览不增 inspect");
         assert.equal(mongoProbeCalls, beforeBackupPreviewProbe, "外部切内置预览不增探测 Pod");
         liveInitialized = false;
@@ -2095,6 +2281,7 @@ test("任务5：维护确认（非交互拒绝/取消/同意暂停）、写入�
             inspectExisting: async () => ({
                 hasAnyConfig: true,
                 k8sReadFailed: false,
+                mixedState: false,
                 deployMode: "local",
                 gatewayPort: gwPort,
                 webClientPort: webPort,
@@ -2104,8 +2291,24 @@ test("任务5：维护确认（非交互拒绝/取消/同意暂停）、写入�
                 hasBusinessApps: false,
                 businessAppCount: 0,
                 cleanupWarnings: [],
-                mongo: null,
-                gitea: null,
+                mongo: {
+                    host: "mongodb.maint-proj-core.svc",
+                    port: 27017,
+                    authdb: "admin",
+                    name: "skynet_agent",
+                    username: "root",
+                    passwordConfigured: true,
+                    egressCidrs: [],
+                },
+                gitea: {
+                    url: "http://gitea.maint-proj-core.svc:3000",
+                    org: "skynet-apps",
+                    registryHost: "gitea.maint-proj-core.svc:3000",
+                    insecure: true,
+                    username: "skynet-admin",
+                    passwordConfigured: true,
+                    egressCidrs: [],
+                },
             }),
             readK3sMirrorConfig: async () => ({ configured: true }),
             writeDeployEnv: (t) => {
@@ -3084,12 +3287,30 @@ test("任务2（修复）：取消与复核/写入决定竞争、双击防重入
                 return c;
             },
         });
-        // 用 external-local 或拦截 writeDeployEnv 延迟写入阶段来精确卡在写入后
+        // 用纯外部未初始化切全新内置场景触发 deleteSecret 并精确卡在写入后
+        adapter.inspectExisting = async () => ({
+            hasAnyConfig: true,
+            k8sReadFailed: false,
+            mixedState: false,
+            deployMode: "external-local",
+            gatewayPort: gwPort,
+            webClientPort: webPort,
+            giteaRegistryEntryPort: giteaPort,
+            initialized: false,
+            accountCount: 0,
+            hasAccounts: false,
+            inspectFailed: false,
+            hasBusinessApps: false,
+            businessAppCount: 0,
+            hasBuiltinMongoPvc: false,
+            hasBuiltinGiteaPvc: false,
+            builtinBackupAvailable: false,
+            builtinGiteaBackupAvailable: false,
+            cleanupWarnings: [],
+            mongo: { host: "10.0.0.99", port: 27017, authdb: "admin", name: "skynet_agent", username: "u", egressCidrs: ["10.0.0.99/32"] },
+            gitea: { url: "https://old.example", org: "skynet-apps", registryHost: "old.example", egressCidrs: ["10.0.0.98/32"] },
+        });
         let writeSecretCount = 0;
-        adapter.readSecret = async (_ns, name) =>
-            String(name).includes("backup")
-                ? null
-                : { host: "external.old", url: "https://old.example" };
         adapter.deleteSecret = async () => {
             writeSecretCount += 1;
             if (writeSecretCount === 1) {
@@ -3120,14 +3341,14 @@ test("任务2（修复）：取消与复核/写入决定竞争、双击防重入
                 method: "POST",
                 reqPath: "/api/check-apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local" }),
+                body: JSON.stringify({ deployMode: "local", confirmManualMigration: true }),
             })).body);
             const applyP = rawLoopbackRequest({
                 port: p,
                 method: "POST",
                 reqPath: "/api/apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local", reviewToken: prev.reviewToken }),
+                body: JSON.stringify({ deployMode: "local", confirmManualMigration: true, reviewToken: prev.reviewToken }),
             });
             await writeEnteredP;
 
@@ -3371,10 +3592,28 @@ test("任务2（修复）：取消与复核/写入决定竞争、双击防重入
                 return spawnedChild;
             },
         });
-        adapter.readSecret = async (_ns, name) =>
-            String(name).includes("backup")
-                ? null
-                : { host: "old.external", url: "https://old.example" };
+        adapter.inspectExisting = async () => ({
+            hasAnyConfig: true,
+            k8sReadFailed: false,
+            mixedState: false,
+            deployMode: "external-local",
+            gatewayPort: gwPort,
+            webClientPort: webPort,
+            giteaRegistryEntryPort: giteaPort,
+            initialized: false,
+            accountCount: 0,
+            hasAccounts: false,
+            inspectFailed: false,
+            hasBusinessApps: false,
+            businessAppCount: 0,
+            hasBuiltinMongoPvc: false,
+            hasBuiltinGiteaPvc: false,
+            builtinBackupAvailable: false,
+            builtinGiteaBackupAvailable: false,
+            cleanupWarnings: [],
+            mongo: { host: "10.0.0.99", port: 27017, authdb: "admin", name: "skynet_agent", username: "u", egressCidrs: ["10.0.0.99/32"] },
+            gitea: { url: "https://old.example", org: "skynet-apps", registryHost: "old.example", egressCidrs: ["10.0.0.98/32"] },
+        });
         let delCount = 0;
         adapter.deleteSecret = async () => {
             delCount += 1;
@@ -3399,14 +3638,14 @@ test("任务2（修复）：取消与复核/写入决定竞争、双击防重入
                 method: "POST",
                 reqPath: "/api/check-apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local" }),
+                body: JSON.stringify({ deployMode: "local", confirmManualMigration: true }),
             })).body);
             const res = await rawLoopbackRequest({
                 port: p,
                 method: "POST",
                 reqPath: "/api/apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local", reviewToken: prev.reviewToken }),
+                body: JSON.stringify({ deployMode: "local", confirmManualMigration: true, reviewToken: prev.reviewToken }),
             });
             await exitDone;
             const done = res.body.trim().split("\n").map((l) => JSON.parse(l)).at(-1);
@@ -3859,6 +4098,370 @@ test("任务2（修复）：可核实维护暂停与恢复（回执丢失、原�
             assert.equal(exitCode, 1, "锁释放失败时不得静默返回 0");
             assert.match(errOut, /释放项目互斥锁失败.*EACCES/);
         }
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test("任务3（修复）：双依赖联合核实、混杂与矛盾阻断、纯外部转内置证据、切回离线/卷UID/后端/认证阻断、内测不抵扣外测、确认漂移与写到一半中断", async () => {
+    const coreNs = "t3-core";
+    const project = "t3";
+    const localTarget = validateSetupInput({ deployMode: "local" });
+    const extTarget = validateSetupInput({
+        deployMode: "external-local",
+        mongo: { host: "10.0.0.10", port: 27017, authdb: "admin", name: "skynet_agent", username: "root", password: "pw", egressCidrs: "10.0.0.10" },
+        gitea: { url: "https://git.corp.example:3000", org: "skynet-apps", registryHost: "git.corp.example:3000", username: "admin", password: "pw", egressCidrs: "10.0.0.20" },
+    });
+
+    const makeFullBuiltinState = (overrides = {}) => ({
+        activeMongoMeta: { exists: true, uid: "uid-am", resourceVersion: "10", labels: {}, annotations: {} },
+        activeGiteaMeta: { exists: true, uid: "uid-ag", resourceVersion: "11", labels: {}, annotations: {} },
+        mongoBackupMeta: {
+            exists: true,
+            uid: "uid-bm",
+            resourceVersion: "20",
+            labels: {},
+            annotations: {
+                [BACKUP_ANNOTATION_KEYS.project]: project,
+                [BACKUP_ANNOTATION_KEYS.pvcName]: "mongo-data-mongodb-0",
+                [BACKUP_ANNOTATION_KEYS.pvcUid]: "pvc-uid-m1",
+                [BACKUP_ANNOTATION_KEYS.initialized]: "1",
+            },
+        },
+        giteaBackupMeta: {
+            exists: true,
+            uid: "uid-bg",
+            resourceVersion: "21",
+            labels: {},
+            annotations: {
+                [BACKUP_ANNOTATION_KEYS.project]: project,
+                [BACKUP_ANNOTATION_KEYS.pvcName]: "gitea-data-gitea-0",
+                [BACKUP_ANNOTATION_KEYS.pvcUid]: "pvc-uid-g1",
+                [BACKUP_ANNOTATION_KEYS.initialized]: "1",
+            },
+        },
+        mongoBackupData: { host: `mongodb.${coreNs}.svc`, port: "27017", username: "root", password: "m-backup-pass", authdb: "admin", name: "skynet_agent" },
+        giteaBackupData: { url: `http://gitea.${coreNs}.svc:3000`, org: "skynet-apps", registry_host: `gitea.${coreNs}.svc:3000`, insecure: "1", username: "skynet-admin", password: "g-backup-pass" },
+        mongoPvc: { exists: true, name: "mongo-data-mongodb-0", uid: "pvc-uid-m1", resourceVersion: "30", phase: "Bound", volumeName: "pv-m" },
+        giteaPvc: { exists: true, name: "gitea-data-gitea-0", uid: "pvc-uid-g1", resourceVersion: "31", phase: "Bound", volumeName: "pv-g" },
+        anyMongoPvc: true,
+        anyGiteaPvc: true,
+        mongoSts: { exists: true, uid: "sts-m", replicas: 1, readyReplicas: 1, pvcTemplateName: "mongo-data" },
+        giteaSts: { exists: true, uid: "sts-g", replicas: 1, readyReplicas: 1, pvcTemplateName: "gitea-data" },
+        mongoPod: { exists: true, name: "mongodb-0", uid: "pod-uid-m0", phase: "Running", ready: true, mountedPvcName: "mongo-data-mongodb-0" },
+        giteaPod: { exists: true, name: "gitea-0", uid: "pod-uid-g0", phase: "Running", ready: true, mountedPvcName: "gitea-data-gitea-0" },
+        mongoSvc: { exists: true, uid: "svc-m", endpointPodUids: ["pod-uid-m0"] },
+        giteaSvc: { exists: true, uid: "svc-g", endpointPodUids: ["pod-uid-g0"] },
+        ...overrides,
+    });
+
+    // 1. 数据库矛盾状态：无初始化标记但有业务应用 / 已有账号但缺超管 → 均直接阻断
+    const appWithoutBootstrap = evaluateRerunGuard({
+        existing: { hasAnyConfig: true, deployMode: "external-local", initialized: false, hasSuperAdmin: false, hasBusinessApps: true, businessAppCount: 2, gitea: { registryHost: "git.corp.example:3000", org: "skynet-apps" } },
+        target: extTarget,
+        coreNs,
+        project,
+    });
+    assert.equal(appWithoutBootstrap.allowed, false);
+    assert.equal(appWithoutBootstrap.code, "DB_STATE_CONTRADICTION");
+
+    const acctWithoutSuper = evaluateRerunGuard({
+        existing: { hasAnyConfig: true, deployMode: "external-local", initialized: false, hasSuperAdmin: false, accountCount: 1, hasAccounts: true, businessAppCount: 0, gitea: { registryHost: "git.corp.example:3000", org: "skynet-apps" } },
+        target: extTarget,
+        coreNs,
+        project,
+    });
+    assert.equal(acctWithoutSuper.allowed, false);
+    assert.equal(acctWithoutSuper.code, "DB_STATE_CONTRADICTION");
+
+    // 2. 已有业务应用但原镜像仓或组织缺失 → 优先阻断 GITEA_IDENTITY_LOCKED
+    const missingOldReg = evaluateRerunGuard({
+        existing: { hasAnyConfig: true, deployMode: "external-local", initialized: true, hasSuperAdmin: true, businessAppCount: 1, gitea: { registryHost: "", org: "skynet-apps" } },
+        target: extTarget,
+        coreNs,
+        project,
+    });
+    assert.equal(missingOldReg.allowed, false);
+    assert.equal(missingOldReg.code, "GITEA_IDENTITY_LOCKED");
+
+    // 3. 孤立 Gitea 卷或孤立备份 Secret → inspectExisting 标记 mixedState，绝不当首次安装
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "skynet-t3-"));
+    try {
+        const envFile = path.join(tmpDir, "t3.env");
+        fs.writeFileSync(envFile, "DEPLOY_MODE=local\nAPP_PROJECT=t3\n", "utf8");
+        const isolatedGiteaAdapter = createK8sAdapter({
+            deployEnvFile: envFile,
+            kctl: async (args) => {
+                if (args.includes("pvc") && args.includes("-l") && args.includes("skynet.io/component=gitea")) {
+                    return { stdout: "persistentvolumeclaim/gitea-data-gitea-0\n", stderr: "" };
+                }
+                if (args.includes("--ignore-not-found")) return { stdout: "", stderr: "" };
+                throw new Error(`unexpected: ${args.join(" ")}`);
+            },
+        });
+        const isoInspect = await isolatedGiteaAdapter.inspectExisting({ project, coreNs });
+        assert.equal(isoInspect.hasAnyConfig, true);
+        assert.equal(isoInspect.hasBuiltinGiteaPvc, true);
+        assert.equal(isoInspect.mixedState, true);
+        const isoGuard = evaluateRerunGuard({ existing: isoInspect, target: localTarget, coreNs, project });
+        assert.equal(isoGuard.allowed, false);
+        assert.equal(isoGuard.code, "MIXED_CLUSTER_STATE");
+
+        // 4. 外部切回保留内置：逐项测试离线、缺一份备份、缺卷 UID 注解、同名卷重建（UID 不匹配）、Pod 错挂载、Service 错后端
+        const baseExt = {
+            hasAnyConfig: true,
+            k8sReadFailed: false,
+            mixedState: false,
+            deployMode: "external-local",
+            initialized: true,
+            hasSuperAdmin: true,
+            accountCount: 2,
+            hasAccounts: true,
+            businessAppCount: 0,
+            hasBusinessApps: false,
+            mongo: { host: "10.0.0.10", port: 27017, authdb: "admin", name: "skynet_agent", username: "root", egressCidrs: ["10.0.0.10/32"] },
+            gitea: { url: "https://git.corp.example:3000", org: "skynet-apps", registryHost: "git.corp.example:3000", egressCidrs: ["10.0.0.20/32"] },
+        };
+        const switchbackBlockCases = [
+            {
+                name: "内置 Gitea 离线",
+                bs: makeFullBuiltinState({ giteaSts: { exists: false, replicas: 0 }, giteaPod: { exists: false, ready: false } }),
+                expectCode: "BUILTIN_SERVICES_OFFLINE",
+            },
+            {
+                name: "缺少 Gitea 备份 Secret",
+                bs: makeFullBuiltinState({ giteaBackupMeta: { exists: false }, giteaBackupData: null }),
+                expectCode: "BUILTIN_BACKUP_MISSING",
+            },
+            {
+                name: "备份缺少原卷 UID 注解（禁止自动补证）",
+                bs: makeFullBuiltinState({
+                    mongoBackupMeta: { exists: true, uid: "uid-bm", resourceVersion: "20", labels: {}, annotations: {} },
+                }),
+                expectCode: "BUILTIN_BACKUP_IDENTITY_MISSING",
+            },
+            {
+                name: "同名卷重建导致 PVC UID 不匹配",
+                bs: makeFullBuiltinState({
+                    giteaPvc: { exists: true, name: "gitea-data-gitea-0", uid: "pvc-uid-recreated-999", resourceVersion: "99", phase: "Bound", volumeName: "pv-new" },
+                }),
+                expectCode: "BUILTIN_PVC_UID_MISMATCH",
+            },
+            {
+                name: "Pod 未挂载预期 PVC",
+                bs: makeFullBuiltinState({
+                    mongoPod: { exists: true, name: "mongodb-0", uid: "pod-uid-m0", phase: "Running", ready: true, mountedPvcName: "other-pvc" },
+                }),
+                expectCode: "BUILTIN_POD_PVC_MISMATCH",
+            },
+            {
+                name: "Service Endpoints 指向错误后端 Pod",
+                bs: makeFullBuiltinState({
+                    giteaSvc: { exists: true, uid: "svc-g", endpointPodUids: ["pod-uid-rogue"] },
+                }),
+                expectCode: "BUILTIN_SERVICE_BACKEND_MISMATCH",
+            },
+        ];
+        for (const c of switchbackBlockCases) {
+            const sb = evaluateBuiltinSwitchbackReadiness({ existing: { ...baseExt, builtinState: c.bs }, project, coreNs });
+            assert.equal(sb.blocked, true, `${c.name} 必须阻断`);
+            assert.equal(sb.code, c.expectCode, `${c.name} 阻断码应为 ${c.expectCode}，实际 ${sb.code}`);
+        }
+
+        // 5. 纯外部转首次内置：源端已初始化或有账号或不可达时阻断；仅全证清白且无内置卷/备份才允许
+        const blockedPureExtInit = evaluateBuiltinSwitchbackReadiness({
+            existing: {
+                ...baseExt,
+                initialized: true,
+                builtinState: makeFullBuiltinState({
+                    mongoBackupMeta: { exists: false },
+                    giteaBackupMeta: { exists: false },
+                    mongoPvc: { exists: false },
+                    giteaPvc: { exists: false },
+                    anyMongoPvc: false,
+                    anyGiteaPvc: false,
+                }),
+            },
+            project,
+            coreNs,
+        });
+        assert.equal(blockedPureExtInit.blocked, true);
+        assert.equal(blockedPureExtInit.code, "PURE_EXTERNAL_TO_BUILTIN_BLOCKED");
+
+        // 6. 双方均未初始化但内置卷存在残留仓库 → 阻断 BUILTIN_RESIDUAL_DATA_UNCERTAIN
+        const residualGuard = evaluateRerunGuard({
+            existing: {
+                ...baseExt,
+                initialized: false,
+                hasSuperAdmin: false,
+                accountCount: 0,
+                hasAccounts: false,
+                builtinState: makeFullBuiltinState(),
+            },
+            target: localTarget,
+            coreNs,
+            project,
+            mongoProbe: { ok: true, hasBootstrap: false, hasSuperAdmin: false, accountCount: 0, hasAccounts: false, businessAppCount: 0 },
+            giteaProbe: { ok: true, orgExists: true, orgPrivate: true, hasRepos: true, ociOk: true },
+            confirmManualMigration: true,
+        });
+        assert.equal(residualGuard.allowed, false);
+        assert.equal(residualGuard.code, "BUILTIN_RESIDUAL_DATA_UNCERTAIN");
+
+        // 7. 内置验证结果不可抵扣外部权限实测 + 确认后修改备份/卷 RV 使旧确认在 READY_FOR_WRITE 失效（零写入）
+        const liveBs = makeFullBuiltinState();
+        let giteaVerifyOk = true;
+        let writeCount = 0;
+        const t3Adapter = {
+            envFilePath: envFile,
+            rawEnvFile: envFile,
+            resolveProject: async () => ({
+                project,
+                coreNs,
+                appsNs: "t3-apps",
+                kubeContext: "ctx-1",
+                clusterUid: "uid-c1",
+                coreNsExists: true,
+                coreNsUid: "uid-core",
+                appsNsExists: true,
+                appsNsUid: "uid-apps",
+                policiesState: "present",
+                effective: {
+                    values: {
+                        APP_PROJECT: project,
+                        CORE_NAMESPACE: coreNs,
+                        APPS_NAMESPACE: "t3-apps",
+                        DEPLOY_MODE: "external-local",
+                        GATEWAY_PORT: "18787",
+                        WEB_CLIENT_PORT: "18788",
+                        GITEA_REGISTRY_ENTRY_PORT: "18790",
+                        SKIP_BUILD: "1",
+                    },
+                    sources: {},
+                    isSet: {},
+                    lockedEnv: {},
+                    fileEntries: [],
+                    ignoreDeployEnv: false,
+                    fileHash: "h-t3",
+                },
+            }),
+            checkNodePidsLimit: async () => ({ ok: true, nodes: [{ name: "n1", podPidsLimit: 2048, ok: true }] }),
+            readK3sMirrorConfig: async () => ({ configured: true, snippet: "" }),
+            inspectExisting: async () => ({
+                ...baseExt,
+                builtinBackupAvailable: true,
+                builtinGiteaBackupAvailable: true,
+                hasBuiltinMongoPvc: true,
+                hasBuiltinGiteaPvc: true,
+                builtinState: JSON.parse(JSON.stringify(liveBs)),
+                builtinSwitchback: evaluateBuiltinSwitchbackReadiness({
+                    existing: { ...baseExt, builtinState: liveBs },
+                    project,
+                    coreNs,
+                }),
+            }),
+            probeMongo: async () => ({
+                ok: true,
+                hasBootstrap: true,
+                hasSuperAdmin: true,
+                accountCount: 2,
+                hasAccounts: true,
+                businessAppCount: 0,
+                hasBusinessApps: false,
+                cleanupWarnings: [],
+            }),
+            probeBuiltinGitea: async () =>
+                giteaVerifyOk
+                    ? { ok: true, basicChecked: true, orgExists: true, orgPrivate: true, hasRepos: false, ociOk: true, message: "ok" }
+                    : { ok: false, message: "内置 Gitea 管理员认证失败（HTTP 401）" },
+            writeSecretConditional: async () => {
+                writeCount += 1;
+                return { uid: "u", resourceVersion: "99", annotations: {} };
+            },
+            writeDeployEnv: () => {
+                writeCount += 1;
+                return envFile;
+            },
+            spawnStartScript: () => makeMockStartChild({ delayMs: 5 }),
+        };
+
+        const wiz = createWizardServer({
+            adapter: t3Adapter,
+            probePort: async () => ({ free: true }),
+            waitPortFree: async () => ({ free: true }),
+            verifyFormalWeb: async () => ({ ok: true, authStatus: "open", hostVersion: { version: "0.21.3", build: "b1" }, ipv6: { conflict: false } }),
+        });
+        await new Promise((r) => wiz.server.listen(0, "127.0.0.1", r));
+        const p = wiz.server.address().port;
+        const post = async (reqPath, data) => {
+            const r = await rawLoopbackRequest({
+                port: p,
+                method: "POST",
+                reqPath,
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
+                body: JSON.stringify(data),
+            });
+            return { status: r.status, body: r.body };
+        };
+        try {
+            // 先执行内置双端只读验证
+            assert.equal(JSON.parse((await post("/api/test-mongo", { targetKind: "builtin" })).body).ok, true);
+            assert.equal(JSON.parse((await post("/api/test-gitea", { targetKind: "builtin" })).body).ok, true);
+
+            // 试图拿内置验证抵扣 external-local 外部权限实测 → 必须被 MONGO_PROBE_REQUIRED 拦截
+            const crossModePrev = JSON.parse((await post("/api/check-apply", {
+                deployMode: "external-local",
+                mongo: { host: "10.0.0.10", port: 27017, authdb: "admin", name: "skynet_agent", username: "root", password: "pw", egressCidrs: "10.0.0.10" },
+                gitea: { url: "https://git.corp.example:3000", org: "skynet-apps", registryHost: "git.corp.example:3000", username: "admin", password: "pw", egressCidrs: "10.0.0.20" },
+                confirmManualMigration: true,
+            })).body);
+            assert.equal(crossModePrev.guard.allowed, false);
+            assert.equal(crossModePrev.guard.code, "MONGO_PROBE_REQUIRED", "内置只读验证结果绝不可抵扣外部权限实测");
+
+            // 内置切回预览通过
+            const localPrev = JSON.parse((await post("/api/check-apply", {
+                deployMode: "local",
+                confirmManualMigration: true,
+            })).body);
+            assert.equal(localPrev.guard.allowed, true);
+
+            // 提交前备份 Secret RV 发生变更 → READY_FOR_WRITE 复核检测到 stateDigest 变化立即中止且零写入
+            liveBs.giteaBackupMeta.resourceVersion = "22-rotated";
+            const driftedApply = await post("/api/apply", {
+                deployMode: "local",
+                confirmManualMigration: true,
+                reviewToken: localPrev.reviewToken,
+            });
+            const driftedDone = driftedApply.body.trim().split("\n").map((l) => JSON.parse(l)).at(-1);
+            assert.equal(driftedDone.ok, false);
+            assert.equal(driftedDone.code, "PREVIEW_STALE");
+            assert.equal(driftedDone.wrotePersistent, false);
+            assert.equal(writeCount, 0, "卷或备份变更后旧确认必须失效且零写入");
+
+            // 内置 Gitea 认证失败时切回必阻断
+            giteaVerifyOk = false;
+            await rawLoopbackRequest({
+                port: p,
+                method: "GET",
+                reqPath: "/api/status?refresh=1",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token },
+            });
+            const badGitea = JSON.parse((await post("/api/test-gitea", { targetKind: "builtin" })).body);
+            assert.equal(badGitea.ok, false);
+            assert.match(badGitea.message, /认证失败/);
+        } finally {
+            wiz.server.close();
+        }
+
+        // 8. buildBuiltinGiteaProbeScript：确认脚本文本绝不含明文凭据，且 parseBuiltinGiteaProbeOutput 正确解析成功与失败 JSON
+        const giteaScript = buildBuiltinGiteaProbeScript();
+        assert.ok(giteaScript.includes("read -r GITEA_PASS"), "凭据只能通过 stdin 读入");
+        assert.ok(giteaScript.includes("curl -sS --max-time 10 -K"), "必须使用 curl -K 避免命令行暴露凭据");
+        const parsedOk = parseBuiltinGiteaProbeOutput(`noise\n${PROBE_JSON_MARKER}{"ok":true,"basicChecked":true,"orgExists":true,"orgPrivate":true,"hasRepos":false,"ociOk":true}\n`);
+        assert.equal(parsedOk.ok, true);
+        assert.equal(parsedOk.ociOk, true);
+        const parsedFail = parseBuiltinGiteaProbeOutput(`${PROBE_JSON_MARKER}{"ok":false,"error":"HTTP 401"}\n`);
+        assert.equal(parsedFail.ok, false);
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }

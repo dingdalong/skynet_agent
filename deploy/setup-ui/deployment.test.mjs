@@ -1828,3 +1828,43 @@ test("任务2（修复）：跨 TMPDIR 锁路径稳定、control.sh 变更命令
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
+
+test("任务3（修复）：start.sh 存在孤立内置备份或孤立 Gitea 卷但缺活动 Secret 时绝不自动生成新密码", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "skynet-task3-start-"));
+    try {
+        // 1. 存在孤立 Gitea 备份 Secret（无活动 skynet-gitea-admin）→ 禁止自动生成新密码
+        const stateWithBackup = {
+            namespaces: {
+                "t3-core": { uid: "uid-c", labels: { "skynet.io/project": "t3", "skynet.io/plane": "core" } },
+                "t3-apps": { uid: "uid-a", labels: { "skynet.io/project": "t3", "skynet.io/plane": "apps", "pod-security.kubernetes.io/enforce": "baseline" } },
+            },
+            secrets: {
+                "t3-core/skynet-gitea-admin-builtin-backup": { rv: "5", data: { url: "http://gitea.t3-core.svc:3000", password: "old" } },
+            },
+        };
+        const fx = createStatefulKubectlFixture(tmpDir, stateWithBackup);
+        const envFile = path.join(tmpDir, "t3.env");
+        fs.writeFileSync(envFile, "DEPLOY_MODE=local\nAPP_PROJECT=t3\nKUBE_CONTEXT=ctx-default\nDEPLOY_CLUSTER_UID=uid-cluster-default\n", "utf8");
+        assert.throws(
+            () =>
+                execFileSync("sh", ["server/start.sh"], {
+                    cwd: REPO_ROOT,
+                    env: cleanEnv({
+                        PATH: `${fx.binDir}:${process.env.PATH}`,
+                        DEPLOY_ENV_FILE: envFile,
+                        SKYNET_DEPLOY_LOCK_DIR: path.join(tmpDir, "locks"),
+                        SKIP_BUILD: "1",
+                    }),
+                    encoding: "utf8",
+                    stdio: "pipe",
+                }),
+            /存在.*backup|历史痕迹|半写|setup-ui/,
+            "存在孤立备份 Secret 时直启必须拦截",
+        );
+        const afterState = fx.readState();
+        assert.equal(afterState.secrets["t3-core/skynet-gitea-admin"], undefined, "拦截时绝不得生成新 Gitea Secret");
+        assert.equal(afterState.secrets["t3-core/skynet-mongo-config"], undefined, "拦截时绝不得生成新 Mongo Secret");
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});

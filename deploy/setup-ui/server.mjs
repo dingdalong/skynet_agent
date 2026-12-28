@@ -7,20 +7,28 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
+    BACKUP_ANNOTATION_KEYS,
     CHILD_START_PASSTHROUGH_KEYS,
     SENSITIVE_PASS_THROUGH_KEYS,
+    buildBuiltinGiteaProbeScript,
     buildMongoProbeScript,
     buildSyncGiteaCredsScript,
     checkK3sRegistryMirror,
+    computeBuiltinGiteaVerifyKey,
+    computeBuiltinMongoVerifyKey,
     computeGiteaTargetFingerprint,
     computeMongoTargetFingerprint,
     computePortDiff,
     computeReviewedStateDigest,
     computeSubmittedInputDigest,
     computeTargetIdentity,
+    detectDbContradiction,
+    evaluateBuiltinSwitchbackReadiness,
+    evaluateBuiltinSwitchoutReadiness,
     evaluateRerunGuard,
     formatDeployEnvPrefix,
     generateMongoProbeName,
+    parseBuiltinGiteaProbeOutput,
     parseDeployEnvResolveOutput,
     parseDeployTargetInspectOutput,
     parseMongoProbeOutput,
@@ -953,7 +961,7 @@ export function createK8sAdapter(options = {}) {
         return { uid };
     };
 
-    const readSecret = async (ns, name) => {
+    const readSecretFull = async (ns, name) => {
         const { stdout } = await kctl([
             "-n",
             ns,
@@ -969,17 +977,61 @@ export function createK8sAdapter(options = {}) {
             return null;
         }
         const parsed = JSON.parse(trimmed);
-        return decodeSecretData(parsed);
+        return {
+            exists: true,
+            name: String(parsed?.metadata?.name || name),
+            uid: String(parsed?.metadata?.uid || ""),
+            resourceVersion: String(parsed?.metadata?.resourceVersion || ""),
+            labels: parsed?.metadata?.labels ? { ...parsed.metadata.labels } : {},
+            annotations: parsed?.metadata?.annotations ? { ...parsed.metadata.annotations } : {},
+            data: decodeSecretData(parsed),
+        };
     };
 
-    const applySecret = async (ns, name, project, stringData, annotations = null) => {
+    const readSecret = async (ns, name) => {
+        const full = await readSecretFull(ns, name);
+        return full ? full.data : null;
+    };
+
+    const writeSecretConditional = async ({
+        ns,
+        name,
+        project,
+        stringData,
+        expectedMeta = null,
+        annotations = null,
+        stripBackupAnnotations = false,
+    }) => {
+        const mergedLabels = {
+            ...(expectedMeta?.labels || {}),
+            "skynet.io/project": project,
+        };
+        const mergedAnnotations = { ...(expectedMeta?.annotations || {}) };
+        if (stripBackupAnnotations) {
+            for (const k of Object.keys(mergedAnnotations)) {
+                if (k.startsWith("skynet.io/backup-")) {
+                    delete mergedAnnotations[k];
+                }
+            }
+        }
+        if (annotations && typeof annotations === "object") {
+            for (const [k, v] of Object.entries(annotations)) {
+                if (v === undefined || v === null) delete mergedAnnotations[k];
+                else mergedAnnotations[k] = String(v);
+            }
+        }
         const metadata = {
             name,
             namespace: ns,
-            labels: { "skynet.io/project": project },
+            labels: mergedLabels,
         };
-        if (annotations && Object.keys(annotations).length > 0) {
-            metadata.annotations = annotations;
+        if (Object.keys(mergedAnnotations).length > 0) {
+            metadata.annotations = mergedAnnotations;
+        }
+        const isUpdate = Boolean(expectedMeta?.exists && expectedMeta.uid && expectedMeta.resourceVersion);
+        if (isUpdate) {
+            metadata.uid = expectedMeta.uid;
+            metadata.resourceVersion = expectedMeta.resourceVersion;
         }
         const manifest = JSON.stringify({
             apiVersion: "v1",
@@ -988,14 +1040,35 @@ export function createK8sAdapter(options = {}) {
             type: "Opaque",
             stringData,
         });
-        const { stdout } = await kctl(["apply", "-f", "-", "-o", "jsonpath={.metadata.resourceVersion}"], {
-            input: manifest,
-        });
-        return { resourceVersion: String(stdout || "").trim() };
+        const verb = isUpdate ? "replace" : "create";
+        const { stdout } = await kctl([verb, "-f", "-", "-o", "json"], { input: manifest });
+        const parsed = JSON.parse(stdout || "{}");
+        return {
+            uid: String(parsed?.metadata?.uid || ""),
+            resourceVersion: String(parsed?.metadata?.resourceVersion || ""),
+            annotations: parsed?.metadata?.annotations ? { ...parsed.metadata.annotations } : {},
+        };
     };
 
-    const deleteSecret = async (ns, name) => {
-        await kctl(["-n", ns, "delete", "secret", name, "--ignore-not-found"]);
+    const applySecret = async (ns, name, project, stringData, annotations = null) => {
+        const existingMeta = await readSecretFull(ns, name);
+        return writeSecretConditional({
+            ns,
+            name,
+            project,
+            stringData,
+            expectedMeta: existingMeta,
+            annotations,
+            stripBackupAnnotations: !name.endsWith("-builtin-backup"),
+        });
+    };
+
+    const deleteSecret = async (ns, name, expectedMeta = null) => {
+        const args = ["-n", ns, "delete", "secret", name];
+        if (!expectedMeta) {
+            args.push("--ignore-not-found");
+        }
+        await kctl(args);
     };
 
     const inspectLocalEntry = async (coreNs) => {
@@ -1118,19 +1191,182 @@ export function createK8sAdapter(options = {}) {
         };
     };
 
-    const hasBuiltinMongoPvc = async (ns) => {
+    const inspectOptionalJson = async (ns, resourceType, name) => {
+        const { stdout } = await kctl([
+            "-n",
+            ns,
+            "get",
+            resourceType,
+            name,
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ]);
+        const trimmed = stdout.trim();
+        if (!trimmed) return null;
+        return JSON.parse(trimmed);
+    };
+
+    const listPvcsByComponent = async (ns, component) => {
         const { stdout } = await kctl([
             "-n",
             ns,
             "get",
             "pvc",
             "-l",
-            "skynet.io/component=mongodb",
+            `skynet.io/component=${component}`,
             "--ignore-not-found",
             "-o",
             "name",
         ]);
-        return stdout.trim().length > 0;
+        return stdout
+            .trim()
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+    };
+
+    const hasBuiltinMongoPvc = async (ns) => (await listPvcsByComponent(ns, "mongodb")).length > 0;
+
+    const inspectAppCenterMode = async (coreNs) => {
+        const obj = await inspectOptionalJson(coreNs, "deployment", "app-center");
+        if (!obj) {
+            return { exists: false, deployMode: "", infraSecretRv: "" };
+        }
+        const envs = obj?.spec?.template?.spec?.containers?.[0]?.env ?? [];
+        const deployMode = String(envs.find((e) => e.name === "DEPLOY_MODE")?.value ?? "").trim();
+        const infraSecretRv = String(
+            obj?.spec?.template?.metadata?.annotations?.["skynet.io/infra-secret-rv"] ?? "",
+        ).trim();
+        return { exists: true, deployMode, infraSecretRv };
+    };
+
+    const inspectBuiltinDependency = async (coreNs, kind) => {
+        const isMongo = kind === "mongodb";
+        const stsName = isMongo ? "mongodb" : "gitea";
+        const podName = isMongo ? "mongodb-0" : "gitea-0";
+        const svcName = isMongo ? "mongodb" : "gitea";
+        const pvcName = isMongo ? "mongo-data-mongodb-0" : "gitea-data-gitea-0";
+        const pvcVolName = isMongo ? "mongo-data" : "gitea-data";
+
+        const [pvcObj, labeledPvcs, stsObj, podObj, svcObj, epObj] = await Promise.all([
+            inspectOptionalJson(coreNs, "pvc", pvcName),
+            listPvcsByComponent(coreNs, kind),
+            inspectOptionalJson(coreNs, "statefulset", stsName),
+            inspectOptionalJson(coreNs, "pod", podName),
+            inspectOptionalJson(coreNs, "service", svcName),
+            inspectOptionalJson(coreNs, "endpoints", svcName),
+        ]);
+
+        const pvc = pvcObj
+            ? {
+                  exists: true,
+                  name: String(pvcObj?.metadata?.name || pvcName),
+                  uid: String(pvcObj?.metadata?.uid || ""),
+                  resourceVersion: String(pvcObj?.metadata?.resourceVersion || ""),
+                  phase: String(pvcObj?.status?.phase || ""),
+                  volumeName: String(pvcObj?.spec?.volumeName || ""),
+              }
+            : { exists: false, name: pvcName, uid: "", resourceVersion: "", phase: "", volumeName: "" };
+
+        const sts = stsObj
+            ? {
+                  exists: true,
+                  uid: String(stsObj?.metadata?.uid || ""),
+                  replicas: Number(stsObj?.spec?.replicas ?? 0),
+                  readyReplicas: Number(stsObj?.status?.readyReplicas ?? 0),
+                  pvcTemplateName: String(stsObj?.spec?.volumeClaimTemplates?.[0]?.metadata?.name || ""),
+              }
+            : { exists: false, uid: "", replicas: 0, readyReplicas: 0, pvcTemplateName: "" };
+
+        let pod = { exists: false, name: podName, uid: "", phase: "", ready: false, mountedPvcName: "" };
+        if (podObj) {
+            const conds = Array.isArray(podObj?.status?.conditions) ? podObj.status.conditions : [];
+            const readyCond = conds.find((c) => c.type === "Ready");
+            const vols = Array.isArray(podObj?.spec?.volumes) ? podObj.spec.volumes : [];
+            const dataVol =
+                vols.find((v) => v.name === pvcVolName) ||
+                vols.find((v) => v?.persistentVolumeClaim?.claimName);
+            pod = {
+                exists: true,
+                name: String(podObj?.metadata?.name || podName),
+                uid: String(podObj?.metadata?.uid || ""),
+                phase: String(podObj?.status?.phase || ""),
+                ready: podObj?.status?.phase === "Running" && readyCond?.status === "True",
+                mountedPvcName: String(dataVol?.persistentVolumeClaim?.claimName || ""),
+            };
+        }
+
+        const endpointPodUids = [];
+        const endpointPodNames = [];
+        if (epObj && Array.isArray(epObj.subsets)) {
+            for (const sub of epObj.subsets) {
+                for (const addr of sub.addresses ?? []) {
+                    if (addr?.targetRef?.kind === "Pod") {
+                        if (addr.targetRef.uid) endpointPodUids.push(String(addr.targetRef.uid));
+                        if (addr.targetRef.name) endpointPodNames.push(String(addr.targetRef.name));
+                    }
+                }
+            }
+        }
+        const svc = {
+            exists: Boolean(svcObj),
+            uid: String(svcObj?.metadata?.uid || ""),
+            endpointPodUids,
+            endpointPodNames,
+        };
+
+        return {
+            pvc,
+            anyPvc: pvc.exists || labeledPvcs.length > 0,
+            labeledPvcs,
+            sts,
+            pod,
+            svc,
+        };
+    };
+
+    const probeBuiltinGitea = async ({ coreNs, podName = "gitea-0", giteaSec }) => {
+        const started = Date.now();
+        const script = buildBuiltinGiteaProbeScript();
+        // 凭据仅经 stdin 逐行传入，命令参数不包含任何明文密码或令牌
+        const stdinPayload = [
+            String(giteaSec?.org || "skynet-apps"),
+            String(giteaSec?.username || ""),
+            String(giteaSec?.password || ""),
+            String(giteaSec?.token || ""),
+            "",
+        ].join("\n");
+        try {
+            const { stdout } = await kctl(
+                ["-n", coreNs, "exec", "-i", podName, "--", "/bin/sh", "-c", script],
+                { input: stdinPayload, timeoutMs: 30_000 },
+            );
+            const parsed = parseBuiltinGiteaProbeOutput(stdout);
+            return {
+                ok: Boolean(parsed.ok),
+                latencyMs: Math.max(0, Date.now() - started),
+                basicChecked: Boolean(parsed.basicChecked),
+                orgExists: Boolean(parsed.orgExists),
+                orgPrivate: parsed.orgPrivate !== false,
+                hasRepos: Boolean(parsed.hasRepos),
+                ociOk: Boolean(parsed.ociOk),
+                message: parsed.ok
+                    ? "内置 Gitea 只读核验通过（管理员认证、组织属性与 OCI 镜像仓均就绪）"
+                    : sanitizeDiagnosticText(parsed.error || "内置 Gitea 只读核验失败"),
+            };
+        } catch (err) {
+            return {
+                ok: false,
+                latencyMs: Math.max(0, Date.now() - started),
+                basicChecked: false,
+                orgExists: false,
+                orgPrivate: true,
+                hasRepos: false,
+                ociOk: false,
+                message: `内置 Gitea 只读核验失败：${sanitizeDiagnosticText(err instanceof Error ? err.message : String(err))}`,
+            };
+        }
     };
 
     const runEphemeralMongoPod = async ({
@@ -1408,18 +1644,35 @@ export function createK8sAdapter(options = {}) {
     }) => {
         const eff = effective || resolveEffectiveConfig();
         const deployEnv = eff.fileValues || {};
-        let mongoSec = null;
-        let giteaSec = null;
-        let builtinMongoBackup = null;
-        let hasMongoPvc = false;
+        let mongoSecFull = null;
+        let giteaSecFull = null;
+        let builtinMongoBackupFull = null;
+        let builtinGiteaBackupFull = null;
+        let appCenterInfo = { exists: false, deployMode: "", infraSecretRv: "" };
+        let mongoDep = null;
+        let giteaDep = null;
         let k8sReadFailed = false;
         let k8sReadError = "";
+
         if (coreNsExists) {
             try {
-                mongoSec = await readSecret(coreNs, "skynet-mongo-config");
-                giteaSec = await readSecret(coreNs, "skynet-gitea-admin");
-                builtinMongoBackup = await readSecret(coreNs, "skynet-mongo-config-builtin-backup");
-                hasMongoPvc = await hasBuiltinMongoPvc(coreNs);
+                [
+                    mongoSecFull,
+                    giteaSecFull,
+                    builtinMongoBackupFull,
+                    builtinGiteaBackupFull,
+                    appCenterInfo,
+                    mongoDep,
+                    giteaDep,
+                ] = await Promise.all([
+                    readSecretFull(coreNs, "skynet-mongo-config"),
+                    readSecretFull(coreNs, "skynet-gitea-admin"),
+                    readSecretFull(coreNs, "skynet-mongo-config-builtin-backup"),
+                    readSecretFull(coreNs, "skynet-gitea-admin-builtin-backup"),
+                    inspectAppCenterMode(coreNs),
+                    inspectBuiltinDependency(coreNs, "mongodb"),
+                    inspectBuiltinDependency(coreNs, "gitea"),
+                ]);
             } catch (err) {
                 k8sReadFailed = true;
                 k8sReadError = sanitizeDiagnosticText(
@@ -1427,24 +1680,100 @@ export function createK8sAdapter(options = {}) {
                 );
             }
         }
+
+        const mongoSec = mongoSecFull?.data || null;
+        const giteaSec = giteaSecFull?.data || null;
+        const builtinMongoBackup = builtinMongoBackupFull?.data || null;
+        const builtinGiteaBackup = builtinGiteaBackupFull?.data || null;
+        const hasMongoPvc = Boolean(mongoDep?.anyPvc);
+        const hasGiteaPvc = Boolean(giteaDep?.anyPvc);
         const entryExists = Boolean(localEntry?.exists);
         const hasAnyConfig = Boolean(
-            k8sReadFailed || mongoSec || giteaSec || builtinMongoBackup || hasMongoPvc || entryExists,
+            k8sReadFailed ||
+                mongoSec ||
+                giteaSec ||
+                builtinMongoBackup ||
+                builtinGiteaBackup ||
+                hasMongoPvc ||
+                hasGiteaPvc ||
+                mongoDep?.sts?.exists ||
+                giteaDep?.sts?.exists ||
+                appCenterInfo.exists ||
+                entryExists,
         );
 
+        const builtinMongoHost = `mongodb.${coreNs}.svc`;
+        const builtinGiteaUrl = `http://gitea.${coreNs}.svc:3000`;
+        const mongoPointsBuiltin = Boolean(mongoSec && mongoSec.host === builtinMongoHost);
+        const giteaPointsBuiltin = Boolean(giteaSec && giteaSec.url === builtinGiteaUrl);
+
+        // 严格核对 App Center 模式、两份活动 Secret 与历史痕迹一致性，禁止单凭 MongoDB 主机或 .deploy.env 猜模式
+        const contradictions = [];
+        if (!k8sReadFailed && hasAnyConfig) {
+            if (Boolean(mongoSec) !== Boolean(giteaSec)) {
+                contradictions.push(
+                    mongoSec
+                        ? "集群存在 skynet-mongo-config 但缺少 skynet-gitea-admin Secret（疑似半写入状态）"
+                        : "集群存在 skynet-gitea-admin 但缺少 skynet-mongo-config Secret（疑似半写入状态）",
+                );
+            } else if (mongoSec && giteaSec) {
+                if (mongoPointsBuiltin !== giteaPointsBuiltin) {
+                    contradictions.push(
+                        `skynet-mongo-config（${mongoPointsBuiltin ? "内置" : "外部"}）与 skynet-gitea-admin（${giteaPointsBuiltin ? "内置" : "外部"}）指向模式不一致`,
+                    );
+                }
+                const secMode = mongoPointsBuiltin ? "local" : "external-local";
+                if (
+                    appCenterInfo.exists &&
+                    appCenterInfo.deployMode &&
+                    appCenterInfo.deployMode !== secMode
+                ) {
+                    contradictions.push(
+                        `app-center 当前 DEPLOY_MODE=${appCenterInfo.deployMode} 与活动 Secret 指向的模式（${secMode}）不一致`,
+                    );
+                }
+            } else {
+                const traces = [];
+                if (hasMongoPvc) traces.push("内置 MongoDB PVC");
+                if (hasGiteaPvc) traces.push("内置 Gitea PVC");
+                if (builtinMongoBackup) traces.push("skynet-mongo-config-builtin-backup");
+                if (builtinGiteaBackup) traces.push("skynet-gitea-admin-builtin-backup");
+                if (mongoDep?.sts?.exists) traces.push("statefulset/mongodb");
+                if (giteaDep?.sts?.exists) traces.push("statefulset/gitea");
+                if (appCenterInfo.exists) traces.push("deployment/app-center");
+                if (entryExists) traces.push("deployment/local-entry");
+                contradictions.push(
+                    `集群存在历史残留资源（${traces.join("、")}），但缺少完整的活动 MongoDB/Gitea Secret，不能按全新安装处理`,
+                );
+            }
+        }
+
+        const mixedState = contradictions.length > 0;
+        const mixedStateError = contradictions.join("；");
         const deployMode =
-            mongoSec && mongoSec.host !== `mongodb.${coreNs}.svc`
-                ? "external-local"
+            appCenterInfo.exists && appCenterInfo.deployMode
+                ? appCenterInfo.deployMode
                 : mongoSec
-                  ? "local"
-                  : deployEnv.DEPLOY_MODE || "local";
+                  ? mongoPointsBuiltin
+                      ? "local"
+                      : "external-local"
+                  : giteaSec
+                    ? giteaPointsBuiltin
+                        ? "local"
+                        : "external-local"
+                    : deployEnv.DEPLOY_MODE || "local";
+
         const existingGatewayPort = entryExists ? Number(localEntry.gatewayPort || 0) || null : null;
         const existingWebPort = entryExists ? Number(localEntry.webPort || 0) || null : null;
         const existingGiteaPort = entryExists ? Number(localEntry.giteaPort || 0) || null : null;
 
         let initialized = false;
+        let hasSuperAdmin = false;
+        let accountCount = 0;
+        let hasAccounts = false;
         let hasBusinessApps = false;
         let businessAppCount = 0;
+        let dbContradiction = "";
         let inspectWarning = "";
         let inspectFailed = false;
         let cleanupWarnings = [];
@@ -1471,8 +1800,15 @@ export function createK8sAdapter(options = {}) {
                 cleanupWarnings = sanitizeCleanupWarnings(probe.cleanupWarnings);
                 if (probe.ok) {
                     initialized = Boolean(probe.hasBootstrap);
+                    hasSuperAdmin = Boolean(probe.hasSuperAdmin);
+                    accountCount = Number(probe.accountCount || 0);
+                    hasAccounts = Boolean(probe.hasAccounts || accountCount > 0);
                     businessAppCount = Number(probe.businessAppCount || 0);
                     hasBusinessApps = Boolean(probe.hasBusinessApps || businessAppCount > 0);
+                    dbContradiction = detectDbContradiction(probe);
+                    if (dbContradiction) {
+                        inspectWarning = dbContradiction;
+                    }
                 } else {
                     inspectFailed = true;
                     inspectWarning = sanitizeDiagnosticText(
@@ -1487,7 +1823,9 @@ export function createK8sAdapter(options = {}) {
             }
         } else if (hasAnyConfig) {
             inspectFailed = true;
-            inspectWarning = "检测到集群存在已有配置或内置 MongoDB 数据卷，但缺少完整 MongoDB Secret，无法确认旧库状态";
+            inspectWarning =
+                mixedStateError ||
+                "检测到集群存在已有配置或内置数据卷，但缺少完整 MongoDB Secret，无法确认旧库状态";
         }
 
         const splitCidrs = (raw) =>
@@ -1496,21 +1834,64 @@ export function createK8sAdapter(options = {}) {
                 .map((s) => s.trim())
                 .filter(Boolean);
 
-        return {
+        const stripSecretMeta = (full) =>
+            full
+                ? {
+                      exists: true,
+                      uid: full.uid || "",
+                      resourceVersion: full.resourceVersion || "",
+                      labels: full.labels || {},
+                      annotations: full.annotations || {},
+                  }
+                : { exists: false, uid: "", resourceVersion: "", labels: {}, annotations: {} };
+
+        const builtinState = {
+            activeMongoMeta: stripSecretMeta(mongoSecFull),
+            activeGiteaMeta: stripSecretMeta(giteaSecFull),
+            mongoBackupMeta: stripSecretMeta(builtinMongoBackupFull),
+            giteaBackupMeta: stripSecretMeta(builtinGiteaBackupFull),
+            mongoBackupData: builtinMongoBackup ? { ...builtinMongoBackup } : null,
+            giteaBackupData: builtinGiteaBackup ? { ...builtinGiteaBackup } : null,
+            mongoPvc: mongoDep?.pvc || { exists: false, name: "mongo-data-mongodb-0", uid: "", resourceVersion: "", phase: "", volumeName: "" },
+            giteaPvc: giteaDep?.pvc || { exists: false, name: "gitea-data-gitea-0", uid: "", resourceVersion: "", phase: "", volumeName: "" },
+            anyMongoPvc: hasMongoPvc,
+            anyGiteaPvc: hasGiteaPvc,
+            mongoSts: mongoDep?.sts || { exists: false, uid: "", replicas: 0, readyReplicas: 0, pvcTemplateName: "" },
+            giteaSts: giteaDep?.sts || { exists: false, uid: "", replicas: 0, readyReplicas: 0, pvcTemplateName: "" },
+            mongoPod: mongoDep?.pod || { exists: false, name: "mongodb-0", uid: "", phase: "", ready: false, mountedPvcName: "" },
+            giteaPod: giteaDep?.pod || { exists: false, name: "gitea-0", uid: "", phase: "", ready: false, mountedPvcName: "" },
+            mongoSvc: mongoDep?.svc || { exists: false, uid: "", endpointPodUids: [], endpointPodNames: [] },
+            giteaSvc: giteaDep?.svc || { exists: false, uid: "", endpointPodUids: [], endpointPodNames: [] },
+        };
+
+        const result = {
             hasAnyConfig,
             k8sReadFailed,
+            mixedState,
+            mixedStateError,
+            dbContradiction,
+            appCenterMode: appCenterInfo.deployMode || "",
+            appCenterExists: appCenterInfo.exists,
             localEntryExists: entryExists,
             deployMode,
             gatewayPort: existingGatewayPort,
             webClientPort: existingWebPort,
             giteaRegistryEntryPort: existingGiteaPort,
             initialized,
+            hasSuperAdmin,
+            accountCount,
+            hasAccounts,
             inspectFailed,
             hasBusinessApps,
             businessAppCount,
             hasBuiltinMongoPvc: hasMongoPvc,
+            hasBuiltinGiteaPvc: hasGiteaPvc,
             builtinBackupAvailable: Boolean(builtinMongoBackup),
-            builtinBackupInitialized: builtinMongoBackup?.was_initialized === "1",
+            builtinGiteaBackupAvailable: Boolean(builtinGiteaBackup),
+            builtinBackupInitialized:
+                builtinMongoBackupFull?.annotations?.[BACKUP_ANNOTATION_KEYS.initialized] === "1" ||
+                builtinMongoBackup?.was_initialized === "1",
+            builtinState,
             inspectWarning,
             cleanupWarnings,
             mongo: mongoSec
@@ -1544,6 +1925,17 @@ export function createK8sAdapter(options = {}) {
                   }
                 : null,
         };
+        result.builtinSwitchback = evaluateBuiltinSwitchbackReadiness({
+            existing: result,
+            project,
+            coreNs,
+        });
+        result.builtinSwitchout = evaluateBuiltinSwitchoutReadiness({
+            existing: result,
+            project,
+            coreNs,
+        });
+        return result;
     };
 
     const runLocalPullSelfTest = async ({ project, coreNs, appsNs, entryPort }) => {
@@ -1898,13 +2290,18 @@ DOCKER_CONFIG="$AUTH_DIR" crane delete --insecure "${probeImage}" >/dev/null
         resolveProject,
         checkNodePidsLimit,
         createCoreNamespaceFromManifest,
+        readSecretFull,
         readSecret,
+        writeSecretConditional,
         applySecret,
         deleteSecret,
         inspectLocalEntry,
         scaleLocalEntry,
         hasBuiltinMongoPvc,
+        inspectAppCenterMode,
+        inspectBuiltinDependency,
         probeMongo,
+        probeBuiltinGitea,
         syncGiteaCredsToMongo,
         readK3sMirrorConfig,
         inspectExisting,
@@ -2170,6 +2567,8 @@ export function createWizardServer(options = {}) {
     let inFlightStatus = null;
     const verifiedMongoProbes = new Map();
     const verifiedGiteaProbes = new Map();
+    const verifiedBuiltinMongoProbes = new Map();
+    const verifiedBuiltinGiteaProbes = new Map();
     const reviewedSnapshots = new Map();
 
     const getCanCancel = () =>
@@ -2297,6 +2696,7 @@ export function createWizardServer(options = {}) {
         if (!existing) return null;
         const {
             businessAppIds: _dropIds,
+            builtinState: _dropBuiltinRaw,
             mongo,
             gitea,
             cleanupWarnings,
@@ -2308,6 +2708,9 @@ export function createWizardServer(options = {}) {
             ...rest,
             hasBusinessApps: Boolean(rest.hasBusinessApps || businessAppCount > 0),
             businessAppCount,
+            mixedState: Boolean(rest.mixedState),
+            mixedStateError: sanitizeDiagnosticText(rest.mixedStateError || ""),
+            dbContradiction: sanitizeDiagnosticText(rest.dbContradiction || ""),
             inspectWarning: sanitizeDiagnosticText(inspectWarning || ""),
             cleanupWarnings: sanitizeCleanupWarnings(cleanupWarnings),
             mongo: mongo
@@ -2403,6 +2806,20 @@ export function createWizardServer(options = {}) {
                 manualRestoreCmd: maintenance.manualRestoreCmd || "",
             },
             cleanupWarnings: sanitizeCleanupWarnings(existing.cleanupWarnings),
+            builtinSwitchback:
+                existing.builtinSwitchback ||
+                evaluateBuiltinSwitchbackReadiness({
+                    existing,
+                    project: info.project,
+                    coreNs: info.coreNs,
+                }),
+            builtinSwitchout:
+                existing.builtinSwitchout ||
+                evaluateBuiltinSwitchoutReadiness({
+                    existing,
+                    project: info.project,
+                    coreNs: info.coreNs,
+                }),
             applying,
             phase: currentPhase,
             canCancel: getCanCancel(),
@@ -2468,6 +2885,8 @@ export function createWizardServer(options = {}) {
             cachedStatus = entry;
             if (forceRefresh) {
                 reviewedSnapshots.clear();
+                verifiedBuiltinMongoProbes.clear();
+                verifiedBuiltinGiteaProbes.clear();
             }
             return entry;
         });
@@ -2479,30 +2898,45 @@ export function createWizardServer(options = {}) {
         }
     };
 
-    const resolveBuiltinSwitchProbeLive = async (info, existing) => {
-        if (!(existing.initialized || existing.inspectFailed) || existing.deployMode === "local") {
-            return null;
+    const probeBuiltinMongoLive = async (info, existing) => {
+        const sb =
+            existing.builtinSwitchback ||
+            evaluateBuiltinSwitchbackReadiness({
+                existing,
+                project: info.project,
+                coreNs: info.coreNs,
+            });
+        if (sb.blocked || sb.mode !== "restore_ready") {
+            return {
+                ok: false,
+                code: sb.code || "BUILTIN_NOT_READY",
+                error: sb.reason || "内置 MongoDB 当前不可核验",
+                cleanupWarnings: [],
+            };
         }
-        const builtinBackup = await adapter.readSecret(
-            info.coreNs,
-            "skynet-mongo-config-builtin-backup",
-        );
-        const curMongo = await adapter.readSecret(info.coreNs, "skynet-mongo-config");
-        const localMongoSec =
-            builtinBackup ||
-            (curMongo && curMongo.host === `mongodb.${info.coreNs}.svc` ? curMongo : null);
-        if (!localMongoSec) return null;
-        const liveProbe = await adapter
+        const backupMongo =
+            existing.builtinState?.mongoBackupData ||
+            (await adapter.readSecret(info.coreNs, "skynet-mongo-config-builtin-backup"));
+        if (!backupMongo || !backupMongo.username || !backupMongo.password) {
+            return {
+                ok: false,
+                code: "BUILTIN_BACKUP_MISSING",
+                error: "缺少 skynet-mongo-config-builtin-backup 凭据",
+                cleanupWarnings: [],
+            };
+        }
+        return adapter
             .probeMongo({
                 project: info.project,
                 coreNs: info.coreNs,
+                coreNsExists: info.coreNsExists !== false,
                 mongo: {
                     host: `mongodb.${info.coreNs}.svc`,
-                    port: 27017,
-                    authdb: "admin",
-                    name: "skynet_agent",
-                    username: localMongoSec.username || "root",
-                    password: localMongoSec.password || "",
+                    port: Number(backupMongo.port || 27017),
+                    authdb: backupMongo.authdb || "admin",
+                    name: backupMongo.name || "skynet_agent",
+                    username: backupMongo.username,
+                    password: backupMongo.password,
                 },
                 mode: "inspect",
             })
@@ -2511,22 +2945,49 @@ export function createWizardServer(options = {}) {
                 error: sanitizeDiagnosticText(err instanceof Error ? err.message : String(err)),
                 cleanupWarnings: [],
             }));
-        if (liveProbe.ok) {
-            return liveProbe;
-        }
-        if (
-            builtinBackup?.was_initialized === "1" &&
-            (await adapter.hasBuiltinMongoPvc(info.coreNs))
-        ) {
+    };
+
+    const probeBuiltinGiteaLive = async (info, existing) => {
+        const sb =
+            existing.builtinSwitchback ||
+            evaluateBuiltinSwitchbackReadiness({
+                existing,
+                project: info.project,
+                coreNs: info.coreNs,
+            });
+        if (sb.blocked || sb.mode !== "restore_ready") {
             return {
-                ok: true,
-                hasBootstrap: true,
-                hasSuperAdmin: true,
-                restoredFromBackup: true,
-                cleanupWarnings: sanitizeCleanupWarnings(liveProbe.cleanupWarnings),
+                ok: false,
+                code: sb.code || "BUILTIN_NOT_READY",
+                message: sb.reason || "内置 Gitea 当前不可核验",
             };
         }
-        return liveProbe;
+        const backupGitea =
+            existing.builtinState?.giteaBackupData ||
+            (await adapter.readSecret(info.coreNs, "skynet-gitea-admin-builtin-backup"));
+        if (!backupGitea || !backupGitea.username || !backupGitea.password) {
+            return {
+                ok: false,
+                code: "BUILTIN_BACKUP_MISSING",
+                message: "缺少 skynet-gitea-admin-builtin-backup 凭据",
+            };
+        }
+        if (typeof adapter.probeBuiltinGitea === "function") {
+            return adapter.probeBuiltinGitea({
+                coreNs: info.coreNs,
+                podName: existing.builtinState?.giteaPod?.name || "gitea-0",
+                giteaSec: backupGitea,
+            });
+        }
+        return giteaTester({
+            url: backupGitea.url || `http://gitea.${info.coreNs}.svc:3000`,
+            org: backupGitea.org || "skynet-apps",
+            registryHost: backupGitea.registry_host || `gitea.${info.coreNs}.svc:3000`,
+            insecure: true,
+            username: backupGitea.username || "",
+            password: backupGitea.password || "",
+            token: backupGitea.token || "",
+        });
     };
 
     const writePersistentConfig = async ({
@@ -2556,15 +3017,59 @@ export function createWizardServer(options = {}) {
             return res;
         };
 
+        const writeSecretChecked = async ({
+            name,
+            stringData,
+            expectedMeta = null,
+            annotations = null,
+            stripBackupAnnotations = false,
+        }) => {
+            if (typeof adapter.writeSecretConditional === "function") {
+                return adapter.writeSecretConditional({
+                    ns: liveInfo.coreNs,
+                    name,
+                    project: liveInfo.project,
+                    stringData,
+                    expectedMeta,
+                    annotations,
+                    stripBackupAnnotations,
+                });
+            }
+            return adapter.applySecret(
+                liveInfo.coreNs,
+                name,
+                liveInfo.project,
+                stringData,
+                annotations,
+            );
+        };
+
         let coreNsUid = liveInfo.coreNsUid || "";
         let coreNsExists = liveInfo.coreNsExists !== false;
         const builtinMongoHost = `mongodb.${liveInfo.coreNs}.svc`;
         const builtinGiteaUrl = `http://gitea.${liveInfo.coreNs}.svc:3000`;
+        const bs = existing?.builtinState || null;
+        const isSwitchingOutFromBuiltin =
+            target.deployMode === "external-local" &&
+            existing?.hasAnyConfig &&
+            existing?.deployMode === "local";
+        const isSwitchingBackToBuiltin =
+            target.deployMode === "local" &&
+            existing?.hasAnyConfig &&
+            existing?.deployMode === "external-local";
+        const switchback = isSwitchingBackToBuiltin
+            ? existing.builtinSwitchback ||
+              evaluateBuiltinSwitchbackReadiness({
+                  existing,
+                  project: liveInfo.project,
+                  coreNs: liveInfo.coreNs,
+              })
+            : null;
 
         if (target.deployMode === "external-local") {
             const planned = [];
             if (!coreNsExists) planned.push("创建核心命名空间");
-            planned.push("备份原内置凭据（如适用）");
+            if (isSwitchingOutFromBuiltin) planned.push("备份并核实原内置双凭据");
             planned.push("写入 skynet-mongo-config Secret");
             planned.push("写入 skynet-gitea-admin Secret");
             if (mongoProbe?.hasBootstrap) planned.push("同步 platform_settings 外部 Gitea 凭据");
@@ -2572,7 +3077,7 @@ export function createWizardServer(options = {}) {
             markPending(planned);
         } else {
             const planned = [];
-            if (coreNsExists) {
+            if (coreNsExists && isSwitchingBackToBuiltin) {
                 planned.push("核对并更新 skynet-mongo-config Secret");
                 planned.push("核对并更新 skynet-gitea-admin Secret");
             }
@@ -2608,45 +3113,120 @@ export function createWizardServer(options = {}) {
         try {
             if (target.deployMode === "external-local") {
                 await ensureCoreForSecretWrite();
-                await runWriteStep("备份原内置凭据（如适用）", async () => {
-                    const curMongo = await adapter.readSecret(liveInfo.coreNs, "skynet-mongo-config");
-                    if (curMongo && curMongo.host === builtinMongoHost) {
+                if (isSwitchingOutFromBuiltin) {
+                    await runWriteStep("备份并核实原内置双凭据", async () => {
+                        // 先读齐两端活动凭据，再保存并核实两份备份（带原 PVC 名与 UID 注解），全部成功后再替换活动 Secret。
+                        const curMongoFull =
+                            typeof adapter.readSecretFull === "function"
+                                ? await adapter.readSecretFull(liveInfo.coreNs, "skynet-mongo-config")
+                                : null;
+                        const curGiteaFull =
+                            typeof adapter.readSecretFull === "function"
+                                ? await adapter.readSecretFull(liveInfo.coreNs, "skynet-gitea-admin")
+                                : null;
+                        const curMongo =
+                            curMongoFull?.data ||
+                            (await adapter.readSecret(liveInfo.coreNs, "skynet-mongo-config"));
+                        const curGitea =
+                            curGiteaFull?.data ||
+                            (await adapter.readSecret(liveInfo.coreNs, "skynet-gitea-admin"));
+                        if (!curMongo || curMongo.host !== builtinMongoHost) {
+                            throw new Error("切出前读取 skynet-mongo-config 不符合内置模式，已中止备份与写入");
+                        }
+                        if (!curGitea || curGitea.url !== builtinGiteaUrl) {
+                            throw new Error("切出前读取 skynet-gitea-admin 不符合内置模式，已中止备份与写入");
+                        }
+                        const mongoPvcName = bs?.mongoPvc?.name || "mongo-data-mongodb-0";
+                        const mongoPvcUid = bs?.mongoPvc?.uid || "";
+                        const giteaPvcName = bs?.giteaPvc?.name || "gitea-data-gitea-0";
+                        const giteaPvcUid = bs?.giteaPvc?.uid || "";
+                        if (bs && (!mongoPvcUid || !giteaPvcUid)) {
+                            throw new Error("缺少内置 MongoDB 或 Gitea 卷 UID，禁止写入无卷身份证据的备份");
+                        }
+
+                        const mongoBackupData = {
+                            host: curMongo.host,
+                            port: String(curMongo.port || "27017"),
+                            username: curMongo.username || "",
+                            password: curMongo.password || "",
+                            authdb: curMongo.authdb || "admin",
+                            name: curMongo.name || "skynet_agent",
+                            was_initialized: existing.initialized ? "1" : "0",
+                        };
+                        const giteaBackupData = {
+                            url: curGitea.url,
+                            org: curGitea.org || "skynet-apps",
+                            registry_host: curGitea.registry_host || `gitea.${liveInfo.coreNs}.svc:3000`,
+                            insecure: curGitea.insecure || "1",
+                            username: curGitea.username || "",
+                            password: curGitea.password || "",
+                        };
+                        if (curGitea.token) giteaBackupData.token = curGitea.token;
+
+                        const mongoBackupAnn = {
+                            [BACKUP_ANNOTATION_KEYS.project]: liveInfo.project,
+                            [BACKUP_ANNOTATION_KEYS.pvcName]: mongoPvcName,
+                            [BACKUP_ANNOTATION_KEYS.pvcUid]: mongoPvcUid,
+                            [BACKUP_ANNOTATION_KEYS.initialized]: existing.initialized ? "1" : "0",
+                        };
+                        const giteaBackupAnn = {
+                            [BACKUP_ANNOTATION_KEYS.project]: liveInfo.project,
+                            [BACKUP_ANNOTATION_KEYS.pvcName]: giteaPvcName,
+                            [BACKUP_ANNOTATION_KEYS.pvcUid]: giteaPvcUid,
+                            [BACKUP_ANNOTATION_KEYS.initialized]: existing.initialized ? "1" : "0",
+                        };
+
+                        await writeSecretChecked({
+                            name: "skynet-mongo-config-builtin-backup",
+                            stringData: mongoBackupData,
+                            expectedMeta: bs?.mongoBackupMeta?.exists ? bs.mongoBackupMeta : null,
+                            annotations: mongoBackupAnn,
+                        });
+                        await writeSecretChecked({
+                            name: "skynet-gitea-admin-builtin-backup",
+                            stringData: giteaBackupData,
+                            expectedMeta: bs?.giteaBackupMeta?.exists ? bs.giteaBackupMeta : null,
+                            annotations: giteaBackupAnn,
+                        });
+
+                        // 核实两份备份均已落盘且凭据与卷 UID 注解完整，再允许替换活动 Secret 与停用内置工作负载
+                        if (typeof adapter.readSecretFull === "function") {
+                            const [verifyM, verifyG] = await Promise.all([
+                                adapter.readSecretFull(liveInfo.coreNs, "skynet-mongo-config-builtin-backup"),
+                                adapter.readSecretFull(liveInfo.coreNs, "skynet-gitea-admin-builtin-backup"),
+                            ]);
+                            if (
+                                !verifyM?.exists ||
+                                verifyM.data?.host !== builtinMongoHost ||
+                                !verifyM.data?.password ||
+                                (mongoPvcUid &&
+                                    verifyM.annotations?.[BACKUP_ANNOTATION_KEYS.pvcUid] !== mongoPvcUid)
+                            ) {
+                                throw new Error("核实 skynet-mongo-config-builtin-backup 落盘结果失败，已中止替换活动配置");
+                            }
+                            if (
+                                !verifyG?.exists ||
+                                verifyG.data?.url !== builtinGiteaUrl ||
+                                !verifyG.data?.password ||
+                                (giteaPvcUid &&
+                                    verifyG.annotations?.[BACKUP_ANNOTATION_KEYS.pvcUid] !== giteaPvcUid)
+                            ) {
+                                throw new Error("核实 skynet-gitea-admin-builtin-backup 落盘结果失败，已中止替换活动配置");
+                            }
+                        }
+
                         cleanupBuiltin = true;
-                        await adapter.applySecret(
-                            liveInfo.coreNs,
-                            "skynet-mongo-config-builtin-backup",
-                            liveInfo.project,
-                            {
-                                ...curMongo,
-                                was_initialized: existing.initialized ? "1" : "0",
-                            },
-                        );
                         emit({
                             type: "log",
-                            line: "已备份原内置 MongoDB Secret（skynet-mongo-config-builtin-backup）",
+                            line: "已备份并核实原内置 MongoDB 与 Gitea Secret 及原卷 UID 注解",
                         });
-                    }
-                    const curGitea = await adapter.readSecret(liveInfo.coreNs, "skynet-gitea-admin");
-                    if (curGitea && curGitea.url === builtinGiteaUrl) {
-                        cleanupBuiltin = true;
-                        await adapter.applySecret(
-                            liveInfo.coreNs,
-                            "skynet-gitea-admin-builtin-backup",
-                            liveInfo.project,
-                            curGitea,
-                        );
-                        emit({
-                            type: "log",
-                            line: "已备份原内置 Gitea Secret（skynet-gitea-admin-builtin-backup）",
-                        });
-                    }
-                });
+                    });
+                }
+
                 await runWriteStep("写入 skynet-mongo-config Secret", async () => {
-                    const mongoApplyRes = await adapter.applySecret(
-                        liveInfo.coreNs,
-                        "skynet-mongo-config",
-                        liveInfo.project,
-                        {
+                    const mongoApplyRes = await writeSecretChecked({
+                        name: "skynet-mongo-config",
+                        stringData: {
                             host: target.mongo.host,
                             port: String(target.mongo.port),
                             username: target.mongo.username,
@@ -2655,9 +3235,12 @@ export function createWizardServer(options = {}) {
                             name: target.mongo.name,
                             egress_cidrs: target.mongo.egressCidrs.join(","),
                         },
-                    );
+                        expectedMeta: bs?.activeMongoMeta?.exists ? bs.activeMongoMeta : null,
+                        stripBackupAnnotations: true,
+                    });
                     mongoRv = mongoApplyRes?.resourceVersion || "";
                 });
+
                 await runWriteStep("写入 skynet-gitea-admin Secret", async () => {
                     const giteaSecretData = {
                         url: target.gitea.url,
@@ -2669,18 +3252,19 @@ export function createWizardServer(options = {}) {
                     if (target.gitea.username) giteaSecretData.username = target.gitea.username;
                     if (target.gitea.password) giteaSecretData.password = target.gitea.password;
                     if (target.gitea.token) giteaSecretData.token = target.gitea.token;
-                    const giteaApplyRes = await adapter.applySecret(
-                        liveInfo.coreNs,
-                        "skynet-gitea-admin",
-                        liveInfo.project,
-                        giteaSecretData,
-                    );
+                    const giteaApplyRes = await writeSecretChecked({
+                        name: "skynet-gitea-admin",
+                        stringData: giteaSecretData,
+                        expectedMeta: bs?.activeGiteaMeta?.exists ? bs.activeGiteaMeta : null,
+                        stripBackupAnnotations: true,
+                    });
                     giteaRv = giteaApplyRes?.resourceVersion || "";
                     emit({
                         type: "log",
-                        line: "已更新 K8s Secret：skynet-mongo-config 与 skynet-gitea-admin",
+                        line: "已按版本前提替换 K8s Secret：skynet-mongo-config 与 skynet-gitea-admin",
                     });
                 });
+
                 if (mongoProbe?.hasBootstrap) {
                     await runWriteStep("同步 platform_settings 外部 Gitea 凭据", async () => {
                         emit({
@@ -2701,61 +3285,85 @@ export function createWizardServer(options = {}) {
                         });
                     });
                 }
-            } else if (coreNsExists) {
+            } else if (coreNsExists && isSwitchingBackToBuiltin) {
+                // 仅使用已核实的切回分支与复核期捕获的备份快照，绝不临写入重选备份
                 await runWriteStep("核对并更新 skynet-mongo-config Secret", async () => {
-                    const mongoBackup = await adapter.readSecret(
-                        liveInfo.coreNs,
-                        "skynet-mongo-config-builtin-backup",
-                    );
-                    const curMongo = await adapter.readSecret(liveInfo.coreNs, "skynet-mongo-config");
-                    if (mongoBackup) {
-                        const restoredMongo = { ...mongoBackup };
-                        delete restoredMongo.was_initialized;
-                        const mongoRes = await adapter.applySecret(
-                            liveInfo.coreNs,
-                            "skynet-mongo-config",
-                            liveInfo.project,
-                            restoredMongo,
-                        );
+                    if (switchback?.mode === "restore_ready") {
+                        const src = bs?.mongoBackupData;
+                        if (!src || src.host !== builtinMongoHost || !src.password) {
+                            throw new Error("待恢复的内置 MongoDB 备份快照缺失，已中止写入");
+                        }
+                        // 精确替换受管字段，清除 egress_cidrs / was_initialized 及备份注解
+                        const cleanMongoData = {
+                            host: src.host,
+                            port: String(src.port || "27017"),
+                            username: src.username || "root",
+                            password: src.password,
+                            authdb: src.authdb || "admin",
+                            name: src.name || "skynet_agent",
+                        };
+                        const mongoRes = await writeSecretChecked({
+                            name: "skynet-mongo-config",
+                            stringData: cleanMongoData,
+                            expectedMeta: bs?.activeMongoMeta?.exists ? bs.activeMongoMeta : null,
+                            stripBackupAnnotations: true,
+                        });
                         mongoRv = mongoRes?.resourceVersion || "";
                         emit({
                             type: "log",
-                            line: "已从备份恢复内置 MongoDB Secret（skynet-mongo-config）",
+                            line: "已按核实版本从备份恢复内置 MongoDB Secret（skynet-mongo-config）",
                         });
-                    } else if (curMongo && curMongo.host !== builtinMongoHost) {
+                    } else if (switchback?.mode === "fresh") {
                         await adapter.deleteSecret(liveInfo.coreNs, "skynet-mongo-config");
                         emit({
                             type: "log",
-                            line: "已清理旧外部 MongoDB Secret，将由 start.sh 生成内置配置",
+                            line: "已清理旧外部 MongoDB Secret，将由 start.sh 生成全新内置配置",
                         });
+                    } else {
+                        throw new Error(switchback?.reason || "当前状态不允许切回内置 MongoDB");
                     }
                 });
                 await runWriteStep("核对并更新 skynet-gitea-admin Secret", async () => {
-                    const giteaBackup = await adapter.readSecret(
-                        liveInfo.coreNs,
-                        "skynet-gitea-admin-builtin-backup",
-                    );
-                    const curGitea = await adapter.readSecret(liveInfo.coreNs, "skynet-gitea-admin");
-                    if (giteaBackup) {
-                        const giteaRes = await adapter.applySecret(
-                            liveInfo.coreNs,
-                            "skynet-gitea-admin",
-                            liveInfo.project,
-                            giteaBackup,
-                        );
+                    if (switchback?.mode === "restore_ready") {
+                        const src = bs?.giteaBackupData;
+                        if (!src || src.url !== builtinGiteaUrl || !src.password) {
+                            throw new Error("待恢复的内置 Gitea 备份快照缺失，已中止写入");
+                        }
+                        // 精确替换受管字段，清除过期外部 token、egress_cidrs 及备份注解
+                        const cleanGiteaData = {
+                            url: src.url,
+                            org: src.org || "skynet-apps",
+                            registry_host: src.registry_host || `gitea.${liveInfo.coreNs}.svc:3000`,
+                            insecure: src.insecure || "1",
+                            username: src.username || "skynet-admin",
+                            password: src.password,
+                        };
+                        if (src.token) cleanGiteaData.token = src.token;
+                        const giteaRes = await writeSecretChecked({
+                            name: "skynet-gitea-admin",
+                            stringData: cleanGiteaData,
+                            expectedMeta: bs?.activeGiteaMeta?.exists ? bs.activeGiteaMeta : null,
+                            stripBackupAnnotations: true,
+                        });
                         giteaRv = giteaRes?.resourceVersion || "";
                         emit({
                             type: "log",
-                            line: "已从备份恢复内置 Gitea Secret（skynet-gitea-admin）",
+                            line: "已按核实版本从备份恢复内置 Gitea Secret（skynet-gitea-admin）",
                         });
-                    } else if (curGitea && curGitea.url !== builtinGiteaUrl) {
+                    } else if (switchback?.mode === "fresh") {
                         await adapter.deleteSecret(liveInfo.coreNs, "skynet-gitea-admin");
                         emit({
                             type: "log",
-                            line: "已清理旧外部 Gitea Secret，将由 start.sh 生成内置配置",
+                            line: "已清理旧外部 Gitea Secret，将由 start.sh 生成全新内置配置",
                         });
+                    } else {
+                        throw new Error(switchback?.reason || "当前状态不允许切回内置 Gitea");
                     }
                 });
+            } else if (coreNsExists && existing?.deployMode === "local") {
+                // 原本内置、依赖未变（例如单纯改端口）：保留活动凭据与当前 RV，不套用历史备份
+                mongoRv = bs?.activeMongoMeta?.resourceVersion || "";
+                giteaRv = bs?.activeGiteaMeta?.resourceVersion || "";
             }
             const boundIdentity = {
                 project: liveInfo.project,
@@ -3060,6 +3668,67 @@ export function createWizardServer(options = {}) {
                     });
                     return;
                 }
+                const isBuiltinTarget = body.targetKind === "builtin" || body.builtin === true;
+                if (isBuiltinTarget) {
+                    const statusEntry = await loadLiveStatus(false);
+                    if (applying || activeTaskPromise || isUnavailableForMutation()) {
+                        sendJson(res, 409, {
+                            ok: false,
+                            error: "已有部署任务正在运行或向导正在退出，请等待完成",
+                        });
+                        return;
+                    }
+                    const { info, existing } = statusEntry;
+                    const sb =
+                        existing.builtinSwitchback ||
+                        evaluateBuiltinSwitchbackReadiness({
+                            existing,
+                            project: info.project,
+                            coreNs: info.coreNs,
+                        });
+                    if (sb.blocked || sb.mode !== "restore_ready") {
+                        sendJson(res, 200, {
+                            ok: false,
+                            targetKind: "builtin",
+                            code: sb.code || "BUILTIN_NOT_READY",
+                            error: sb.reason || "当前内置 MongoDB 不可执行切回只读核验",
+                            cleanupWarnings: [],
+                        });
+                        return;
+                    }
+                    const probe = await trackProbe(async () => probeBuiltinMongoLive(info, existing));
+                    const cleanWarnings = sanitizeCleanupWarnings(probe.cleanupWarnings);
+                    const cleanProbe = {
+                        ok: Boolean(probe.ok),
+                        targetKind: "builtin",
+                        latencyMs: Number(probe.latencyMs || 0),
+                        hasBootstrap: Boolean(probe.hasBootstrap),
+                        hasSuperAdmin: Boolean(probe.hasSuperAdmin),
+                        accountCount: Number(probe.accountCount || 0),
+                        hasAccounts: Boolean(probe.hasAccounts || Number(probe.accountCount || 0) > 0),
+                        hasBusinessApps: Boolean(
+                            probe.hasBusinessApps || Number(probe.businessAppCount || 0) > 0,
+                        ),
+                        businessAppCount: Number(probe.businessAppCount || 0),
+                        steps: Array.isArray(probe.steps) ? probe.steps : [],
+                        cleanupWarnings: cleanWarnings,
+                        error: probe.ok
+                            ? ""
+                            : sanitizeDiagnosticText(probe.error || "内置 MongoDB 只读核验失败"),
+                    };
+                    const verifyKey = computeBuiltinMongoVerifyKey(existing);
+                    if (cleanProbe.ok && verifyKey && !applying && !isUnavailableForMutation()) {
+                        setBounded(
+                            verifiedBuiltinMongoProbes,
+                            verifyKey,
+                            { probe: cleanProbe, at: Date.now() },
+                            8,
+                        );
+                    }
+                    sendJson(res, 200, cleanProbe);
+                    return;
+                }
+
                 const eff = statusInfo.effective || buildEffectiveFallback(null);
                 let mongo;
                 try {
@@ -3087,10 +3756,13 @@ export function createWizardServer(options = {}) {
                 const cleanWarnings = sanitizeCleanupWarnings(probe.cleanupWarnings);
                 const cleanProbe = {
                     ok: Boolean(probe.ok),
+                    targetKind: "external",
                     latencyMs: Number(probe.latencyMs || 0),
                     probeName: String(probe.probeName || ""),
                     hasBootstrap: Boolean(probe.hasBootstrap),
                     hasSuperAdmin: Boolean(probe.hasSuperAdmin),
+                    accountCount: Number(probe.accountCount || 0),
+                    hasAccounts: Boolean(probe.hasAccounts || Number(probe.accountCount || 0) > 0),
                     hasBusinessApps: Boolean(
                         probe.hasBusinessApps || Number(probe.businessAppCount || 0) > 0,
                     ),
@@ -3130,6 +3802,58 @@ export function createWizardServer(options = {}) {
                     });
                     return;
                 }
+                const isBuiltinTarget = body.targetKind === "builtin" || body.builtin === true;
+                if (isBuiltinTarget) {
+                    const statusEntry = await loadLiveStatus(false);
+                    if (applying || activeTaskPromise || isUnavailableForMutation()) {
+                        sendJson(res, 409, {
+                            ok: false,
+                            error: "已有部署任务正在运行或向导正在退出，请等待完成",
+                        });
+                        return;
+                    }
+                    const { info, existing } = statusEntry;
+                    const sb =
+                        existing.builtinSwitchback ||
+                        evaluateBuiltinSwitchbackReadiness({
+                            existing,
+                            project: info.project,
+                            coreNs: info.coreNs,
+                        });
+                    if (sb.blocked || sb.mode !== "restore_ready") {
+                        sendJson(res, 200, {
+                            ok: false,
+                            targetKind: "builtin",
+                            code: sb.code || "BUILTIN_NOT_READY",
+                            message: sb.reason || "当前内置 Gitea 不可执行切回只读核验",
+                        });
+                        return;
+                    }
+                    const result = await trackProbe(async () => probeBuiltinGiteaLive(info, existing));
+                    const cleanResult = {
+                        ok: Boolean(result.ok),
+                        targetKind: "builtin",
+                        latencyMs: Number(result.latencyMs || 0),
+                        basicChecked: Boolean(result.basicChecked),
+                        orgExists: Boolean(result.orgExists),
+                        orgPrivate: result.orgPrivate !== false,
+                        hasRepos: Boolean(result.hasRepos),
+                        ociOk: Boolean(result.ociOk),
+                        message: sanitizeDiagnosticText(result.message || result.error || ""),
+                    };
+                    const verifyKey = computeBuiltinGiteaVerifyKey(existing);
+                    if (cleanResult.ok && verifyKey && !applying && !isUnavailableForMutation()) {
+                        setBounded(
+                            verifiedBuiltinGiteaProbes,
+                            verifyKey,
+                            { result: cleanResult, at: Date.now() },
+                            8,
+                        );
+                    }
+                    sendJson(res, 200, cleanResult);
+                    return;
+                }
+
                 const eff = statusInfo.effective || buildEffectiveFallback(null);
                 let gitea;
                 try {
@@ -3147,6 +3871,7 @@ export function createWizardServer(options = {}) {
                 const result = await trackProbe(async () => giteaTester(gitea));
                 const cleanResult = {
                     ok: Boolean(result.ok),
+                    targetKind: "external",
                     latencyMs: Number(result.latencyMs || 0),
                     basicChecked: Boolean(result.basicChecked),
                     orgExists: Boolean(result.orgExists),
@@ -3196,8 +3921,28 @@ export function createWizardServer(options = {}) {
                 });
 
                 let previewMongoProbe = null;
+                let previewGiteaProbe = null;
                 let missingStep = null;
                 const previewWarnings = [...sanitizeCleanupWarnings(existing.cleanupWarnings)];
+
+                // 优先返回与目标探测无关的确定性阻断原因（现场故障/混杂状态/DB矛盾/应用仓库锁定）
+                const preCheckGuard = evaluateRerunGuard({
+                    existing,
+                    target,
+                    coreNs: info.coreNs,
+                    project: info.project,
+                    mongoProbe: null,
+                    giteaProbe: null,
+                    confirmManualMigration: false,
+                });
+                const hardPreCodes = new Set([
+                    "CLUSTER_INSPECT_FAILED",
+                    "MIXED_CLUSTER_STATE",
+                    "DB_STATE_CONTRADICTION",
+                    "GITEA_IDENTITY_LOCKED",
+                    "BUILTIN_SWITCHOUT_PVC_NOT_READY",
+                    "BUILTIN_SWITCHOUT_MOUNT_MISMATCH",
+                ]);
 
                 if (portConflicts.allConflicts.length > 0) {
                     const first = portConflicts.allConflicts[0];
@@ -3207,6 +3952,8 @@ export function createWizardServer(options = {}) {
                         field: first.field,
                         error: `${first.error}，请返回修改为空闲端口后再继续`,
                     };
+                } else if (!preCheckGuard.allowed && hardPreCodes.has(preCheckGuard.code)) {
+                    // 直接交由下方 evaluateRerunGuard 返回确定性阻断
                 } else if (target.deployMode === "external-local") {
                     const mongoFp = computeMongoTargetFingerprint(target.mongo);
                     const giteaFp = computeGiteaTargetFingerprint(target.gitea);
@@ -3227,20 +3974,30 @@ export function createWizardServer(options = {}) {
                                 code: "GITEA_PROBE_REQUIRED",
                                 error: "请先完成当前外部 Gitea 与 OCI 镜像仓实测后再进入确认页",
                             };
+                        } else {
+                            previewGiteaProbe = cachedGitea.result;
                         }
                     }
-                } else if (
-                    (existing.initialized || existing.inspectFailed) &&
-                    existing.deployMode !== "local"
-                ) {
-                    if (existing.builtinBackupInitialized && existing.hasBuiltinMongoPvc) {
-                        previewMongoProbe = {
-                            ok: true,
-                            hasBootstrap: true,
-                            hasSuperAdmin: true,
-                            restoredFromBackup: true,
-                            cleanupWarnings: [],
-                        };
+                } else if (existing.hasAnyConfig && existing.deployMode === "external-local") {
+                    const sb =
+                        existing.builtinSwitchback ||
+                        evaluateBuiltinSwitchbackReadiness({
+                            existing,
+                            project: info.project,
+                            coreNs: info.coreNs,
+                        });
+                    if (sb.mode === "restore_ready") {
+                        const mKey = computeBuiltinMongoVerifyKey(existing);
+                        const gKey = computeBuiltinGiteaVerifyKey(existing);
+                        const cachedBm = mKey ? verifiedBuiltinMongoProbes.get(mKey) : null;
+                        const cachedBg = gKey ? verifiedBuiltinGiteaProbes.get(gKey) : null;
+                        if (cachedBm) {
+                            previewMongoProbe = cachedBm.probe;
+                            previewWarnings.push(...sanitizeCleanupWarnings(cachedBm.probe.cleanupWarnings));
+                        }
+                        if (cachedBg) {
+                            previewGiteaProbe = cachedBg.result;
+                        }
                     }
                 }
 
@@ -3251,20 +4008,16 @@ export function createWizardServer(options = {}) {
                           code: missingStep.code,
                           step: missingStep.step,
                           field: missingStep.field,
-                          diff: evaluateRerunGuard({
-                              existing,
-                              target,
-                              coreNs: info.coreNs,
-                              mongoProbe: previewMongoProbe,
-                              confirmManualMigration: false,
-                          }).diff,
+                          diff: preCheckGuard.diff,
                           error: missingStep.error,
                       }
                     : evaluateRerunGuard({
                           existing,
                           target,
                           coreNs: info.coreNs,
+                          project: info.project,
                           mongoProbe: previewMongoProbe,
+                          giteaProbe: previewGiteaProbe,
                           confirmManualMigration: false,
                       });
                 const guard = missingStep
@@ -3273,7 +4026,9 @@ export function createWizardServer(options = {}) {
                           existing,
                           target,
                           coreNs: info.coreNs,
+                          project: info.project,
                           mongoProbe: previewMongoProbe,
+                          giteaProbe: previewGiteaProbe,
                           confirmManualMigration: Boolean(body.confirmManualMigration),
                       });
                 const portDiff = computePortDiff(existing, target);
@@ -3861,7 +4616,39 @@ export function createWizardServer(options = {}) {
                                 }
 
                                 let mongoProbe = null;
+                                let giteaProbe = null;
                                 if (target.deployMode === "external-local") {
+                                    // 先判断确定性现场/应用阻断，避免在明确阻断时做无用目标探测
+                                    const earlyGuard = evaluateRerunGuard({
+                                        existing,
+                                        target,
+                                        coreNs: reInfo.coreNs,
+                                        project: reInfo.project,
+                                        mongoProbe: null,
+                                        giteaProbe: null,
+                                        confirmManualMigration: false,
+                                    });
+                                    if (
+                                        !earlyGuard.allowed &&
+                                        [
+                                            "CLUSTER_INSPECT_FAILED",
+                                            "MIXED_CLUSTER_STATE",
+                                            "DB_STATE_CONTRADICTION",
+                                            "GITEA_IDENTITY_LOCKED",
+                                            "BUILTIN_SWITCHOUT_PVC_NOT_READY",
+                                            "BUILTIN_SWITCHOUT_MOUNT_MISMATCH",
+                                        ].includes(earlyGuard.code)
+                                    ) {
+                                        preWriteRejection = {
+                                            code: earlyGuard.code,
+                                            error: earlyGuard.error,
+                                            diff: earlyGuard.diff,
+                                            portDiff: computePortDiff(existing, target),
+                                            mustRefreshPreview: true,
+                                        };
+                                        sendChildSignal("ABORT");
+                                        return;
+                                    }
                                     mongoProbe = await withDeadline(
                                         adapter.probeMongo({
                                             project: reInfo.project,
@@ -3891,7 +4678,7 @@ export function createWizardServer(options = {}) {
                                         sendChildSignal("ABORT");
                                         return;
                                     }
-                                    const giteaProbe = await withDeadline(
+                                    giteaProbe = await withDeadline(
                                         giteaTester(target.gitea),
                                         Math.min(30_000, remainingBudgetMs()),
                                         "外部 Gitea 复核",
@@ -3913,33 +4700,73 @@ export function createWizardServer(options = {}) {
                                         return;
                                     }
                                 } else if (
-                                    (existing.initialized || existing.inspectFailed) &&
-                                    existing.deployMode !== "local"
+                                    existing.hasAnyConfig &&
+                                    existing.deployMode === "external-local"
                                 ) {
-                                    mongoProbe = await withDeadline(
-                                        resolveBuiltinSwitchProbeLive(reInfo, existing),
-                                        Math.min(90_000, remainingBudgetMs()),
-                                        "内置切回复核",
-                                    ).catch((err) => {
-                                        if (err?.code === "WRITE_BUDGET_EXHAUSTED") {
-                                            preWriteRejection = { code: "WRITE_BUDGET_EXHAUSTED", error: err.message };
-                                            sendChildSignal("ABORT");
-                                            return null;
+                                    const sb =
+                                        existing.builtinSwitchback ||
+                                        evaluateBuiltinSwitchbackReadiness({
+                                            existing,
+                                            project: reInfo.project,
+                                            coreNs: reInfo.coreNs,
+                                        });
+                                    if (sb.mode === "restore_ready") {
+                                        mongoProbe = await withDeadline(
+                                            probeBuiltinMongoLive(reInfo, existing),
+                                            Math.min(90_000, remainingBudgetMs()),
+                                            "内置 MongoDB 切回复核",
+                                        ).catch((err) => {
+                                            if (err?.code === "WRITE_BUDGET_EXHAUSTED") {
+                                                preWriteRejection = { code: "WRITE_BUDGET_EXHAUSTED", error: err.message };
+                                                sendChildSignal("ABORT");
+                                                return null;
+                                            }
+                                            throw err;
+                                        });
+                                        if (!mongoProbe) return;
+                                        if (mongoProbe.cleanupWarnings) {
+                                            pushWarnings(mongoProbe.cleanupWarnings);
                                         }
-                                        throw err;
-                                    });
-                                    if (mongoProbe === null && preWriteRejection) return;
-                                    if (mongoProbe?.cleanupWarnings) {
-                                        pushWarnings(mongoProbe.cleanupWarnings);
+                                        if (checkPreWriteAbort("内置 MongoDB 切回结果核对")) return;
+                                        if (!mongoProbe.ok) {
+                                            preWriteRejection = {
+                                                code: "BUILTIN_MONGO_VERIFY_FAILED",
+                                                error: `内置 MongoDB 写入前复核失败：${sanitizeDiagnosticText(mongoProbe.error)}`,
+                                            };
+                                            sendChildSignal("ABORT");
+                                            return;
+                                        }
+                                        giteaProbe = await withDeadline(
+                                            probeBuiltinGiteaLive(reInfo, existing),
+                                            Math.min(30_000, remainingBudgetMs()),
+                                            "内置 Gitea 切回复核",
+                                        ).catch((err) => {
+                                            if (err?.code === "WRITE_BUDGET_EXHAUSTED") {
+                                                preWriteRejection = { code: "WRITE_BUDGET_EXHAUSTED", error: err.message };
+                                                sendChildSignal("ABORT");
+                                                return null;
+                                            }
+                                            throw err;
+                                        });
+                                        if (!giteaProbe || checkPreWriteAbort("内置 Gitea 切回结果核对")) return;
+                                        if (!giteaProbe.ok) {
+                                            preWriteRejection = {
+                                                code: "BUILTIN_GITEA_VERIFY_FAILED",
+                                                error: `内置 Gitea 写入前复核失败：${sanitizeDiagnosticText(giteaProbe.message)}`,
+                                            };
+                                            sendChildSignal("ABORT");
+                                            return;
+                                        }
                                     }
-                                    if (checkPreWriteAbort("内置切回结果核对")) return;
                                 }
 
                                 const liveBaseGuard = evaluateRerunGuard({
                                     existing,
                                     target,
                                     coreNs: reInfo.coreNs,
+                                    project: reInfo.project,
                                     mongoProbe,
+                                    giteaProbe,
                                     confirmManualMigration: false,
                                 });
                                 livePortDiff = computePortDiff(existing, target);
@@ -3952,7 +4779,9 @@ export function createWizardServer(options = {}) {
                                     existing,
                                     target,
                                     coreNs: reInfo.coreNs,
+                                    project: reInfo.project,
                                     mongoProbe,
+                                    giteaProbe,
                                     confirmManualMigration: Boolean(body.confirmManualMigration),
                                 });
                                 if (!guard.allowed) {
