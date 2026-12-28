@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>Skynet 液态玻璃设计系统交互展示台</title>
+        <link rel="stylesheet" href="./workbench.bundle.css" />
+        <style>
+            :root {
+                color-scheme: light dark;
+            }
+
+            body {
+                margin: 0;
+                min-height: 100vh;
+                background: var(--color-background-body);
+                color: var(--color-text-primary);
+            }
+
+            /* Workbench outer shell chrome (strictly outside product screenshots) */
+            .ds-chrome {
+                position: sticky;
+                top: 0;
+                z-index: 50;
+                background: color-mix(
+                    in oklab,
+                    var(--color-background-surface) 92%,
+                    var(--color-background-body)
+                );
+                border-bottom: 1px solid var(--color-border);
+                padding: 10px 16px;
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+            }
+
+            .ds-chrome-row {
+                display: flex;
+                flex-wrap: wrap;
+                align-items: center;
+                gap: 10px 14px;
+            }
+
+            .ds-badge {
+                display: inline-flex;
+                align-items: center;
+                gap: 6px;
+                padding: 2px 10px;
+                border-radius: 999px;
+                font-size: 12px;
+                font-weight: 600;
+                background: color-mix(
+                    in oklab,
+                    var(--color-info) 14%,
+                    transparent
+                );
+                color: var(--color-on-info-muted, var(--color-info));
+                border: 1px solid
+                    color-mix(in oklab, var(--color-info) 28%, transparent);
+            }
+
+            .ds-pill-group {
+                display: inline-flex;
+                align-items: center;
+                gap: 2px;
+                padding: 2px;
+                border-radius: 999px;
+                background: color-mix(
+                    in oklab,
+                    var(--color-border) 42%,
+                    transparent
+                );
+            }
+
+            .ds-pill-btn {
+                appearance: none;
+                border: 0;
+                background: transparent;
+                color: var(--color-text-secondary);
+                font: inherit;
+                font-size: 12px;
+                font-weight: 500;
+                padding: 5px 11px;
+                border-radius: 999px;
+                cursor: pointer;
+                transition:
+                    background-color 120ms ease,
+                    color 120ms ease;
+            }
+
+            .ds-pill-btn:hover {
+                color: var(--color-text-primary);
+            }
+
+            .ds-pill-btn[aria-pressed="true"] {
+                background: var(--color-background-surface);
+                color: var(--color-text-primary);
+                box-shadow:
+                    0 0 0 0.5px
+                        color-mix(
+                            in oklab,
+                            var(--color-border) 90%,
+                            transparent
+                        ),
+                    0 1px 2px rgba(0, 0, 0, 0.08);
+            }
+
+            .ds-toggle-label {
+                display: inline-flex;
+                align-items: center;
+                gap: 5px;
+                font-size: 12px;
+                color: var(--color-text-secondary);
+                cursor: pointer;
+                user-select: none;
+            }
+
+            .ds-toggle-label input {
+                margin: 0;
+                cursor: pointer;
+            }
+
+            .ds-stage-wrap {
+                padding: 18px 16px 28px;
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                gap: 16px;
+            }
+
+            .ds-device-frame {
+                width: 100%;
+                max-width: 1280px;
+                border-radius: 14px;
+                overflow: hidden;
+                background: var(--color-background-body);
+                border: 1px solid
+                    color-mix(in oklab, var(--color-border) 88%, transparent);
+                box-shadow: 0 12px 36px rgba(0, 0, 0, 0.12);
+                transition: max-width 180ms ease;
+            }
+
+            .ds-traffic-dots {
+                display: inline-flex;
+                align-items: center;
+                gap: 7px;
+                padding-inline: 2px 8px;
+                flex-shrink: 0;
+            }
+
+            .ds-dot {
+                width: 11px;
+                height: 11px;
+                border-radius: 999px;
+                border: 0.5px solid rgba(0, 0, 0, 0.14);
+            }
+
+            .ds-split-grid {
+                display: grid;
+                grid-template-columns: 1fr 1px 1fr;
+                min-height: 620px;
+            }
+
+            .ds-split-divider {
+                background: var(--color-border);
+            }
+
+            .ds-diag-panel {
+                width: 100%;
+                max-width: 1280px;
+                border-radius: 12px;
+                border: 1px solid var(--color-border);
+                background: var(--color-background-surface);
+                padding: 10px 14px;
+                font-size: 12px;
+                color: var(--color-text-secondary);
+            }
+
+            .ds-diag-panel summary {
+                cursor: pointer;
+                font-weight: 600;
+                color: var(--color-text-primary);
+            }
+
+            .ds-diag-grid {
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+                gap: 10px 18px;
+                margin-top: 10px;
+            }
+
+            .ds-code-pill {
+                font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                font-size: 12px;
+                padding: 1px 6px;
+                border-radius: 6px;
+                background: color-mix(
+                    in oklab,
+                    var(--color-border) 42%,
+                    transparent
+                );
+                color: var(--color-text-primary);
+            }
+
+            /* ================================================================
+               1. Reproduce REAL production cross-document baseline ("现状"):
+               In production, subapps live in separate WebViews/iframes without
+               host launcher.css, so subapp DropdownMenu & InfoPopover are solid.
+               ================================================================ */
+            :root[data-ds-candidate-popovers="off"]
+                [data-ds-scope="subapp"]
+                [popover]:popover-open
+                > .astryx-popover:has([role="menu"]),
+            :root[data-ds-candidate-popovers="off"]
+                [data-ds-scope="subapp"]
+                [popover]:popover-open
+                > .astryx-popover:has([data-info-popover-content="true"]) {
+                background-color: var(--color-background-popover);
+                box-shadow: var(--shadow-med);
+                -webkit-backdrop-filter: none;
+                backdrop-filter: none;
+            }
+
+            /* ================================================================
+               2. Candidate 1: Unified Cross-Document Frosted Menu & InfoPopover
+               Applies ONLY to [role="menu"] and [data-info-popover-content],
+               leaving complex model/form Popovers and Dialogs untouched solid.
+               ================================================================ */
+            @supports (
+                (backdrop-filter: blur(1px)) or
+                    (-webkit-backdrop-filter: blur(1px))
+            ) {
+                :root[data-ds-candidate-popovers="on"]
+                    [popover]:popover-open
+                    > .astryx-popover:has([role="menu"]),
+                :root[data-ds-candidate-popovers="on"]
+                    [popover]:popover-open
+                    > .astryx-popover:has([data-info-popover-content="true"]) {
+                    background-color: light-dark(
+                        color-mix(
+                            in oklab,
+                            color-mix(
+                                    in oklab,
+                                    var(--color-background-surface) 80%,
+                                    var(--color-background-body)
+                                )
+                                var(--skynet-menu-alpha-light, 76%),
+                            transparent
+                        ),
+                        color-mix(
+                            in oklab,
+                            color-mix(
+                                    in oklab,
+                                    var(--color-background-surface) 84%,
+                                    var(--color-on-dark)
+                                )
+                                var(--skynet-menu-alpha-dark, 66%),
+                            transparent
+                        )
+                    );
+                    box-shadow:
+                        0 0 0 0.5px
+                            light-dark(
+                                color-mix(
+                                    in oklab,
+                                    var(--color-on-light) 11%,
+                                    transparent
+                                ),
+                                color-mix(
+                                    in oklab,
+                                    var(--color-on-light) 38%,
+                                    transparent
+                                )
+                            ),
+                        inset 0 0 0 1px
+                            light-dark(
+                                color-mix(
+                                    in oklab,
+                                    var(--color-on-dark) 60%,
+                                    transparent
+                                ),
+                                color-mix(
+                                    in oklab,
+                                    var(--color-on-dark) 16%,
+                                    transparent
+                                )
+                            ),
+                        var(--shadow-low);
+                    -webkit-backdrop-filter: blur(var(--skynet-menu-blur, 36px))
+                        saturate(1.5);
+                    backdrop-filter: blur(var(--skynet-menu-blur, 36px))
+                        saturate(1.5);
+                }
+            }
+
+            /* Respect Reduce Transparency & High Contrast on candidate popovers */
+            :root[data-reduce-transparency="true"]
+                [popover]:popover-open
+                > .astryx-popover:has([role="menu"]),
+            :root[data-reduce-transparency="true"]
+                [popover]:popover-open
+                > .astryx-popover:has([data-info-popover-content="true"]),
+            :root[data-ds-force-contrast="true"]
+                [popover]:popover-open
+                > .astryx-popover:has([role="menu"]),
+            :root[data-ds-force-contrast="true"]
+                [popover]:popover-open
+                > .astryx-popover:has([data-info-popover-content="true"]) {
+                background-color: var(--color-background-popover);
+                box-shadow: var(--shadow-low);
+                -webkit-backdrop-filter: none;
+                backdrop-filter: none;
+            }
+
+            @media (prefers-reduced-transparency: reduce) {
+                :root[data-ds-candidate-popovers="on"]
+                    [popover]:popover-open
+                    > .astryx-popover:has([role="menu"]),
+                :root[data-ds-candidate-popovers="on"]
+                    [popover]:popover-open
+                    > .astryx-popover:has([data-info-popover-content="true"]) {
+                    background-color: var(--color-background-popover);
+                    box-shadow: var(--shadow-low);
+                    -webkit-backdrop-filter: none;
+                    backdrop-filter: none;
+                }
+            }
+
+            @media (prefers-contrast: more) {
+                :root[data-ds-candidate-popovers="on"]
+                    [popover]:popover-open
+                    > .astryx-popover:has([role="menu"]),
+                :root[data-ds-candidate-popovers="on"]
+                    [popover]:popover-open
+                    > .astryx-popover:has([data-info-popover-content="true"]) {
+                    background-color: var(--color-background-popover);
+                    box-shadow:
+                        inset 0 0 0 1.5px
+                            var(--color-border-emphasized, var(--color-border)),
+                        var(--shadow-low);
+                    -webkit-backdrop-filter: none;
+                    backdrop-filter: none;
+                }
+            }
+
+            :root[data-ds-force-contrast="true"]
+                [popover]:popover-open
+                > .astryx-popover:has([role="menu"]),
+            :root[data-ds-force-contrast="true"]
+                [popover]:popover-open
+                > .astryx-popover:has([data-info-popover-content="true"]) {
+                box-shadow:
+                    inset 0 0 0 1.5px
+                        var(--color-border-emphasized, var(--color-border)),
+                    var(--shadow-low);
+            }
+
+            /* ================================================================
+               3. Candidate 2: Refined Host PanelToolbar Capsules
+               Soft macOS 27 Tahoe specular top highlight, concentric inset,
+               subtle lift on active pane, calm low-noise inactive split pane.
+               ================================================================ */
+            :root[data-ds-candidate-toolbar="on"]
+                [data-toolbar-capsule="start"],
+            :root[data-ds-candidate-toolbar="on"] [data-toolbar-capsule="end"],
+            :root[data-ds-candidate-toolbar="on"]
+                [data-pane-toolbar]
+                .astryx-overflow-list {
+                padding-inline: var(--spacing-1);
+                background-color: light-dark(
+                    color-mix(
+                        in oklab,
+                        var(--color-background-surface) 84%,
+                        var(--color-background-body)
+                    ),
+                    color-mix(
+                        in oklab,
+                        var(--color-on-dark) 10%,
+                        var(--color-background-surface)
+                    )
+                );
+                box-shadow:
+                    0 0 0 0.5px
+                        light-dark(
+                            color-mix(
+                                in oklab,
+                                var(--color-on-light) 10%,
+                                transparent
+                            ),
+                            color-mix(
+                                in oklab,
+                                var(--color-on-light) 32%,
+                                transparent
+                            )
+                        ),
+                    inset 0 1px 0
+                        light-dark(
+                            color-mix(
+                                in oklab,
+                                var(--color-on-dark) 78%,
+                                transparent
+                            ),
+                            color-mix(
+                                in oklab,
+                                var(--color-on-dark) 16%,
+                                transparent
+                            )
+                        ),
+                    0 1px 2px
+                        light-dark(rgba(0, 0, 0, 0.05), rgba(0, 0, 0, 0.24));
+            }
+
+            :root[data-ds-candidate-toolbar="on"]
+                [data-pane-toolbar][data-split-pane="true"][data-active-pane="false"]
+                [data-toolbar-capsule="start"],
+            :root[data-ds-candidate-toolbar="on"]
+                [data-pane-toolbar][data-split-pane="true"][data-active-pane="false"]
+                [data-toolbar-capsule="end"],
+            :root[data-ds-candidate-toolbar="on"]
+                [data-pane-toolbar][data-split-pane="true"][data-active-pane="false"]
+                .astryx-overflow-list {
+                background-color: light-dark(
+                    color-mix(
+                        in oklab,
+                        var(--color-on-light) 3.5%,
+                        transparent
+                    ),
+                    color-mix(in oklab, var(--color-on-dark) 5%, transparent)
+                );
+                box-shadow: inset 0 0 0 0.5px
+                    color-mix(in oklab, var(--color-border) 55%, transparent);
+                opacity: 0.74;
+            }
+
+            :root[data-ds-force-contrast="true"] [data-toolbar-capsule="start"],
+            :root[data-ds-force-contrast="true"] [data-toolbar-capsule="end"],
+            :root[data-ds-force-contrast="true"]
+                [data-pane-toolbar]
+                .astryx-overflow-list {
+                background-color: var(--color-background-surface);
+                box-shadow: inset 0 0 0 1.5px
+                    var(--color-border-emphasized, var(--color-border));
+                opacity: 1;
+            }
+
+            /* ================================================================
+               4. Douasa "Hide Container Chrome" Hierarchy Check
+               ================================================================ */
+            :root[data-ds-hide-containers="true"] [data-macos-group="true"] {
+                background-color: transparent !important;
+                border-color: transparent !important;
+                box-shadow: none !important;
+            }
+
+            /* Simulated High Contrast preview inside browser without changing OS prefs */
+            :root[data-ds-force-contrast="true"] [data-macos-group="true"] {
+                border-color: var(
+                    --color-border-emphasized,
+                    var(--color-border)
+                );
+                border-width: 1.5px;
+            }
+
+            :root[data-ds-force-contrast="true"]
+                [data-agent-project-bar="true"] {
+                -webkit-backdrop-filter: none;
+                backdrop-filter: none;
+                background-color: var(--color-background-surface);
+                border-block-end-color: var(
+                    --color-border-emphasized,
+                    var(--color-border)
+                );
+            }
+        </style>
+    </head>
+    <body>
+        <div id="root"></div>
+        <script src="./workbench.bundle.js"></script>
+    </body>
+</html>
