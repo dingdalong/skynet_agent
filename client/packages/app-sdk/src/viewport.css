@@ -454,3 +454,130 @@ code,
 [data-macos-section-label="true"] {
     padding-inline-start: var(--spacing-3);
 }
+
+/* Shared cross-document frosted surfaces strictly scoped to menus ([role="menu"]) and short
+   <InfoPopover> toggletips ([data-info-popover-content="true"]). Complex form/model Popovers,
+   Dialogs, AlertDialogs, and compact adaptive BottomSheets remain solid. */
+@supports (
+    (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))
+) {
+    [popover]:popover-open > .astryx-popover:has([role="menu"]) {
+        background-color: light-dark(
+            color-mix(
+                in oklab,
+                color-mix(
+                        in oklab,
+                        var(--color-background-surface) 80%,
+                        var(--color-background-body)
+                    )
+                    var(--skynet-menu-alpha-light, 76%),
+                transparent
+            ),
+            color-mix(
+                in oklab,
+                color-mix(
+                        in oklab,
+                        var(--color-background-surface) 84%,
+                        var(--color-on-dark)
+                    )
+                    var(--skynet-menu-alpha-dark, 66%),
+                transparent
+            )
+        );
+        box-shadow:
+            0 0 0 0.5px
+                light-dark(
+                    color-mix(in oklab, var(--color-on-light) 10%, transparent),
+                    color-mix(in oklab, var(--color-on-light) 36%, transparent)
+                ),
+            inset 0 0 0 1px
+                light-dark(
+                    color-mix(in oklab, var(--color-on-dark) 58%, transparent),
+                    color-mix(in oklab, var(--color-on-dark) 14%, transparent)
+                ),
+            var(--shadow-low);
+        -webkit-backdrop-filter: blur(var(--skynet-menu-blur, 36px))
+            saturate(1.5);
+        backdrop-filter: blur(var(--skynet-menu-blur, 36px)) saturate(1.5);
+    }
+
+    [popover]:popover-open
+        > .astryx-popover:has([data-info-popover-content="true"]) {
+        background-color: light-dark(
+            color-mix(
+                in oklab,
+                color-mix(
+                        in oklab,
+                        var(--color-background-surface) 80%,
+                        var(--color-background-body)
+                    )
+                    var(--skynet-menu-alpha-light, 76%),
+                transparent
+            ),
+            color-mix(
+                in oklab,
+                var(--color-background-popover)
+                    var(--skynet-popover-alpha-dark, 82%),
+                transparent
+            )
+        );
+        box-shadow:
+            0 0 0 0.5px
+                light-dark(
+                    color-mix(in oklab, var(--color-on-light) 10%, transparent),
+                    color-mix(in oklab, var(--color-on-light) 42%, transparent)
+                ),
+            inset 0 0 0 1px
+                light-dark(
+                    color-mix(in oklab, var(--color-on-dark) 58%, transparent),
+                    color-mix(in oklab, var(--color-on-dark) 14%, transparent)
+                ),
+            var(--shadow-low);
+        -webkit-backdrop-filter: blur(var(--skynet-menu-blur, 36px))
+            saturate(1.5);
+        backdrop-filter: blur(var(--skynet-menu-blur, 36px)) saturate(1.5);
+    }
+}
+
+:root[data-reduce-transparency="true"]
+    [popover]:popover-open
+    > .astryx-popover:has([role="menu"]),
+:root[data-reduce-transparency="true"]
+    [popover]:popover-open
+    > .astryx-popover:has([data-info-popover-content="true"]) {
+    background-color: var(--color-background-popover);
+    box-shadow: var(--shadow-low);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+    [popover]:popover-open > .astryx-popover:has([role="menu"]),
+    [popover]:popover-open
+        > .astryx-popover:has([data-info-popover-content="true"]) {
+        background-color: var(--color-background-popover);
+        box-shadow: var(--shadow-low);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+}
+
+@media (prefers-contrast: more) {
+    [popover]:popover-open > .astryx-popover:has([role="menu"]),
+    :root[data-reduce-transparency="true"]
+        [popover]:popover-open
+        > .astryx-popover:has([role="menu"]),
+    [popover]:popover-open
+        > .astryx-popover:has([data-info-popover-content="true"]),
+    :root[data-reduce-transparency="true"]
+        [popover]:popover-open
+        > .astryx-popover:has([data-info-popover-content="true"]) {
+        background-color: var(--color-background-popover);
+        box-shadow:
+            inset 0 0 0 1.5px
+                var(--color-border-emphasized, var(--color-border)),
+            var(--shadow-low);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+    }
+}

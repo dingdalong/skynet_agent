@@ -1474,19 +1474,24 @@ describe("workspace presentation", () => {
             "--skynet-pill-alpha-light": "74%",
             "--skynet-pill-alpha-dark": "64%",
             "--skynet-pill-blur": "28px",
+            "--skynet-menu-alpha-light": "76%",
+            "--skynet-menu-alpha-dark": "66%",
+            "--skynet-menu-blur": "36px",
+            "--skynet-popover-alpha-dark": "82%",
         });
         expect(resolveHostGlassCssVars(DEFAULT_GLASS_INTENSITY)).toEqual({
             "--skynet-menu-alpha-light": "76%",
             "--skynet-menu-alpha-dark": "66%",
             "--skynet-menu-blur": "36px",
+            "--skynet-popover-alpha-dark": "82%",
             "--skynet-palette-alpha-light": "88%",
             "--skynet-palette-alpha-dark": "84%",
             "--skynet-pill-alpha-light": "74%",
             "--skynet-pill-alpha-dark": "64%",
             "--skynet-pill-blur": "28px",
         });
-        const css0 = resolveHostGlassCssVars(0);
-        const css100 = resolveHostGlassCssVars(100);
+        const css0 = resolveGlassSurfaceCssVars(0);
+        const css100 = resolveGlassSurfaceCssVars(100);
         expect(
             Number.parseInt(css0["--skynet-menu-alpha-light"], 10),
         ).toBeGreaterThanOrEqual(60);
@@ -1499,6 +1504,12 @@ describe("workspace presentation", () => {
         expect(
             Number.parseInt(css100["--skynet-menu-blur"], 10),
         ).toBeGreaterThan(36);
+        expect(
+            Number.parseInt(css0["--skynet-popover-alpha-dark"], 10),
+        ).toBeGreaterThanOrEqual(76);
+        expect(
+            Number.parseInt(css100["--skynet-popover-alpha-dark"], 10),
+        ).toBeGreaterThan(82);
     });
 
     it("applies document glass CSS vars reliably even when data-glass-intensity was pre-set externally", () => {
@@ -1739,81 +1750,141 @@ describe("workspace presentation", () => {
         expect(rmOff.growRevealIds).toEqual([]);
     });
 
-    it("scopes host menu frosted CSS strictly to host menus using Astryx tokens with full solid fallbacks", () => {
+    it("scopes shared frosted menu and InfoPopover CSS strictly in viewport.css with dark contrast calibration and full solid fallbacks", () => {
         const css = readFileSync(
+            new URL("../packages/app-sdk/src/viewport.css", import.meta.url),
+            "utf8",
+        );
+        const launcherCss = readFileSync(
             new URL("../packages/workspace/src/launcher.css", import.meta.url),
             "utf8",
         );
         const menuSelector =
             '[popover]:popover-open > .astryx-popover:has([role="menu"])';
+        const infoSelector = ':has([data-info-popover-content="true"])';
 
         // Helper to extract the balanced block body for an at-rule header.
-        const extractBlock = (header: string): string => {
-            const start = css.indexOf(header);
+        const extractBlock = (source: string, header: string): string => {
+            const start = source.indexOf(header);
             expect(start, `Missing block ${header}`).toBeGreaterThanOrEqual(0);
-            const open = css.indexOf("{", start);
+            const open = source.indexOf("{", start);
             let depth = 0;
-            for (let i = open; i < css.length; i++) {
-                if (css[i] === "{") depth++;
-                else if (css[i] === "}") {
+            for (let i = open; i < source.length; i++) {
+                if (source[i] === "{") depth++;
+                else if (source[i] === "}") {
                     depth--;
-                    if (depth === 0) return css.slice(open + 1, i);
+                    if (depth === 0) return source.slice(open + 1, i);
                 }
             }
             throw new Error(`Unclosed block ${header}`);
         };
 
-        // 1. Frosted menu rule lives exclusively inside @supports backdrop-filter, using Astryx tokens (no hex, no !important).
-        const supportsBlock = extractBlock("@supports (");
-        const frostedStart = supportsBlock.indexOf(menuSelector);
-        expect(frostedStart).toBeGreaterThanOrEqual(0);
-        const frostedRule = supportsBlock.slice(
-            frostedStart,
-            supportsBlock.indexOf("}", frostedStart) + 1,
-        );
-        expect(frostedRule).toContain("light-dark(");
-        expect(frostedRule).toContain("var(--color-background-surface)");
-        expect(frostedRule).toContain("var(--color-background-body)");
-        expect(frostedRule).toContain("var(--color-on-dark)");
-        expect(frostedRule).toContain("var(--color-on-light)");
-        expect(frostedRule).toContain("var(--shadow-low)");
-        expect(frostedRule).toContain("var(--skynet-menu-alpha-light, 76%)");
-        expect(frostedRule).toContain("var(--skynet-menu-alpha-dark, 66%)");
-        expect(frostedRule).toContain("blur(var(--skynet-menu-blur, 36px))");
-        expect(frostedRule).toContain("saturate(1.5)");
-        expect(frostedRule).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-        expect(frostedRule).not.toContain("!important");
+        // 0. Host launcher.css no longer duplicates shared menu rules (viewport.css is the single source of truth).
+        expect(launcherCss).not.toContain(menuSelector);
 
-        // 2. Host-menu rule never leaks into bare global .astryx-popover or [role="menu"] selectors.
+        // 1. Frosted menu & InfoPopover rules live exclusively inside @supports backdrop-filter in viewport.css.
+        const supportsBlock = extractBlock(
+            css,
+            "@supports (\n    (backdrop-filter: blur(1px))",
+        );
+        const frostedMenuStart = supportsBlock.indexOf(menuSelector);
+        expect(frostedMenuStart).toBeGreaterThanOrEqual(0);
+        const frostedMenuRule = supportsBlock.slice(
+            frostedMenuStart,
+            supportsBlock.indexOf("}", frostedMenuStart) + 1,
+        );
+        expect(frostedMenuRule).toContain("light-dark(");
+        expect(frostedMenuRule).toContain("var(--color-background-surface)");
+        expect(frostedMenuRule).toContain("var(--color-background-body)");
+        expect(frostedMenuRule).toContain("var(--color-on-dark)");
+        expect(frostedMenuRule).toContain("var(--color-on-light)");
+        expect(frostedMenuRule).toContain("var(--shadow-low)");
+        expect(frostedMenuRule).toContain(
+            "var(--skynet-menu-alpha-light, 76%)",
+        );
+        expect(frostedMenuRule).toContain("var(--skynet-menu-alpha-dark, 66%)");
+        expect(frostedMenuRule).toContain(
+            "blur(var(--skynet-menu-blur, 36px))",
+        );
+        expect(frostedMenuRule).toContain("saturate(1.5)");
+        expect(frostedMenuRule).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+        expect(frostedMenuRule).not.toContain("!important");
+
+        const frostedInfoStart = supportsBlock.indexOf(infoSelector);
+        expect(frostedInfoStart).toBeGreaterThanOrEqual(0);
+        const frostedInfoRule = supportsBlock.slice(
+            frostedInfoStart,
+            supportsBlock.indexOf("}", frostedInfoStart) + 1,
+        );
+        expect(frostedInfoRule).toContain(
+            "var(--skynet-menu-alpha-light, 76%)",
+        );
+        // Dark InfoPopover stays anchored to --color-background-popover (no white wash) for WCAG AA secondary text.
+        expect(frostedInfoRule).toContain("var(--color-background-popover)");
+        expect(frostedInfoRule).toContain(
+            "var(--skynet-popover-alpha-dark, 82%)",
+        );
+        expect(frostedInfoRule).toContain(
+            "blur(var(--skynet-menu-blur, 36px))",
+        );
+        expect(frostedInfoRule).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+        expect(frostedInfoRule).not.toContain("!important");
+
+        // 2. Shared rules never leak into bare global .astryx-popover or [role="menu"] selectors.
         expect(css).not.toMatch(/^\s*\.astryx-popover\s*\{/m);
         expect(css).not.toMatch(/^\s*\[role="menu"\]\s*\{/m);
 
-        // 3. All three accessibility solid fallbacks exist after @supports, with zero !important and zero hardcoded hex.
-        const reduceAttrMatch = css.match(
-            /:root\[data-reduce-transparency="true"\]\s+\[popover\]:popover-open\s+>\s+\.astryx-popover:has\(\[role="menu"\]\)\s*\{[^}]+\}/,
+        // 3. All three accessibility solid fallbacks exist after @supports for BOTH menus and InfoPopovers.
+        const afterSupports = css.slice(
+            css.indexOf(supportsBlock) + supportsBlock.length,
         );
-        expect(reduceAttrMatch).not.toBeNull();
-        expect(reduceAttrMatch![0]).toContain(
-            "var(--color-background-popover)",
+        expect(afterSupports).toContain(
+            ':root[data-reduce-transparency="true"]',
         );
-        expect(reduceAttrMatch![0]).toContain("backdrop-filter: none");
-        expect(reduceAttrMatch![0]).not.toContain("!important");
+        expect(afterSupports).toContain(menuSelector);
+        expect(afterSupports).toContain(infoSelector);
+        expect(afterSupports).toContain("var(--color-background-popover)");
+        expect(afterSupports).toContain("backdrop-filter: none");
+        expect(afterSupports).not.toContain("!important");
 
         const reducedMedia = extractBlock(
+            afterSupports,
             "@media (prefers-reduced-transparency: reduce)",
         );
         expect(reducedMedia).toContain(menuSelector);
+        expect(reducedMedia).toContain(infoSelector);
         expect(reducedMedia).toContain("var(--color-background-popover)");
         expect(reducedMedia).toContain("backdrop-filter: none");
 
-        const contrastMedia = extractBlock("@media (prefers-contrast: more)");
+        const contrastMedia = extractBlock(
+            afterSupports,
+            "@media (prefers-contrast: more)",
+        );
         expect(contrastMedia).toContain(menuSelector);
+        expect(contrastMedia).toContain(infoSelector);
         expect(contrastMedia).toContain(
             ':root[data-reduce-transparency="true"]',
         );
         expect(contrastMedia).toContain("var(--color-background-popover)");
         expect(contrastMedia).toContain("var(--color-border-emphasized");
         expect(contrastMedia).toContain("backdrop-filter: none");
+
+        // 4. High-contrast fallback in launcher.css explicitly resets inactive split-pane capsules to opacity: 1.
+        const launcherContrast = extractBlock(
+            launcherCss.slice(
+                launcherCss.indexOf(
+                    "macOS Window Toolbars & Spotlight Palette",
+                ),
+            ),
+            "@media (prefers-contrast: more)",
+        );
+        expect(launcherContrast).toContain(
+            '[data-pane-toolbar][data-split-pane="true"][data-active-pane="false"]',
+        );
+        expect(launcherContrast).toContain('[data-toolbar-capsule="start"]');
+        expect(launcherContrast).toContain('[data-toolbar-capsule="end"]');
+        expect(launcherContrast).toContain(".astryx-overflow-list");
+        expect(launcherContrast).toContain("opacity: 1");
     });
 
     it("keeps macOS workspace chrome and shared viewport tokens free of hardcoded hex and StyleX hashes with full a11y fallbacks", () => {

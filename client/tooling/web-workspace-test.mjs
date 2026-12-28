@@ -405,7 +405,13 @@ export async function verifyWorkspace(page) {
             document.documentElement.dataset.glassIntensity === "35" &&
             getComputedStyle(document.documentElement)
                 .getPropertyValue("--skynet-pill-blur")
-                .trim() === "28px",
+                .trim() === "28px" &&
+            getComputedStyle(document.documentElement)
+                .getPropertyValue("--skynet-menu-blur")
+                .trim() === "36px" &&
+            getComputedStyle(document.documentElement)
+                .getPropertyValue("--skynet-popover-alpha-dark")
+                .trim() === "82%",
     );
     await glassSlider.focus();
     await page.keyboard.press("End");
@@ -417,7 +423,13 @@ export async function verifyWorkspace(page) {
             document.documentElement.dataset.glassIntensity === "100" &&
             getComputedStyle(document.documentElement)
                 .getPropertyValue("--skynet-pill-blur")
-                .trim() === "40px",
+                .trim() === "40px" &&
+            getComputedStyle(document.documentElement)
+                .getPropertyValue("--skynet-menu-blur")
+                .trim() === "46px" &&
+            getComputedStyle(document.documentElement)
+                .getPropertyValue("--skynet-popover-alpha-dark")
+                .trim() === "92%",
     );
     await page.waitForFunction(
         () =>
@@ -434,7 +446,13 @@ export async function verifyWorkspace(page) {
             document.documentElement.dataset.glassIntensity === "0" &&
             getComputedStyle(document.documentElement)
                 .getPropertyValue("--skynet-pill-blur")
-                .trim() === "18px",
+                .trim() === "18px" &&
+            getComputedStyle(document.documentElement)
+                .getPropertyValue("--skynet-menu-blur")
+                .trim() === "22px" &&
+            getComputedStyle(document.documentElement)
+                .getPropertyValue("--skynet-popover-alpha-dark")
+                .trim() === "76%",
     );
     await page.waitForFunction(
         () =>

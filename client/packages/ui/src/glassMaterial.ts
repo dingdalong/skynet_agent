@@ -22,8 +22,9 @@ function interpolateTriple(
 }
 
 /**
- * Pure lightweight CSS variables for `<LiquidGlass>` fallback capsules.
+ * Pure lightweight CSS variables for shared frosted capsules, menus, and short help popovers.
  * Shared by host and sub-app documents with zero WebGL or shader side effects.
+ * At DEFAULT_GLASS_INTENSITY (35), every value matches the calibrated baseline defaults.
  */
 export function resolveGlassSurfaceCssVars(
     intensity: number | undefined,
@@ -37,11 +38,18 @@ export function resolveGlassSurfaceCssVars(
         "--skynet-pill-alpha-light": pct(56, 74, 90),
         "--skynet-pill-alpha-dark": pct(48, 64, 86),
         "--skynet-pill-blur": px(18, 28, 40),
+        "--skynet-menu-alpha-light": pct(64, 76, 92),
+        "--skynet-menu-alpha-dark": pct(54, 66, 88),
+        "--skynet-menu-blur": px(22, 36, 46),
+        // Dark InfoPopover uses secondary gray body text (--color-text-secondary), so its dark
+        // frosted substrate stays anchored to --color-background-popover with higher opacity
+        // to preserve WCAG AA contrast across intensity 0..100 without altering text colors.
+        "--skynet-popover-alpha-dark": pct(76, 82, 92),
     };
 }
 
 /**
- * Extends shared capsule CSS variables with host-only frosted menu and CommandPalette variables.
+ * Extends shared surface/popover CSS variables with host-only CommandPalette variables.
  * At DEFAULT_GLASS_INTENSITY (35), every value matches the baseline defaults identically.
  */
 export function resolveHostGlassCssVars(
@@ -50,12 +58,7 @@ export function resolveHostGlassCssVars(
     const v = normalizeGlassIntensity(intensity);
     const pct = (low: number, def: number, high: number) =>
         `${Math.round(interpolateTriple(v, low, def, high))}%`;
-    const px = (low: number, def: number, high: number) =>
-        `${Math.round(interpolateTriple(v, low, def, high))}px`;
     return {
-        "--skynet-menu-alpha-light": pct(64, 76, 92),
-        "--skynet-menu-alpha-dark": pct(54, 66, 88),
-        "--skynet-menu-blur": px(22, 36, 46),
         "--skynet-palette-alpha-light": pct(78, 88, 96),
         "--skynet-palette-alpha-dark": pct(74, 84, 95),
         ...resolveGlassSurfaceCssVars(v),

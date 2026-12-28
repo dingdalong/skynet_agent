@@ -368,8 +368,7 @@ export function AppearanceSection({
                                 {formatGlassIntensityLabel(draftIntensity)}
                             </Text>
                             <InfoPopover label="液态玻璃说明">
-                                松手保存后同步更新桌面顶栏、Dock
-                                与浮层；系统开启降低透明度或增强对比度时自动退回实底，关闭后恢复已保存设置。
+                                松手保存后同步更新桌面顶栏、Dock、菜单与帮助浮层；系统开启降低透明度或增强对比度时自动退回实底，关闭后恢复已保存设置。
                             </InfoPopover>
                         </HStack>
                         <Button
