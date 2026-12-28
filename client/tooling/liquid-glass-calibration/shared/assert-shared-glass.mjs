@@ -392,6 +392,11 @@ export function validateToolchainResult(data) {
                 errs,
             );
             assert(
+                m.hasSharedFrostedCss === true,
+                `toolchain: ${key} missing shared frosted menu/InfoPopover CSS`,
+                errs,
+            );
+            assert(
                 (m.wallpaperMarkersFound?.length ?? 0) === 0,
                 `toolchain: ${key} leaked wallpapers`,
                 errs,

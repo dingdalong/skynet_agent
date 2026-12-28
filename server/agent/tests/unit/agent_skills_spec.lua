@@ -180,6 +180,8 @@ describe("内置只读 Skills 与 read_skill 工具", function()
         assert.is_not_nil(client_skill.content:find("astryx --zh docs layout", 1, true))
         assert.is_not_nil(client_skill.content:find("astryx --zh template", 1, true))
         assert.is_not_nil(client_skill.content:find("defineTheme", 1, true))
+        assert.is_not_nil(client_skill.content:find("InfoPopover", 1, true))
+        assert.is_not_nil(client_skill.content:find("backdrop-filter", 1, true))
         assert.are.equal("completed", client_rec.status)
 
         local missing_rec = { id = "c2", name = "read_skill" }

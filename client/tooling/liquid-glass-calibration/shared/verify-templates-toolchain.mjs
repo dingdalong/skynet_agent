@@ -44,6 +44,9 @@ async function measureUiDir(dir) {
     let imgCount = 0;
     const s1Hits = new Set();
     const wpHits = new Set();
+    let hasSharedFrostedMenuCss = false;
+    let hasSharedFrostedInfoCss = false;
+    let hasDarkPopoverAlphaCss = false;
     async function walk(d) {
         for (const e of await fs.readdir(d, { withFileTypes: true })) {
             const full = path.join(d, e.name);
@@ -64,6 +67,19 @@ async function measureUiDir(dir) {
             } else if (ext === ".css") {
                 cssRaw += buf.length;
                 cssGz += gz;
+                const txt = buf.toString("utf8");
+                if (
+                    txt.includes("has([role=menu])") ||
+                    txt.includes('has([role="menu"])')
+                ) {
+                    hasSharedFrostedMenuCss = true;
+                }
+                if (txt.includes("data-info-popover-content")) {
+                    hasSharedFrostedInfoCss = true;
+                }
+                if (txt.includes("--skynet-popover-alpha-dark")) {
+                    hasDarkPopoverAlphaCss = true;
+                }
             } else if ([".webp", ".png", ".jpg", ".svg"].includes(ext)) {
                 imgRaw += buf.length;
                 imgCount += 1;
@@ -79,6 +95,10 @@ async function measureUiDir(dir) {
         imgRaw,
         imgCount,
         hasS1Code: s1Hits.size > 0,
+        hasSharedFrostedCss:
+            hasSharedFrostedMenuCss &&
+            hasSharedFrostedInfoCss &&
+            hasDarkPopoverAlphaCss,
         s1MarkersFound: [...s1Hits],
         wallpaperMarkersFound: [...wpHits],
     };
@@ -92,10 +112,10 @@ async function injectUiVariant(viewPath, mode) {
     if (mode === "baseline") return;
     let src = await fs.readFile(viewPath, "utf8");
     if (mode === "ui-light") {
-        src = `import { LiquidGlass } from "@skynet/ui";\n` + src;
+        src = `import { InfoPopover, LiquidGlass } from "@skynet/ui";\n` + src;
         src = src.replace(
             "</VStack>",
-            `    <LiquidGlass><Button label="轻胶囊" variant="ghost" size="sm" onClick={() => {}} /></LiquidGlass>\n        </VStack>`,
+            `    <LiquidGlass><Button label="轻胶囊" variant="ghost" size="sm" onClick={() => {}} /><InfoPopover label="材质说明">短帮助浮层自动继承共享液态玻璃磨砂与无障碍实底回退。</InfoPopover></LiquidGlass>\n        </VStack>`,
         );
     } else if (mode === "ui-s1") {
         src =
@@ -143,6 +163,11 @@ for (const kind of ["non-proto", "proto"]) {
         }
         if (mode === "ui-s1" && !metrics.hasS1Code) {
             throw new Error(`${key}: S1 template missing S1 shader code!`);
+        }
+        if (!metrics.hasSharedFrostedCss) {
+            throw new Error(
+                `${key}: built CSS missing shared frosted menu / InfoPopover rules from viewport.css!`,
+            );
         }
         if (metrics.wallpaperMarkersFound.length > 0) {
             throw new Error(

@@ -109,6 +109,7 @@ client/
 
 - 视图层通过 `@skynet/app-sdk` 的 `app.command(type, payload)` 向 `runtime.ts` 发指令，通过 `@skynet/app-sdk/react` 的 `useAppSnapshot<State>()` 订阅状态，并用 `<AppBoundary>` 包裹根组件。
 - **复用官方 Neutral 主题与中文语言包，禁止另设主题或自建控件层**：`<AppBoundary>` 已统一注入锁定版本的 Astryx Neutral 预编译主题、中文语言包与深浅色/减少动态效果适配。**禁止**在子应用中再次包裹 `<Theme>` / `<I18nProvider>`、导入 `@astryxdesign/theme-*`、调用 `defineTheme` 派生或覆写主题令牌，也不要在官方组件外再包装一套私有控件库或用 CSS 重画控件。
+- **液态玻璃材质分级与默认继承**：`<AppBoundary>` 已通过共享样式自动为官方 `DropdownMenu` / `MoreMenu` 与 `@skynet/ui` 的 `<InfoPopover>` 赋予跟随用户「液态玻璃」质感滑块的统一磨砂材质，并在系统开启降低透明度或增强对比度时自动退回实底（深色 `<InfoPopover>` 已做高对比衬底校准）。阅读正文、代码、表格、表单、复杂交互 `Popover`、`Dialog` 与危险确认 `AlertDialog` 必须保持稳定实底；**禁止**在 `styles.css` 手写 `backdrop-filter`、叠加多层磨砂或引入第三方液态玻璃库。`Switch`、`Slider`、`SegmentedControl` 直接沿用 Astryx 官方默认交互；仅当确需在可控图片背景上叠加轻量悬浮操作时才按需引入 `@skynet/ui` / `@skynet/ui/s1`，普通页面不引入 S1 着色器。
 - **读取用户身份与管理权限**：声明 `user.identity` 后，视图层可从 `useAppSnapshot()` 读取 `snapshot?.user`（`{ userId, username, url }`）；不要依赖 `snapshot?.systemRole`（macOS 宿主仅下发给内置设置应用），若界面需要区分本应用管理员身份，由服务端根据 `identity.administrator` 在业务接口返回。
 - **文件上传、下载与图片预览（复用 `gateway` 权限）**：
   - 视图层使用 `@skynet/app-sdk` 的 `http.request`、`http.upload`、`http.download`、`http.assetUrl` 与 `AppHttpError`：`path` 必须以 `/` 开头、不能含 `..` 或非法编码，宿主自动代理到 `/apps/<app_id><path>`，单次上传上限 `64 MiB`。
