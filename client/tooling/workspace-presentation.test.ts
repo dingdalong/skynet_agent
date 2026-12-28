@@ -1350,7 +1350,7 @@ describe("workspace presentation", () => {
 
     it("keeps shared S1 frozen shader at 10 runtime uniforms while staying single-source-of-truth with calibration mode", () => {
         expect(LIQUID_GLASS_CANVAS_PAD).toBe(2);
-        expect(LIQUID_GLASS_PARAM_KEYS.length).toBe(28);
+        expect(LIQUID_GLASS_PARAM_KEYS.length).toBe(25);
 
         // Production frozen shader exposes ONLY 8 geometry/texture uniforms + 2 intensity vec4 uniforms.
         const coreUniforms = [
@@ -1391,8 +1391,8 @@ describe("workspace presentation", () => {
             [...declaredOptical].sort(),
         );
 
-        // Calibration uniform mode shares the exact same GLSL body and exposes 8 core + 28 optical uniforms
-        // (with u_optScale/u_optTone baked to identity so 1A calibration tools remain directly compatible).
+        // Calibration uniform mode shares the exact same GLSL body and exposes 8 core + 25 optical uniforms
+        // (with u_optScale/u_optTone baked to identity so calibration tools remain directly compatible).
         const calibShader = buildLiquidGlassFragmentShader(
             LIQUID_GLASS_ACTIVE_PARAMS,
             "uniforms",
@@ -1400,7 +1400,7 @@ describe("workspace presentation", () => {
         const calibUniforms = [
             ...calibShader.matchAll(/^\s*uniform\s+\w+\s+(\w+);/gm),
         ].map((m) => m[1]);
-        expect(calibUniforms.length).toBe(coreUniforms.length + 28);
+        expect(calibUniforms.length).toBe(coreUniforms.length + 25);
         for (const key of LIQUID_GLASS_PARAM_KEYS) {
             expect(
                 Number.isFinite(LIQUID_GLASS_ACTIVE_PARAMS[key]),
@@ -1415,8 +1415,18 @@ describe("workspace presentation", () => {
                 `Missing calibration GLSL uniform u_${key}`,
             ).toContain(`uniform float u_${key};`);
         }
-        expect(LIQUID_GLASS_ACTIVE_PARAMS.bevelW).toBeGreaterThan(0);
+        expect(LIQUID_GLASS_ACTIVE_PARAMS.refractBandRatio).toBeGreaterThan(0);
+        expect(LIQUID_GLASS_ACTIVE_PARAMS.refractBandMax).toBeGreaterThan(0);
+        expect(LIQUID_GLASS_ACTIVE_PARAMS.refractPullRatio).toBeGreaterThan(0);
+        expect(LIQUID_GLASS_ACTIVE_PARAMS.refractPullMax).toBeGreaterThan(0);
+        expect(LIQUID_GLASS_ACTIVE_PARAMS.cornerBendRatio).toBeGreaterThan(1);
         expect(LIQUID_GLASS_ACTIVE_PARAMS.blurCore).toBeGreaterThan(0);
+        expect(LIQUID_GLASS_ACTIVE_PARAMS.blurHazeRim).toBeGreaterThan(0);
+        expect(LIQUID_GLASS_ACTIVE_PARAMS.blurHazeCenter).toBeLessThanOrEqual(
+            1,
+        );
+        expect(LIQUID_GLASS_ACTIVE_PARAMS.toneLift).toBeGreaterThan(0);
+        expect(LIQUID_GLASS_ACTIVE_PARAMS.toneGain).toBeGreaterThan(0);
     });
 
     it("maps glassIntensity continuously with exact Dock S1 default parity and bounded CSS frosted vars", () => {

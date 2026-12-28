@@ -727,25 +727,22 @@ function avgMAE(list: DecomposedMAE[]): DecomposedMAE {
 }
 
 const BOUNDS: Record<keyof DockGlassOpticalParams, [number, number, number]> = {
-    bevelW: [13.0, 24.0, 2.0],
-    refractA: [0.0, 34.0, 4.0],
-    refractExpA: [1.2, 4.5, 0.35],
-    refractB: [0.0, 48.0, 5.0],
-    refractExpB: [2.8, 10.5, 0.7],
-    cornerRefractScale: [0.35, 1.25, 0.12],
+    refractBandRatio: [0.2, 0.55, 0.04],
+    refractBandMax: [14.0, 26.0, 2.0],
+    refractPullRatio: [0.4, 0.9, 0.06],
+    refractPullMax: [36.0, 75.0, 5.0],
+    cornerBendRatio: [1.0, 2.0, 0.12],
     blurCore: [2.0, 7.5, 0.6],
-    blurRimRatio: [0.15, 0.9, 0.12],
-    blurGaussK: [1.5, 14.0, 1.4],
-    blurTailAmt: [0.0, 0.85, 0.12],
-    blurTailK: [0.4, 4.5, 0.45],
-    blurTransEnd: [0.18, 0.95, 0.12],
+    blurRimRatio: [0.5, 1.0, 0.08],
+    blurTransEnd: [0.1, 0.85, 0.1],
+    blurLowScale: [0.6, 1.0, 0.06],
+    blurHaloK: [2.0, 10.0, 0.8],
+    blurHazeRim: [0.3, 0.9, 0.08],
+    blurHazeCenter: [0.45, 1.0, 0.08],
     blurGamma: [1.0, 2.5, 0.25],
+    toneLift: [0.06, 0.22, 0.015],
+    toneGain: [0.82, 1.1, 0.025],
     sat: [0.85, 1.25, 0.04],
-    toneLift0: [0.08, 0.22, 0.015],
-    toneLiftMid: [-0.15, 0.25, 0.03],
-    toneLiftHi: [-0.2, 0.3, 0.04],
-    toneGain: [0.92, 1.15, 0.025],
-    topSheenAmt: [0.0, 0.06, 0.01],
     rimDirExp: [1.4, 6.0, 0.5],
     rimWidth: [0.22, 2.2, 0.18],
     rimTop: [0.1, 1.1, 0.1],
@@ -964,14 +961,7 @@ async function main() {
     optimizeGroup(
         "Stage 1 · Tone & Color (1x)",
         params,
-        [
-            "toneLift0",
-            "toneLiftMid",
-            "toneLiftHi",
-            "toneGain",
-            "sat",
-            "topSheenAmt",
-        ],
+        ["toneLift", "toneGain", "sat"],
         (p) => {
             const r = tonePills.map((t) =>
                 glCal.evaluatePill(t, "s1", p, true, 1),
@@ -981,7 +971,7 @@ async function main() {
         6,
     );
 
-    // Stage 2: Two-Component 25-Tap Blur Kernel & Gamma (includes #808/#000 split on tr-luma-8top AND #FFF/#000 on tr-luma-3mid!)
+    // Stage 2: Depth-Modulated 25-Tap Blur Kernel & Gamma
     const blurPills = [
         byId["tr-luma-8top"],
         byId["tr-luma-3mid"],
@@ -989,16 +979,17 @@ async function main() {
         byId["tr-geom-8top"],
     ];
     optimizeGroup(
-        "Stage 2 · Two-Component 25-Tap Blur (1x)",
+        "Stage 2 · Depth-Modulated 25-Tap Blur (1x)",
         params,
         [
             "blurCore",
-            "blurGaussK",
-            "blurTailAmt",
-            "blurTailK",
-            "blurGamma",
             "blurRimRatio",
             "blurTransEnd",
+            "blurLowScale",
+            "blurHaloK",
+            "blurHazeRim",
+            "blurHazeCenter",
+            "blurGamma",
         ],
         (p) => {
             const r = blurPills.map((t) =>
@@ -1013,22 +1004,21 @@ async function main() {
         7,
     );
 
-    // Stage 3: Crisp 2D Bevel & Corner Refraction (blurRimRatio strictly <= 0.90 to prevent mush cheating)
+    // Stage 3: Short-Side Circular-Lens Bevel & Decoupled Corner Refraction
     const refrPills = [
         byId["tr-geom-8top"],
         byId["tr-geom-3mid"],
         byId["tr-geom-8bot"],
     ];
     optimizeGroup(
-        "Stage 3 · Crisp 2D Refraction & Corners (1x)",
+        "Stage 3 · Circular-Lens Refraction & Corners (1x)",
         params,
         [
-            "bevelW",
-            "refractA",
-            "refractExpA",
-            "refractB",
-            "refractExpB",
-            "cornerRefractScale",
+            "refractBandRatio",
+            "refractBandMax",
+            "refractPullRatio",
+            "refractPullMax",
+            "cornerBendRatio",
             "blurRimRatio",
             "blurTransEnd",
         ],
@@ -1085,24 +1075,22 @@ async function main() {
         "Stage 5 · 2x Retina Joint Polish",
         params,
         [
-            "toneLift0",
-            "toneLiftMid",
-            "toneLiftHi",
+            "toneLift",
             "toneGain",
             "sat",
             "blurCore",
             "blurRimRatio",
-            "blurGaussK",
-            "blurTailAmt",
-            "blurTailK",
-            "blurGamma",
             "blurTransEnd",
-            "bevelW",
-            "refractA",
-            "refractExpA",
-            "refractB",
-            "refractExpB",
-            "cornerRefractScale",
+            "blurLowScale",
+            "blurHaloK",
+            "blurHazeRim",
+            "blurHazeCenter",
+            "blurGamma",
+            "refractBandRatio",
+            "refractBandMax",
+            "refractPullRatio",
+            "refractPullMax",
+            "cornerBendRatio",
             "rimDirExp",
             "rimWidth",
             "rimTop",
@@ -1222,7 +1210,7 @@ async function main() {
     }
 
     const report = {
-        model: "S1 (Simplified Cal-R3, 25-tap, analytical normal, 2pt pad)",
+        model: "S1 (Unified E2 Optics, 25-tap, analytical normal, 2pt pad)",
         historicalBaseline:
             "Cal-R3 (Stage 1A, 25-tap, 4-tap FD normal, 28pt pad)",
         optMs,

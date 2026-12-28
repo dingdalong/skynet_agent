@@ -126,34 +126,33 @@ export interface AttachLiquidGlassRegionOptions {
 }
 
 /**
- * Active S1 optical parameters (simplified Cal-R3, zero dead/zeroed branches).
- * Frozen Cal-R3 2x Retina baseline auto-calibrated against macOS 27 NSGlassEffectView .clear.
+ * Active S1 optical parameters (unified E2 optics, zero dead/zeroed branches).
+ * Calibrated against macOS 27 NSGlassEffectView .clear across 32px topbar capsules and 92px Dock,
+ * combining short-side circular-lens refraction, decoupled corner refraction direction,
+ * depth-modulated 25-tap Vogel blur, split luminance/chroma transfer, and integrated 1px Fresnel rim.
  * Single source of truth shared by production surfaces (Dock, Desktop topbar, child-app regions)
  * and the optical calibration toolchain.
  */
 export const LIQUID_GLASS_ACTIVE_PARAMS = {
-    // 2D bevel refraction (zero center magnification)
-    bevelW: 20.76,
-    refractA: 26.48,
-    refractExpA: 2.067,
-    refractB: 23.3744,
-    refractExpB: 5.5384,
-    cornerRefractScale: 1.031,
-    // Dual two-component 25-tap Vogel disk blur in gamma space
+    // Short-side adaptive circular-lens bevel refraction + decoupled corner turn
+    refractBandRatio: 0.356,
+    refractBandMax: 20.0,
+    refractPullRatio: 0.648,
+    refractPullMax: 60.1,
+    cornerBendRatio: 1.55,
+    // Depth-modulated 25-tap Vogel disk blur in gamma space (zero extra taps)
     blurCore: 4.656,
     blurRimRatio: 0.9,
-    blurGaussK: 12.815,
-    blurTailAmt: 0.2257,
-    blurTailK: 1.6314,
     blurTransEnd: 0.18,
+    blurLowScale: 0.84,
+    blurHaloK: 4.5,
+    blurHazeRim: 0.5,
+    blurHazeCenter: 0.76,
     blurGamma: 1.2018,
-    // Optical body tone transfer & color preservation
-    sat: 1.0833,
-    toneLift0: 0.153,
-    toneLiftMid: -0.075,
-    toneLiftHi: 0.1776,
-    toneGain: 1.06,
-    topSheenAmt: 0.0018,
+    // Split luminance transfer + chroma preservation (calibrated to macOS 27 Clear gray ramp)
+    toneLift: 0.1255,
+    toneGain: 0.953,
+    sat: 1.06,
     // Integrated 1px additive Fresnel rim & inner bevel sheen
     rimDirExp: 4.8683,
     rimWidth: 0.58,
@@ -182,9 +181,9 @@ function lerp(a: number, b: number, t: number): number {
 }
 
 /**
- * Calibrated continuous intensity mapping (0 = translucent -> 35 = default S1 Cal-R3 -> 100 = dense frosted).
+ * Calibrated continuous intensity mapping (0 = translucent -> 35 = default S1 -> 100 = dense frosted).
  * At DEFAULT_GLASS_INTENSITY (35), optScale = [1, 1, 1, 1] and optTone = [1, 1, frostLuma, 0],
- * guaranteeing bit-for-bit parity with the accepted 92px Dock S1 baseline.
+ * guaranteeing bit-for-bit parity with the accepted unified S1 optical baseline.
  */
 export function resolveGlassOpticalUniforms(
     intensity: number | undefined,
@@ -384,8 +383,8 @@ function formatGlslFloat(value: number): string {
 
 /**
  * Single-source-of-truth S1 fragment shader builder.
- * - "frozen" (production): bakes 28 optical constants into GLSL consts -> 10 runtime uniforms.
- * - "uniforms" (calibration): exposes all 28 optical symbols as uniform floats with identity intensity.
+ * - "frozen" (production): bakes 25 optical constants into GLSL consts -> 10 runtime uniforms.
+ * - "uniforms" (calibration): exposes all 25 optical symbols as uniform floats with identity intensity.
  */
 export function buildLiquidGlassFragmentShader(
     params: LiquidGlassOpticalParams = LIQUID_GLASS_ACTIVE_PARAMS,
@@ -417,7 +416,6 @@ ${opticalDecls}
 
 float safePow(float base, float expVal) { return base > 1e-6 ? pow(base, expVal) : 0.0; }
 vec3 safePow3(vec3 v, float expVal) { return vec3(safePow(v.r, expVal), safePow(v.g, expVal), safePow(v.b, expVal)); }
-float sq(float x) { return x * x; }
 
 // Exact Euclidean L2 rounded rectangle SDF (cornerExp = 2)
 float sdRoundRect(vec2 p, vec2 halfSize, float r) {
@@ -465,26 +463,27 @@ vec3 fetchSample(vec2 vp) {
   return safePow3(texture2D(u_tex, viewportToBgUV(vp)).rgb, u_blurGamma);
 }
 
-vec3 sampleBlur(vec2 vp, float radiusPx) {
-  vec3 acc = fetchSample(vp) * (1.0 + u_blurTailAmt);
-  float wSum = 1.0 + u_blurTailAmt;
+vec3 sampleBlurDepth(vec2 vp, float radiusPx, float deep) {
+  vec3 center = fetchSample(vp);
+  vec3 haloAcc = center;
+  float haloW = 1.0;
+  float highBlend = clamp((u_optScale.y - 1.0) / 0.65, 0.0, 1.0);
+  float effRadius = radiusPx * mix(u_blurLowScale, 1.0, highBlend);
   const float GOLDEN_ANGLE = 2.39996323;
   for (int i = 1; i <= 24; i++) {
     float fi = float(i);
     float rNorm = sqrt((fi + 0.5) / 24.5);
     float theta = fi * GOLDEN_ANGLE;
-    vec2 offset = vec2(cos(theta), sin(theta)) * (rNorm * radiusPx);
-    float r2 = rNorm * rNorm;
-    float w = exp(-u_blurGaussK * r2) + u_blurTailAmt * exp(-u_blurTailK * r2);
-    acc += fetchSample(vp + offset) * w;
-    wSum += w;
+    vec2 offset = vec2(cos(theta), sin(theta)) * (rNorm * effRadius);
+    float w = exp(-u_blurHaloK * rNorm * rNorm);
+    haloAcc += fetchSample(vp + offset) * w;
+    haloW += w;
   }
-  return safePow3(clamp(acc / wSum, 0.0, 1.0), 1.0 / u_blurGamma);
-}
-
-vec3 adjustSat(vec3 c, float sat) {
-  float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  return clamp(mix(vec3(l), c, sat), 0.0, 1.0);
+  vec3 halo = haloAcc / haloW;
+  // Keeps bent rim strokes crisp while holding interior calm; converges to full Gaussian at high intensity (60..100).
+  float baseHaze = mix(u_blurHazeRim, u_blurHazeCenter, clamp(deep, 0.0, 1.0));
+  float hazeMix = mix(baseHaze, 1.0, highBlend);
+  return safePow3(clamp(mix(center, halo, hazeMix), 0.0, 1.0), 1.0 / u_blurGamma);
 }
 
 void main() {
@@ -501,34 +500,30 @@ void main() {
 
   float distIn = max(0.0, -d);
   vec2 n = sdRoundRectGrad(p, halfSize, u_radius);
-  float bevelW = min(max(u_bevelW, 2.0), min(halfSize.x, halfSize.y) * 0.65);
+  float shorter = min(u_pillRect.z, u_pillRect.w);
+  float bevelW = min(u_refractBandMax, max(shorter * u_refractBandRatio, 2.0));
   float u = clamp(distIn / bevelW, 0.0, 1.0);
-  float inv = 1.0 - u;
-  float cornerMask = clamp(abs(n.x) * abs(n.y) * 2.0, 0.0, 1.0);
-  // Self-similar bevel scaling: exact 1.0 for 92px Dock, proportional attenuation for 32px pills.
-  float sizeRefract = bevelW / max(u_bevelW, 2.0);
-  float pullPx = (u_refractA * safePow(inv, u_refractExpA) + u_refractB * safePow(inv, u_refractExpB))
-               * sizeRefract * u_optScale.x
-               * mix(1.0, u_cornerRefractScale, cornerMask);
-  vec2 refractOffset = -n * pullPx;
+  float lensProfile = 1.0 - sqrt(max(u * (2.0 - u), 0.0));
+  float maxPull = min(u_refractPullMax, shorter * u_refractPullRatio);
+  float pullPx = maxPull * lensProfile * u_optScale.x;
+  // Decoupled earlier-turning corner refraction direction; preserves outer SDF mask and specular rim normal.
+  float bendR = min(u_cornerBendRatio * u_radius, min(halfSize.x, halfSize.y));
+  vec2 bendQ = abs(p) - max(halfSize - vec2(bendR), vec2(0.0));
+  vec2 bendN = (min(bendQ.x, bendQ.y) <= 1e-5)
+    ? n
+    : normalize(bendQ) * vec2(p.x < 0.0 ? -1.0 : 1.0, p.y < 0.0 ? -1.0 : 1.0);
+  vec2 refractOffset = -bendN * pullPx;
 
   float blurT = smoothstep(0.0, max(u_blurTransEnd, 0.05), u);
   float blurCoreEff = u_blurCore * u_optScale.y;
   float blurRadius = mix(blurCoreEff * clamp(u_blurRimRatio, 0.1, 1.0), blurCoreEff, blurT);
-  vec3 refracted = sampleBlur(vp + refractOffset, blurRadius);
+  float deepNorm = clamp((distIn + pullPx) / max(min(halfSize.x, halfSize.y), 1.0), 0.0, 1.0);
+  vec3 refracted = sampleBlurDepth(vp + refractOffset, blurRadius, deepNorm);
 
-  vec3 satC = adjustSat(refracted, u_sat * u_optScale.z);
-  vec3 scaled = clamp(satC * (u_toneGain * u_optTone.x), 0.0, 1.0);
-  vec3 oneMinus = max(vec3(1.0) - scaled, vec3(0.0));
-  vec3 glass = clamp(
-    scaled + (u_toneLift0 * oneMinus + u_toneLiftMid * scaled * oneMinus + u_toneLiftHi * scaled * scaled * oneMinus) * u_optTone.y,
-    0.0,
-    1.0
-  );
+  float refLuma = dot(refracted, vec3(0.2126, 0.7152, 0.0722));
+  float outLuma = u_toneLift * u_optTone.y + u_toneGain * u_optTone.x * refLuma;
+  vec3 glass = clamp(vec3(outLuma) + (refracted - vec3(refLuma)) * (u_sat * u_optScale.z), 0.0, 1.0);
   glass = mix(glass, vec3(u_optTone.z), clamp(u_optTone.w, 0.0, 1.0));
-
-  float yNorm = clamp((p.y + halfSize.y) / max(u_pillRect.w, 1.0), 0.0, 1.0);
-  glass = clamp(glass + vec3(1.0) * sq(max(0.0, 1.0 - yNorm * 2.2)) * u_topSheenAmt, 0.0, 1.0);
 
   float nyDir = safePow(abs(n.y), max(u_rimDirExp, 0.5));
   float vertGain = mix(u_rimTop, u_rimBot, smoothstep(-0.30, 0.30, n.y));
@@ -536,8 +531,7 @@ void main() {
                   + safePow(max(0.0, dot(n, normalize(vec2(0.707, 0.707)))), 2.4) * 0.55
                   + safePow(max(0.0, dot(n, normalize(vec2(0.707, -0.707)))), 2.6) * 0.35
                   + safePow(max(0.0, dot(n, normalize(vec2(-0.707, 0.707)))), 2.6) * 0.35;
-  float localLum = dot(refracted, vec3(0.2126, 0.7152, 0.0722));
-  float lumAdapt = mix(u_rimLumMin, u_rimLumMax, smoothstep(0.0, 0.75, localLum));
+  float lumAdapt = mix(u_rimLumMin, u_rimLumMax, smoothstep(0.0, 0.75, refLuma));
   float dirWeight = clamp(nyDir * vertGain + diagCatch * u_rimDiag, 0.0, 1.6);
 
   float rimSharp = integratedExpRim(d, halfPx, max(u_rimWidth, 0.15));

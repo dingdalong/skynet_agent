@@ -1,11 +1,11 @@
 /**
  * Single-factor S1 optical shader variants applied strictly in-memory during experimental esbuild bundling.
  *
- * Guarantees:
- * - Zero edits to formal `client/packages/ui/src/liquidGlassCore.ts` on disk.
+ * Anchored to the current formal unified-E2 `client/packages/ui/src/liquidGlassCore.ts`:
+ * - Zero edits to formal `liquidGlassCore.ts` on disk.
  * - Verifies exact source SHA-256 and exact `matchCount === 1` for every replacement (fails hard otherwise).
- * - Exposes `e-identity` (0-diff control) to prove experimental harness === formal A bit-for-bit.
- * - Supports arbitrary single-factor and additive/ablation combinations from verified atomic transforms.
+ * - Exposes `e-identity` (0-diff control), per-factor ablations (`no-2a-lens`, `no-2b-luma`, `no-2c-mild`,
+ *   `no-2d-corner`), `e-legacy-calr3` (full historical pre-E2 Cal-R3 baseline), and optional follow-up probes.
  */
 import crypto from "node:crypto";
 
@@ -14,255 +14,107 @@ import crypto from "node:crypto";
  * Every factor targets a distinct region so valid combinations compose cleanly without conflict.
  */
 const ATOMIC_FACTORS = {
-    // 2A-1: Fix short-side bevel width & peak pull scaling while keeping S1's dual-power curve
-    "2a-scale": [
+    // Ablation: revert circular-lens refraction to legacy Cal-R3 dual-power self-similar refraction
+    "no-2a-lens": [
         {
-            label: "2a-scale: short-side decoupled bevelW and peak scaling",
-            target: `  float bevelW = min(max(u_bevelW, 2.0), min(halfSize.x, halfSize.y) * 0.65);
+            label: "no-2a-lens: revert circular-lens refraction to legacy Cal-R3 dual-power curve",
+            target: `  float shorter = min(u_pillRect.z, u_pillRect.w);
+  float bevelW = min(u_refractBandMax, max(shorter * u_refractBandRatio, 2.0));
   float u = clamp(distIn / bevelW, 0.0, 1.0);
-  float inv = 1.0 - u;
-  float cornerMask = clamp(abs(n.x) * abs(n.y) * 2.0, 0.0, 1.0);
-  // Self-similar bevel scaling: exact 1.0 for 92px Dock, proportional attenuation for 32px pills.
-  float sizeRefract = bevelW / max(u_bevelW, 2.0);
-  float pullPx = (u_refractA * safePow(inv, u_refractExpA) + u_refractB * safePow(inv, u_refractExpB))
-               * sizeRefract * u_optScale.x
-               * mix(1.0, u_cornerRefractScale, cornerMask);`,
-            replacement: `  float shorter = min(u_pillRect.z, u_pillRect.w);
-  float bevelW = min(20.0, max(shorter * 0.356, 2.0));
-  float u = clamp(distIn / bevelW, 0.0, 1.0);
-  float inv = 1.0 - u;
-  float cornerMask = clamp(abs(n.x) * abs(n.y) * 2.0, 0.0, 1.0);
-  // Decoupled short-side peak scaling anchored to 92px Dock (exact 1.0 at 92px, 0.348 at 32px).
-  float sizeRefract = min(60.1, shorter * 0.648) / min(60.1, 92.0 * 0.648);
-  float pullPx = (u_refractA * safePow(inv, u_refractExpA) + u_refractB * safePow(inv, u_refractExpB))
-               * sizeRefract * u_optScale.x
-               * mix(1.0, u_cornerRefractScale, cornerMask);`,
-        },
-    ],
-
-    // 2A-2: Full circular lens cross-section profile (1 - sqrt(u*(2-u))) with short-side bevelW & maxPull
-    "2a-lens": [
-        {
-            label: "2a-lens: circular lens cross-section with short-side bevelW and maxPull",
-            target: `  float bevelW = min(max(u_bevelW, 2.0), min(halfSize.x, halfSize.y) * 0.65);
-  float u = clamp(distIn / bevelW, 0.0, 1.0);
-  float inv = 1.0 - u;
-  float cornerMask = clamp(abs(n.x) * abs(n.y) * 2.0, 0.0, 1.0);
-  // Self-similar bevel scaling: exact 1.0 for 92px Dock, proportional attenuation for 32px pills.
-  float sizeRefract = bevelW / max(u_bevelW, 2.0);
-  float pullPx = (u_refractA * safePow(inv, u_refractExpA) + u_refractB * safePow(inv, u_refractExpB))
-               * sizeRefract * u_optScale.x
-               * mix(1.0, u_cornerRefractScale, cornerMask);`,
-            replacement: `  float shorter = min(u_pillRect.z, u_pillRect.w);
-  float bevelW = min(20.0, max(shorter * 0.356, 2.0));
-  float u = clamp(distIn / bevelW, 0.0, 1.0);
-  float lensProfile = 1.0 - sqrt(u * (2.0 - u));
-  float maxPull = min(60.1, shorter * 0.648);
+  float lensProfile = 1.0 - sqrt(max(u * (2.0 - u), 0.0));
+  float maxPull = min(u_refractPullMax, shorter * u_refractPullRatio);
   float pullPx = maxPull * lensProfile * u_optScale.x;`,
+            replacement: `  float bevelW = min(20.76, min(halfSize.x, halfSize.y) * 0.65);
+  float u = clamp(distIn / bevelW, 0.0, 1.0);
+  float inv = 1.0 - u;
+  float cornerMask = clamp(abs(n.x) * abs(n.y) * 2.0, 0.0, 1.0);
+  float sizeRefract = bevelW / 20.76;
+  float pullPx = (26.48 * safePow(inv, 2.067) + 23.3744 * safePow(inv, 5.5384))
+               * sizeRefract * u_optScale.x
+               * mix(1.0, 1.031, cornerMask);`,
         },
     ],
 
-    // 2B-1: Pure parameter calibration using S1's existing tone transfer (zero new GLSL ops!)
-    // Exact algebraic match to macOS 27.2.1 Clear gray ramp (32, 93, 154, 214, 255):
-    // L0 + (1 - L0) * toneGain * c = 0.1255 + 0.953 * c with Lmid = Lhi = 0.
-    "2b-tone": [
+    // Ablation: revert decoupled corner refraction direction (`bendN`) to outer SDF normal `n`
+    "no-2d-corner": [
         {
-            label: "2b-tone: calibrate S1 tone constants to macOS 27.2.1 Clear gray ramp",
-            target: `    // Optical body tone transfer & color preservation
-    sat: 1.0833,
-    toneLift0: 0.153,
-    toneLiftMid: -0.075,
-    toneLiftHi: 0.1776,
-    toneGain: 1.06,
-    topSheenAmt: 0.0018,`,
-            replacement: `    // Optical body tone transfer & color preservation (2B-1 calibrated affine ramp)
-    sat: 1.05,
-    toneLift0: 0.1255,
-    toneLiftMid: 0.0,
-    toneLiftHi: 0.0,
-    toneGain: 1.0898,
-    topSheenAmt: 0.0,`,
-        },
-    ],
-
-    // 2B-2: Separate luminance transfer + chroma scaling in sRGB (no P3 round-trip)
-    "2b-luma": [
-        {
-            label: "2b-luma: split luminance affine transfer and chroma preservation",
-            target: `  vec3 satC = adjustSat(refracted, u_sat * u_optScale.z);
-  vec3 scaled = clamp(satC * (u_toneGain * u_optTone.x), 0.0, 1.0);
-  vec3 oneMinus = max(vec3(1.0) - scaled, vec3(0.0));
-  vec3 glass = clamp(
-    scaled + (u_toneLift0 * oneMinus + u_toneLiftMid * scaled * oneMinus + u_toneLiftHi * scaled * scaled * oneMinus) * u_optTone.y,
-    0.0,
-    1.0
-  );`,
-            replacement: `  float refLuma = dot(refracted, vec3(0.2126, 0.7152, 0.0722));
-  float outLuma = 0.1255 * u_optTone.y + 0.953 * u_optTone.x * refLuma;
-  vec3 glass = clamp(vec3(outLuma) + (refracted - vec3(refLuma)) * (1.06 * u_optScale.z), 0.0, 1.0);`,
-        },
-    ],
-
-    // 2C-1: Zero-extra-tap 25-tap Vogel disk clarity rebalance (sharp center + smooth halo, auto-smooths at intensity 60..100)
-    "2c-sharp": [
-        {
-            label: "2c-sharp: rebalance 25-tap detail-vs-halo weights with high-intensity ghosting guard",
-            target: `vec3 sampleBlur(vec2 vp, float radiusPx) {
-  vec3 acc = fetchSample(vp) * (1.0 + u_blurTailAmt);
-  float wSum = 1.0 + u_blurTailAmt;
-  const float GOLDEN_ANGLE = 2.39996323;
-  for (int i = 1; i <= 24; i++) {
-    float fi = float(i);
-    float rNorm = sqrt((fi + 0.5) / 24.5);
-    float theta = fi * GOLDEN_ANGLE;
-    vec2 offset = vec2(cos(theta), sin(theta)) * (rNorm * radiusPx);
-    float r2 = rNorm * rNorm;
-    float w = exp(-u_blurGaussK * r2) + u_blurTailAmt * exp(-u_blurTailK * r2);
-    acc += fetchSample(vp + offset) * w;
-    wSum += w;
-  }
-  return safePow3(clamp(acc / wSum, 0.0, 1.0), 1.0 / u_blurGamma);
-}`,
-            replacement: `vec3 sampleBlur(vec2 vp, float radiusPx) {
-  vec3 center = fetchSample(vp);
-  vec3 haloAcc = center;
-  float haloW = 1.0;
-  float highBlend = clamp((u_optScale.y - 1.0) / 0.65, 0.0, 1.0);
-  float effRadius = radiusPx * mix(0.70, 1.0, highBlend);
-  const float GOLDEN_ANGLE = 2.39996323;
-  for (int i = 1; i <= 24; i++) {
-    float fi = float(i);
-    float rNorm = sqrt((fi + 0.5) / 24.5);
-    float theta = fi * GOLDEN_ANGLE;
-    vec2 offset = vec2(cos(theta), sin(theta)) * (rNorm * effRadius);
-    float w = exp(-4.8 * rNorm * rNorm);
-    haloAcc += fetchSample(vp + offset) * w;
-    haloW += w;
-  }
-  vec3 halo = haloAcc / haloW;
-  // Crisp detail share at 0..35, smoothly converging to full Gaussian at 60..100 to prevent ghosting.
-  float hazeMix = mix(0.38, 1.0, highBlend);
-  return safePow3(clamp(mix(center, halo, hazeMix), 0.0, 1.0), 1.0 / u_blurGamma);
-}`,
-        },
-    ],
-
-    // 2C-2: Depth-modulated 25-tap clarity (sharper near refracted rim, calmer inside interior, ghosting-safe at 60..100)
-    "2c-depth": [
-        {
-            label: "2c-depth: depth-modulated 25-tap clarity preserving bent rim strokes",
-            target: `vec3 sampleBlur(vec2 vp, float radiusPx) {
-  vec3 acc = fetchSample(vp) * (1.0 + u_blurTailAmt);
-  float wSum = 1.0 + u_blurTailAmt;
-  const float GOLDEN_ANGLE = 2.39996323;
-  for (int i = 1; i <= 24; i++) {
-    float fi = float(i);
-    float rNorm = sqrt((fi + 0.5) / 24.5);
-    float theta = fi * GOLDEN_ANGLE;
-    vec2 offset = vec2(cos(theta), sin(theta)) * (rNorm * radiusPx);
-    float r2 = rNorm * rNorm;
-    float w = exp(-u_blurGaussK * r2) + u_blurTailAmt * exp(-u_blurTailK * r2);
-    acc += fetchSample(vp + offset) * w;
-    wSum += w;
-  }
-  return safePow3(clamp(acc / wSum, 0.0, 1.0), 1.0 / u_blurGamma);
-}`,
-            replacement: `vec3 sampleBlurDepth(vec2 vp, float radiusPx, float deep) {
-  vec3 center = fetchSample(vp);
-  vec3 haloAcc = center;
-  float haloW = 1.0;
-  float highBlend = clamp((u_optScale.y - 1.0) / 0.65, 0.0, 1.0);
-  float effRadius = radiusPx * mix(0.72, 1.0, highBlend);
-  const float GOLDEN_ANGLE = 2.39996323;
-  for (int i = 1; i <= 24; i++) {
-    float fi = float(i);
-    float rNorm = sqrt((fi + 0.5) / 24.5);
-    float theta = fi * GOLDEN_ANGLE;
-    vec2 offset = vec2(cos(theta), sin(theta)) * (rNorm * effRadius);
-    float w = exp(-4.8 * rNorm * rNorm);
-    haloAcc += fetchSample(vp + offset) * w;
-    haloW += w;
-  }
-  vec3 halo = haloAcc / haloW;
-  float baseHaze = 0.52 * (0.573 + 0.427 * clamp(deep, 0.0, 1.0));
-  float hazeMix = mix(baseHaze, 1.0, highBlend);
-  return safePow3(clamp(mix(center, halo, hazeMix), 0.0, 1.0), 1.0 / u_blurGamma);
-}`,
-        },
-        {
-            label: "2c-depth: pass normalized depth into sampleBlurDepth",
-            target: `  vec3 refracted = sampleBlur(vp + refractOffset, blurRadius);`,
-            replacement: `  float deepNorm = clamp((distIn + pullPx) / max(min(halfSize.x, halfSize.y), 1.0), 0.0, 1.0);
-  vec3 refracted = sampleBlurDepth(vp + refractOffset, blurRadius, deepNorm);`,
-        },
-    ],
-
-    // 2C-3: Reading-safe mild 25-tap clarity (preserves dense-text legibility while reducing S1's 3.75px blur halo)
-    "2c-mild": [
-        {
-            label: "2c-mild: reading-safe depth-modulated 25-tap clarity (~2.4px transition, ghosting-safe at 60..100)",
-            target: `vec3 sampleBlur(vec2 vp, float radiusPx) {
-  vec3 acc = fetchSample(vp) * (1.0 + u_blurTailAmt);
-  float wSum = 1.0 + u_blurTailAmt;
-  const float GOLDEN_ANGLE = 2.39996323;
-  for (int i = 1; i <= 24; i++) {
-    float fi = float(i);
-    float rNorm = sqrt((fi + 0.5) / 24.5);
-    float theta = fi * GOLDEN_ANGLE;
-    vec2 offset = vec2(cos(theta), sin(theta)) * (rNorm * radiusPx);
-    float r2 = rNorm * rNorm;
-    float w = exp(-u_blurGaussK * r2) + u_blurTailAmt * exp(-u_blurTailK * r2);
-    acc += fetchSample(vp + offset) * w;
-    wSum += w;
-  }
-  return safePow3(clamp(acc / wSum, 0.0, 1.0), 1.0 / u_blurGamma);
-}`,
-            replacement: `vec3 sampleBlurDepth(vec2 vp, float radiusPx, float deep) {
-  vec3 center = fetchSample(vp);
-  vec3 haloAcc = center;
-  float haloW = 1.0;
-  float highBlend = clamp((u_optScale.y - 1.0) / 0.65, 0.0, 1.0);
-  float effRadius = radiusPx * mix(0.84, 1.0, highBlend);
-  const float GOLDEN_ANGLE = 2.39996323;
-  for (int i = 1; i <= 24; i++) {
-    float fi = float(i);
-    float rNorm = sqrt((fi + 0.5) / 24.5);
-    float theta = fi * GOLDEN_ANGLE;
-    vec2 offset = vec2(cos(theta), sin(theta)) * (rNorm * effRadius);
-    float w = exp(-4.5 * rNorm * rNorm);
-    haloAcc += fetchSample(vp + offset) * w;
-    haloW += w;
-  }
-  vec3 halo = haloAcc / haloW;
-  // Keeps bent rim strokes crisp (~50% haze) while holding interior text background calm (~76% haze).
-  float baseHaze = mix(0.50, 0.76, clamp(deep, 0.0, 1.0));
-  float hazeMix = mix(baseHaze, 1.0, highBlend);
-  return safePow3(clamp(mix(center, halo, hazeMix), 0.0, 1.0), 1.0 / u_blurGamma);
-}`,
-        },
-        {
-            label: "2c-mild: pass normalized depth into sampleBlurDepth",
-            target: `  vec3 refracted = sampleBlur(vp + refractOffset, blurRadius);`,
-            replacement: `  float deepNorm = clamp((distIn + pullPx) / max(min(halfSize.x, halfSize.y), 1.0), 0.0, 1.0);
-  vec3 refracted = sampleBlurDepth(vp + refractOffset, blurRadius, deepNorm);`,
-        },
-    ],
-
-    // 2D-1: Decoupled corner refraction direction (`bendNormal`, R = min(1.55*r, halfMin)) keeping exact S1 outline & rim normal
-    "2d-corner": [
-        {
-            label: "2d-corner: independent earlier-turning refraction normal (bendNormal)",
-            target: `  vec2 refractOffset = -n * pullPx;`,
-            replacement: `  float bendR = min(1.55 * u_radius, min(halfSize.x, halfSize.y));
+            label: "no-2d-corner: revert bendN to outer SDF normal n",
+            target: `  // Decoupled earlier-turning corner refraction direction; preserves outer SDF mask and specular rim normal.
+  float bendR = min(u_cornerBendRatio * u_radius, min(halfSize.x, halfSize.y));
   vec2 bendQ = abs(p) - max(halfSize - vec2(bendR), vec2(0.0));
-  vec2 bendN = (min(bendQ.x, bendQ.y) <= 0.0)
+  vec2 bendN = (min(bendQ.x, bendQ.y) <= 1e-5)
     ? n
     : normalize(bendQ) * vec2(p.x < 0.0 ? -1.0 : 1.0, p.y < 0.0 ? -1.0 : 1.0);
   vec2 refractOffset = -bendN * pullPx;`,
+            replacement: `  vec2 refractOffset = -n * pullPx;`,
         },
     ],
 
-    // 2D-2: Subtle directional 0.5px outer hairline within existing 2px pad using premultiplied alpha
+    // Ablation: revert depth-modulated clarity (`2c-mild`) to legacy Cal-R3 dual-component Gaussian blur
+    "no-2c-mild": [
+        {
+            label: "no-2c-mild: revert sampleBlurDepth to legacy Cal-R3 dual-component 25-tap blur",
+            target: `vec3 sampleBlurDepth(vec2 vp, float radiusPx, float deep) {
+  vec3 center = fetchSample(vp);
+  vec3 haloAcc = center;
+  float haloW = 1.0;
+  float highBlend = clamp((u_optScale.y - 1.0) / 0.65, 0.0, 1.0);
+  float effRadius = radiusPx * mix(u_blurLowScale, 1.0, highBlend);
+  const float GOLDEN_ANGLE = 2.39996323;
+  for (int i = 1; i <= 24; i++) {
+    float fi = float(i);
+    float rNorm = sqrt((fi + 0.5) / 24.5);
+    float theta = fi * GOLDEN_ANGLE;
+    vec2 offset = vec2(cos(theta), sin(theta)) * (rNorm * effRadius);
+    float w = exp(-u_blurHaloK * rNorm * rNorm);
+    haloAcc += fetchSample(vp + offset) * w;
+    haloW += w;
+  }
+  vec3 halo = haloAcc / haloW;
+  // Keeps bent rim strokes crisp while holding interior calm; converges to full Gaussian at high intensity (60..100).
+  float baseHaze = mix(u_blurHazeRim, u_blurHazeCenter, clamp(deep, 0.0, 1.0));
+  float hazeMix = mix(baseHaze, 1.0, highBlend);
+  return safePow3(clamp(mix(center, halo, hazeMix), 0.0, 1.0), 1.0 / u_blurGamma);
+}`,
+            replacement: `vec3 sampleBlurDepth(vec2 vp, float radiusPx, float deep) {
+  vec3 acc = fetchSample(vp) * (1.0 + 0.2257);
+  float wSum = 1.0 + 0.2257 + deep * 0.0;
+  const float GOLDEN_ANGLE = 2.39996323;
+  for (int i = 1; i <= 24; i++) {
+    float fi = float(i);
+    float rNorm = sqrt((fi + 0.5) / 24.5);
+    float theta = fi * GOLDEN_ANGLE;
+    vec2 offset = vec2(cos(theta), sin(theta)) * (rNorm * radiusPx);
+    float r2 = rNorm * rNorm;
+    float w = exp(-12.815 * r2) + 0.2257 * exp(-1.6314 * r2);
+    acc += fetchSample(vp + offset) * w;
+    wSum += w;
+  }
+  return safePow3(clamp(acc / wSum, 0.0, 1.0), 1.0 / u_blurGamma);
+}`,
+        },
+    ],
+
+    // Ablation: revert split luminance/chroma transfer (`2b-luma`) to legacy Cal-R3 cubic tone transfer
+    "no-2b-luma": [
+        {
+            label: "no-2b-luma: revert split luminance transfer to legacy Cal-R3 cubic tone curve",
+            target: `  float refLuma = dot(refracted, vec3(0.2126, 0.7152, 0.0722));
+  float outLuma = u_toneLift * u_optTone.y + u_toneGain * u_optTone.x * refLuma;
+  vec3 glass = clamp(vec3(outLuma) + (refracted - vec3(refLuma)) * (u_sat * u_optScale.z), 0.0, 1.0);`,
+            replacement: `  float refLuma = dot(refracted, vec3(0.2126, 0.7152, 0.0722));
+  vec3 satC = clamp(mix(vec3(refLuma), refracted, 1.0833 * u_optScale.z), 0.0, 1.0);
+  vec3 scaled = clamp(satC * (1.06 * u_optTone.x), 0.0, 1.0);
+  vec3 oneMinus = max(vec3(1.0) - scaled, vec3(0.0));
+  vec3 glass = clamp(
+    scaled + (0.153 * oneMinus - 0.075 * scaled * oneMinus + 0.1776 * scaled * scaled * oneMinus) * u_optTone.y,
+    0.0,
+    1.0
+  );`,
+        },
+    ],
+
+    // Follow-up probe: subtle directional 0.5px outer hairline within existing 2px pad using premultiplied alpha
     "2d-hairline": [
         {
             label: "2d-hairline: allow outer 0.5px band past mask and composite subtle flank hairline",
@@ -281,7 +133,7 @@ const ATOMIC_FACTORS = {
         },
     ],
 
-    // 2D-3: Refine inner bevel sheen & rim spread while preserving topbar px0=135 & anti-shimmer integral
+    // Follow-up probe: tighten inner bevel sheen & rim spread while preserving topbar highlight
     "2d-rim": [
         {
             label: "2d-rim: tighten Dock inner bevel sheen and rim spread while preserving topbar highlight",
@@ -295,9 +147,9 @@ const ATOMIC_FACTORS = {
     rimLumMax: 0.9845,
     sheenWidth: 2.4002,
     sheenAmt: 0.08,`,
-            replacement: `    // Integrated 1px additive Fresnel rim & inner bevel sheen (2D-3 refined inner spread)
+            replacement: `    // Integrated 1px additive Fresnel rim & inner bevel sheen (refined inner spread)
     rimDirExp: 4.8683,
-    rimWidth: 0.50,
+    rimWidth: 0.5,
     rimTop: 0.46,
     rimBot: 0.48,
     rimDiag: 0.15,
@@ -313,79 +165,55 @@ export const OPTICS_VARIANTS = {
     "e-identity": {
         id: "e-identity",
         stage: "control",
-        label: "E0 无差异对照组（验证构建一致）",
+        label: "正式 S1 无差异对照组（验证构建一致）",
         description:
-            "走实验构建链路但零改动正式 S1，用于确认入口与 A 逐像素一致。",
+            "走实验构建链路但零改动正式 S1，用于确认实验入口与正式 A 逐像素一致。",
         factors: [],
     },
-    "e-2a-scale": {
-        id: "e-2a-scale",
+    "e-ablate-2a": {
+        id: "e-ablate-2a",
         stage: "2A",
-        label: "2A-1 短边自适应折射缩放",
+        label: "消融 2A：回退双幂折射",
         description:
-            "保留 S1 双幂曲线，仅将带宽与峰值按短边独立映射（32px 不再过强）。",
-        factors: ["2a-scale"],
+            "仅移除圆弧截面折射并回退旧双幂折射，独立核验 2A 折射收益。",
+        factors: ["no-2a-lens"],
     },
-    "e-2a-lens": {
-        id: "e-2a-lens",
-        stage: "2A",
-        label: "2A-2 圆弧截面折射模型",
-        description:
-            "采用短边自适应带宽/峰值与圆弧剖面 1-sqrt(u*(2-u))，零额外采样。",
-        factors: ["2a-lens"],
-    },
-    "e-2b-tone": {
-        id: "e-2b-tone",
+    "e-ablate-2b": {
+        id: "e-ablate-2b",
         stage: "2B",
-        label: "2B-1 S1 原有色调参数校准",
+        label: "消融 2B：回退旧三次透色",
         description:
-            "零新增指令，仅将原有 toneLift0/toneGain 校至本机原生 Clear 线性灰阶（黑端 32）。",
-        factors: ["2b-tone"],
+            "仅移除亮度/色差分离透色并回退旧三次多项式透色，独立核验 2B 收益。",
+        factors: ["no-2b-luma"],
     },
-    "e-2b-luma": {
-        id: "e-2b-luma",
-        stage: "2B",
-        label: "2B-2 亮度与色差分离透色",
-        description:
-            "在 sRGB 中分离亮度线性抬升（0.1255+0.953L）与色差倍率 1.06，检验彩色还原。",
-        factors: ["2b-luma"],
-    },
-    "e-2c-sharp": {
-        id: "e-2c-sharp",
+    "e-ablate-2c": {
+        id: "e-ablate-2c",
         stage: "2C",
-        label: "2C-1 25 点中心细节重分配",
+        label: "消融 2C：回退双尾柔和模糊（E1 对照）",
         description:
-            "保持 25 点零增采，提高清晰细节占比并在滑块 60/100 档平滑回归纯高斯防重影。",
-        factors: ["2c-sharp"],
+            "仅移除 25 点随深度清晰混合并回退旧双尾高斯模糊，等价于 E1 三合一。",
+        factors: ["no-2c-mild"],
     },
-    "e-2c-depth": {
-        id: "e-2c-depth",
-        stage: "2C",
-        label: "2C-2 随深度变化的 25 点清晰混合",
-        description:
-            "保持 25 点零增采，折射边缘更清晰、内部略柔化，且高档位平滑防重影。",
-        factors: ["2c-depth"],
-    },
-    "e-2c-mild": {
-        id: "e-2c-mild",
-        stage: "2C",
-        label: "2C-3 兼顾阅读的温和清晰重分配",
-        description:
-            "保持 25 点零增采，边缘约 50% 柔化、内部 76% 柔化，兼顾通透与密集文字阅读。",
-        factors: ["2c-mild"],
-    },
-    "e-2d-corner": {
-        id: "e-2d-corner",
+    "e-ablate-2d": {
+        id: "e-ablate-2d",
         stage: "2D",
-        label: "2D-1 圆角折射提前转向 (bendNormal)",
+        label: "消融 2D：回退外轮廓折射法线",
         description:
-            "仅改折射法线按 min(1.55r, s/2) 提前转弯，保持外轮廓、高光法线与点击区不变。",
-        factors: ["2d-corner"],
+            "仅移除圆角提前转向（bendN）并回退外轮廓法线 n，独立核验 2D-1 收益。",
+        factors: ["no-2d-corner"],
+    },
+    "e-legacy-calr3": {
+        id: "e-legacy-calr3",
+        stage: "combo",
+        label: "旧版 S1（Cal-R3 历史对照）",
+        description:
+            "完整回退 2A/2B/2C/2D 四项光学升级至旧版 Cal-R3，用于升级前后同场对比。",
+        factors: ["no-2a-lens", "no-2b-luma", "no-2c-mild", "no-2d-corner"],
     },
     "e-2d-hairline": {
         id: "e-2d-hairline",
         stage: "2D",
-        label: "2D-2 外侧 0.5px 方向性暗线",
+        label: "2D 探索：外侧 0.5px 方向性暗线",
         description:
             "沿用现有 2px 画布余量与预乘透明，在两侧外缘 0.5px 叠加轻微暗线。",
         factors: ["2d-hairline"],
@@ -393,26 +221,10 @@ export const OPTICS_VARIANTS = {
     "e-2d-rim": {
         id: "e-2d-rim",
         stage: "2D",
-        label: "2D-3 内边亮边展宽微调",
+        label: "2D 探索：内边亮边展宽微调",
         description:
             "保留抗闪烁积分与顶栏首像素高光，收紧内侧 1–2px 展宽减少 Dock 偏亮。",
         factors: ["2d-rim"],
-    },
-    "e-core-3": {
-        id: "e-core-3",
-        stage: "combo",
-        label: "E1 稳健三合一（折射+透色+圆角）",
-        description:
-            "组合 2A 圆弧折射 + 2B 亮度色差分离透色 + 2D-1 圆角转向：零额外采样、代码更简、真实壁纸与压力图均零可读性退步。",
-        factors: ["2a-lens", "2b-luma", "2d-corner"],
-    },
-    "e-optics-4": {
-        id: "e-optics-4",
-        stage: "combo",
-        label: "E2 通透四合一（折射+透色+温和扩散+圆角）",
-        description:
-            "在 E1 基础上叠加 2C-3 温和 25 点清晰重分配：真实壁纸 0 退步且顶栏/Dock/压力图全区误差全面优于 LiquidUI Clear（密集文字压力图仅微增 2–3 项低对比，交盲测与评审权衡）。",
-        factors: ["2a-lens", "2b-luma", "2c-mild", "2d-corner"],
     },
 };
 
@@ -423,7 +235,7 @@ export function registerComboVariant(spec) {
 export function getOpticsVariant(variantId) {
     const spec = OPTICS_VARIANTS[variantId];
     if (spec) return spec;
-    // Allow dynamic combo spec syntax: "e-combo:2a-lens+2b-tone+2d-corner"
+    // Allow dynamic combo spec syntax: "e-combo:no-2c-mild+2d-rim"
     if (variantId.startsWith("e-combo:")) {
         const factors = variantId
             .slice("e-combo:".length)
@@ -479,7 +291,7 @@ export function applyOpticsVariantToCoreSource(
                   id: `e-combo-${variantIdOrFactors.join("+")}`,
                   stage: "combo",
                   label: `组合候选 (${variantIdOrFactors.join(" + ")})`,
-                  description: `组合已通过单因素：${variantIdOrFactors.join(" + ")}`,
+                  description: `组合单因素：${variantIdOrFactors.join(" + ")}`,
                   factors: [...variantIdOrFactors],
               });
 

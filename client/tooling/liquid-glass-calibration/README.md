@@ -15,7 +15,7 @@
 | `native-optical.swift`                                          | 在真机 macOS 27 聚焦窗口（`window.colorSpace = .sRGB`）中渲染原生 `NSGlassEffectView`（`.clear` / `.regular`），支持原有 `grid` / `val` / `real` / `prod-wide`（92/236/596pt）/ `prod-narrow`（92/228/296pt）及 `--borderless` + `custom:<spec.json>` 实测胶囊尺寸与圆角布局 |
 | `normalize-srgb.swift`                                          | 将窗口抓图统一归一化到显式 `CGColorSpace.sRGB`，消除显示器 ICC 配置差异                                                                                                                                                                                                      |
 | `baselines.ts`                                                  | 保留 `v4`（标定前）、`Cal-R2`（第 2 轮）、`Cal-R3`（阶段 1A 历史基线，28pt pad + 4-tap FD 法线）与实验性 `S2` 13 点模糊核，用于多方对照与历史基线复现                                                                                                                        |
-| `calibrator.ts`                                                 | 5 阶段 GPU 自动标定器：区分并同条件实测 `v4`、`Cal-R2`、`Cal-R3 (1A Historical, 28pt pad)` 与正式 `S1 (Simplified Cal-R3, 2pt pad)`，输出分区域误差、亚像素平移波动与正式宽度 GPU 耗时（`calibration-result.json`）                                                          |
+| `calibrator.ts`                                                 | 5 阶段 GPU 自动标定器：区分并同条件实测 `v4`、`Cal-R2`、`Cal-R3 (1A Historical, 28pt pad)` 与正式 `S1 (Unified E2 Optics, 2pt pad)`，输出分区域误差、亚像素平移波动与正式宽度 GPU 耗时（`calibration-result.json`）                                                          |
 | `wk-calibrator.swift` / `wk-calibrator.html`                    | 在真机 macOS `WKWebView`（Metal WebGL）中运行 `calibrator.ts`                                                                                                                                                                                                                |
 | `eval-render.ts` / `wk-eval-batch.swift` / `wk-eval-batch.html` | 使用正式 `S1`（`LIQUID_GLASS_ACTIVE_PARAMS`）与历史基线（`v4`、`Cal-R2`、`Cal-R3 (1A Historical)`）批量渲染全部测试图、真实壁纸、正式宽窄屏与 3 行亚像素平移序列                                                                                                             |
 | `measure-production-dock.swift`                                 | 加载正式打包 `workspace/index.html`，实测 `Launchers.tsx` 在宽屏与窄屏下的 `getBoundingClientRect()` 与 `borderRadius`                                                                                                                                                       |
@@ -91,7 +91,7 @@ bash client/tooling/liquid-glass-calibration/shared/run-shared-verify.sh \
     - `d-token`（D1）：仅将顶栏及设置预览胶囊内次要文字令牌重映射到 Astryx 主前景语义令牌 `--color-text-primary`，零着色器改动、零 Dock 改动；
     - `d-scrim`（D2）：仅对顶栏及设置预览激活态 S1 胶囊叠加单层语义表面轻衬底（浅色 44% / 深色 52% `--color-background-surface`），保留边缘折射、不改全局默认强度 `35` 或 Dock 默认值。
     - 同时复用正式 `<AppearanceSection />` 单独核验桌面与设置预览一致性、浅深切换、减少透明度、增强对比度、减少动效与无 WebGL 回退。
-- **样本 E（S1 光学改进实验构建，`compare/opticsVariants.mjs` / `compare/opticsSweep.ts`）**：在不修改任何正式产品代码的前提下，通过 esbuild `onLoad` 钩子仅在内存里对 `client/packages/ui/src/liquidGlassCore.ts` 执行严格单次命中（`matchCount === 1`）的最小差异替换并校验源码 SHA-256。内置无差异对照组 `e-identity`（逐像素 `MAE = 0`）、单因素候选（`2A` 折射 / `2B` 透色 / `2C` 扩散 / `2D` 圆角与边光）、组合与逐一移除消融（`e-core-3`、`e-optics-4`）、30–92px 多高度与 0.25px 亚像素探针、滑块 `0/20/35/60/100` 重影检查、Dock 1/3/6 槽位及真 `prefers-contrast: more` / `WEBGL_lose_context` 恢复验收。
+- **样本 E（S1 光学改进实验与消融构建，`compare/opticsVariants.mjs` / `compare/opticsSweep.ts`）**：在不修改任何正式产品代码的前提下，通过 esbuild `onLoad` 钩子仅在内存里对当前正式 `client/packages/ui/src/liquidGlassCore.ts` 执行严格单次命中（`matchCount === 1`）的最小差异替换并校验源码 SHA-256。内置无差异对照组 `e-identity`（逐像素 `MAE = 0`）、单因素消融（`e-ablate-2a` / `e-ablate-2b` / `e-ablate-2c` / `e-ablate-2d`）、旧版 `e-legacy-calr3` 历史对照与边光探索项（`e-2d-hairline` / `e-2d-rim`），支持 30–92px 多高度与 0.25px 亚像素探针、滑块 `0/20/35/60/100` 重影检查、Dock 1/3/6 槽位及真 `prefers-contrast: more` / `WEBGL_lose_context` 恢复验收。
 
 ### 运行命令（仓库根目录）
 
@@ -105,13 +105,13 @@ node client/tooling/liquid-glass-calibration/compare/report.ts client/test-artif
 # 启动仅回环监听的本机交互评审页（含盲选随机顺序与原尺寸切换；可指定 optics-final 等目录）
 node client/tooling/liquid-glass-calibration/compare/run.mjs --preview client/test-artifacts/liquid-glass/compare/optics-final
 
-# 复现 S1 光学单因素 / 组合实验与性能回归（复用同机原生基线）
+# 复现正式 S1 与单因素消融 / 历史对照实验及性能回归（复用同机原生基线）
 node client/tooling/liquid-glass-calibration/compare/run.mjs \
-  --optics-sweep "e-identity,e-core-3,e-optics-4" \
-  --recommended e-optics-4 \
+  --optics-sweep "e-identity,e-ablate-2c,e-legacy-calr3" \
+  --recommended e-identity \
   --with-perf --with-full-audit \
   --reuse-baseline client/test-artifacts/liquid-glass/compare/optics-task1 \
-  --out client/test-artifacts/liquid-glass/compare/optics-final
+  --out client/test-artifacts/liquid-glass/compare/optics-verify
 ```
 
 ### 报告指标口径与门禁

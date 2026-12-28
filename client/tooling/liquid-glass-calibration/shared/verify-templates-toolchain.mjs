@@ -18,7 +18,8 @@ if (!outDir) {
 const S1_MARKERS = [
     "sdRoundRectGrad",
     "integratedExpRim",
-    "u_blurGaussK",
+    "u_blurHaloK",
+    "u_cornerBendRatio",
     "resolveGlassOpticalUniforms",
 ];
 const WALLPAPER_MARKERS = [

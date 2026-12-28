@@ -22,7 +22,7 @@ describe("opticsVariants exact-match patching against formal liquidGlassCore.ts"
         expect(res.appliedPatches).toHaveLength(0);
     });
 
-    it("every single-factor variant matches formal S1 exactly once with valid GLSL structure", () => {
+    it("every single-factor and ablation variant matches formal S1 exactly once with valid GLSL structure", () => {
         for (const variantId of Object.keys(OPTICS_VARIANTS)) {
             if (variantId === "e-identity") continue;
             const res = applyOpticsVariantToCoreSource(formalSource, variantId);
@@ -33,31 +33,35 @@ describe("opticsVariants exact-match patching against formal liquidGlassCore.ts"
         }
     });
 
-    it("orthogonal winning factors compose cleanly without target collision", () => {
+    it("orthogonal ablation and probe factors compose cleanly without target collision", () => {
         const combo = applyOpticsVariantToCoreSource(formalSource, [
-            "2a-lens",
-            "2b-tone",
-            "2c-depth",
-            "2d-corner",
+            "no-2a-lens",
+            "no-2b-luma",
+            "no-2c-mild",
+            "no-2d-corner",
             "2d-hairline",
             "2d-rim",
         ]);
-        expect(combo.appliedPatches.length).toBe(8);
-        expect(combo.contents).toContain("lensProfile");
-        expect(combo.contents).toContain("bendN");
-        expect(combo.contents).toContain("sampleBlurDepth");
+        expect(combo.appliedPatches.length).toBe(7);
+        expect(combo.contents).toContain("26.48 * safePow(inv, 2.067)");
+        expect(combo.contents).toContain("0.153 * oneMinus");
+        expect(combo.contents).toContain("exp(-12.815 * r2)");
+        expect(combo.contents).toContain("vec2 refractOffset = -n * pullPx;");
         expect(combo.contents).toContain("outerDark");
-        expect(combo.contents).toContain("toneLift0: 0.1255");
+        expect(combo.contents).toContain("sheenWidth: 1.45");
     });
 
     it("fails hard when target is missing or duplicated", () => {
         expect(() =>
-            applyOpticsVariantToCoreSource("const unrelated = 1;", "e-2a-lens"),
+            applyOpticsVariantToCoreSource(
+                "const unrelated = 1;",
+                "e-ablate-2a",
+            ),
         ).toThrow(/NOT FOUND/);
         expect(() =>
             applyOpticsVariantToCoreSource(
                 formalSource + "\n" + formalSource,
-                "e-2a-lens",
+                "e-ablate-2a",
             ),
         ).toThrow(/MULTIPLE/);
     });
