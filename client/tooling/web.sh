@@ -182,6 +182,9 @@ case "${1:-}" in
         run_browser web-external-access-test.mjs --label "io.skynet.test-project=$test_project" \
             -e "SKYNET_EXT_XFF_PORT=$ext_xff_port" \
             -e "SKYNET_EXT_CF_PORT=$ext_cf_port"
+
+        run_browser setup-wizard-browser-test.mjs --label "io.skynet.test-project=$test_project" \
+            --mount "type=bind,src=$PWD/deploy/setup-ui,dst=/opt/skynet/deploy/setup-ui,readonly"
         ;;
     test-live)
         make -C server dev-image

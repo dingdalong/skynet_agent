@@ -622,7 +622,17 @@ test("Wizard HTTP Server 强校验精确 127.0.0.1 Host/Origin、GET/POST 启动
             assert.equal(rmRes.status, 404, `${removed} 必须已移除`);
         }
 
-        // 7. 精确 127.0.0.1:<port> + 正确令牌 + 正确 Origin 放行
+        // 7. 精确 127.0.0.1:<port> + 正确令牌 + 正确 Origin 放行（先完成首屏状态检查再纯计算预览）
+        const okStatus = await rawLoopbackRequest({
+            port,
+            method: "GET",
+            reqPath: "/api/status",
+            headers: {
+                Host: `127.0.0.1:${port}`,
+                "X-Setup-Token": token,
+            },
+        });
+        assert.equal(okStatus.status, 200);
         const okCheck = await rawLoopbackRequest({
             port,
             method: "POST",
@@ -959,6 +969,10 @@ test("模式切换 local → external-local → local 备份并完整恢复内�
             return { status: res.status, data: await res.json() };
         };
         try {
+            const stRes = await fetch(`http://127.0.0.1:${port}/api/status`, {
+                headers: { "X-Setup-Token": token },
+            });
+            assert.equal(stRes.status, 200);
             if (payload.deployMode === "external-local") {
                 assert.equal((await postJson("/api/test-mongo", { mongo: payload.mongo })).data.ok, true);
                 assert.equal((await postJson("/api/test-gitea", { gitea: payload.gitea })).data.ok, true);
@@ -2515,6 +2529,15 @@ test("任务5：维护确认（非交互拒绝/取消/同意暂停）、写入�
             probePort: async () => ({ free: true }),
             waitPortFree: async () => ({ free: true }),
         });
+        await rawLoopbackRequest({
+            port: webPort,
+            method: "GET",
+            reqPath: "/api/status",
+            headers: {
+                Host: `127.0.0.1:${webPort}`,
+                "X-Setup-Token": cli5.wizard.token,
+            },
+        });
         const prev5a = JSON.parse(
             (
                 await rawLoopbackRequest({
@@ -2550,8 +2573,17 @@ test("任务5：维护确认（非交互拒绝/取消/同意暂停）、写入�
         assert.equal(st5.envWritten, 0, "构建失败时绝不得写入 .deploy.env");
         assert.equal(exitCode5, null, "写入前构建失败时向导必须保持运行以支持重试或取消");
 
-        // 重试并模拟写入后在 deploy 阶段失败
+        // 重试并模拟写入后在 deploy 阶段失败（写前失败后会刷新状态再预览）
         st5.spawnFn = () => makeMockStartChild({ failAfterWrite: true });
+        await rawLoopbackRequest({
+            port: webPort,
+            method: "GET",
+            reqPath: "/api/status?refresh=1",
+            headers: {
+                Host: `127.0.0.1:${webPort}`,
+                "X-Setup-Token": cli5.wizard.token,
+            },
+        });
         const prev5b = JSON.parse(
             (
                 await rawLoopbackRequest({
@@ -2630,6 +2662,15 @@ test("任务5：维护确认（非交互拒绝/取消/同意暂停）、写入�
         });
         await new Promise((r) => srv6.listen(0, "127.0.0.1", r));
         const p6 = srv6.address().port;
+        await rawLoopbackRequest({
+            port: p6,
+            method: "GET",
+            reqPath: "/api/status",
+            headers: {
+                Host: `127.0.0.1:${p6}`,
+                "X-Setup-Token": tok6,
+            },
+        });
         const prev6 = JSON.parse(
             (
                 await rawLoopbackRequest({
@@ -2765,6 +2806,15 @@ test("任务5：维护确认（非交互拒绝/取消/同意暂停）、写入�
         });
         await new Promise((r) => srv7.listen(buildPort, "127.0.0.1", r));
         try {
+            await rawLoopbackRequest({
+                port: buildPort,
+                method: "GET",
+                reqPath: "/api/status",
+                headers: {
+                    Host: `127.0.0.1:${buildPort}`,
+                    "X-Setup-Token": tok7,
+                },
+            });
             const prev7 = JSON.parse(
                 (
                     await rawLoopbackRequest({
@@ -3199,20 +3249,28 @@ test("任务2（修复）：取消与复核/写入决定竞争、双击防重入
         await new Promise((r) => wiz.server.listen(0, "127.0.0.1", r));
         const p = wiz.server.address().port;
         try {
+            await rawLoopbackRequest({
+                port: p,
+                method: "GET",
+                reqPath: "/api/status",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token },
+            });
+            const localBody = { deployMode: "local", gatewayPort: gwPort, giteaRegistryEntryPort: giteaPort };
             const prev = JSON.parse((await rawLoopbackRequest({
                 port: p,
                 method: "POST",
                 reqPath: "/api/check-apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local" }),
+                body: JSON.stringify(localBody),
             })).body);
+            assert.ok(prev.reviewToken, `prev 应发放 reviewToken: ${JSON.stringify(prev)}`);
 
             const applyReq = rawLoopbackRequest({
                 port: p,
                 method: "POST",
                 reqPath: "/api/apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local", reviewToken: prev.reviewToken }),
+                body: JSON.stringify({ ...localBody, reviewToken: prev.reviewToken }),
             });
 
             // 等到进入 READY_FOR_WRITE 复核（第 2 次 inspectExisting）
@@ -3336,19 +3394,26 @@ test("任务2（修复）：取消与复核/写入决定竞争、双击防重入
         await new Promise((r) => wiz.server.listen(0, "127.0.0.1", r));
         const p = wiz.server.address().port;
         try {
+            await rawLoopbackRequest({
+                port: p,
+                method: "GET",
+                reqPath: "/api/status",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token },
+            });
+            const localBody = { deployMode: "local", gatewayPort: gwPort, giteaRegistryEntryPort: giteaPort, confirmManualMigration: true };
             const prev = JSON.parse((await rawLoopbackRequest({
                 port: p,
                 method: "POST",
                 reqPath: "/api/check-apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local", confirmManualMigration: true }),
+                body: JSON.stringify(localBody),
             })).body);
             const applyP = rawLoopbackRequest({
                 port: p,
                 method: "POST",
                 reqPath: "/api/apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local", confirmManualMigration: true, reviewToken: prev.reviewToken }),
+                body: JSON.stringify({ ...localBody, reviewToken: prev.reviewToken }),
             });
             await writeEnteredP;
 
@@ -3396,19 +3461,26 @@ test("任务2（修复）：取消与复核/写入决定竞争、双击防重入
         await new Promise((r) => wiz.server.listen(0, "127.0.0.1", r));
         const p = wiz.server.address().port;
         try {
+            await rawLoopbackRequest({
+                port: p,
+                method: "GET",
+                reqPath: "/api/status",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token },
+            });
+            const localBody = { deployMode: "local", gatewayPort: gwPort, giteaRegistryEntryPort: giteaPort };
             const prevA = JSON.parse((await rawLoopbackRequest({
                 port: p,
                 method: "POST",
                 reqPath: "/api/check-apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local" }),
+                body: JSON.stringify(localBody),
             })).body);
             const prevB = JSON.parse((await rawLoopbackRequest({
                 port: p,
                 method: "POST",
                 reqPath: "/api/check-apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local" }),
+                body: JSON.stringify(localBody),
             })).body);
 
             // 打开一个慢 body 的 /api/check-apply（请求头在 apply 前发出，但 body 在 apply 启动后才发完）
@@ -3443,14 +3515,14 @@ test("任务2（修复）：取消与复核/写入决定竞争、双击防重入
                 method: "POST",
                 reqPath: "/api/apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local", reviewToken: prevA.reviewToken }),
+                body: JSON.stringify({ ...localBody, reviewToken: prevA.reviewToken }),
             });
             const a2 = rawLoopbackRequest({
                 port: p,
                 method: "POST",
                 reqPath: "/api/apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local", reviewToken: prevB.reviewToken }),
+                body: JSON.stringify({ ...localBody, reviewToken: prevB.reviewToken }),
             });
             await new Promise((r) => setTimeout(r, 100));
             const slowRes = await slowBodyPromise;
@@ -3490,12 +3562,19 @@ test("任务2（修复）：取消与复核/写入决定竞争、双击防重入
         await new Promise((r) => wiz.server.listen(0, "127.0.0.1", r));
         const p = wiz.server.address().port;
         try {
+            await rawLoopbackRequest({
+                port: p,
+                method: "GET",
+                reqPath: "/api/status",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token },
+            });
+            const localBody = { deployMode: "local", gatewayPort: gwPort, giteaRegistryEntryPort: giteaPort };
             const prev = JSON.parse((await rawLoopbackRequest({
                 port: p,
                 method: "POST",
                 reqPath: "/api/check-apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local" }),
+                body: JSON.stringify(localBody),
             })).body);
 
             // 收到第一条 NDJSON 事件后立刻暴力销毁客户端 TCP 连接（模拟关闭浏览器标签页）
@@ -3521,7 +3600,7 @@ test("任务2（修复）：取消与复核/写入决定竞争、双击防重入
                     },
                 );
                 req.on("error", () => resolve());
-                req.end(JSON.stringify({ deployMode: "local", reviewToken: prev.reviewToken }));
+                req.end(JSON.stringify({ ...localBody, reviewToken: prev.reviewToken }));
             });
 
             releasePrep();
@@ -3552,19 +3631,26 @@ test("任务2（修复）：取消与复核/写入决定竞争、双击防重入
         await new Promise((r) => wiz.server.listen(0, "127.0.0.1", r));
         const p = wiz.server.address().port;
         try {
+            await rawLoopbackRequest({
+                port: p,
+                method: "GET",
+                reqPath: "/api/status",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token },
+            });
+            const localBody = { deployMode: "local", gatewayPort: gwPort, giteaRegistryEntryPort: giteaPort };
             const prev = JSON.parse((await rawLoopbackRequest({
                 port: p,
                 method: "POST",
                 reqPath: "/api/check-apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local" }),
+                body: JSON.stringify(localBody),
             })).body);
             const res = await rawLoopbackRequest({
                 port: p,
                 method: "POST",
                 reqPath: "/api/apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local", reviewToken: prev.reviewToken }),
+                body: JSON.stringify({ ...localBody, reviewToken: prev.reviewToken }),
             });
             const done = res.body.trim().split("\n").map((l) => JSON.parse(l)).at(-1);
             assert.equal(done.ok, false);
@@ -3633,19 +3719,26 @@ test("任务2（修复）：取消与复核/写入决定竞争、双击防重入
         await new Promise((r) => wiz.server.listen(0, "127.0.0.1", r));
         const p = wiz.server.address().port;
         try {
+            await rawLoopbackRequest({
+                port: p,
+                method: "GET",
+                reqPath: "/api/status",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token },
+            });
+            const localBody = { deployMode: "local", gatewayPort: gwPort, giteaRegistryEntryPort: giteaPort, confirmManualMigration: true };
             const prev = JSON.parse((await rawLoopbackRequest({
                 port: p,
                 method: "POST",
                 reqPath: "/api/check-apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local", confirmManualMigration: true }),
+                body: JSON.stringify(localBody),
             })).body);
             const res = await rawLoopbackRequest({
                 port: p,
                 method: "POST",
                 reqPath: "/api/apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local", confirmManualMigration: true, reviewToken: prev.reviewToken }),
+                body: JSON.stringify({ ...localBody, reviewToken: prev.reviewToken }),
             });
             await exitDone;
             const done = res.body.trim().split("\n").map((l) => JSON.parse(l)).at(-1);
@@ -3680,12 +3773,19 @@ test("任务2（修复）：取消与复核/写入决定竞争、双击防重入
         await new Promise((r) => wiz.server.listen(0, "127.0.0.1", r));
         const p = wiz.server.address().port;
         try {
+            await rawLoopbackRequest({
+                port: p,
+                method: "GET",
+                reqPath: "/api/status",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token },
+            });
+            const localBody = { deployMode: "local", gatewayPort: gwPort, giteaRegistryEntryPort: giteaPort };
             const prev = JSON.parse((await rawLoopbackRequest({
                 port: p,
                 method: "POST",
                 reqPath: "/api/check-apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local" }),
+                body: JSON.stringify(localBody),
             })).body);
             if (driftKind === "ctx") st.ctx = "other-cluster";
             else st.fileHash = "hash-modified-externally";
@@ -3694,7 +3794,7 @@ test("任务2（修复）：取消与复核/写入决定竞争、双击防重入
                 method: "POST",
                 reqPath: "/api/apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local", reviewToken: prev.reviewToken }),
+                body: JSON.stringify({ ...localBody, reviewToken: prev.reviewToken }),
             });
             await exitP;
             assert.equal(res.status, 409);
@@ -4038,19 +4138,26 @@ test("任务2（修复）：可核实维护暂停与恢复（回执丢失、原�
                 waitPortFree: async () => ({ free: true }),
             });
             const p = cli.actualPort;
+            await rawLoopbackRequest({
+                port: p,
+                method: "GET",
+                reqPath: "/api/status",
+                headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": cli.wizard.token },
+            });
+            const localBody = { deployMode: "local", gatewayPort: gwPort, giteaRegistryEntryPort: giteaPort };
             const prev = JSON.parse((await rawLoopbackRequest({
                 port: p,
                 method: "POST",
                 reqPath: "/api/check-apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": cli.wizard.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local" }),
+                body: JSON.stringify(localBody),
             })).body);
             const applyP = rawLoopbackRequest({
                 port: p,
                 method: "POST",
                 reqPath: "/api/apply",
                 headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": cli.wizard.token, "Content-Type": "application/json" },
-                body: JSON.stringify({ deployMode: "local", reviewToken: prev.reviewToken }),
+                body: JSON.stringify({ ...localBody, reviewToken: prev.reviewToken }),
             });
             await new Promise((r) => setTimeout(r, 30));
             const cancelRes = await rawLoopbackRequest({
@@ -4404,7 +4511,18 @@ test("任务3（修复）：双依赖联合核实、混杂与矛盾阻断、纯�
             return { status: r.status, body: r.body };
         };
         try {
-            // 先执行内置双端只读验证
+            // 先完成首屏状态加载，再执行内置双端只读验证
+            assert.equal(
+                (
+                    await rawLoopbackRequest({
+                        port: p,
+                        method: "GET",
+                        reqPath: "/api/status",
+                        headers: { Host: `127.0.0.1:${p}`, "X-Setup-Token": wiz.token },
+                    })
+                ).status,
+                200,
+            );
             assert.equal(JSON.parse((await post("/api/test-mongo", { targetKind: "builtin" })).body).ok, true);
             assert.equal(JSON.parse((await post("/api/test-gitea", { targetKind: "builtin" })).body).ok, true);
 
@@ -4464,5 +4582,289 @@ test("任务3（修复）：双依赖联合核实、混杂与矛盾阻断、纯�
         assert.equal(parsedFail.ok, false);
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test("任务4（修复）：主动重检失败作废缓存与旧确认、迟到探测被旧代次丢弃、可编辑端口增量检测与纯计算预览零联网", async () => {
+    let inspectCalls = 0;
+    let pidsCalls = 0;
+    let resolveCalls = 0;
+    let probedPorts = [];
+    let busyPorts = new Set([28787]);
+    let failInspect = false;
+    let pidsOk = true;
+    let releaseSlowMongo = null;
+
+    const adapter = {
+        envFilePath: path.join(REPO_ROOT, "server/.deploy.env"),
+        rawEnvFile: "server/.deploy.env",
+        resolveProject: async () => {
+            resolveCalls += 1;
+            return {
+                project: "t4-pure",
+                coreNs: "t4-pure-core",
+                appsNs: "t4-pure-apps",
+                kubeContext: "ctx-t4",
+                clusterUid: "uid-t4",
+                coreNsExists: true,
+                coreNsUid: "uid-core-t4",
+                appsNsExists: true,
+                appsNsUid: "uid-apps-t4",
+                policiesState: "present",
+                effective: {
+                    values: {
+                        APP_PROJECT: "t4-pure",
+                        CORE_NAMESPACE: "t4-pure-core",
+                        APPS_NAMESPACE: "t4-pure-apps",
+                        DEPLOY_MODE: "local",
+                        GATEWAY_PORT: "18787",
+                        WEB_CLIENT_PORT: "18788",
+                        GITEA_REGISTRY_ENTRY_PORT: "18790",
+                        SKIP_BUILD: "1",
+                    },
+                    sources: { GATEWAY_PORT: "default", GITEA_REGISTRY_ENTRY_PORT: "default" },
+                    isSet: {},
+                    lockedEnv: {},
+                    fileEntries: [],
+                    ignoreDeployEnv: false,
+                    fileHash: "h-t4",
+                },
+            };
+        },
+        checkNodePidsLimit: async () => {
+            pidsCalls += 1;
+            return { ok: pidsOk, nodes: [{ name: "n1", podPidsLimit: pidsOk ? 2048 : -1, ok: pidsOk }] };
+        },
+        inspectExisting: async () => {
+            inspectCalls += 1;
+            if (failInspect) throw new Error("apiserver temporarily unavailable");
+            return {
+                hasAnyConfig: false,
+                k8sReadFailed: false,
+                mixedState: false,
+                deployMode: "local",
+                gatewayPort: null,
+                webClientPort: null,
+                giteaRegistryEntryPort: null,
+                initialized: false,
+                inspectFailed: false,
+                hasBusinessApps: false,
+                businessAppCount: 0,
+                cleanupWarnings: [],
+                mongo: null,
+                gitea: null,
+            };
+        },
+        probeMongo: async () => {
+            if (releaseSlowMongo) {
+                await new Promise((r) => {
+                    releaseSlowMongo.started();
+                    releaseSlowMongo.done = r;
+                });
+            }
+            return { ok: true, hasBootstrap: false, hasSuperAdmin: false, businessAppCount: 0, cleanupWarnings: [] };
+        },
+        readK3sMirrorConfig: async () => ({ configured: true, snippet: "" }),
+        writeDeployEnv: () => path.join(REPO_ROOT, "server/.deploy.env"),
+        spawnStartScript: () => makeMockStartChild({ delayMs: 5 }),
+    };
+
+    const wiz = createWizardServer({
+        adapter,
+        port: 18788,
+        testGitea: async () => ({ ok: true, message: "ok" }),
+        probePort: async (p) => {
+            probedPorts.push(Number(p));
+            return busyPorts.has(Number(p)) ? { free: false, code: "EADDRINUSE" } : { free: true };
+        },
+        waitPortFree: async () => ({ free: true }),
+    });
+    await new Promise((r) => wiz.server.listen(0, "127.0.0.1", r));
+    const port = wiz.server.address().port;
+    const req = async (method, p, body) => {
+        const res = await rawLoopbackRequest({
+            port,
+            method,
+            reqPath: p,
+            headers: {
+                Host: `127.0.0.1:${port}`,
+                Origin: `http://127.0.0.1:${port}`,
+                "X-Setup-Token": wiz.token,
+                ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+            },
+            body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+        return { status: res.status, data: JSON.parse(res.body) };
+    };
+
+    try {
+        // 1. 未加载 /api/status 前直接调用 /api/check-apply 必拒 409 STATUS_REQUIRED，且零联网/零端口探测
+        const earlyPrev = await req("POST", "/api/check-apply", { deployMode: "local" });
+        assert.equal(earlyPrev.status, 409);
+        assert.equal(earlyPrev.data.code, "STATUS_REQUIRED");
+        assert.equal(inspectCalls, 0);
+        assert.equal(probedPorts.length, 0);
+
+        // 2. 首屏 GET /api/status 检查初始端口；随后 /api/check-apply 纯计算零 resolve/inspect/pids/probePort
+        const st1 = await req("GET", "/api/status");
+        assert.equal(st1.status, 200);
+        assert.equal(inspectCalls, 1);
+        const snapResolve = resolveCalls;
+        const snapInspect = inspectCalls;
+        const snapPids = pidsCalls;
+        probedPorts = [];
+
+        const purePrev = await req("POST", "/api/check-apply", {
+            deployMode: "local",
+            gatewayPort: 18787,
+            giteaRegistryEntryPort: 18790,
+        });
+        assert.equal(purePrev.status, 200);
+        assert.equal(purePrev.data.guard.allowed, true);
+        assert.ok(purePrev.data.reviewToken);
+        assert.equal(resolveCalls, snapResolve, "预览不得调用 resolveProject");
+        assert.equal(inspectCalls, snapInspect, "预览不得调用 inspectExisting");
+        assert.equal(pidsCalls, snapPids, "预览不得调用 checkNodePidsLimit");
+        assert.deepEqual(probedPorts, [], "预览不得调用 probePort");
+
+        // 3. 改动可编辑端口但未执行 checkPorts=1 → 预览拒发 reviewToken（PORT_CHECK_REQUIRED），且不复用其他端口结果
+        const uncheckedPrev = await req("POST", "/api/check-apply", {
+            deployMode: "local",
+            gatewayPort: 28787,
+            giteaRegistryEntryPort: 18790,
+        });
+        assert.equal(uncheckedPrev.status, 200);
+        assert.equal(uncheckedPrev.data.guard.allowed, false);
+        assert.equal(uncheckedPrev.data.guard.code, "PORT_CHECK_REQUIRED");
+        assert.equal(uncheckedPrev.data.reviewToken, "", "硬性阻断绝不发放提交许可");
+        assert.deepEqual(probedPorts, [], "预览阶段绝不隐式探测端口");
+
+        // 4. GET /api/status?checkPorts=1 仅检测变动端口 28787，不重查未变端口 18790，也不重跑 inspectExisting
+        const chkBusy = await req("GET", "/api/status?checkPorts=1&gatewayPort=28787&giteaRegistryEntryPort=18790");
+        assert.equal(chkBusy.status, 200);
+        assert.equal(chkBusy.data.ok, false);
+        assert.deepEqual(probedPorts, [28787], "仅检测变动端口 28787，不重测已空闲的 18790");
+        assert.equal(inspectCalls, snapInspect, "checkPorts=1 不得重跑整套环境检查");
+
+        // 冲突端口直接进预览仍被 PORT_CONFLICT 拦截且 reviewToken 为空、零 probePort
+        probedPorts = [];
+        const conflictPrev = await req("POST", "/api/check-apply", {
+            deployMode: "local",
+            gatewayPort: 28787,
+            giteaRegistryEntryPort: 18790,
+        });
+        assert.equal(conflictPrev.data.guard.allowed, false);
+        assert.equal(conflictPrev.data.guard.code, "PORT_CONFLICT");
+        assert.equal(conflictPrev.data.reviewToken, "");
+        assert.deepEqual(probedPorts, []);
+
+        // 改为空闲端口 29787 并通过 checkPorts=1，预览纯计算通过且发放 reviewToken
+        const chkFree = await req("GET", "/api/status?checkPorts=1&gatewayPort=29787&giteaRegistryEntryPort=18790");
+        assert.equal(chkFree.status, 200);
+        assert.equal(chkFree.data.ok, true);
+        assert.deepEqual(probedPorts, [29787]);
+        probedPorts = [];
+        const freePrev = await req("POST", "/api/check-apply", {
+            deployMode: "local",
+            gatewayPort: 29787,
+            giteaRegistryEntryPort: 18790,
+        });
+        assert.equal(freePrev.data.guard.allowed, true);
+        assert.ok(freePrev.data.reviewToken);
+        assert.deepEqual(probedPorts, []);
+
+        // 5. 发起慢外部探测，期间触发 refresh=1 且失败 → 同步作废旧缓存与旧 reviewToken，迟到探测完成后也不得写入缓存
+        let startedSlow;
+        const slowStartedP = new Promise((r) => { startedSlow = r; });
+        releaseSlowMongo = { started: startedSlow, done: null };
+        const slowMongoReq = req("POST", "/api/test-mongo", {
+            mongo: {
+                host: "10.0.0.10",
+                port: 27017,
+                authdb: "admin",
+                name: "skynet_agent",
+                username: "root",
+                password: "pw",
+                egressCidrs: "10.0.0.10",
+            },
+        });
+        await slowStartedP;
+
+        failInspect = true;
+        const failedRefresh = await req("GET", "/api/status?refresh=1");
+        assert.equal(failedRefresh.status, 400);
+
+        // 重检失败后：/api/check-apply 返回 409 STATUS_REQUIRED，旧 reviewToken 提交返回 409 REVIEW_REQUIRED
+        const prevAfterFail = await req("POST", "/api/check-apply", {
+            deployMode: "local",
+            gatewayPort: 29787,
+            giteaRegistryEntryPort: 18790,
+        });
+        assert.equal(prevAfterFail.status, 409);
+        assert.equal(prevAfterFail.data.code, "STATUS_REQUIRED");
+
+        // 探测未结束时提交返回 409 PROBE_IN_PROGRESS
+        const applyWhileProbe = await req("POST", "/api/apply", {
+            deployMode: "local",
+            gatewayPort: 29787,
+            giteaRegistryEntryPort: 18790,
+            reviewToken: freePrev.data.reviewToken,
+        });
+        assert.equal(applyWhileProbe.status, 409);
+        assert.equal(applyWhileProbe.data.code, "PROBE_IN_PROGRESS");
+
+        // 放行迟到的慢探测：此时重检仍处于失败态，旧 reviewToken 必须返回 409 REVIEW_REQUIRED 且无法预览
+        releaseSlowMongo.done();
+        releaseSlowMongo = null;
+        assert.equal((await slowMongoReq).data.ok, true);
+
+        const applyOldToken = await req("POST", "/api/apply", {
+            deployMode: "local",
+            gatewayPort: 29787,
+            giteaRegistryEntryPort: 18790,
+            reviewToken: freePrev.data.reviewToken,
+        });
+        assert.equal(applyOldToken.status, 409);
+        assert.equal(applyOldToken.data.code, "REVIEW_REQUIRED");
+
+        // 恢复正常重检，旧代次的 mongo 探测绝不能在新代次生效
+        failInspect = false;
+        const stRecovered = await req("GET", "/api/status?refresh=1");
+        assert.equal(stRecovered.status, 200);
+        const extPrevStale = await req("POST", "/api/check-apply", {
+            deployMode: "external-local",
+            mongo: {
+                host: "10.0.0.10",
+                port: 27017,
+                authdb: "admin",
+                name: "skynet_agent",
+                username: "root",
+                password: "pw",
+                egressCidrs: "10.0.0.10",
+            },
+            gitea: {
+                url: "https://git.corp.example:3000",
+                org: "skynet-apps",
+                registryHost: "git.corp.example:3000",
+                username: "admin",
+                password: "pw",
+                egressCidrs: "10.0.0.20",
+            },
+        });
+        assert.equal(extPrevStale.data.guard.allowed, false);
+        assert.equal(extPrevStale.data.guard.code, "MONGO_PROBE_REQUIRED", "旧代次迟到探测绝不得在新代次生效");
+        assert.equal(extPrevStale.data.reviewToken, "");
+
+        // 6. podPidsLimit 缺失（硬性阻断）绝不发放 reviewToken
+        pidsOk = false;
+        assert.equal((await req("GET", "/api/status?refresh=1")).status, 200);
+        const pidsBlockedPrev = await req("POST", "/api/check-apply", { deployMode: "local" });
+        assert.equal(pidsBlockedPrev.data.guard.allowed, false);
+        assert.equal(pidsBlockedPrev.data.guard.code, "NODE_PIDS_LIMIT_MISSING");
+        assert.equal(pidsBlockedPrev.data.reviewToken, "");
+    } finally {
+        if (releaseSlowMongo?.done) releaseSlowMongo.done();
+        wiz.server.closeAllConnections?.();
+        wiz.server.close();
     }
 });

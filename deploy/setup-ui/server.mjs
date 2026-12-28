@@ -2565,11 +2565,24 @@ export function createWizardServer(options = {}) {
     const activeProbePromises = new Set();
     let cachedStatus = null;
     let inFlightStatus = null;
+    let statusGeneration = 0;
+    const checkedPortCache = new Map();
     const verifiedMongoProbes = new Map();
     const verifiedGiteaProbes = new Map();
     const verifiedBuiltinMongoProbes = new Map();
     const verifiedBuiltinGiteaProbes = new Map();
     const reviewedSnapshots = new Map();
+
+    const invalidateStatusCaches = () => {
+        statusGeneration += 1;
+        cachedStatus = null;
+        checkedPortCache.clear();
+        reviewedSnapshots.clear();
+        verifiedMongoProbes.clear();
+        verifiedGiteaProbes.clear();
+        verifiedBuiltinMongoProbes.clear();
+        verifiedBuiltinGiteaProbes.clear();
+    };
 
     const getCanCancel = () =>
         !persistentWriteStarted &&
@@ -2821,6 +2834,7 @@ export function createWizardServer(options = {}) {
                     coreNs: info.coreNs,
                 }),
             applying,
+            statusGeneration,
             phase: currentPhase,
             canCancel: getCanCancel(),
             persistentWriteStarted,
@@ -2828,6 +2842,33 @@ export function createWizardServer(options = {}) {
             cancelled,
             childStopUnverified,
         };
+    };
+
+    const recordPortCheckResults = (gen, { webPort, gatewayPort, giteaPort, portConflicts }) => {
+        if (gen !== statusGeneration) return;
+        const conflictByPort = new Map();
+        for (const c of portConflicts?.allConflicts || []) {
+            conflictByPort.set(Number(c.port), c);
+        }
+        for (const [key, field, label, p] of [
+            ["WEB_CLIENT_PORT", "webClientPort", "Web 入口端口", Number(webPort)],
+            ["GATEWAY_PORT", "gatewayPort", "Gateway 端口", Number(gatewayPort)],
+            ["GITEA_REGISTRY_ENTRY_PORT", "giteaRegistryEntryPort", "镜像入口端口", Number(giteaPort)],
+        ]) {
+            if (!Number.isInteger(p) || p < 1 || p > 65535) continue;
+            const c = conflictByPort.get(p) || null;
+            checkedPortCache.set(p, {
+                port: p,
+                key,
+                field,
+                label,
+                free: !c,
+                code: c?.code || "",
+                error: c?.error || "",
+                generation: gen,
+                at: Date.now(),
+            });
+        }
     };
 
     const resolveEffectiveLocalEntryForExisting = (info) => {
@@ -2846,7 +2887,12 @@ export function createWizardServer(options = {}) {
 
     const loadLiveStatus = async (forceRefresh = false) => {
         if (!forceRefresh && cachedStatus) return cachedStatus;
-        if (inFlightStatus) return inFlightStatus;
+        if (!forceRefresh && inFlightStatus) return inFlightStatus;
+        // 主动重检开始即同步作废旧结果、验证缓存和确认凭据，重检失败绝不再用上次缓存发放许可。
+        if (forceRefresh) {
+            invalidateStatusCaches();
+        }
+        const myGen = statusGeneration;
         const promise = trackProbe(async () => {
             const info = await adapter.resolveProject();
             const pids =
@@ -2858,17 +2904,17 @@ export function createWizardServer(options = {}) {
             const eff = info.effective || buildEffectiveFallback(existing);
             const targetIdentity = buildTargetIdentityFromInfo(info, eff);
             const registryHost = `gitea.${info.coreNs}.svc:3000`;
-            const mirror = await adapter.readK3sMirrorConfig(
-                registryHost,
-                Number(eff.values.GITEA_REGISTRY_ENTRY_PORT || existing.giteaRegistryEntryPort || 18790),
-            );
+            const webPort = Number(eff.values.WEB_CLIENT_PORT || 18788);
+            const gatewayPort = Number(eff.values.GATEWAY_PORT || 18787);
+            const giteaPort = Number(eff.values.GITEA_REGISTRY_ENTRY_PORT || existing.giteaRegistryEntryPort || 18790);
+            const mirror = await adapter.readK3sMirrorConfig(registryHost, giteaPort);
             const portConflicts = await inspectHostPortConflicts({
-                webPort: Number(eff.values.WEB_CLIENT_PORT || 18788),
-                gatewayPort: Number(eff.values.GATEWAY_PORT || 18787),
-                giteaPort: Number(eff.values.GITEA_REGISTRY_ENTRY_PORT || 18790),
+                webPort,
+                gatewayPort,
+                giteaPort,
                 lockedEnv: eff.lockedEnv || {},
                 localEntry: maintenance.active ? null : localEntry,
-                ownListeningPort: getBoundPort() || Number(eff.values.WEB_CLIENT_PORT || 18788),
+                ownListeningPort: getBoundPort() || webPort,
                 probePort,
             });
             const entry = {
@@ -2880,13 +2926,12 @@ export function createWizardServer(options = {}) {
                 mirror,
                 targetIdentity,
                 portConflicts,
+                statusGeneration: myGen,
                 fetchedAt: Date.now(),
             };
-            cachedStatus = entry;
-            if (forceRefresh) {
-                reviewedSnapshots.clear();
-                verifiedBuiltinMongoProbes.clear();
-                verifiedBuiltinGiteaProbes.clear();
+            if (myGen === statusGeneration && !applying && !isUnavailableForMutation()) {
+                cachedStatus = entry;
+                recordPortCheckResults(myGen, { webPort, gatewayPort, giteaPort, portConflicts });
             }
             return entry;
         });
@@ -3617,9 +3662,10 @@ export function createWizardServer(options = {}) {
 
             if (req.method === "GET" && pathname === "/api/status") {
                 const forceRefresh = parsedUrl.searchParams.get("refresh") === "1";
+                const checkPortsOnly = parsedUrl.searchParams.get("checkPorts") === "1";
                 if (applying || activeTaskPromise) {
-                    if (forceRefresh) {
-                        sendJson(res, 409, { error: "正在执行部署，暂不允许刷新检查" });
+                    if (forceRefresh || checkPortsOnly) {
+                        sendJson(res, 409, { error: "正在执行部署，暂不允许刷新或重检端口" });
                         return;
                     }
                     if (cachedStatus) {
@@ -3627,6 +3673,7 @@ export function createWizardServer(options = {}) {
                     } else {
                         sendJson(res, 200, {
                             applying: true,
+                            statusGeneration,
                             phase: currentPhase,
                             canCancel: getCanCancel(),
                             persistentWriteStarted,
@@ -3646,6 +3693,140 @@ export function createWizardServer(options = {}) {
                     );
                     return;
                 }
+                // 仅检测变动的可编辑端口（Gateway / 镜像入口端口），不重跑整套集群环境检查。
+                if (checkPortsOnly) {
+                    if (!cachedStatus) {
+                        sendJson(res, 409, {
+                            ok: false,
+                            code: "STATUS_REQUIRED",
+                            error: "尚未完成环境检查，请先刷新环境状态",
+                        });
+                        return;
+                    }
+                    const myGen = statusGeneration;
+                    const { info, eff } = cachedStatus;
+                    const fixedWeb = Number(eff.values.WEB_CLIENT_PORT) || boundPort;
+                    const rawGw = parsedUrl.searchParams.get("gatewayPort");
+                    const rawGitea = parsedUrl.searchParams.get("giteaRegistryEntryPort");
+                    let validated;
+                    try {
+                        validated = validateSetupInput(
+                            {
+                                deployMode: "local",
+                                webClientPort: fixedWeb,
+                                gatewayPort: rawGw !== null ? rawGw : Number(eff.values.GATEWAY_PORT),
+                                giteaRegistryEntryPort:
+                                    rawGitea !== null
+                                        ? rawGitea
+                                        : Number(eff.values.GITEA_REGISTRY_ENTRY_PORT),
+                                skipBuild: eff.values.SKIP_BUILD === "1",
+                            },
+                            {
+                                lockedEnv: {
+                                    ...(eff.lockedEnv || {}),
+                                    DEPLOY_MODE: "local",
+                                    SKIP_BUILD: eff.values.SKIP_BUILD === "1" ? "1" : "0",
+                                },
+                                fixedWebPort: fixedWeb,
+                                defaultSkipBuild: eff.values.SKIP_BUILD === "1",
+                            },
+                        );
+                    } catch (err) {
+                        sendJson(res, 400, {
+                            ok: false,
+                            error: sanitizeDiagnosticText(err instanceof Error ? err.message : String(err)),
+                            field: err?.field || "gatewayPort",
+                        });
+                        return;
+                    }
+                    const localEntry = maintenance.active
+                        ? null
+                        : resolveEffectiveLocalEntryForExisting(info);
+                    const ownEntryPorts = new Set();
+                    if (localEntry?.exists && Number(localEntry.replicas || 0) > 0) {
+                        for (const p of [localEntry.webPort, localEntry.gatewayPort, localEntry.giteaPort]) {
+                            if (Number.isInteger(Number(p)) && Number(p) > 0) ownEntryPorts.add(Number(p));
+                        }
+                    }
+                    const editableConflicts = [];
+                    const lockedConflicts = [];
+                    const allConflicts = [];
+                    const checkOneEditable = async (key, field, label, portNum) => {
+                        const existingCached = checkedPortCache.get(portNum);
+                        if (existingCached && existingCached.generation === myGen && existingCached.free) {
+                            return;
+                        }
+                        if (ownEntryPorts.has(portNum)) {
+                            if (myGen === statusGeneration) {
+                                checkedPortCache.set(portNum, {
+                                    port: portNum,
+                                    key,
+                                    field,
+                                    label,
+                                    free: true,
+                                    code: "",
+                                    error: "",
+                                    generation: myGen,
+                                    at: Date.now(),
+                                });
+                            }
+                            return;
+                        }
+                        const resProbe = await trackProbe(() => probePort(portNum));
+                        if (myGen !== statusGeneration) return;
+                        if (resProbe.free) {
+                            checkedPortCache.set(portNum, {
+                                port: portNum,
+                                key,
+                                field,
+                                label,
+                                free: true,
+                                code: "",
+                                error: "",
+                                generation: myGen,
+                                at: Date.now(),
+                            });
+                            return;
+                        }
+                        const conflict = {
+                            key,
+                            field,
+                            label,
+                            port: portNum,
+                            code: resProbe.code || "EADDRINUSE",
+                            error: `${label}（127.0.0.1:${portNum}）已被宿主机其他进程占用`,
+                        };
+                        checkedPortCache.set(portNum, {
+                            ...conflict,
+                            free: false,
+                            generation: myGen,
+                            at: Date.now(),
+                        });
+                        allConflicts.push(conflict);
+                        if (eff.lockedEnv?.[key]) lockedConflicts.push(conflict);
+                        else editableConflicts.push(conflict);
+                    };
+                    await checkOneEditable("GATEWAY_PORT", "gatewayPort", "Gateway 端口", validated.gatewayPort);
+                    await checkOneEditable(
+                        "GITEA_REGISTRY_ENTRY_PORT",
+                        "giteaRegistryEntryPort",
+                        "镜像入口端口",
+                        validated.giteaRegistryEntryPort,
+                    );
+                    sendJson(res, 200, {
+                        ok: allConflicts.length === 0,
+                        statusGeneration: myGen,
+                        gatewayPort: validated.gatewayPort,
+                        giteaRegistryEntryPort: validated.giteaRegistryEntryPort,
+                        portConflicts: {
+                            webConflict: null,
+                            lockedConflicts,
+                            editableConflicts,
+                            allConflicts,
+                        },
+                    });
+                    return;
+                }
                 const entry = await loadLiveStatus(forceRefresh);
                 sendJson(res, 200, buildStatusPayload(entry));
                 return;
@@ -3660,25 +3841,19 @@ export function createWizardServer(options = {}) {
                     });
                     return;
                 }
-                const statusInfo = cachedStatus?.info || (await adapter.resolveProject());
-                if (applying || activeTaskPromise || isUnavailableForMutation()) {
-                    sendJson(res, 409, {
-                        ok: false,
-                        error: "已有部署任务正在运行或向导正在退出，请等待完成",
-                    });
-                    return;
-                }
+                const probeGen = statusGeneration;
                 const isBuiltinTarget = body.targetKind === "builtin" || body.builtin === true;
                 if (isBuiltinTarget) {
-                    const statusEntry = await loadLiveStatus(false);
-                    if (applying || activeTaskPromise || isUnavailableForMutation()) {
+                    if (!cachedStatus) {
                         sendJson(res, 409, {
                             ok: false,
-                            error: "已有部署任务正在运行或向导正在退出，请等待完成",
+                            targetKind: "builtin",
+                            code: "STATUS_REQUIRED",
+                            error: "尚未完成环境检查或上次检查失败，请先刷新环境状态",
                         });
                         return;
                     }
-                    const { info, existing } = statusEntry;
+                    const { info, existing } = cachedStatus;
                     const sb =
                         existing.builtinSwitchback ||
                         evaluateBuiltinSwitchbackReadiness({
@@ -3717,11 +3892,17 @@ export function createWizardServer(options = {}) {
                             : sanitizeDiagnosticText(probe.error || "内置 MongoDB 只读核验失败"),
                     };
                     const verifyKey = computeBuiltinMongoVerifyKey(existing);
-                    if (cleanProbe.ok && verifyKey && !applying && !isUnavailableForMutation()) {
+                    if (
+                        cleanProbe.ok &&
+                        verifyKey &&
+                        probeGen === statusGeneration &&
+                        !applying &&
+                        !isUnavailableForMutation()
+                    ) {
                         setBounded(
                             verifiedBuiltinMongoProbes,
                             verifyKey,
-                            { probe: cleanProbe, at: Date.now() },
+                            { probe: cleanProbe, generation: probeGen, at: Date.now() },
                             8,
                         );
                     }
@@ -3729,6 +3910,14 @@ export function createWizardServer(options = {}) {
                     return;
                 }
 
+                const statusInfo = cachedStatus?.info || (await adapter.resolveProject());
+                if (applying || activeTaskPromise || isUnavailableForMutation()) {
+                    sendJson(res, 409, {
+                        ok: false,
+                        error: "已有部署任务正在运行或向导正在退出，请等待完成",
+                    });
+                    return;
+                }
                 const eff = statusInfo.effective || buildEffectiveFallback(null);
                 let mongo;
                 try {
@@ -3773,11 +3962,16 @@ export function createWizardServer(options = {}) {
                         ? ""
                         : sanitizeDiagnosticText(probe.error || "MongoDB 探测失败"),
                 };
-                if (cleanProbe.ok && !applying && !isUnavailableForMutation()) {
+                if (
+                    cleanProbe.ok &&
+                    probeGen === statusGeneration &&
+                    !applying &&
+                    !isUnavailableForMutation()
+                ) {
                     setBounded(
                         verifiedMongoProbes,
                         computeMongoTargetFingerprint(mongo),
-                        { probe: cleanProbe, at: Date.now() },
+                        { probe: cleanProbe, generation: probeGen, at: Date.now() },
                         8,
                     );
                 }
@@ -3794,25 +3988,19 @@ export function createWizardServer(options = {}) {
                     });
                     return;
                 }
-                const statusInfo = cachedStatus?.info || (await adapter.resolveProject());
-                if (applying || activeTaskPromise || isUnavailableForMutation()) {
-                    sendJson(res, 409, {
-                        ok: false,
-                        error: "已有部署任务正在运行或向导正在退出，请等待完成",
-                    });
-                    return;
-                }
+                const probeGen = statusGeneration;
                 const isBuiltinTarget = body.targetKind === "builtin" || body.builtin === true;
                 if (isBuiltinTarget) {
-                    const statusEntry = await loadLiveStatus(false);
-                    if (applying || activeTaskPromise || isUnavailableForMutation()) {
+                    if (!cachedStatus) {
                         sendJson(res, 409, {
                             ok: false,
-                            error: "已有部署任务正在运行或向导正在退出，请等待完成",
+                            targetKind: "builtin",
+                            code: "STATUS_REQUIRED",
+                            message: "尚未完成环境检查或上次检查失败，请先刷新环境状态",
                         });
                         return;
                     }
-                    const { info, existing } = statusEntry;
+                    const { info, existing } = cachedStatus;
                     const sb =
                         existing.builtinSwitchback ||
                         evaluateBuiltinSwitchbackReadiness({
@@ -3842,11 +4030,17 @@ export function createWizardServer(options = {}) {
                         message: sanitizeDiagnosticText(result.message || result.error || ""),
                     };
                     const verifyKey = computeBuiltinGiteaVerifyKey(existing);
-                    if (cleanResult.ok && verifyKey && !applying && !isUnavailableForMutation()) {
+                    if (
+                        cleanResult.ok &&
+                        verifyKey &&
+                        probeGen === statusGeneration &&
+                        !applying &&
+                        !isUnavailableForMutation()
+                    ) {
                         setBounded(
                             verifiedBuiltinGiteaProbes,
                             verifyKey,
-                            { result: cleanResult, at: Date.now() },
+                            { result: cleanResult, generation: probeGen, at: Date.now() },
                             8,
                         );
                     }
@@ -3854,6 +4048,14 @@ export function createWizardServer(options = {}) {
                     return;
                 }
 
+                const statusInfo = cachedStatus?.info || (await adapter.resolveProject());
+                if (applying || activeTaskPromise || isUnavailableForMutation()) {
+                    sendJson(res, 409, {
+                        ok: false,
+                        error: "已有部署任务正在运行或向导正在退出，请等待完成",
+                    });
+                    return;
+                }
                 const eff = statusInfo.effective || buildEffectiveFallback(null);
                 let gitea;
                 try {
@@ -3877,11 +4079,16 @@ export function createWizardServer(options = {}) {
                     orgExists: Boolean(result.orgExists),
                     message: sanitizeDiagnosticText(result.message || result.error || ""),
                 };
-                if (cleanResult.ok && !applying && !isUnavailableForMutation()) {
+                if (
+                    cleanResult.ok &&
+                    probeGen === statusGeneration &&
+                    !applying &&
+                    !isUnavailableForMutation()
+                ) {
                     setBounded(
                         verifiedGiteaProbes,
                         computeGiteaTargetFingerprint(gitea),
-                        { result: cleanResult, at: Date.now() },
+                        { result: cleanResult, generation: probeGen, at: Date.now() },
                         8,
                     );
                 }
@@ -3895,11 +4102,16 @@ export function createWizardServer(options = {}) {
                     sendJson(res, 409, { error: "已有部署任务正在运行或向导正在退出，请等待完成" });
                     return;
                 }
-                const statusEntry = await loadLiveStatus(false);
-                if (applying || activeTaskPromise || isUnavailableForMutation()) {
-                    sendJson(res, 409, { error: "已有部署任务正在运行或向导正在退出，请等待完成" });
+                // 纯计算：绝不隐式刷新、不调用 kubectl、不建 Pod、不绑定端口；未完成环境检查或重检失败时直接拒发许可。
+                if (!cachedStatus) {
+                    sendJson(res, 409, {
+                        code: "STATUS_REQUIRED",
+                        mustRefreshStatus: true,
+                        error: "尚未完成环境检查或上次重检未通过，请先刷新环境检查后再进入确认页",
+                    });
                     return;
                 }
+                const statusEntry = cachedStatus;
                 const { info, eff, existing, mirror, targetIdentity, fileHash } = statusEntry;
                 const target = validateSetupInput(body, {
                     lockedEnv: eff.lockedEnv,
@@ -3910,15 +4122,42 @@ export function createWizardServer(options = {}) {
                 const runLocalPullSelfTest =
                     target.deployMode === "local" && Boolean(body.runLocalPullSelfTest);
 
-                const portConflicts = await inspectHostPortConflicts({
-                    webPort: target.webClientPort,
-                    gatewayPort: target.gatewayPort,
-                    giteaPort: target.giteaRegistryEntryPort,
-                    lockedEnv: eff.lockedEnv || {},
-                    localEntry: maintenance.active ? null : options.initialLocalEntry || null,
-                    ownListeningPort: boundPort || target.webClientPort,
-                    probePort,
-                });
+                // 从本批次已完成端口检测缓存纯计算端口结论，绝不复用其他端口的检测结果，也不在预览阶段重新绑定端口。
+                const cachedPortConflicts = {
+                    webConflict: null,
+                    lockedConflicts: [],
+                    editableConflicts: [],
+                    allConflicts: [],
+                };
+                let uncheckedPort = null;
+                for (const [key, field, label, p] of [
+                    ["WEB_CLIENT_PORT", "webClientPort", "Web 入口端口", Number(target.webClientPort)],
+                    ["GATEWAY_PORT", "gatewayPort", "Gateway 端口", Number(target.gatewayPort)],
+                    ["GITEA_REGISTRY_ENTRY_PORT", "giteaRegistryEntryPort", "镜像入口端口", Number(target.giteaRegistryEntryPort)],
+                ]) {
+                    const rec = checkedPortCache.get(p);
+                    if (!rec || rec.generation !== statusGeneration) {
+                        if (!uncheckedPort && key !== "WEB_CLIENT_PORT") {
+                            uncheckedPort = { key, field, label, port: p };
+                        }
+                        continue;
+                    }
+                    if (!rec.free) {
+                        const conflict = {
+                            key,
+                            field,
+                            label,
+                            port: p,
+                            code: rec.code || "EADDRINUSE",
+                            error: rec.error || `${label}（127.0.0.1:${p}）已被宿主机其他进程占用`,
+                        };
+                        cachedPortConflicts.allConflicts.push(conflict);
+                        if (key === "WEB_CLIENT_PORT") cachedPortConflicts.webConflict = conflict;
+                        else if (eff.lockedEnv?.[key]) cachedPortConflicts.lockedConflicts.push(conflict);
+                        else cachedPortConflicts.editableConflicts.push(conflict);
+                    }
+                }
+                const portConflicts = cachedPortConflicts;
 
                 let previewMongoProbe = null;
                 let previewGiteaProbe = null;
@@ -3944,13 +4183,26 @@ export function createWizardServer(options = {}) {
                     "BUILTIN_SWITCHOUT_MOUNT_MISMATCH",
                 ]);
 
-                if (portConflicts.allConflicts.length > 0) {
+                if (!statusEntry.pids?.ok) {
+                    missingStep = {
+                        step: "choose",
+                        code: "NODE_PIDS_LIMIT_MISSING",
+                        error: "节点未启用 kubelet podPidsLimit，请先配置 pod-max-pids=2048 并重启 k3s 后点击重新检查",
+                    };
+                } else if (portConflicts.allConflicts.length > 0) {
                     const first = portConflicts.allConflicts[0];
                     missingStep = {
                         step: "choose",
                         code: "PORT_CONFLICT",
                         field: first.field,
                         error: `${first.error}，请返回修改为空闲端口后再继续`,
+                    };
+                } else if (uncheckedPort) {
+                    missingStep = {
+                        step: "choose",
+                        code: "PORT_CHECK_REQUIRED",
+                        field: uncheckedPort.field,
+                        error: `${uncheckedPort.label}（${uncheckedPort.port}）已修改但尚未完成端口占用检测，请先在选择页校验后再继续`,
                     };
                 } else if (!preCheckGuard.allowed && hardPreCodes.has(preCheckGuard.code)) {
                     // 直接交由下方 evaluateRerunGuard 返回确定性阻断
@@ -3959,7 +4211,7 @@ export function createWizardServer(options = {}) {
                     const giteaFp = computeGiteaTargetFingerprint(target.gitea);
                     const cachedMongo = verifiedMongoProbes.get(mongoFp);
                     const cachedGitea = verifiedGiteaProbes.get(giteaFp);
-                    if (!cachedMongo) {
+                    if (!cachedMongo || cachedMongo.generation !== statusGeneration) {
                         missingStep = {
                             step: "mongo",
                             code: "MONGO_PROBE_REQUIRED",
@@ -3968,7 +4220,7 @@ export function createWizardServer(options = {}) {
                     } else {
                         previewMongoProbe = cachedMongo.probe;
                         previewWarnings.push(...sanitizeCleanupWarnings(cachedMongo.probe.cleanupWarnings));
-                        if (!cachedGitea) {
+                        if (!cachedGitea || cachedGitea.generation !== statusGeneration) {
                             missingStep = {
                                 step: "gitea",
                                 code: "GITEA_PROBE_REQUIRED",
@@ -3991,11 +4243,11 @@ export function createWizardServer(options = {}) {
                         const gKey = computeBuiltinGiteaVerifyKey(existing);
                         const cachedBm = mKey ? verifiedBuiltinMongoProbes.get(mKey) : null;
                         const cachedBg = gKey ? verifiedBuiltinGiteaProbes.get(gKey) : null;
-                        if (cachedBm) {
+                        if (cachedBm && cachedBm.generation === statusGeneration) {
                             previewMongoProbe = cachedBm.probe;
                             previewWarnings.push(...sanitizeCleanupWarnings(cachedBm.probe.cleanupWarnings));
                         }
-                        if (cachedBg) {
+                        if (cachedBg && cachedBg.generation === statusGeneration) {
                             previewGiteaProbe = cachedBg.result;
                         }
                     }
@@ -4032,35 +4284,43 @@ export function createWizardServer(options = {}) {
                           confirmManualMigration: Boolean(body.confirmManualMigration),
                       });
                 const portDiff = computePortDiff(existing, target);
-                const reviewToken = crypto.randomBytes(16).toString("hex");
-                const inputDigest = computeSubmittedInputDigest({
-                    target,
-                    skipBuild,
-                    runLocalPullSelfTest,
-                });
-                const stateDigest = computeReviewedStateDigest({
-                    existing,
-                    guard: baseGuard,
-                    portDiff,
-                });
-                setBounded(
-                    reviewedSnapshots,
-                    reviewToken,
-                    {
-                        reviewToken,
-                        targetIdentity,
-                        fileHash,
-                        inputDigest,
-                        stateDigest,
-                        baseGuard,
+                // 硬性阻断绝不发放提交许可；仅通过或待勾选迁移确认时才发放 reviewToken。
+                const canIssueReviewToken =
+                    !eff.ignoreDeployEnv &&
+                    (Boolean(guard.allowed) || Boolean(baseGuard.needsConfirmation));
+                const reviewToken = canIssueReviewToken ? crypto.randomBytes(16).toString("hex") : "";
+                if (canIssueReviewToken) {
+                    const inputDigest = computeSubmittedInputDigest({
+                        target,
+                        skipBuild,
+                        runLocalPullSelfTest,
+                    });
+                    const stateDigest = computeReviewedStateDigest({
+                        existing,
+                        guard: baseGuard,
                         portDiff,
-                        createdAt: Date.now(),
-                    },
-                    16,
-                );
+                    });
+                    setBounded(
+                        reviewedSnapshots,
+                        reviewToken,
+                        {
+                            reviewToken,
+                            statusGeneration,
+                            targetIdentity,
+                            fileHash,
+                            inputDigest,
+                            stateDigest,
+                            baseGuard,
+                            portDiff,
+                            createdAt: Date.now(),
+                        },
+                        16,
+                    );
+                }
 
                 sendJson(res, 200, {
                     reviewToken,
+                    statusGeneration,
                     target: sanitizeTargetForClient(target),
                     targetIdentity,
                     webUrl: formatCanonicalLocalhostUrl(target.webClientPort),
@@ -4165,7 +4425,7 @@ export function createWizardServer(options = {}) {
                 }
                 const reviewToken = String(body.reviewToken ?? "").trim();
                 const reviewed = reviewToken ? reviewedSnapshots.get(reviewToken) : null;
-                if (!reviewed) {
+                if (!reviewed || reviewed.statusGeneration !== statusGeneration) {
                     sendJson(res, 409, {
                         error: "请先在确认安装页核对目标配置与差异后再开始安装",
                         code: "REVIEW_REQUIRED",

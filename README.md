@@ -28,7 +28,7 @@ make install
 
 推荐使用宿主机一次性本地网页向导 `./server/setup-ui.sh`（直接监听本机 Web 入口端口 `127.0.0.1:18788`，如需自定义可用 `WEB_CLIENT_PORT=19088 ./server/setup-ui.sh`）选择全套内置模式（`local`）或外部依赖模式（`external-local`）并完成引导部署；也可直接运行 `./server/start.sh` 以默认内置模式启动。首次部署时会在 `<project>-core` Namespace 中按“已存在不覆盖”原则自动生成 `skynet-cluster-key`、`skynet-mongo-config` 与 `skynet-gitea-admin` Secret，由 App Center、Gateway、App Builder 与内置 MongoDB/Gitea 统一只读挂载读取，无需手动配置密码环境变量。`Agent` 已通过 `APP_CENTER_PLATFORM_APPS` 声明为平台应用，启动时由 App Center 自动登记并批准上线。
 
-- **本机安装与同端口交接**：运行 `./server/setup-ui.sh` 后，在浏览器打开终端输出的精确本机 IPv4 启动链接（`http://127.0.0.1:<端口>/#<启动凭据>`）。部署就绪后向导自动移交端口并跳转至 `http://localhost:<端口>/`，同时把目标项目、双命名空间、上下文与集群 UID 绑定写入 `DEPLOY_ENV_FILE`（日常默认 `server/.deploy.env`，自定义项目须指定独立文件路径）；新终端仅指定同一部署文件即可重启、查询和停止，切错集群或模式冲突会自动拦截。
+- **本机安装与同端口交接**：运行 `./server/setup-ui.sh` 后，在浏览器打开终端输出的精确本机 IPv4 启动链接（`http://127.0.0.1:<端口>/#<启动凭据>`），首屏立即可见并显示内联环境检查进度。部署与就绪核验全部通过后，向导自动移交端口并跳转至 `http://localhost:<端口>/`（存在镜像转发缺失或临时资源清理等待处理告警时会暂停自动跳转并保留手动进入按钮），同时把目标项目、双命名空间、上下文与集群 UID 绑定写入 `DEPLOY_ENV_FILE`（日常默认 `server/.deploy.env`，自定义项目须指定独立文件路径）；新终端仅指定同一部署文件即可重启、查询和停止，切错集群或模式冲突会自动拦截。
 - **维护、取消与关闭网页**：若目标项目的正式入口已在运行，终端会在核对集群与入口归属并获明确确认后才带版本前提暂停入口。单纯关闭网页不会撤销已提交任务或退出维护，终端仍会输出最终结果并在收尾后释放项目锁；写入正式配置前可点击「取消安装」或按 Ctrl+C 停止构建进程组并核实恢复原入口，已开始写入后不再接受取消或自动恢复。`./server/setup-ui.sh`、`./server/start.sh` 与 `./server/control.sh stop|force-stop|hotfix` 按规范项目名共享本机互斥锁，`./server/control.sh status` 始终保持只读可用。
 
 ```bash

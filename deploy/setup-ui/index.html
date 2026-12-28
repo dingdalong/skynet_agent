@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Skynet Agent 安装向导</title>
+  <title>选择方式 | Skynet Agent 安装向导</title>
   <style>
     :root {
       --bg: #f5f7fb;
@@ -27,6 +27,10 @@
       --radius: 12px;
     }
     * { box-sizing: border-box; }
+    html, body {
+      max-width: 100%;
+      overflow-x: clip;
+    }
     body {
       margin: 0;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -35,7 +39,16 @@
       line-height: 1.55;
     }
     [hidden] { display: none !important; }
-    .wrap { max-width: 760px; margin: 28px auto 64px; padding: 0 18px; }
+    code {
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.92em;
+    }
+    .wrap { max-width: 760px; margin: 28px auto 64px; padding: 0 18px; width: 100%; }
+    @media (max-width: 640px) {
+      .wrap { margin: 16px auto 48px; padding: 0 12px; }
+    }
     .topbar {
       display: flex;
       justify-content: space-between;
@@ -44,8 +57,8 @@
       margin-bottom: 18px;
       flex-wrap: wrap;
     }
-    .brand { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
-    .brand-name { font-size: 19px; font-weight: 700; letter-spacing: -0.01em; }
+    .brand { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; min-width: 0; }
+    .brand-name { margin: 0; font-size: 19px; font-weight: 700; letter-spacing: -0.01em; line-height: 1.3; }
     .brand-tag { font-size: 13px; color: var(--muted); font-weight: 500; }
     .badge {
       display: inline-flex;
@@ -56,12 +69,15 @@
       font-weight: 600;
       background: #eef2f6;
       color: #344054;
+      max-width: 100%;
+      overflow-wrap: anywhere;
     }
     .badge.rec { background: var(--primary-soft); color: var(--primary); }
     .badge.env { background: #fef3c7; color: #92400e; }
     .badge.file { background: #e0f2fe; color: #075985; }
     .badge.readonly { background: #f2f4f7; color: #475467; }
     .badge.maint { background: var(--warn-bg); color: var(--warn-text); border: 1px solid var(--warn-border); }
+    .badge.ok { background: var(--ok-bg); color: var(--ok-text); border: 1px solid var(--ok-border); }
 
     .stepper { margin-bottom: 18px; }
     .stepper-wide {
@@ -120,6 +136,7 @@
       border: 1px solid var(--border);
       font-size: 13px;
       font-weight: 600;
+      gap: 8px;
     }
     @media (max-width: 640px) {
       .stepper-wide { display: none; }
@@ -132,14 +149,16 @@
       border-radius: var(--radius);
       padding: 22px 24px;
       box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
+      max-width: 100%;
     }
     @media (max-width: 640px) {
-      .card { padding: 18px 16px; }
+      .card { padding: 16px 14px; }
     }
     h2 {
       font-size: 18px;
       margin: 0 0 14px;
       outline: none;
+      overflow-wrap: anywhere;
     }
     h2:focus-visible {
       outline: 2px solid var(--primary);
@@ -147,7 +166,7 @@
       border-radius: 6px;
     }
     h3 { font-size: 14px; margin: 16px 0 8px; }
-    .lead { font-size: 13px; color: var(--muted); margin: -6px 0 14px; }
+    .lead { font-size: 13px; color: var(--muted); margin: -6px 0 14px; overflow-wrap: anywhere; }
 
     .preflight-box {
       border: 1px solid var(--border);
@@ -156,6 +175,7 @@
       margin-bottom: 16px;
       background: var(--surface-subtle);
       font-size: 13px;
+      overflow-wrap: anywhere;
     }
     .preflight-box.ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-text); }
     .preflight-box.warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-text); }
@@ -167,6 +187,7 @@
       gap: 10px;
       flex-wrap: wrap;
     }
+    .preflight-summary { min-width: 0; flex: 1 1 200px; overflow-wrap: anywhere; }
     details.subtle-details { margin-top: 10px; }
     details.subtle-details summary {
       cursor: pointer;
@@ -184,8 +205,9 @@
       border-radius: 8px;
       color: var(--text);
       font-size: 12px;
+      overflow-wrap: anywhere;
     }
-    .detail-list div { margin: 3px 0; word-break: break-word; }
+    .detail-list div { margin: 3px 0; overflow-wrap: anywhere; }
 
     .mode-group { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
     .mode-option {
@@ -198,44 +220,58 @@
       cursor: pointer;
       background: var(--surface);
       transition: border-color .15s ease, background .15s ease;
+      max-width: 100%;
     }
+    .mode-option > div { min-width: 0; flex: 1; }
     .mode-option.selected { border-color: var(--primary); background: var(--primary-soft); }
     .mode-option.disabled { opacity: 0.72; cursor: not-allowed; }
-    .mode-option input[type="radio"] { margin-top: 4px; accent-color: var(--primary); }
+    .mode-option input[type="radio"] { margin-top: 4px; accent-color: var(--primary); flex-shrink: 0; }
     .mode-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .mode-title { font-weight: 700; font-size: 14px; }
-    .mode-desc { font-size: 13px; color: var(--muted); margin-top: 3px; }
+    .mode-desc { font-size: 13px; color: var(--muted); margin-top: 3px; overflow-wrap: anywhere; }
 
     .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
     .grid-full { grid-column: 1 / -1; }
-    @media (max-width: 640px) { .grid { grid-template-columns: 1fr; } }
+    @media (max-width: 640px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+    .field { min-width: 0; }
     .field label {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
+      flex-wrap: wrap;
       font-size: 13px;
       font-weight: 600;
       margin-bottom: 4px;
     }
     input[type="text"], input[type="password"], input[type="number"], input[type="url"] {
       width: 100%;
+      max-width: 100%;
       padding: 8px 10px;
-      border: 1px solid var(--border);
+      border: 1px solid #98a2b3;
       border-radius: 8px;
+      font: inherit;
       font-size: 14px;
       background: #fff;
       color: var(--text);
+      min-height: 38px;
+    }
+    @media (max-width: 640px) {
+      input[type="text"], input[type="password"], input[type="number"], input[type="url"] {
+        font-size: max(1rem, 16px);
+        min-height: 44px;
+      }
     }
     input[readonly], input:disabled {
       background: #f2f4f7;
       color: #475467;
+      border-color: var(--border);
     }
-    input.invalid {
+    input.invalid, input[aria-invalid="true"] {
       border-color: var(--err-text);
-      box-shadow: 0 0 0 2px rgba(180, 35, 24, 0.12);
+      box-shadow: 0 0 0 2px rgba(180, 35, 24, 0.14);
     }
-    .hint { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .hint { font-size: 12px; color: var(--muted); margin-top: 4px; overflow-wrap: anywhere; }
     .checkbox-row {
       display: flex;
       align-items: flex-start;
@@ -243,8 +279,8 @@
       font-size: 13px;
       margin-top: 10px;
     }
-    .checkbox-row input { margin-top: 3px; }
-    .checkbox-row label { font-weight: 500; margin: 0; cursor: pointer; }
+    .checkbox-row input { margin-top: 3px; accent-color: var(--primary); flex-shrink: 0; }
+    .checkbox-row label { font-weight: 500; margin: 0; cursor: pointer; overflow-wrap: anywhere; }
 
     .banner {
       padding: 11px 14px;
@@ -253,14 +289,19 @@
       margin-top: 12px;
       border: 1px solid var(--border);
       outline: none;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      max-width: 100%;
     }
     .banner.ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-text); }
     .banner.warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-text); }
     .banner.err { background: var(--err-bg); border-color: var(--err-border); color: var(--err-text); }
     .banner.info { background: var(--primary-soft); border-color: #bfdbfe; color: #1d4ed8; }
 
+    .table-wrap { width: 100%; max-width: 100%; overflow-x: auto; }
     .summary-table, .diff-table {
       width: 100%;
+      table-layout: fixed;
       border-collapse: collapse;
       font-size: 13px;
       margin-top: 8px;
@@ -271,6 +312,7 @@
       text-align: left;
       padding: 7px 8px;
       vertical-align: top;
+      overflow-wrap: anywhere;
       word-break: break-word;
     }
     .summary-table th { width: 34%; color: var(--muted); font-weight: 600; }
@@ -279,13 +321,14 @@
     .phase-list { list-style: none; margin: 12px 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
     .phase-item {
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       gap: 10px;
       padding: 10px 12px;
       border-radius: 8px;
       border: 1px solid var(--border);
       background: var(--surface-subtle);
       font-size: 13px;
+      overflow-wrap: anywhere;
     }
     .phase-item.running { border-color: var(--primary); background: var(--primary-soft); font-weight: 600; }
     .phase-item.done { border-color: var(--ok-border); background: var(--ok-bg); color: var(--ok-text); }
@@ -300,9 +343,11 @@
       font-size: 12px;
       overflow: auto;
       max-height: 280px;
+      max-width: 100%;
       margin: 8px 0 0;
       white-space: pre-wrap;
-      word-break: break-all;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
 
     .actions {
@@ -315,7 +360,7 @@
       padding-top: 16px;
       border-top: 1px solid var(--border);
     }
-    .actions-group { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .actions-group { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; max-width: 100%; }
     button, a.btn-link {
       display: inline-flex;
       align-items: center;
@@ -324,11 +369,18 @@
       background: #fff;
       color: var(--text);
       padding: 9px 16px;
+      min-height: 38px;
       border-radius: 8px;
+      font: inherit;
       font-size: 13px;
       font-weight: 600;
       cursor: pointer;
       text-decoration: none;
+      max-width: 100%;
+      text-align: center;
+    }
+    @media (max-width: 640px) {
+      button, a.btn-link { min-height: 44px; }
     }
     button.primary, a.btn-link.primary {
       background: var(--primary);
@@ -347,7 +399,7 @@
   <div class="wrap">
     <header class="topbar">
       <div class="brand">
-        <span class="brand-name">Skynet Agent</span>
+        <h1 class="brand-name">Skynet Agent</h1>
         <span class="brand-tag">安装向导</span>
       </div>
       <div class="actions-group">
@@ -377,19 +429,21 @@
       <!-- 取消完成结果页 -->
       <section class="card" id="stepCancelled" hidden>
         <h2 tabindex="-1">已取消安装</h2>
-        <div id="cancelledMsg" class="banner ok" style="margin-top:0;"></div>
+        <div id="cancelledMsg" class="banner ok" style="margin-top:0;" role="alert"></div>
+        <div id="cancelledWarningsBox"></div>
       </section>
 
       <!-- 步骤 1：选择方式 -->
       <section class="card step-panel" id="stepChoose" data-step="choose" hidden>
         <h2 tabindex="-1">你想怎样安装？</h2>
 
+        <div id="busyBanner" class="banner warn" style="margin-top:0; margin-bottom:14px;" role="status" hidden></div>
         <div id="maintenanceBanner" class="banner warn" style="margin-top:0; margin-bottom:14px;" hidden></div>
 
         <div id="preflightBox" class="preflight-box" aria-live="polite">
           <div class="preflight-head">
-            <span id="preflightSummary">正在检查本机与集群环境…</span>
-            <button id="btnRecheck" type="button" style="padding:4px 10px; font-size:12px;">重新检查</button>
+            <span id="preflightSummary" class="preflight-summary">正在检查环境…</span>
+            <button id="btnRecheck" type="button" style="padding:4px 10px; min-height:30px; font-size:12px;">重新检查</button>
           </div>
           <details id="envDetails" class="subtle-details">
             <summary>查看详情</summary>
@@ -398,9 +452,10 @@
         </div>
 
         <div id="chooseAlert" role="alert" tabindex="-1"></div>
+        <div id="builtinSwitchbackBox"></div>
 
         <div class="mode-group" role="radiogroup" aria-label="安装方式">
-          <label class="mode-option selected" id="optLocal">
+          <label class="mode-option selected" id="optLocal" for="radioLocal">
             <input type="radio" name="deployMode" id="radioLocal" value="local" checked />
             <div>
               <div class="mode-title-row">
@@ -411,7 +466,7 @@
               <div class="mode-desc">自动安装数据库和代码仓库，无需准备账号。</div>
             </div>
           </label>
-          <label class="mode-option" id="optExternal">
+          <label class="mode-option" id="optExternal" for="radioExternal">
             <input type="radio" name="deployMode" id="radioExternal" value="external-local" />
             <div>
               <div class="mode-title-row">
@@ -430,7 +485,7 @@
                 <span>Web 入口端口</span>
                 <span id="webPortBadge" class="badge readonly">本进程端口（只读）</span>
               </label>
-              <input id="webClientPort" type="number" value="18788" min="1" max="65535" readonly />
+              <input id="webClientPort" type="number" value="18788" min="1" max="65535" readonly aria-invalid="false" />
               <div class="hint">如需调整，请使用 <code>WEB_CLIENT_PORT=&lt;端口&gt; ./server/setup-ui.sh</code> 重启向导。</div>
             </div>
             <div class="field">
@@ -438,19 +493,19 @@
                 <span>Gateway 端口</span>
                 <span id="gatewayPortBadge" class="badge">默认值</span>
               </label>
-              <input id="gatewayPort" type="number" value="18787" min="1" max="65535" />
+              <input id="gatewayPort" type="number" value="18787" min="1" max="65535" enterkeyhint="next" aria-invalid="false" />
             </div>
             <div class="field grid-full">
               <label for="giteaRegistryEntryPort">
                 <span>镜像入口端口</span>
                 <span id="giteaPortBadge" class="badge">默认值</span>
               </label>
-              <input id="giteaRegistryEntryPort" type="number" value="18790" min="1" max="65535" />
+              <input id="giteaRegistryEntryPort" type="number" value="18790" min="1" max="65535" enterkeyhint="next" aria-invalid="false" />
               <div id="giteaPortHint" class="hint">供本机 k3s containerd 经 registries.yaml 拉取内置 Gitea 镜像。</div>
             </div>
             <div class="grid-full checkbox-row">
               <input id="skipBuild" type="checkbox" />
-              <label for="skipBuild">跳过镜像构建（<code>SKIP_BUILD=1</code>）——仅适用于本地镜像仓已备齐当前版本镜像的环境。</label>
+              <label for="skipBuild">跳过镜像构建（<code>SKIP_BUILD=1</code>）——仅适用于本地镜像仓已备齐当前版本镜像的环境。<span id="skipBuildEnvBadge" class="badge env" hidden>环境变量（只读）</span></label>
             </div>
           </div>
         </details>
@@ -458,7 +513,7 @@
         <div class="actions">
           <div class="actions-group"></div>
           <div class="actions-group">
-            <button id="btnChooseNext" class="primary" type="button">下一步</button>
+            <button id="btnChooseNext" class="primary" type="button" disabled>下一步</button>
           </div>
         </div>
       </section>
@@ -470,35 +525,41 @@
         <div class="banner info" style="margin-top:0; margin-bottom:14px;">
           点击「验证并继续」后，向导会在核心区创建一次性 <code>mongo:8.0</code> Pod 与随机探测账号/库验证真实权限，完成后自动清理；若清理失败会在结果中明确列出残留资源。
         </div>
+        <div id="mongoVerifiedBanner" class="banner ok" style="margin-top:0; margin-bottom:14px;" hidden>
+          当前 MongoDB 配置已完成真实权限验证，未修改可直接继续下一步。
+        </div>
         <div id="mongoAlert" role="alert" tabindex="-1"></div>
         <div class="grid">
           <div class="field">
             <label for="mongoHost"><span>主机地址（IP 或域名）</span></label>
-            <input id="mongoHost" type="text" placeholder="例如 10.0.0.10" />
+            <input id="mongoHost" type="text" placeholder="例如 10.0.0.10" autocomplete="off" enterkeyhint="next" aria-invalid="false" />
           </div>
           <div class="field">
             <label for="mongoPort"><span>端口</span></label>
-            <input id="mongoPort" type="number" value="27017" min="1" max="65535" />
+            <input id="mongoPort" type="number" value="27017" min="1" max="65535" enterkeyhint="next" aria-invalid="false" />
           </div>
           <div class="field">
             <label for="mongoAuthdb"><span>认证库（authdb）</span></label>
-            <input id="mongoAuthdb" type="text" value="admin" />
+            <input id="mongoAuthdb" type="text" value="admin" autocomplete="off" enterkeyhint="next" aria-invalid="false" />
           </div>
           <div class="field">
             <label for="mongoName"><span>平台数据库名</span></label>
-            <input id="mongoName" type="text" value="skynet_agent" />
+            <input id="mongoName" type="text" value="skynet_agent" autocomplete="off" enterkeyhint="next" aria-invalid="false" />
           </div>
           <div class="field">
             <label for="mongoUser"><span>管理员账号</span></label>
-            <input id="mongoUser" type="text" placeholder="具备 app_credentials 账号与建/删库权限" />
+            <input id="mongoUser" type="text" placeholder="具备 app_credentials 账号与建/删库权限" autocomplete="off" enterkeyhint="next" aria-invalid="false" />
           </div>
           <div class="field">
             <label for="mongoPass"><span>管理员密码</span></label>
-            <input id="mongoPass" type="password" autocomplete="new-password" />
+            <input id="mongoPass" type="password" autocomplete="new-password" enterkeyhint="next" aria-invalid="false" />
           </div>
           <div class="field grid-full">
-            <label for="mongoCidrs"><span>允许访问的固定 IP 或网段</span></label>
-            <input id="mongoCidrs" type="text" placeholder="例如 10.0.0.10 或 10.0.0.0/24（多个逗号分隔，单 IP 自动转 /32）" />
+            <label for="mongoCidrs">
+              <span>允许访问的固定 IP 或网段</span>
+              <span id="mongoCidrsEnvBadge" class="badge env" hidden>环境变量（只读）</span>
+            </label>
+            <input id="mongoCidrs" type="text" placeholder="例如 10.0.0.10 或 10.0.0.0/24（多个逗号分隔，单 IP 自动转 /32）" autocomplete="off" enterkeyhint="next" aria-invalid="false" />
           </div>
         </div>
         <div class="actions">
@@ -511,36 +572,42 @@
       <section class="card step-panel" id="stepGitea" data-step="gitea" hidden>
         <h2 tabindex="-1">验证 Gitea 与镜像仓</h2>
         <p class="lead">填写外部 Gitea 站点管理员凭据、专属私有组织及固定网段。HTTPS 地址始终严格校验证书。</p>
+        <div id="giteaVerifiedBanner" class="banner ok" style="margin-top:0; margin-bottom:14px;" hidden>
+          当前 Gitea 与镜像仓配置已验证通过，未修改可直接继续进入确认页。
+        </div>
         <div id="giteaAlert" role="alert" tabindex="-1"></div>
         <div class="grid">
           <div class="field">
             <label for="giteaUrl"><span>Gitea 服务地址</span></label>
-            <input id="giteaUrl" type="url" placeholder="https://git.corp.example:3000" />
+            <input id="giteaUrl" type="url" placeholder="https://git.corp.example:3000" autocomplete="off" enterkeyhint="next" aria-invalid="false" />
           </div>
           <div class="field">
             <label for="giteaOrg"><span>专属私有组织名</span></label>
-            <input id="giteaOrg" type="text" value="skynet-apps" />
+            <input id="giteaOrg" type="text" value="skynet-apps" autocomplete="off" enterkeyhint="next" aria-invalid="false" />
           </div>
           <div class="field">
             <label for="giteaReg"><span>OCI 镜像仓逻辑地址（含端口）</span></label>
-            <input id="giteaReg" type="text" placeholder="默认随 Gitea 地址填充，可按需修改" />
+            <input id="giteaReg" type="text" placeholder="默认随 Gitea 地址填充，可按需修改" autocomplete="off" enterkeyhint="next" aria-invalid="false" />
           </div>
           <div class="field">
-            <label for="giteaCidrs"><span>固定 IP 或网段</span></label>
-            <input id="giteaCidrs" type="text" placeholder="例如 10.0.0.20 或 203.0.113.10/32" />
+            <label for="giteaCidrs">
+              <span>固定 IP 或网段</span>
+              <span id="giteaCidrsEnvBadge" class="badge env" hidden>环境变量（只读）</span>
+            </label>
+            <input id="giteaCidrs" type="text" placeholder="例如 10.0.0.20 或 203.0.113.10/32" autocomplete="off" enterkeyhint="next" aria-invalid="false" />
             <div class="hint">自动放行给平台构建器与主容器，并从沙盒公网白名单排除。</div>
           </div>
           <div class="field">
             <label for="giteaUser"><span>管理员本地用户名（推荐）</span></label>
-            <input id="giteaUser" type="text" />
+            <input id="giteaUser" type="text" autocomplete="off" enterkeyhint="next" aria-invalid="false" />
           </div>
           <div class="field">
             <label for="giteaPass"><span>管理员密码</span></label>
-            <input id="giteaPass" type="password" autocomplete="new-password" />
+            <input id="giteaPass" type="password" autocomplete="new-password" enterkeyhint="next" aria-invalid="false" />
           </div>
           <div class="field grid-full">
             <label for="giteaToken"><span>或管理员个人访问令牌（可选）</span></label>
-            <input id="giteaToken" type="password" autocomplete="new-password" />
+            <input id="giteaToken" type="password" autocomplete="new-password" enterkeyhint="next" aria-invalid="false" />
           </div>
           <div class="grid-full checkbox-row">
             <input id="allowInsecureHttp" type="checkbox" />
@@ -591,6 +658,7 @@
         <div id="keepPageHint" class="banner info" style="margin-top:0; margin-bottom:12px;">
           安装与端口交接期间请保留此页面，勿刷新或重复提交。终端也会同步打印关键进度与结果。
         </div>
+        <div id="installCancelHint" class="banner info" style="margin-top:0; margin-bottom:12px;" role="status" hidden></div>
         <ul id="phaseList" class="phase-list" aria-live="polite">
           <li class="phase-item" data-phase="prepare"><span class="phase-dot">○</span><span>准备镜像与渲染 K8s 清单</span></li>
           <li class="phase-item" data-phase="write"><span class="phase-dot">○</span><span>写入前最终复核并保存配置与凭据</span></li>
@@ -640,25 +708,35 @@
         mode: "local",
         statusData: null,
         statusLoading: false,
-        statusError: "",
         statusSeq: 0,
+        chooseSeq: 0,
+        chooseBusy: false,
         mongoSeq: 0,
         giteaSeq: 0,
         previewSeq: 0,
+        checkedPortsGen: -1,
+        checkedPorts: new Map(),
         mongoVerified: false,
-        mongoProbe: null,
+        mongoVerifiedGen: -1,
         giteaVerified: false,
-        giteaProbe: null,
+        giteaVerifiedGen: -1,
+        builtinVerifiedGen: -1,
         giteaRegManual: false,
         previewData: null,
         previewLoading: false,
         submitted: false,
         applying: false,
+        remoteBusy: false,
+        serverCanCancel: false,
+        cancelling: false,
+        streamCancelled: false,
+        pendingCancelWarnings: [],
         wrotePersistent: false,
         handedOff: false,
         mustRestartWizard: false,
+        terminalReached: false,
         verifiedWebUrl: "",
-        hasEditablePortConflict: false,
+        maintenanceActive: false,
       };
 
       const STEP_DEFS = {
@@ -677,6 +755,17 @@
       };
 
       const PHASE_ORDER = ["prepare", "write", "deploy", "handoff", "verify"];
+      const PHASE_LABEL = {
+        idle: "待开始",
+        prepare: "准备镜像与清单",
+        write: "写入配置与凭据",
+        deploy: "应用核心清单",
+        handoff: "移交正式端口",
+        verify: "核对正式网页",
+        cancelling: "正在取消",
+        done: "已完成",
+        failed: "未完成",
+      };
 
       function esc(s) {
         return String(s ?? "")
@@ -684,6 +773,13 @@
           .replace(/</g, "&lt;")
           .replace(/>/g, "&gt;")
           .replace(/"/g, "&quot;");
+      }
+
+      function clearFieldInvalids() {
+        document.querySelectorAll("input.invalid, input[aria-invalid='true']").forEach((inp) => {
+          inp.classList.remove("invalid");
+          inp.setAttribute("aria-invalid", "false");
+        });
       }
 
       function showAuthGuide(msg) {
@@ -694,6 +790,7 @@
         }
         $("authGuideMsg").textContent = msg;
         $("stepAuthGuide").hidden = false;
+        document.title = "需要启动链接 | Skynet Agent 安装向导";
         const h2 = $("stepAuthGuide").querySelector("h2");
         if (h2) h2.focus();
       }
@@ -721,17 +818,20 @@
         return '<div class="banner warn"><strong>临时资源清理告警（请手动核查以下残留资源）：</strong><ul style="margin:6px 0 0; padding-left:18px;">' + rows + "</ul></div>";
       }
 
-      function setAlert(el, kind, html, focusFieldId) {
-        document.querySelectorAll("input.invalid").forEach((inp) => inp.classList.remove("invalid"));
+      function setAlert(el, kind, html, focusFieldId, opts = {}) {
+        clearFieldInvalids();
         if (!html) {
           el.innerHTML = "";
           return;
         }
         el.innerHTML = '<div class="banner ' + kind + '">' + html + "</div>";
+        if (opts.skipFocus) return;
         if (focusFieldId && $(focusFieldId)) {
           const field = $(focusFieldId);
-          if (field.closest("details")) field.closest("details").open = true;
+          const parentDetails = field.closest("details");
+          if (parentDetails) parentDetails.open = true;
           field.classList.add("invalid");
+          field.setAttribute("aria-invalid", "true");
           field.focus();
         } else {
           el.focus();
@@ -752,9 +852,45 @@
         const cur = steps[idx] || steps[0];
         $("stepperNarrow").innerHTML =
           '<span>第 ' + (idx + 1) + " / " + steps.length + " 步</span><span>" + esc(cur.label) + "</span>";
+        document.title = cur.label + " | Skynet Agent 安装向导";
+      }
+
+      function cancelInFlightStepRequests(leavingStep) {
+        if (leavingStep === "choose") {
+          state.chooseSeq += 1;
+          state.chooseBusy = false;
+        } else if (leavingStep === "mongo") {
+          state.mongoSeq += 1;
+          $("btnMongoNext").disabled = false;
+        } else if (leavingStep === "gitea") {
+          state.giteaSeq += 1;
+          $("btnGiteaNext").disabled = false;
+        } else if (leavingStep === "confirm") {
+          state.previewSeq += 1;
+          state.previewLoading = false;
+        }
+      }
+
+      function syncMongoStepUI() {
+        const gen = state.statusData?.statusGeneration;
+        const valid = Boolean(state.mongoVerified && gen !== undefined && state.mongoVerifiedGen === gen);
+        $("mongoVerifiedBanner").hidden = !valid;
+        $("btnMongoNext").textContent = valid ? "继续下一步" : "验证并继续";
+      }
+
+      function syncGiteaStepUI() {
+        const gen = state.statusData?.statusGeneration;
+        const valid = Boolean(state.giteaVerified && gen !== undefined && state.giteaVerifiedGen === gen);
+        $("giteaVerifiedBanner").hidden = !valid;
+        $("btnGiteaNext").textContent = valid ? "继续下一步" : "验证并继续";
       }
 
       function goToStep(nextStep, opts = {}) {
+        if (state.terminalReached) return;
+        const prevStep = state.step;
+        if (prevStep !== nextStep) {
+          cancelInFlightStepRequests(prevStep);
+        }
         state.step = nextStep;
         $("stepperNav").hidden = false;
         const panels = [
@@ -767,10 +903,19 @@
         for (const [id, el] of panels) {
           el.hidden = id !== nextStep;
         }
+        if (nextStep === "choose") {
+          syncChooseControls();
+        } else if (nextStep === "mongo") {
+          syncMongoStepUI();
+        } else if (nextStep === "gitea") {
+          syncGiteaStepUI();
+        }
         renderStepper();
-        const activePanel = panels.find(([id]) => id === nextStep)?.[1];
-        const heading = activePanel?.querySelector("h2");
-        if (heading) heading.focus();
+        if (!opts.skipFocus) {
+          const activePanel = panels.find(([id]) => id === nextStep)?.[1];
+          const heading = activePanel?.querySelector("h2");
+          if (heading) heading.focus();
+        }
         if (nextStep === "confirm" && !opts.skipAutoPreview) {
           void runAutoPreview();
         }
@@ -778,14 +923,47 @@
 
       function updateCancelButton() {
         const btn = $("btnCancel");
-        const inMaint = Boolean(state.statusData?.maintenance?.active);
-        btn.textContent = inMaint ? "取消安装并恢复入口" : "取消安装";
-        if (state.wrotePersistent || state.handedOff || state.applying) {
+        const inMaint = Boolean(state.maintenanceActive || state.statusData?.maintenance?.active);
+        if (
+          state.terminalReached ||
+          !state.serverCanCancel ||
+          state.wrotePersistent ||
+          state.handedOff ||
+          state.mustRestartWizard
+        ) {
           btn.hidden = true;
           btn.disabled = true;
+        } else if (state.cancelling) {
+          btn.hidden = false;
+          btn.disabled = true;
+          btn.textContent = "正在取消，等待处理结果…";
         } else {
           btn.hidden = false;
           btn.disabled = false;
+          btn.textContent = inMaint ? "取消安装并恢复入口" : "取消安装";
+        }
+
+        const hint = $("installCancelHint");
+        if (state.step === "installing" && !state.terminalReached) {
+          if (state.cancelling) {
+            hint.className = "banner warn";
+            hint.textContent = "正在取消，等待处理结果…";
+            hint.hidden = false;
+          } else if (state.applying && state.serverCanCancel) {
+            hint.className = "banner info";
+            hint.textContent = inMaint
+              ? "当前处于写入前准备阶段，可随时点击右上角「取消安装并恢复入口」（维护模式将尝试恢复原正式入口）。"
+              : "当前处于写入前准备阶段，可随时点击右上角「取消安装」。";
+            hint.hidden = false;
+          } else if (state.applying && !state.serverCanCancel) {
+            hint.className = "banner warn";
+            hint.textContent = "已开始写入，请等待完成。";
+            hint.hidden = false;
+          } else {
+            hint.hidden = true;
+          }
+        } else {
+          hint.hidden = true;
         }
       }
 
@@ -801,17 +979,23 @@
       function invalidateMongo() {
         state.mongoSeq += 1;
         state.mongoVerified = false;
-        state.mongoProbe = null;
+        state.mongoVerifiedGen = -1;
         $("btnMongoNext").disabled = false;
+        syncMongoStepUI();
         invalidatePreview();
       }
 
       function invalidateGitea() {
         state.giteaSeq += 1;
         state.giteaVerified = false;
-        state.giteaProbe = null;
+        state.giteaVerifiedGen = -1;
         $("btnGiteaNext").disabled = false;
+        syncGiteaStepUI();
         invalidatePreview();
+      }
+
+      function invalidateBuiltinVerify() {
+        state.builtinVerifiedGen = -1;
       }
 
       function updateModeUI(mode) {
@@ -825,6 +1009,112 @@
             ? "外部模式下当前本机入口仍会占用该端口（与 Web / Gateway 端口不可重复）。"
             : "供本机 k3s containerd 经 registries.yaml 拉取内置 Gitea 镜像。";
         renderStepper();
+        syncChooseControls();
+      }
+
+      function getCurrentBuiltinSwitchback() {
+        const s = state.statusData;
+        if (!s || state.mode !== "local") return null;
+        const sb = s.builtinSwitchback || s.existing?.builtinSwitchback || null;
+        if (!sb || !sb.required) return null;
+        return sb;
+      }
+
+      function renderBuiltinSwitchbackSection() {
+        const box = $("builtinSwitchbackBox");
+        const sb = getCurrentBuiltinSwitchback();
+        if (!sb || state.statusLoading || state.remoteBusy) {
+          box.innerHTML = "";
+          return;
+        }
+        if (sb.blocked || !sb.canVerify) {
+          const maintNote = state.maintenanceActive
+            ? "可点击右上角「取消安装并恢复入口」恢复原外部入口，或按开发文档人工核查并离线恢复两套内置卷后点击「重新检查」。"
+            : "请按开发文档核查并恢复对应内置数据卷/备份后点击「重新检查」，或保持外部服务模式。";
+          box.innerHTML =
+            '<div class="banner err" style="margin-top:0; margin-bottom:14px;">' +
+            "<strong>切回内置服务当前受阻：</strong>" + esc(sb.reason || "内置 MongoDB/Gitea 暂不可核验") +
+            "<br/><span class='hint'>" + esc(maintNote) + "</span></div>";
+          return;
+        }
+        const verified =
+          state.statusData &&
+          state.builtinVerifiedGen === state.statusData.statusGeneration;
+        if (verified) {
+          box.innerHTML =
+            '<div class="banner ok" style="margin-top:0; margin-bottom:14px;">' +
+            "<strong>内置服务双依赖只读核验已通过：</strong>未刷新或修改模式可直接进入确认页。" +
+            "</div>";
+          return;
+        }
+        box.innerHTML =
+          '<div class="banner info" style="margin-top:0; margin-bottom:14px;">' +
+          "<strong>切回保留的内置服务前需核验：</strong>点击「验证并继续」后，将依次用备份凭据只读核验保留的内置 MongoDB 与内置 Gitea（不改动外部活动凭据）。" +
+          "</div>";
+      }
+
+      function syncChooseControls() {
+        const s = state.statusData;
+        const locked = new Set(s?.lockedEnvKeys || []);
+        const busyOrLoading = Boolean(
+          state.statusLoading ||
+          state.chooseBusy ||
+          state.remoteBusy ||
+          state.applying ||
+          state.cancelling ||
+          state.terminalReached,
+        );
+
+        const modeLocked = busyOrLoading || locked.has("DEPLOY_MODE");
+        $("radioLocal").disabled = modeLocked;
+        $("radioExternal").disabled = modeLocked;
+        $("optLocal").classList.toggle("disabled", modeLocked);
+        $("optExternal").classList.toggle("disabled", modeLocked);
+        $("modeEnvBadge").hidden = !locked.has("DEPLOY_MODE");
+
+        $("gatewayPort").disabled = busyOrLoading || locked.has("GATEWAY_PORT");
+        $("giteaRegistryEntryPort").disabled = busyOrLoading || locked.has("GITEA_REGISTRY_ENTRY_PORT");
+        $("skipBuild").disabled = busyOrLoading || locked.has("SKIP_BUILD");
+        $("skipBuildEnvBadge").hidden = !locked.has("SKIP_BUILD");
+
+        $("mongoCidrs").disabled = busyOrLoading || locked.has("MONGO_EGRESS_CIDRS");
+        $("mongoCidrsEnvBadge").hidden = !locked.has("MONGO_EGRESS_CIDRS");
+        $("giteaCidrs").disabled = busyOrLoading || locked.has("GITEA_EGRESS_CIDRS");
+        $("giteaCidrsEnvBadge").hidden = !locked.has("GITEA_EGRESS_CIDRS");
+
+        $("btnRecheck").disabled = Boolean(
+          state.statusLoading ||
+          state.chooseBusy ||
+          state.remoteBusy ||
+          state.applying ||
+          state.cancelling ||
+          state.terminalReached,
+        );
+
+        renderBuiltinSwitchbackSection();
+
+        const sb = getCurrentBuiltinSwitchback();
+        const needsBuiltinVerify = Boolean(
+          sb &&
+          sb.canVerify &&
+          !sb.blocked &&
+          state.statusData &&
+          state.builtinVerifiedGen !== state.statusData.statusGeneration,
+        );
+        $("btnChooseNext").textContent = needsBuiltinVerify ? "验证并继续" : "下一步";
+
+        const hardBlocked = Boolean(
+          !s ||
+          s.ignoreDeployEnv ||
+          !s.pids?.ok ||
+          s.existing?.k8sReadFailed ||
+          s.existing?.mixedState ||
+          Boolean(s.existing?.dbContradiction) ||
+          (s.portConflicts?.lockedConflicts?.length > 0) ||
+          Boolean(s.portConflicts?.webConflict) ||
+          (sb && (sb.blocked || !sb.canVerify)),
+        );
+        $("btnChooseNext").disabled = Boolean(busyOrLoading || hardBlocked);
       }
 
       function collectPayload() {
@@ -888,6 +1178,18 @@
         return { ok: res.ok, status: res.status, data };
       }
 
+      function recordClientCheckedPorts(gen, portsMap) {
+        if (state.checkedPortsGen !== gen) {
+          state.checkedPortsGen = gen;
+          state.checkedPorts = new Map();
+        }
+        for (const [portNum, info] of portsMap.entries()) {
+          if (Number.isInteger(portNum) && portNum > 0) {
+            state.checkedPorts.set(portNum, info);
+          }
+        }
+      }
+
       function applyStatusToChooseStep(s, preserveUserInputs) {
         const locked = new Set(s.lockedEnvKeys || []);
         const sources = s.configSources || {};
@@ -895,9 +1197,19 @@
         const ex = s.existing || {};
         const maint = s.maintenance || {};
         const editableConflicts = s.portConflicts?.editableConflicts || [];
+        const lockedConflicts = s.portConflicts?.lockedConflicts || [];
+        const webConflict = s.portConflicts?.webConflict || null;
 
-        $("projectBadge").textContent = "项目：" + s.project;
-        $("projectBadge").hidden = false;
+        state.maintenanceActive = Boolean(maint.active);
+        state.remoteBusy = Boolean(s.applying);
+        state.wrotePersistent = Boolean(s.persistentWriteStarted);
+        state.handedOff = Boolean(s.handedOff);
+        state.serverCanCancel = Boolean(s.canCancel);
+
+        if (s.project) {
+          $("projectBadge").textContent = "项目：" + s.project;
+          $("projectBadge").hidden = false;
+        }
 
         $("maintenanceBadge").hidden = !maint.active;
         if (maint.active) {
@@ -909,21 +1221,47 @@
         } else {
           $("maintenanceBanner").hidden = true;
         }
+
+        if (s.applying) {
+          const phaseText = PHASE_LABEL[s.phase] || s.phase || "进行中";
+          $("busyBanner").innerHTML =
+            "<strong>已有安装任务正在运行（当前阶段：" + esc(phaseText) + "）：</strong>" +
+            (s.canCancel
+              ? "请回到原安装标签页或查看终端输出，请勿重复提交；如尚未进入写入阶段，也可点击右上角取消安装。"
+              : "已进入正式写入或交接阶段，请回到原安装标签页或查看终端输出等待完成。");
+          $("busyBanner").hidden = false;
+        } else {
+          $("busyBanner").hidden = true;
+        }
+
         updateCancelButton();
 
-        const modeLocked = locked.has("DEPLOY_MODE");
-        $("radioLocal").disabled = modeLocked;
-        $("radioExternal").disabled = modeLocked;
-        $("optLocal").classList.toggle("disabled", modeLocked);
-        $("optExternal").classList.toggle("disabled", modeLocked);
-        $("modeEnvBadge").hidden = !modeLocked;
+        if (s.applying && !s.project) {
+          $("preflightBox").className = "preflight-box warn";
+          $("preflightSummary").textContent = "⚠ 另一标签页正在执行安装，已锁定表单避免重复提交";
+          $("envDetailsBody").textContent = "安装进行期间不重复探测集群状态，请查看原标签页或终端输出。";
+          setAlert($("chooseAlert"), "", "", null, { skipFocus: true });
+          syncChooseControls();
+          return;
+        }
 
-        const skipBuildLocked = locked.has("SKIP_BUILD");
-        $("skipBuild").disabled = skipBuildLocked;
-        const mongoCidrsLocked = locked.has("MONGO_EGRESS_CIDRS");
-        $("mongoCidrs").disabled = mongoCidrsLocked;
-        const giteaCidrsLocked = locked.has("GITEA_EGRESS_CIDRS");
-        $("giteaCidrs").disabled = giteaCidrsLocked;
+        // 记录首屏或重检已完成检测的端口结果
+        const initialPorts = new Map();
+        const conflictByPort = new Map();
+        for (const c of s.portConflicts?.allConflicts || []) {
+          conflictByPort.set(Number(c.port), c);
+        }
+        for (const [field, p] of [
+          ["webClientPort", Number(eff.webClientPort || 18788)],
+          ["gatewayPort", Number(eff.gatewayPort || 18787)],
+          ["giteaRegistryEntryPort", Number(eff.giteaRegistryEntryPort || 18790)],
+        ]) {
+          if (Number.isInteger(p) && p > 0) {
+            const c = conflictByPort.get(p);
+            initialPorts.set(p, { free: !c, error: c?.error || "", field: c?.field || field });
+          }
+        }
+        recordClientCheckedPorts(Number(s.statusGeneration ?? 0), initialPorts);
 
         if (!preserveUserInputs) {
           updateModeUI(eff.deployMode || ex.deployMode || "local");
@@ -942,7 +1280,7 @@
             $("mongoPort").value = ex.mongo.port || 27017;
             $("mongoAuthdb").value = ex.mongo.authdb || "admin";
             $("mongoName").value = ex.mongo.name || "skynet_agent";
-            if (!mongoCidrsLocked && !eff.mongoEgressCidrs) {
+            if (!locked.has("MONGO_EGRESS_CIDRS") && !eff.mongoEgressCidrs) {
               $("mongoCidrs").value = (ex.mongo.egressCidrs || []).join(",");
             }
           }
@@ -950,7 +1288,7 @@
             $("giteaUrl").value = ex.gitea.url || "";
             $("giteaOrg").value = ex.gitea.org || "skynet-apps";
             $("giteaReg").value = ex.gitea.registryHost || "";
-            if (!giteaCidrsLocked && !eff.giteaEgressCidrs) {
+            if (!locked.has("GITEA_EGRESS_CIDRS") && !eff.giteaEgressCidrs) {
               $("giteaCidrs").value = (ex.gitea.egressCidrs || []).join(",");
             }
             $("allowInsecureHttp").checked = Boolean(ex.gitea.insecure);
@@ -958,23 +1296,25 @@
           }
         }
 
-        const setPortLock = (inputId, badgeId, envKey) => {
-          const isLocked = locked.has(envKey);
-          $(inputId).disabled = isLocked;
+        const setPortBadge = (badgeId, envKey) => {
           const b = sourceBadgeText(sources[envKey]);
           $(badgeId).className = b.cls;
           $(badgeId).textContent = b.text;
         };
-        setPortLock("gatewayPort", "gatewayPortBadge", "GATEWAY_PORT");
-        setPortLock("giteaRegistryEntryPort", "giteaPortBadge", "GITEA_REGISTRY_ENTRY_PORT");
+        setPortBadge("gatewayPortBadge", "GATEWAY_PORT");
+        setPortBadge("giteaPortBadge", "GITEA_REGISTRY_ENTRY_PORT");
 
         const initText = ex.k8sReadFailed
           ? "集群读取失败（已保守阻断）"
-          : ex.inspectFailed
-            ? "既有部署旧库不可达（已按已初始化保守处理）"
-            : ex.initialized
-              ? "已初始化" + (ex.businessAppCount > 0 ? "（含 " + ex.businessAppCount + " 个业务应用）" : "")
-              : "首次安装 / 未初始化";
+          : ex.mixedState
+            ? "集群存在混杂状态（需人工核查）"
+            : ex.dbContradiction
+              ? "数据库状态存在矛盾（需人工核查）"
+              : ex.inspectFailed
+                ? "既有部署旧库不可达（已按已初始化保守处理）"
+                : ex.initialized
+                  ? "已初始化" + (ex.businessAppCount > 0 ? "（含 " + ex.businessAppCount + " 个业务应用）" : "")
+                  : "首次安装 / 未初始化";
 
         const nodeDesc = (s.pids?.nodes || [])
           .map((n) => n.name + " (podPidsLimit=" + n.podPidsLimit + ")")
@@ -993,7 +1333,6 @@
         box.className = "preflight-box";
         let blockedMsg = "";
         let focusField = null;
-        state.hasEditablePortConflict = editableConflicts.length > 0;
         if (s.ignoreDeployEnv) {
           box.classList.add("err");
           $("preflightSummary").textContent = "✗ 当前启用了 IGNORE_DEPLOY_ENV=1，无法保存部署配置";
@@ -1006,10 +1345,24 @@
           box.classList.add("err");
           $("preflightSummary").textContent = "✗ 读取集群现有状态失败，无法安全继续";
           blockedMsg = ex.inspectWarning || "请检查 kubectl 集群连接后点击「重新检查」。";
+        } else if (ex.mixedState) {
+          box.classList.add("err");
+          $("preflightSummary").textContent = "✗ 检测到集群混杂状态，已阻断自动覆盖";
+          blockedMsg = ex.mixedStateError || "请先核查集群 Secret、数据卷与工作负载状态后再点击「重新检查」。";
+        } else if (ex.dbContradiction) {
+          box.classList.add("err");
+          $("preflightSummary").textContent = "✗ 检测到数据库状态矛盾，已阻断自动覆盖";
+          blockedMsg = ex.dbContradiction;
+        } else if (webConflict || lockedConflicts.length > 0) {
+          box.classList.add("err");
+          $("preflightSummary").textContent = "✗ 固定端口已被占用，请释放端口或调整环境变量后重启向导";
+          const allLocked = [...(webConflict ? [webConflict] : []), ...lockedConflicts];
+          blockedMsg = allLocked.map((c) => c.error).join("；");
         } else if (editableConflicts.length > 0) {
           box.classList.add("warn");
           $("preflightSummary").textContent = "⚠ 检测到端口占用，请在高级设置中修改为空闲端口";
           $("advancedSettings").open = true;
+          syncChooseControls();
           focusField = editableConflicts[0].field;
           setAlert(
             $("chooseAlert"),
@@ -1017,7 +1370,6 @@
             editableConflicts.map((c) => esc(c.error)).join("<br/>") + "；请修改为空闲端口后继续。",
             focusField,
           );
-          $("btnChooseNext").disabled = false;
           return;
         } else if (ex.inspectFailed) {
           box.classList.add("warn");
@@ -1032,53 +1384,64 @@
 
         if (blockedMsg) {
           setAlert($("chooseAlert"), "err", esc(blockedMsg), focusField);
-          $("btnChooseNext").disabled = true;
         } else {
-          setAlert($("chooseAlert"), "", "");
-          $("btnChooseNext").disabled = false;
+          setAlert($("chooseAlert"), "", "", null, { skipFocus: true });
         }
+        syncChooseControls();
       }
 
       async function loadStatus(forceRefresh = false) {
+        if (state.terminalReached) return false;
         const seq = ++state.statusSeq;
+        state.chooseSeq += 1;
+        state.chooseBusy = false;
         state.statusLoading = true;
-        $("btnChooseNext").disabled = true;
-        $("btnRecheck").disabled = true;
-        if (forceRefresh) {
-          invalidatePreview();
-          $("preflightSummary").textContent = "正在重新检查本机与集群环境…";
-        }
         const hadStatusBefore = Boolean(state.statusData);
+        if (forceRefresh) {
+          // 主动重检开始即同步作废旧状态、验证与预览结果，防止重检失败后残留旧许可。
+          state.statusData = null;
+          state.checkedPortsGen = -1;
+          state.checkedPorts.clear();
+          invalidateMongo();
+          invalidateGitea();
+          invalidateBuiltinVerify();
+          invalidatePreview();
+          $("preflightBox").className = "preflight-box";
+          $("preflightSummary").textContent = "正在重新检查环境…";
+          setAlert($("chooseAlert"), "", "", null, { skipFocus: true });
+        } else {
+          $("preflightBox").className = "preflight-box";
+          $("preflightSummary").textContent = "正在检查环境…";
+        }
+        syncChooseControls();
+
         try {
           const { ok, status, data } = await apiGet("/api/status" + (forceRefresh ? "?refresh=1" : ""));
-          if (seq !== state.statusSeq) return;
+          if (seq !== state.statusSeq || state.terminalReached) return false;
           if (status === 403) {
             showAuthGuide(data.error || "启动凭据无效或已失效，请从终端重新复制完整启动链接。");
-            return;
+            return false;
           }
           if (!ok) {
             throw new Error(data.error || "加载集群状态失败");
           }
           state.statusData = data;
-          state.statusError = "";
-          if (!hadStatusBefore && state.step === "choose") {
-            goToStep("choose");
-          }
+          state.statusLoading = false;
           applyStatusToChooseStep(data, forceRefresh && hadStatusBefore);
+          return true;
         } catch (err) {
-          if (seq !== state.statusSeq) return;
-          state.statusError = err.message;
-          if (!hadStatusBefore) {
-            goToStep("choose");
-          }
+          if (seq !== state.statusSeq || state.terminalReached) return false;
+          state.statusData = null;
+          state.statusLoading = false;
           $("preflightBox").className = "preflight-box err";
           $("preflightSummary").textContent = "✗ 环境检查失败";
-          setAlert($("chooseAlert"), "err", esc(err.message));
-          $("btnChooseNext").disabled = true;
+          setAlert($("chooseAlert"), "err", esc(err.message || "环境检查失败"));
+          syncChooseControls();
+          return false;
         } finally {
-          if (seq === state.statusSeq) {
+          if (seq === state.statusSeq && !state.terminalReached) {
             state.statusLoading = false;
-            $("btnRecheck").disabled = false;
+            syncChooseControls();
           }
         }
       }
@@ -1110,16 +1473,160 @@
         if (g.value === r.value) {
           return { ok: false, field: "giteaRegistryEntryPort", error: "Gateway 端口与镜像入口端口不能同为 " + g.value };
         }
-        return { ok: true };
+        return { ok: true, webPort: w.value, gatewayPort: g.value, giteaPort: r.value };
+      }
+
+      async function handleChooseNext() {
+        if (state.statusLoading || state.chooseBusy || !state.statusData || state.remoteBusy || state.terminalReached) {
+          return;
+        }
+        const check = validateChooseStepLocal();
+        if (!check.ok) {
+          setAlert($("chooseAlert"), "err", esc(check.error), check.field);
+          return;
+        }
+
+        const gen = Number(state.statusData.statusGeneration ?? 0);
+        const gwCached = state.checkedPortsGen === gen ? state.checkedPorts.get(check.gatewayPort) : null;
+        const giteaCached = state.checkedPortsGen === gen ? state.checkedPorts.get(check.giteaPort) : null;
+        const needPortCheck = !gwCached || !gwCached.free || !giteaCached || !giteaCached.free;
+
+        const sb = getCurrentBuiltinSwitchback();
+        const needBuiltinVerify = Boolean(
+          sb &&
+          sb.canVerify &&
+          !sb.blocked &&
+          state.builtinVerifiedGen !== gen,
+        );
+
+        if (!needPortCheck && !needBuiltinVerify) {
+          setAlert($("chooseAlert"), "", "", null, { skipFocus: true });
+          goToStep(state.mode === "external-local" ? "mongo" : "confirm");
+          return;
+        }
+
+        const seq = ++state.chooseSeq;
+        state.chooseBusy = true;
+        syncChooseControls();
+
+        try {
+          if (needPortCheck) {
+            setAlert($("chooseAlert"), "info", "正在检测变动端口是否空闲…", null, { skipFocus: true });
+            const qs =
+              "?checkPorts=1&gatewayPort=" +
+              encodeURIComponent(String(check.gatewayPort)) +
+              "&giteaRegistryEntryPort=" +
+              encodeURIComponent(String(check.giteaPort));
+            const { ok, status, data } = await apiGet("/api/status" + qs);
+            if (seq !== state.chooseSeq || state.step !== "choose" || state.terminalReached) return;
+            if (status === 403) {
+              showAuthGuide(data.error || "启动凭据无效或已失效。");
+              return;
+            }
+            if (status === 409 && data.code === "STATUS_REQUIRED") {
+              state.statusData = null;
+              setAlert($("chooseAlert"), "err", esc(data.error || "环境状态已过期，请点击「重新检查」。"));
+              return;
+            }
+            if (!ok) {
+              state.chooseBusy = false;
+              syncChooseControls();
+              setAlert($("chooseAlert"), "err", esc(data.error || "端口检测失败"), data.field);
+              return;
+            }
+            const conflicts = data.portConflicts?.allConflicts || [];
+            const conflictByPort = new Map();
+            for (const c of conflicts) conflictByPort.set(Number(c.port), c);
+            const updates = new Map();
+            for (const [field, p] of [
+              ["gatewayPort", check.gatewayPort],
+              ["giteaRegistryEntryPort", check.giteaPort],
+            ]) {
+              const c = conflictByPort.get(p);
+              updates.set(p, { free: !c, error: c?.error || "", field: c?.field || field });
+            }
+            recordClientCheckedPorts(Number(data.statusGeneration ?? gen), updates);
+            if (!data.ok || conflicts.length > 0) {
+              state.chooseBusy = false;
+              syncChooseControls();
+              $("advancedSettings").open = true;
+              setAlert(
+                $("chooseAlert"),
+                "warn",
+                conflicts.map((c) => esc(c.error)).join("<br/>") + "；请修改为空闲端口后继续。",
+                conflicts[0]?.field || "gatewayPort",
+              );
+              return;
+            }
+          }
+
+          if (needBuiltinVerify) {
+            setAlert($("chooseAlert"), "info", "正在用备份凭据只读核验保留的内置 MongoDB…", null, { skipFocus: true });
+            const mRes = await apiPost("/api/test-mongo", { targetKind: "builtin" });
+            if (seq !== state.chooseSeq || state.step !== "choose" || state.terminalReached) return;
+            if (mRes.status === 403) {
+              showAuthGuide(mRes.data.error || "启动凭据无效或已失效。");
+              return;
+            }
+            if (!mRes.ok || !mRes.data.ok) {
+              setAlert(
+                $("chooseAlert"),
+                "err",
+                esc(mRes.data.error || "内置 MongoDB 只读核验失败") +
+                renderCleanupWarningsHtml(mRes.data.cleanupWarnings),
+              );
+              return;
+            }
+
+            setAlert($("chooseAlert"), "info", "内置 MongoDB 已通过，正在只读核验保留的内置 Gitea…", null, { skipFocus: true });
+            const gRes = await apiPost("/api/test-gitea", { targetKind: "builtin" });
+            if (seq !== state.chooseSeq || state.step !== "choose" || state.terminalReached) return;
+            if (gRes.status === 403) {
+              showAuthGuide(gRes.data.error || "启动凭据无效或已失效。");
+              return;
+            }
+            if (!gRes.ok || !gRes.data.ok) {
+              setAlert(
+                $("chooseAlert"),
+                "err",
+                esc(gRes.data.message || gRes.data.error || "内置 Gitea 只读核验失败"),
+              );
+              return;
+            }
+            state.builtinVerifiedGen = gen;
+          }
+
+          if (seq !== state.chooseSeq || state.step !== "choose" || state.terminalReached) return;
+          state.chooseBusy = false;
+          setAlert($("chooseAlert"), "", "", null, { skipFocus: true });
+          goToStep(state.mode === "external-local" ? "mongo" : "confirm");
+        } catch (err) {
+          if (seq !== state.chooseSeq || state.step !== "choose" || state.terminalReached) return;
+          setAlert($("chooseAlert"), "err", "校验失败：" + esc(err.message));
+        } finally {
+          if (seq === state.chooseSeq && !state.terminalReached) {
+            state.chooseBusy = false;
+            syncChooseControls();
+          }
+        }
       }
 
       function syncConfirmSubmitButton() {
         const p = state.previewData;
-        if (!p || state.previewLoading || state.submitted || state.mustRestartWizard) {
+        if (
+          !p ||
+          state.previewLoading ||
+          state.submitted ||
+          state.applying ||
+          state.remoteBusy ||
+          state.cancelling ||
+          state.mustRestartWizard ||
+          state.terminalReached
+        ) {
           $("btnStartInstall").disabled = true;
           return;
         }
-        if (p.ignoreDeployEnv) {
+        if (p.ignoreDeployEnv || !p.reviewToken) {
           $("btnStartInstall").disabled = true;
           return;
         }
@@ -1133,31 +1640,38 @@
       function renderConfirmPreview(data) {
         const t = data.target;
         const eff = data.effectiveConfig || {};
+        const lockedKeys = state.statusData?.lockedEnvKeys || [];
         const modeText = t.deployMode === "local" ? "使用内置服务（local）" : "连接已有服务（external-local）";
         let summaryRows =
-          "<tr><th>目标项目</th><td><code>" + esc(data.targetIdentity?.project) + "</code>（<code>" +
+          '<tr><th scope="row">目标项目</th><td><code>' + esc(data.targetIdentity?.project) + "</code>（<code>" +
           esc(data.targetIdentity?.coreNs) + "</code> / <code>" + esc(data.targetIdentity?.appsNs) + "</code>）</td></tr>" +
-          "<tr><th>集群与配置</th><td>上下文 <code>" + esc(data.targetIdentity?.kubeContext || "默认") + "</code>" +
+          '<tr><th scope="row">集群与配置</th><td>上下文 <code>' + esc(data.targetIdentity?.kubeContext || "默认") + "</code>" +
           (data.targetIdentity?.clusterName ? " · 集群 <code>" + esc(data.targetIdentity.clusterName) + "</code>" : "") +
           " · 文件 <code>" + esc(data.targetIdentity?.deployEnvFile || "") + "</code></td></tr>" +
-          "<tr><th>安装方式</th><td>" + esc(modeText) + "</td></tr>" +
-          "<tr><th>正式访问网址</th><td><code>" + esc(data.webUrl) + "</code></td></tr>" +
-          "<tr><th>生效端口</th><td>Web <code>" + esc(t.webClientPort) + "</code> · Gateway <code>" + esc(t.gatewayPort) +
+          '<tr><th scope="row">安装方式</th><td>' + esc(modeText) + "</td></tr>" +
+          '<tr><th scope="row">正式访问网址</th><td><code>' + esc(data.webUrl) + "</code></td></tr>" +
+          '<tr><th scope="row">生效端口</th><td>Web <code>' + esc(t.webClientPort) + "</code> · Gateway <code>" + esc(t.gatewayPort) +
           "</code> · 镜像入口 <code>" + esc(t.giteaRegistryEntryPort) + "</code></td></tr>";
+        if (lockedKeys.length > 0) {
+          summaryRows +=
+            '<tr><th scope="row">环境变量固定项</th><td><code>' +
+            esc(lockedKeys.join(", ")) +
+            "</code>（来自启动环境变量，本次安装不可修改）</td></tr>";
+        }
         if (eff.publicOrigin) {
-          summaryRows += "<tr><th>外网域名（自动保留）</th><td><code>" + esc(eff.publicOrigin) + "</code></td></tr>";
+          summaryRows += '<tr><th scope="row">外网域名（自动保留）</th><td><code>' + esc(eff.publicOrigin) + "</code></td></tr>";
         }
         if (t.deployMode === "external-local" && t.mongo && t.gitea) {
           summaryRows +=
-            "<tr><th>外部 MongoDB</th><td><code>" + esc(t.mongo.host) + ":" + esc(t.mongo.port) + "/" + esc(t.mongo.name) +
+            '<tr><th scope="row">外部 MongoDB</th><td><code>' + esc(t.mongo.host) + ":" + esc(t.mongo.port) + "/" + esc(t.mongo.name) +
             "</code>（网段：" + esc((t.mongo.egressCidrs || []).join(", ")) + "）</td></tr>" +
-            "<tr><th>外部 Gitea / 镜像仓</th><td><code>" + esc(t.gitea.url) + "</code> · 组织 <code>" + esc(t.gitea.org) +
+            '<tr><th scope="row">外部 Gitea / 镜像仓</th><td><code>' + esc(t.gitea.url) + "</code> · 组织 <code>" + esc(t.gitea.org) +
             "</code> · 镜像仓 <code>" + esc(t.gitea.registryHost) + "</code></td></tr>";
         }
         if ($("skipBuild").checked) {
-          summaryRows += '<tr><th>镜像构建</th><td style="color:var(--warn-text);">已勾选跳过构建（SKIP_BUILD=1），请确认本地仓库已备齐当前版本镜像</td></tr>';
+          summaryRows += '<tr><th scope="row">镜像构建</th><td style="color:var(--warn-text);">已勾选跳过构建（SKIP_BUILD=1），请确认本地仓库已备齐当前版本镜像</td></tr>';
         }
-        $("confirmSummaryBox").innerHTML = '<table class="summary-table"><tbody>' + summaryRows + "</tbody></table>";
+        $("confirmSummaryBox").innerHTML = '<div class="table-wrap"><table class="summary-table"><tbody>' + summaryRows + "</tbody></table></div>";
 
         if (data.firstRunNotice) {
           $("firstRunNoticeBox").innerHTML =
@@ -1172,8 +1686,8 @@
           ).join("");
           $("portDiffBox").innerHTML =
             '<div class="banner warn"><strong>检测到端口变更（仅调整端口不涉及迁库）：</strong>' +
-            '<table class="diff-table"><thead><tr><th>端口项</th><th>当前</th><th>目标</th><th>影响说明</th></tr></thead><tbody>' +
-            rows + "</tbody></table></div>";
+            '<div class="table-wrap"><table class="diff-table"><thead><tr><th scope="col">端口项</th><th scope="col">当前</th><th scope="col">目标</th><th scope="col">影响说明</th></tr></thead><tbody>' +
+            rows + "</tbody></table></div></div>";
         } else {
           $("portDiffBox").innerHTML = "";
         }
@@ -1185,8 +1699,8 @@
           ).join("");
           $("infraDiffBox").innerHTML =
             '<div class="banner warn"><strong>检测到基础设施配置变更：</strong>' +
-            '<table class="diff-table"><thead><tr><th>配置项</th><th>当前配置</th><th>目标配置</th></tr></thead><tbody>' +
-            rows + "</tbody></table></div>";
+            '<div class="table-wrap"><table class="diff-table"><thead><tr><th scope="col">配置项</th><th scope="col">当前配置</th><th scope="col">目标配置</th></tr></thead><tbody>' +
+            rows + "</tbody></table></div></div>";
         } else {
           $("infraDiffBox").innerHTML = "";
         }
@@ -1202,24 +1716,25 @@
         if (!data.guard?.allowed && !data.requiresManualMigrationConfirm) {
           setAlert($("confirmAlert"), "err", esc(data.guard?.error || "当前配置无法安装，请返回修改。"));
         } else if (data.requiresManualMigrationConfirm && !$("confirmManualMigration").checked) {
-          setAlert($("confirmAlert"), "warn", "检测到基础设施变更，请核对上方差异并勾选确认后再开始安装。");
+          setAlert($("confirmAlert"), "warn", "检测到基础设施变更，请核对上方差异并勾选确认后再开始安装。", null, { skipFocus: true });
         } else {
-          setAlert($("confirmAlert"), "", "");
+          setAlert($("confirmAlert"), "", "", null, { skipFocus: true });
         }
         $("btnConfirmRefresh").hidden = true;
         syncConfirmSubmitButton();
       }
 
       async function runAutoPreview() {
+        if (state.terminalReached) return;
         const seq = ++state.previewSeq;
         state.previewLoading = true;
         state.previewData = null;
         $("btnStartInstall").disabled = true;
         $("confirmSummaryBox").textContent = "正在汇总配置与差异…";
-        setAlert($("confirmAlert"), "", "");
+        setAlert($("confirmAlert"), "", "", null, { skipFocus: true });
         try {
           const { ok, status, data } = await apiPost("/api/check-apply", collectPayload());
-          if (seq !== state.previewSeq) return;
+          if (seq !== state.previewSeq || state.step !== "confirm" || state.terminalReached) return;
           state.previewLoading = false;
           if (status === 403) {
             showAuthGuide(data.error || "启动凭据无效或已失效。");
@@ -1228,16 +1743,19 @@
           if (!ok) {
             setAlert($("confirmAlert"), "err", esc(data.error || "预览失败"));
             $("confirmSummaryBox").textContent = "";
+            if (data.mustRefreshStatus) {
+              $("btnConfirmRefresh").hidden = false;
+            }
             return;
           }
           state.previewData = data;
           renderConfirmPreview(data);
         } catch (err) {
-          if (seq !== state.previewSeq) return;
+          if (seq !== state.previewSeq || state.step !== "confirm" || state.terminalReached) return;
           state.previewLoading = false;
           setAlert($("confirmAlert"), "err", "生成确认信息失败：" + esc(err.message));
         } finally {
-          if (seq === state.previewSeq) {
+          if (seq === state.previewSeq && state.step === "confirm" && !state.terminalReached) {
             syncConfirmSubmitButton();
           }
         }
@@ -1295,18 +1813,46 @@
         return parts.join("");
       }
 
+      function enterCancelledTerminal(data) {
+        if (state.terminalReached) return;
+        state.terminalReached = true;
+        state.cancelling = false;
+        state.applying = false;
+        state.serverCanCancel = false;
+        updateCancelButton();
+        $("stepperNav").hidden = true;
+        for (const id of ["stepChoose", "stepMongo", "stepGitea", "stepConfirm", "stepInstalling"]) {
+          $(id).hidden = true;
+        }
+        const warnKind = data.childStopUnverified ? "err" : data.restoreError ? "warn" : "ok";
+        $("cancelledMsg").className = "banner " + warnKind;
+        $("cancelledMsg").textContent = data.message || "已取消安装并关闭向导。";
+        const mergedWarnings = [
+          ...(state.pendingCancelWarnings || []),
+          ...(Array.isArray(data.cleanupWarnings) ? data.cleanupWarnings : []),
+        ];
+        $("cancelledWarningsBox").innerHTML = renderCleanupWarningsHtml(mergedWarnings);
+        $("stepCancelled").hidden = false;
+        document.title = "已取消安装 | Skynet Agent 安装向导";
+        const h2 = $("stepCancelled").querySelector("h2");
+        if (h2) h2.focus();
+      }
+
       async function startInstall() {
-        if (state.submitted || state.applying) return;
-        if (!state.previewData || $("btnStartInstall").disabled) return;
+        if (state.submitted || state.applying || state.remoteBusy || state.cancelling || state.terminalReached) return;
+        if (!state.previewData || !state.previewData.reviewToken || $("btnStartInstall").disabled) return;
         state.submitted = true;
         state.applying = true;
+        state.streamCancelled = false;
+        state.pendingCancelWarnings = [];
         state.verifiedWebUrl = "";
+        state.serverCanCancel = true;
         $("btnStartInstall").disabled = true;
         $("btnConfirmBack").disabled = true;
-        updateCancelButton();
 
         const payload = collectPayload();
         goToStep("installing");
+        updateCancelButton();
         $("keepPageHint").hidden = false;
         $("deployLog").textContent = "";
         $("deployLogWrap").open = false;
@@ -1332,20 +1878,28 @@
             },
             body: JSON.stringify(payload),
           });
+          if (state.terminalReached) return;
           const ct = res.headers.get("content-type") || "";
           if (!ct.includes("application/x-ndjson")) {
             const data = await res.json();
+            if (state.terminalReached) return;
+            if (state.cancelling && (data.cancelled || data.code === "CANCELLED")) {
+              state.streamCancelled = true;
+              return;
+            }
             state.submitted = false;
             state.applying = false;
             $("btnConfirmBack").disabled = false;
-            updateCancelButton();
             if (res.status === 403) {
               showAuthGuide(data.error || "启动凭据无效或已失效。");
               return;
             }
             if (data.mustRestartWizard) {
               state.mustRestartWizard = true;
+              state.serverCanCancel = false;
+              state.terminalReached = true;
             }
+            updateCancelButton();
             goToStep("confirm", { skipAutoPreview: true });
             if (data.mustRefreshPreview) {
               $("btnConfirmRefresh").hidden = false;
@@ -1356,8 +1910,8 @@
               ).join("");
               $("infraDiffBox").innerHTML =
                 '<div class="banner warn"><strong>检测到基础设施配置变更：</strong>' +
-                '<table class="diff-table"><thead><tr><th>配置项</th><th>当前配置</th><th>目标配置</th></tr></thead><tbody>' +
-                rows + "</tbody></table></div>";
+                '<div class="table-wrap"><table class="diff-table"><thead><tr><th scope="col">配置项</th><th scope="col">当前配置</th><th scope="col">目标配置</th></tr></thead><tbody>' +
+                rows + "</tbody></table></div></div>";
             }
             $("btnStartInstall").disabled = true;
             setAlert(
@@ -1378,33 +1932,54 @@
           while (true) {
             const { done, value } = await reader.read();
             if (done) break;
+            if (state.terminalReached) return;
             buf += dec.decode(value, { stream: true });
             const lines = buf.split("\n");
             buf = lines.pop() || "";
             for (const line of lines) {
-              if (!line.trim()) continue;
+              if (!line.trim() || state.terminalReached) continue;
               const ev = JSON.parse(line);
               if (ev.type === "phase") {
                 setPhaseState(ev.phase, ev.status, ev.message);
-                if (ev.phase === "handoff" || ev.phase === "deploy") {
+                if (typeof ev.canCancel === "boolean") {
+                  state.serverCanCancel = ev.canCancel;
+                  if (!ev.canCancel && (ev.phase === "write" || ev.phase === "deploy" || ev.phase === "handoff" || ev.phase === "verify")) {
+                    state.wrotePersistent = true;
+                  }
+                } else if (ev.phase === "handoff" || ev.phase === "deploy" || ev.phase === "verify") {
                   state.wrotePersistent = true;
-                  updateCancelButton();
+                  state.serverCanCancel = false;
                 }
+                updateCancelButton();
               } else if (ev.type === "log") {
                 $("deployLog").textContent += ev.line + "\n";
                 $("deployLog").scrollTop = $("deployLog").scrollHeight;
               } else if (ev.type === "done") {
                 sawDone = true;
+                if (ev.cancelled && !ev.wrotePersistent) {
+                  state.streamCancelled = true;
+                  state.pendingCancelWarnings = Array.isArray(ev.cleanupWarnings) ? ev.cleanupWarnings : [];
+                  if (!state.cancelling) {
+                    enterCancelledTerminal({
+                      message: ev.error || "已取消安装并关闭向导。",
+                      cleanupWarnings: ev.cleanupWarnings || [],
+                    });
+                  }
+                  return;
+                }
+
                 state.wrotePersistent = Boolean(ev.wrotePersistent);
                 state.handedOff = Boolean(ev.handedOff);
                 state.applying = false;
                 $("keepPageHint").hidden = true;
-                updateCancelButton();
                 $("installWarningsBox").innerHTML = renderActionableWarnings(ev);
 
                 const safeUrl = buildSafeLocalhostUrl(ev.webPort || payload.webClientPort);
                 if (ev.ok && ev.webReady && safeUrl) {
+                  state.terminalReached = true;
+                  state.serverCanCancel = false;
                   state.verifiedWebUrl = safeUrl;
+                  updateCancelButton();
                   setPhaseState("verify", "done", "正式网页与认证状态验证通过");
                   if (ev.autoRedirect) {
                     setAlert(
@@ -1434,25 +2009,43 @@
                     "未完成（阶段：" + (ev.phase || "deploy") + "）",
                   );
                   let detailHtml = "安装未完成：" + esc(ev.error || "未知错误");
-                  if (!ev.wrotePersistent && !ev.handedOff) {
+                  const isRetryable =
+                    Boolean(ev.retryable) &&
+                    !ev.wrotePersistent &&
+                    !ev.handedOff &&
+                    !ev.mustRestartWizard &&
+                    !ev.childStopUnverified;
+                  if (isRetryable) {
+                    state.serverCanCancel = true;
+                    state.submitted = false;
+                    $("btnConfirmBack").disabled = false;
+                    $("btnInstallBack").hidden = false;
                     detailHtml +=
                       "<br/><span class='hint'>尚未写入正式部署配置与 Secret；" +
                       (ev.buildMayHaveArtifacts ? "若镜像已构建或推送，相关镜像产物不会随取消自动回滚。" : "") +
-                      (ev.mustRestartWizard
-                        ? "目标身份已变化，请重启安装向导。"
-                        : "您可以返回修改重试，或点击右上角取消并恢复原入口。") +
-                      "</span>";
-                    if (ev.mustRestartWizard) {
-                      state.mustRestartWizard = true;
-                    } else {
-                      state.submitted = false;
-                      $("btnConfirmBack").disabled = false;
-                      $("btnInstallBack").hidden = false;
-                    }
+                      "您可以返回修改重试，或点击右上角取消并恢复原入口。</span>";
                   } else {
-                    detailHtml +=
-                      "<br/><span class='hint'>已开始持久化写入，系统不会假装回滚也不会自动恢复旧入口；正式网页未就绪不可跳过。请展开日志并结合终端核查入口、镜像版本与 Pod 状态。</span>";
+                    state.terminalReached = true;
+                    state.serverCanCancel = false;
+                    if (ev.mustRestartWizard) state.mustRestartWizard = true;
+                    if (Array.isArray(ev.completedSteps) && ev.completedSteps.length > 0) {
+                      detailHtml += "<br/><span class='hint'>已完成步骤：" + esc(ev.completedSteps.join("；")) + "</span>";
+                    }
+                    if (Array.isArray(ev.pendingSteps) && ev.pendingSteps.length > 0) {
+                      detailHtml += "<br/><span class='hint'>未完成步骤：" + esc(ev.pendingSteps.join("；")) + "</span>";
+                    }
+                    if (ev.wrotePersistent || ev.handedOff) {
+                      detailHtml +=
+                        "<br/><span class='hint'>已开始持久化写入，系统不会假装回滚也不会自动恢复旧入口；正式网页未就绪不可跳过。请展开日志并结合终端核查入口、镜像版本与 Pod 状态。</span>";
+                    } else if (ev.childStopUnverified) {
+                      detailHtml +=
+                        "<br/><span class='hint'>无法确认子进程已停止，已保留项目互斥锁且未自动恢复原入口，请按终端提示核查进程。</span>";
+                    } else if (ev.mustRestartWizard) {
+                      detailHtml +=
+                        "<br/><span class='hint'>目标身份或部署文件已变化，本次向导已终止；请重启安装向导重新核对。</span>";
+                    }
                   }
+                  updateCancelButton();
                   setAlert($("installResultBox"), "err", detailHtml);
                   $("deployLogWrap").open = true;
                   $("installActions").hidden = false;
@@ -1460,9 +2053,16 @@
               }
             }
           }
-          if (!sawDone) {
+          if (!sawDone && !state.terminalReached) {
+            if (state.cancelling) {
+              state.streamCancelled = true;
+              return;
+            }
+            state.terminalReached = true;
             state.applying = false;
+            state.serverCanCancel = false;
             $("keepPageHint").hidden = true;
+            updateCancelButton();
             setAlert(
               $("installResultBox"),
               "warn",
@@ -1471,24 +2071,45 @@
             $("installActions").hidden = false;
           }
         } catch (err) {
+          if (state.terminalReached) return;
+          if (state.cancelling) {
+            state.streamCancelled = true;
+            return;
+          }
+          state.terminalReached = true;
           state.applying = false;
+          state.serverCanCancel = false;
           $("keepPageHint").hidden = true;
+          updateCancelButton();
           setAlert(
             $("installResultBox"),
-            "err",
-            "安装连接中断：" + esc(err.message) + "（请查看终端确认实际进度，勿重复安装）",
+            "warn",
+            "与安装向导的进度连接中断：" + esc(err.message) + "（请直接查看启动向导的终端输出确认实际进度，勿重复安装）",
           );
           $("installActions").hidden = false;
         } finally {
-          state.applying = false;
-          updateCancelButton();
+          if (!state.cancelling) {
+            state.applying = false;
+            updateCancelButton();
+          }
         }
       }
 
       window.addEventListener("beforeunload", (event) => {
-        if (state.applying) {
+        if (state.applying && !state.terminalReached) {
           event.preventDefault();
           event.returnValue = "";
+        }
+      });
+
+      // 输入编辑时立即清除字段自身的 aria-invalid
+      document.addEventListener("input", (event) => {
+        const el = event.target;
+        if (el && el.matches && el.matches("input")) {
+          if (el.classList.contains("invalid") || el.getAttribute("aria-invalid") === "true") {
+            el.classList.remove("invalid");
+            el.setAttribute("aria-invalid", "false");
+          }
         }
       });
 
@@ -1496,36 +2117,28 @@
       document.querySelectorAll('input[name="deployMode"]').forEach((radio) => {
         radio.addEventListener("change", () => {
           if (radio.checked) {
+            state.chooseSeq += 1;
+            state.chooseBusy = false;
+            state.mongoSeq += 1;
+            state.giteaSeq += 1;
             updateModeUI(radio.value);
+            setAlert($("chooseAlert"), "", "", null, { skipFocus: true });
             invalidatePreview();
           }
         });
       });
-      for (const id of ["gatewayPort", "giteaRegistryEntryPort", "skipBuild"]) {
-        $(id).addEventListener("input", () => {
-          state.hasEditablePortConflict = false;
-          invalidatePreview();
-        });
-        $(id).addEventListener("change", () => {
-          state.hasEditablePortConflict = false;
-          invalidatePreview();
-        });
+      const onChooseInput = () => {
+        state.chooseSeq += 1;
+        state.chooseBusy = false;
+        invalidatePreview();
+        syncChooseControls();
+      };
+      for (const id of ["gatewayPort", "giteaRegistryEntryPort"]) {
+        $(id).addEventListener("input", onChooseInput);
       }
+      $("skipBuild").addEventListener("change", onChooseInput);
       $("btnRecheck").addEventListener("click", () => void loadStatus(true));
-      $("btnChooseNext").addEventListener("click", () => {
-        if (state.statusLoading || !state.statusData) return;
-        const check = validateChooseStepLocal();
-        if (!check.ok) {
-          setAlert($("chooseAlert"), "err", esc(check.error), check.field);
-          return;
-        }
-        setAlert($("chooseAlert"), "", "");
-        if (state.mode === "external-local") {
-          goToStep("mongo");
-        } else {
-          goToStep("confirm");
-        }
-      });
+      $("btnChooseNext").addEventListener("click", () => void handleChooseNext());
 
       // Events: Step 2 (Mongo)
       for (const id of ["mongoHost", "mongoPort", "mongoAuthdb", "mongoName", "mongoUser", "mongoPass", "mongoCidrs"]) {
@@ -1533,19 +2146,28 @@
       }
       $("btnMongoBack").addEventListener("click", () => goToStep("choose"));
       $("btnMongoNext").addEventListener("click", async () => {
+        if (state.terminalReached || state.remoteBusy) return;
+        const gen = state.statusData?.statusGeneration;
+        if (state.mongoVerified && gen !== undefined && state.mongoVerifiedGen === gen) {
+          setAlert($("mongoAlert"), "", "", null, { skipFocus: true });
+          goToStep("gitea");
+          return;
+        }
         const seq = ++state.mongoSeq;
         const btn = $("btnMongoNext");
         btn.disabled = true;
-        setAlert($("mongoAlert"), "info", "正在核心区拉起临时 mongo:8.0 Pod 执行真实权限探测…");
+        setAlert($("mongoAlert"), "info", "正在核心区拉起临时 mongo:8.0 Pod 执行真实权限探测…", null, { skipFocus: true });
         try {
           const { ok, status, data } = await apiPost("/api/test-mongo", { mongo: collectPayload().mongo });
-          if (seq !== state.mongoSeq) return;
+          if (seq !== state.mongoSeq || state.step !== "mongo" || state.terminalReached) return;
           if (status === 403) {
             showAuthGuide(data.error || "启动凭据无效或已失效。");
             return;
           }
           if (!ok || !data.ok) {
             state.mongoVerified = false;
+            state.mongoVerifiedGen = -1;
+            syncMongoStepUI();
             setAlert(
               $("mongoAlert"),
               "err",
@@ -1555,14 +2177,17 @@
             return;
           }
           state.mongoVerified = true;
-          state.mongoProbe = data;
-          setAlert($("mongoAlert"), "", "");
+          state.mongoVerifiedGen = Number(state.statusData?.statusGeneration ?? -1);
+          syncMongoStepUI();
+          setAlert($("mongoAlert"), "", "", null, { skipFocus: true });
           goToStep("gitea");
         } catch (err) {
-          if (seq !== state.mongoSeq) return;
+          if (seq !== state.mongoSeq || state.step !== "mongo" || state.terminalReached) return;
           setAlert($("mongoAlert"), "err", "MongoDB 探测异常：" + esc(err.message));
         } finally {
-          if (seq === state.mongoSeq) btn.disabled = false;
+          if (seq === state.mongoSeq && state.step === "mongo" && !state.terminalReached) {
+            btn.disabled = false;
+          }
         }
       });
 
@@ -1580,37 +2205,49 @@
         state.giteaRegManual = $("giteaReg").value.trim().length > 0;
         invalidateGitea();
       });
-      for (const id of ["giteaOrg", "giteaCidrs", "giteaUser", "giteaPass", "giteaToken", "allowInsecureHttp"]) {
+      for (const id of ["giteaOrg", "giteaCidrs", "giteaUser", "giteaPass", "giteaToken"]) {
         $(id).addEventListener("input", () => invalidateGitea());
-        $(id).addEventListener("change", () => invalidateGitea());
       }
+      $("allowInsecureHttp").addEventListener("change", () => invalidateGitea());
       $("btnGiteaBack").addEventListener("click", () => goToStep("mongo"));
       $("btnGiteaNext").addEventListener("click", async () => {
+        if (state.terminalReached || state.remoteBusy) return;
+        const gen = state.statusData?.statusGeneration;
+        if (state.giteaVerified && gen !== undefined && state.giteaVerifiedGen === gen) {
+          setAlert($("giteaAlert"), "", "", null, { skipFocus: true });
+          goToStep("confirm");
+          return;
+        }
         const seq = ++state.giteaSeq;
         const btn = $("btnGiteaNext");
         btn.disabled = true;
-        setAlert($("giteaAlert"), "info", "正在实测外部 Gitea 管理员权限、私有组织与 OCI 镜像仓…");
+        setAlert($("giteaAlert"), "info", "正在实测外部 Gitea 管理员权限、私有组织与 OCI 镜像仓…", null, { skipFocus: true });
         try {
           const { ok, status, data } = await apiPost("/api/test-gitea", { gitea: collectPayload().gitea });
-          if (seq !== state.giteaSeq) return;
+          if (seq !== state.giteaSeq || state.step !== "gitea" || state.terminalReached) return;
           if (status === 403) {
             showAuthGuide(data.error || "启动凭据无效或已失效。");
             return;
           }
           if (!ok || !data.ok) {
             state.giteaVerified = false;
+            state.giteaVerifiedGen = -1;
+            syncGiteaStepUI();
             setAlert($("giteaAlert"), "err", esc(data.message || data.error || "外部 Gitea 校验失败"), data.field);
             return;
           }
           state.giteaVerified = true;
-          state.giteaProbe = data;
-          setAlert($("giteaAlert"), "", "");
+          state.giteaVerifiedGen = Number(state.statusData?.statusGeneration ?? -1);
+          syncGiteaStepUI();
+          setAlert($("giteaAlert"), "", "", null, { skipFocus: true });
           goToStep("confirm");
         } catch (err) {
-          if (seq !== state.giteaSeq) return;
+          if (seq !== state.giteaSeq || state.step !== "gitea" || state.terminalReached) return;
           setAlert($("giteaAlert"), "err", "外部 Gitea 校验异常：" + esc(err.message));
         } finally {
-          if (seq === state.giteaSeq) btn.disabled = false;
+          if (seq === state.giteaSeq && state.step === "gitea" && !state.terminalReached) {
+            btn.disabled = false;
+          }
         }
       });
 
@@ -1618,34 +2255,40 @@
       $("confirmManualMigration").addEventListener("change", () => {
         if (state.previewData?.requiresManualMigrationConfirm) {
           if ($("confirmManualMigration").checked) {
-            setAlert($("confirmAlert"), "", "");
+            setAlert($("confirmAlert"), "", "", null, { skipFocus: true });
           } else {
-            setAlert($("confirmAlert"), "warn", "检测到基础设施变更，请核对上方差异并勾选确认后再开始安装。");
+            setAlert($("confirmAlert"), "warn", "检测到基础设施变更，请核对上方差异并勾选确认后再开始安装。", null, { skipFocus: true });
           }
         }
         syncConfirmSubmitButton();
       });
       $("runLocalPullSelfTest").addEventListener("change", () => {
-        if (state.step === "confirm") {
+        if (state.step === "confirm" && !state.terminalReached) {
           void runAutoPreview();
         }
       });
       $("btnConfirmBack").addEventListener("click", () => {
-        if (state.submitted || state.applying) return;
+        if (state.submitted || state.applying || state.terminalReached) return;
         goToStep(state.mode === "external-local" ? "gitea" : "choose");
       });
       $("btnConfirmRefresh").addEventListener("click", async () => {
-        await loadStatus(true);
-        await runAutoPreview();
+        if (state.terminalReached) return;
+        const ok = await loadStatus(true);
+        if (!ok || state.terminalReached) return;
+        if (state.mode === "external-local" || getCurrentBuiltinSwitchback()?.required) {
+          goToStep("choose");
+        } else if (state.step === "confirm") {
+          await runAutoPreview();
+        }
       });
       $("btnStartInstall").addEventListener("click", () => void startInstall());
 
-      // Prevent Enter key double-submit across steps
+      // Prevent Enter key double-submit across steps (IME-safe)
       document.addEventListener("keydown", (event) => {
-        if (event.key !== "Enter") return;
-        if (event.target && event.target.tagName === "BUTTON") return;
-        if (event.target && event.target.tagName === "SUMMARY") return;
-        if (state.submitted || state.applying) {
+        if (event.key !== "Enter" || event.isComposing) return;
+        const tag = event.target?.tagName;
+        if (tag === "BUTTON" || tag === "SUMMARY" || tag === "A" || tag === "TEXTAREA") return;
+        if (state.submitted || state.applying || state.remoteBusy || state.cancelling || state.terminalReached) {
           event.preventDefault();
           return;
         }
@@ -1666,7 +2309,7 @@
 
       // Events: Step 5 (Installing)
       $("btnInstallBack").addEventListener("click", () => {
-        if (state.applying || state.wrotePersistent) return;
+        if (state.applying || state.wrotePersistent || state.terminalReached) return;
         goToStep("choose");
         void loadStatus(true);
       });
@@ -1677,29 +2320,71 @@
       });
 
       $("btnCancel").addEventListener("click", async () => {
-        if (state.wrotePersistent || state.handedOff || state.applying) return;
-        const btn = $("btnCancel");
-        btn.disabled = true;
+        if (state.cancelling || state.terminalReached || !state.serverCanCancel || state.wrotePersistent || state.handedOff) {
+          return;
+        }
+        // 作废一切未完成的页面检查/预览请求，防止迟到响应覆盖取消态
+        state.statusSeq += 1;
+        state.chooseSeq += 1;
+        state.mongoSeq += 1;
+        state.giteaSeq += 1;
+        state.previewSeq += 1;
+        state.chooseBusy = false;
+        state.cancelling = true;
+        updateCancelButton();
+        syncChooseControls();
+        syncConfirmSubmitButton();
+
         try {
-          const { ok, data } = await apiPost("/api/cancel", {});
-          if (!ok) {
-            btn.disabled = false;
-            setAlert($("chooseAlert"), "err", esc(data.error || "取消安装失败"));
+          const { ok, status, data } = await apiPost("/api/cancel", {});
+          if (state.terminalReached) return;
+          if (status === 403) {
+            state.cancelling = false;
+            showAuthGuide(data.error || "启动凭据无效或已失效。");
             return;
           }
-          $("stepperNav").hidden = true;
-          btn.hidden = true;
-          for (const id of ["stepChoose", "stepMongo", "stepGitea", "stepConfirm", "stepInstalling"]) {
-            $(id).hidden = true;
+          if (status === 409 && data.code === "CANNOT_CANCEL_AFTER_WRITE") {
+            state.cancelling = false;
+            state.serverCanCancel = false;
+            state.wrotePersistent = true;
+            updateCancelButton();
+            if (state.step === "installing") {
+              const hint = $("installCancelHint");
+              hint.className = "banner warn";
+              hint.textContent = "已开始写入，请等待完成。";
+              hint.hidden = false;
+            } else {
+              const activeAlert =
+                state.step === "mongo" ? $("mongoAlert")
+                : state.step === "gitea" ? $("giteaAlert")
+                : state.step === "confirm" ? $("confirmAlert")
+                : $("chooseAlert");
+              setAlert(activeAlert, "warn", esc(data.error || "已开始写入，请等待完成。"));
+            }
+            return;
           }
-          $("cancelledMsg").className = "banner " + (data.restoreError ? "warn" : "ok");
-          $("cancelledMsg").textContent = data.message || "已取消安装并关闭向导。";
-          $("stepCancelled").hidden = false;
-          const h2 = $("stepCancelled").querySelector("h2");
-          if (h2) h2.focus();
+          if (ok || data.childStopUnverified || data.restoreError || data.message) {
+            enterCancelledTerminal(data);
+            return;
+          }
+          state.cancelling = false;
+          updateCancelButton();
+          const targetAlert = state.step === "installing" ? $("installResultBox") : $("chooseAlert");
+          setAlert(targetAlert, "err", esc(data.error || "取消安装失败"));
         } catch (err) {
-          btn.disabled = false;
-          setAlert($("chooseAlert"), "err", "取消请求失败：" + esc(err.message));
+          if (state.terminalReached) return;
+          if (state.streamCancelled) {
+            enterCancelledTerminal({
+              restoreError: "连接中断",
+              message: "取消请求已送达，但连接断开，请查看终端确认最终退出与恢复状态。",
+            });
+            return;
+          }
+          state.cancelling = false;
+          updateCancelButton();
+          syncChooseControls();
+          const targetAlert = state.step === "installing" ? $("installResultBox") : $("chooseAlert");
+          setAlert(targetAlert, "warn", "取消请求中断：" + esc(err.message) + "（请查看终端确认实际状态）");
         }
       });
 
@@ -1713,14 +2398,15 @@
           return;
         }
         $("stepAuthGuide").hidden = true;
-        renderStepper();
+        // 有效链接立即展示第一步与内联检查进度，首屏不再空白等待
+        goToStep("choose");
         void loadStatus(false);
       }
 
       window.addEventListener("hashchange", () => {
         const nextTok = consumeHashToken();
         if (!nextTok) return;
-        if (state.applying || state.wrotePersistent || state.handedOff) return;
+        if (state.applying || state.wrotePersistent || state.handedOff || state.terminalReached) return;
         if (window.location.hostname === "127.0.0.1" && (!TOKEN || !$("stepAuthGuide").hidden)) {
           TOKEN = nextTok;
           bootWithCurrentToken();
